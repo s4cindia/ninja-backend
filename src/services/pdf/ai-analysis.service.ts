@@ -5621,6 +5621,28 @@ class AiAnalysisService {
   private static readonly MAX_APPLY_ATTEMPTS = 2;
 
   /**
+   * Once one suggestionType fails this many times IN A ROW within a single
+   * applyApprovedSuggestions call, the rest of that type is skipped for the
+   * remainder of THIS round (not retried, left 'approved' for the next
+   * round/operator review) instead of attempting every remaining one at
+   * real per-attempt cost. Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf)
+   * had 81 TocDetector false-positive TOC pages (fixed separately) whose
+   * toc-structure-fix suggestions ALL correctly declined, but each decline
+   * still cost a real struct-tree-walk (fixed separately in
+   * pdf-structure-writer.service.ts) -- CloudWatch showed gaps up to 8
+   * minutes between individual toc-structure-fix attempts, with the
+   * worker's own 30s heartbeat failing to tick for 60+ seconds at a
+   * stretch. This breaker is the backstop for whatever NEXT suggestionType
+   * turns out to be slow-per-item at scale, not a fix for toc-structure-fix
+   * specifically. 20 is deliberately well above any real page's legitimate
+   * same-type suggestion count seen so far (the densest real case, T2's own
+   * false positives, maxes out in the dozens only because of the detector
+   * bug) -- high enough that a normal round of genuinely-declining-but-fast
+   * suggestions never trips it.
+   */
+  private static readonly CIRCUIT_BREAKER_CONSECUTIVE_FAILURES = 20;
+
+  /**
    * Applies every eligible `applyMode: 'apply-to-pdf'` suggestion to the
    * job's PDF and saves the result. Extracted from
    * pdf-ai-analysis.controller.ts's applyAll so the auto-remediation loop can
@@ -5991,6 +6013,7 @@ class AiAnalysisService {
     // site below), never touching its own internals -- same zero-risk
     // discipline as suggestionTypeBreakdown's own doc comment.
     const timingBySuggestionTypeMs: Record<string, { count: number; totalMs: number }> = {};
+    const SLOW_APPLY_LOG_THRESHOLD_MS = 5000;
     const timedApply = async (analysis: (typeof approved)[number]): Promise<void> => {
       const t0 = Date.now();
       await applyOneSuggestion(analysis);
@@ -5999,6 +6022,40 @@ class AiAnalysisService {
       entry.count += 1;
       entry.totalMs += dt;
       timingBySuggestionTypeMs[analysis.suggestionType] = entry;
+
+      // Logged immediately (not aggregated until round-end like
+      // timingBySuggestionTypeMs above) so a single slow call is visible
+      // even if the round itself never completes -- see
+      // CIRCUIT_BREAKER_CONSECUTIVE_FAILURES's own doc comment for the
+      // incident (a crashed round loses timingBySuggestionTypeMs entirely,
+      // since it's only ever logged once, on success, at the very end).
+      if (dt > SLOW_APPLY_LOG_THRESHOLD_MS) {
+        logger.warn(
+          `[AiAnalysis] applyApprovedSuggestions: slow apply -- suggestionType=${analysis.suggestionType} issueId=${analysis.issueId} took ${dt}ms`
+        );
+      }
+    };
+
+    // See CIRCUIT_BREAKER_CONSECUTIVE_FAILURES's own doc comment for the
+    // incident this guards against. recordSuggestionOutcome is called from
+    // every terminal branch of applyOneSuggestion below (the one success
+    // path, the modification-failure path, and the catch path) -- success
+    // resets the streak for that suggestionType, failure extends it.
+    const consecutiveFailuresByType = new Map<string, number>();
+    const circuitBrokenTypes = new Set<string>();
+    const recordSuggestionOutcome = (type: string, succeeded: boolean): void => {
+      if (succeeded) {
+        consecutiveFailuresByType.set(type, 0);
+        return;
+      }
+      const next = (consecutiveFailuresByType.get(type) ?? 0) + 1;
+      consecutiveFailuresByType.set(type, next);
+      if (next >= AiAnalysisService.CIRCUIT_BREAKER_CONSECUTIVE_FAILURES && !circuitBrokenTypes.has(type)) {
+        circuitBrokenTypes.add(type);
+        logger.warn(
+          `[AiAnalysis] applyApprovedSuggestions: circuit breaker tripped for suggestionType=${type} after ${next} consecutive failures this round -- skipping the rest, left for operator review`
+        );
+      }
     };
 
     // Throttled live-progress broadcast for the UI's apply-fixes progress
@@ -6046,6 +6103,16 @@ class AiAnalysisService {
     // pass below, unchanged either way.
     const applyOneSuggestion = async (analysis: (typeof approved)[number]): Promise<void> => {
       const { suggestionType, value, issueId, issueFingerprint } = analysis;
+
+      if (circuitBrokenTypes.has(suggestionType)) {
+        failed++;
+        errors.push({
+          issueId,
+          suggestionType,
+          reason: `Skipped -- ${AiAnalysisService.CIRCUIT_BREAKER_CONSECUTIVE_FAILURES} consecutive ${suggestionType} failures already hit this round; left for operator review`,
+        });
+        return;
+      }
 
       if (!value && !STRUCTURE_WRITER_TYPES.has(suggestionType)) {
         failed++;
@@ -6468,6 +6535,7 @@ class AiAnalysisService {
 
         if (modification.success) {
           applied++;
+          recordSuggestionOutcome(suggestionType, true);
           await prisma.aiAnalysis.update({
             where: { jobId_issueId: { jobId, issueId } },
             // appliedButUnresolved is deliberately NOT reset here -- a bare
@@ -6478,6 +6546,7 @@ class AiAnalysisService {
           });
         } else {
           failed++;
+          recordSuggestionOutcome(suggestionType, false);
           const reason = modification.error ?? 'Unknown error';
           errors.push({ issueId, suggestionType, reason });
           logger.warn(`[AiAnalysis] applyApprovedSuggestions: failed to apply ${suggestionType} for ${issueId}: ${reason}`);
@@ -6485,6 +6554,7 @@ class AiAnalysisService {
         }
       } catch (err) {
         failed++;
+        recordSuggestionOutcome(suggestionType, false);
         const reason = err instanceof Error ? err.message : String(err);
         errors.push({ issueId: analysis.issueId, suggestionType, reason });
         logger.warn(`[AiAnalysis] applyApprovedSuggestions: error for ${analysis.issueId}: ${reason}`);
