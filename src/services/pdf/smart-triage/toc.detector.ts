@@ -32,6 +32,29 @@ const DOT_LEADER_RE = /[.·•]{3,}|…{2,}|\s{2,}\d+\s*$/;
 // PDFs emit page numbers as standalone items ("31"), with whitespace ("  31"), or after dots ("....31")
 const TRAILING_NUM_RE = /\d{1,4}\s*$/;
 
+// A real TOC lives in the front matter (before the first real chapter/
+// destination) or, more rarely, in a clearly marked back-matter "Contents"
+// section -- never scattered through the body. Real incident, 2026-11-28:
+// T2 (Math_Weir_PDF.pdf, 377 pages) had 81 pages scattered throughout the
+// book misdetected as TOC purely from dot-leader/page-ref content signals --
+// a maths/STEM book's dense numbered tables and reference lists trip the
+// same two signals a real TOC row does, with position only a soft 10%-
+// weighted bonus (W_POSITION) that a page could cross HIGH_CONFIDENCE
+// without at all (dot-leaders + page-refs alone = 0.70). Each false page
+// then fed fixTocStructure's own apply attempts, which correctly declined
+// every one but at real per-attempt struct-tree-walk cost -- see
+// buildTocStructIndex's own doc comment (pdf-structure-writer.service.ts)
+// for that incident's full event-loop-blocking story. isPlausibleTocLocation
+// below is a HARD pre-filter, checked before scoring a page at all (and
+// before it can ever reach the LLM-confirmation path) -- W_POSITION's own
+// soft bonus is left as-is for pages that pass the gate, since it's now
+// redundant for front matter (every front-matter page already passes) and
+// harmless for the rarer back-matter case.
+const FRONT_MATTER_FALLBACK_RATIO = 0.10; // used only when there's no outline to anchor on
+const FRONT_MATTER_FALLBACK_MAX_PAGES = 20;
+const BACK_MATTER_WINDOW_RATIO = 0.15; // last 15% of pages, only with an explicit "Contents" title match
+const CONTENTS_TITLE_RE = /\btable of contents\b|\bcontents\b/i;
+
 export class TocDetector {
   /**
    * Returns the set of physical page numbers that are TOC pages.
@@ -40,14 +63,29 @@ export class TocDetector {
     const outline = parsed.parsedPdf?.structure.outline ?? [];
     const outlineTitles = this.flattenOutlineTitles(outline);
     const firstOutlineDestination = this.firstDestination(outline);
+    const totalPages = parsed.pages.length;
+
+    // Same boundary the position scoring signal already uses
+    // (page.pageNumber < firstOutlineDestination), just promoted to a hard
+    // gate -- see this file's own header comment for why.
+    const frontMatterEnd = firstOutlineDestination > 0
+      ? firstOutlineDestination - 1
+      : Math.min(FRONT_MATTER_FALLBACK_MAX_PAGES, Math.ceil(totalPages * FRONT_MATTER_FALLBACK_RATIO));
+    const backMatterStart = totalPages - Math.ceil(totalPages * BACK_MATTER_WINDOW_RATIO);
 
     const tocPages = new Set<number>();
     let llmCandidateCount = 0;
 
     for (const page of parsed.pages) {
-      // Score every page — we can't rely on page.tables (from the structure analyzer)
-      // because the table validator detects TOC-as-Table via PDF structure tags, which
-      // may not be reflected in the content-based page.tables array.
+      if (!this.isPlausibleTocLocation(page, frontMatterEnd, backMatterStart)) {
+        logger.debug(`[TocDetector] Page ${page.pageNumber} → not TOC (outside front-matter/marked-back-matter window, never scored)`);
+        continue;
+      }
+
+      // Score every page in the plausible window — we can't rely on page.tables
+      // (from the structure analyzer) because the table validator detects
+      // TOC-as-Table via PDF structure tags, which may not be reflected in the
+      // content-based page.tables array.
       const score = this.scorePage(page, outlineTitles, firstOutlineDestination);
 
       if (score >= HIGH_CONFIDENCE) {
@@ -73,6 +111,21 @@ export class TocDetector {
     }
 
     return tocPages;
+  }
+
+  /**
+   * Hard pre-filter: true only if `page` sits in the front matter (on or
+   * before frontMatterEnd), or in the back-matter window AND its own text
+   * contains an explicit "Contents"/"Table of Contents" title -- the
+   * "clearly marked" requirement for the rarer back-matter case, since
+   * position alone means nothing that close to the back of the book.
+   */
+  private isPlausibleTocLocation(page: PdfPage, frontMatterEnd: number, backMatterStart: number): boolean {
+    if (page.pageNumber <= frontMatterEnd) return true;
+    if (page.pageNumber >= backMatterStart) {
+      return page.content.some(c => CONTENTS_TITLE_RE.test(c.text));
+    }
+    return false;
   }
 
   private scorePage(
