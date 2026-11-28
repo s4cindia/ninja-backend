@@ -53,6 +53,13 @@ export interface LogCycleEventInput {
    * real incident (T2's ECS health-check kill) this exists to diagnose. */
   timingBySuggestionTypeMs?: Record<string, { count: number; totalMs: number }>;
   saveMs?: number;
+  /** Wall-clock ms spent in this round's own re-audit parseBuffer call,
+   * and ms per validator lane label -- only ever populated on the
+   * 'reaudit' action. See the Prisma fields' own doc comments for the
+   * real incident (T2's 81.5s max event-loop lag) this exists to
+   * diagnose. */
+  parseMs?: number;
+  timingByValidatorLaneMs?: Record<string, number>;
 }
 
 class RemediationCycleHistoryService {

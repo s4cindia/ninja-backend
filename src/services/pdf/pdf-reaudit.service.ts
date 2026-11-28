@@ -108,6 +108,11 @@ class PdfReauditService {
       // would catch a lingering problem never re-runs.
       logger.info(`[PdfReaudit] Running fresh audit on remediated PDF...`);
       let reauditReport;
+      // Declared here (not inside the try block below) so they're still in
+      // scope at Step 6's result construction -- see onValidatorComplete/
+      // onParseComplete's own comments for the real incident these capture.
+      let parseMs: number | undefined;
+      const timingByValidatorLaneMs: Record<string, number> = {};
       try {
         // Same progress-callback mechanism the initial audit already uses
         // (accessibility.processor.ts) — surfaces "X of Y pages" / "X of Y
@@ -117,8 +122,30 @@ class PdfReauditService {
         const onProgress = (currentPage: number, totalPages: number) => {
           void this.updateReauditProgress(jobId, { currentPage, totalPages });
         };
-        const onValidatorComplete = (label: string, _issuesFound: number, completed: number, total: number) => {
+        // Real incident, 2026-11-28: T2's own re-audit stage saw max
+        // event-loop lag up to 81.5s with no visibility into which part
+        // was responsible. startedAt was already being passed here by
+        // runAuditFromBuffer's own validator-lane dispatch, just never
+        // read -- this now accumulates each lane's own duration (logging
+        // immediately past SLOW_VALIDATOR_LOG_THRESHOLD_MS, same
+        // immediate-visibility discipline as ai-analysis.service.ts's own
+        // slow-apply logging) and attaches the full breakdown to this
+        // round's remediationCycleHistoryService 'reaudit' event below, so
+        // it survives past this one log line.
+        const SLOW_VALIDATOR_LOG_THRESHOLD_MS = 5000;
+        const onValidatorComplete = (label: string, _issuesFound: number, completed: number, total: number, startedAt: Date) => {
+          const durationMs = Date.now() - startedAt.getTime();
+          timingByValidatorLaneMs[label] = (timingByValidatorLaneMs[label] ?? 0) + durationMs;
+          if (durationMs > SLOW_VALIDATOR_LOG_THRESHOLD_MS) {
+            logger.warn(`[PdfReaudit] slow validator lane -- jobId=${jobId} label="${label}" took ${durationMs}ms`);
+          }
           void this.updateReauditProgress(jobId, { completedValidators: completed, totalValidators: total, currentValidator: label });
+        };
+        const onParseComplete = (durationMs: number) => {
+          parseMs = durationMs;
+          if (durationMs > SLOW_VALIDATOR_LOG_THRESHOLD_MS) {
+            logger.warn(`[PdfReaudit] slow parse -- jobId=${jobId} took ${durationMs}ms`);
+          }
         };
         // Real incident (2026-09-27): this call never passed a per-image
         // callback at all (the 8th runAuditFromBuffer argument was omitted
@@ -203,7 +230,8 @@ class PdfReauditService {
               onProgress,
               onValidatorComplete,
               onAltTextImageProgress,
-              onContrastPageProgress
+              onContrastPageProgress,
+              onParseComplete
             );
             break;
           } catch (auditError) {
@@ -286,6 +314,8 @@ class PdfReauditService {
         metrics,
         remediatedFileUrl,
         reauditReport,
+        parseMs,
+        timingByValidatorLaneMs,
       };
 
       logger.info(`[PdfReaudit] Re-audit complete for job ${jobId}`);

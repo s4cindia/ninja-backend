@@ -1125,6 +1125,8 @@ class AutoRemediationLoopService {
           errorMessage: comparison.success ? undefined : comparison.error,
           triggeredBy: 'watchdog',
           startedAt,
+          parseMs: comparison.parseMs,
+          timingByValidatorLaneMs: comparison.timingByValidatorLaneMs,
         });
         logger.info(`[AutoRemediationLoop] Reconciled stale post-remediation status for job ${jobId}: ${resolvedCount} resolved, ${regressionCount} regressions`);
       } catch (err) {
@@ -1941,6 +1943,8 @@ class AutoRemediationLoopService {
       errorMessage: comparison.success ? undefined : comparison.error,
       triggeredBy: AUTO_MODE_ACTOR,
       startedAt: reauditStartedAt,
+      parseMs: comparison.parseMs,
+      timingByValidatorLaneMs: comparison.timingByValidatorLaneMs,
     });
 
     if (!comparison.success) {

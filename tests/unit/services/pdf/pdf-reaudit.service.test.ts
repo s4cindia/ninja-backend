@@ -412,6 +412,7 @@ describe('PdfReauditService', () => {
         expect.any(Function),
         expect.any(Function),
         expect.any(Function),
+        expect.any(Function),
         expect.any(Function)
       );
     });
@@ -429,7 +430,7 @@ describe('PdfReauditService', () => {
       vi.mocked(pdfAuditService.runAuditFromBuffer).mockImplementation(
         async (_buffer, _jobId, _fileName, _scanLevel, _customValidators, onProgress, onValidatorComplete) => {
           onProgress?.(207, 414);
-          onValidatorComplete?.('Tables', 39, 4, 8);
+          onValidatorComplete?.('Tables', 39, 4, 8, new Date());
           return { ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: [] };
         }
       );
@@ -446,6 +447,60 @@ describe('PdfReauditService', () => {
       expect(progressWrites).toContainEqual(
         expect.objectContaining({ completedValidators: 4, totalValidators: 8, currentValidator: 'Tables' })
       );
+    });
+
+    // Real incident, 2026-11-28: T2's own re-audit stage saw max
+    // event-loop lag up to 81.5s with no visibility into which part was
+    // responsible -- onValidatorComplete's own startedAt param was already
+    // being passed by runAuditFromBuffer, just never read by this service.
+    it('accumulates parseMs and per-validator-lane timing and attaches both to the result', async () => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: mockOriginalAuditReport },
+      } as any);
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockImplementation(
+        async (_buffer, _jobId, _fileName, _scanLevel, _customValidators, _onProgress, onValidatorComplete, _onAltTextImageProgress, _onContrastPageProgress, onParseComplete) => {
+          onParseComplete?.(1234);
+          const t0 = new Date(Date.now() - 500);
+          onValidatorComplete?.('Structure & Tags', 0, 1, 2, t0);
+          const t1 = new Date(Date.now() - 300);
+          onValidatorComplete?.('Alt Text', 0, 2, 2, t1);
+          return { ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: [] };
+        }
+      );
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.parseMs).toBe(1234);
+      expect(result.timingByValidatorLaneMs).toHaveProperty('Structure & Tags');
+      expect(result.timingByValidatorLaneMs).toHaveProperty('Alt Text');
+      expect(result.timingByValidatorLaneMs!['Structure & Tags']).toBeGreaterThanOrEqual(490);
+      expect(result.timingByValidatorLaneMs!['Alt Text']).toBeGreaterThanOrEqual(290);
+    });
+
+    it('logs immediately when a single validator lane or the parse itself exceeds the slow threshold', async () => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: mockOriginalAuditReport },
+      } as any);
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+      const { logger } = await import('../../../../src/lib/logger');
+
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockImplementation(
+        async (_buffer, _jobId, _fileName, _scanLevel, _customValidators, _onProgress, onValidatorComplete, _onAltTextImageProgress, _onContrastPageProgress, onParseComplete) => {
+          onParseComplete?.(6000);
+          onValidatorComplete?.('Color Contrast', 0, 1, 1, new Date(Date.now() - 7000));
+          return { ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: [] };
+        }
+      );
+
+      await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('slow parse'));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('slow validator lane'));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Color Contrast'));
     });
 
     it('writes per-image Alt Text progress into job.output.postRemediationProgress (real gap fixed 2026-09-27)', async () => {

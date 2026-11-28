@@ -3102,6 +3102,16 @@ model RemediationCycleEvent {
   /// populated on 'apply_fixes', and only when a save actually happened
   /// (applied > 0).
   saveMs                  Int?
+  /// Wall-clock ms spent in this round's own re-audit parseBuffer call --
+  /// same real incident as timingBySuggestionTypeMs/saveMs above, but for
+  /// the 'reaudit' action (T2's own re-audit stage, not apply_fixes, saw
+  /// max event-loop lag up to 81.5s with no visibility into which part was
+  /// responsible). Only ever populated on 'reaudit'.
+  parseMs                 Int?
+  /// Wall-clock ms per validator lane label (e.g. "Structure & Tags", "Alt
+  /// Text", "Color Contrast") for this round's own re-audit -- same
+  /// incident as parseMs. Only ever populated on 'reaudit'.
+  timingByValidatorLaneMs Json?
 
   @@index([jobId, cycleNumber])
 }

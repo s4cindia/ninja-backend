@@ -1764,7 +1764,16 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     onProgress?: (currentPage: number, totalPages: number) => void,
     onValidatorComplete?: (label: string, issuesFound: number, completed: number, total: number, startedAt: Date) => void,
     onAltTextImageProgress?: (completed: number, total: number) => void,
-    onContrastPageProgress?: (completed: number, total: number) => void
+    onContrastPageProgress?: (completed: number, total: number) => void,
+    // Real incident, 2026-11-28: T2's own re-audit stage (pdf-reaudit.
+    // service.ts) saw max event-loop lag up to 81.5s with no visibility
+    // into WHICH part -- parse, or which validator lane -- was responsible.
+    // onValidatorComplete already carries a per-lane startedAt (added
+    // earlier, never actually read by any caller until now); this adds the
+    // missing parse-side half of the same picture, same "new callback per
+    // new timing need" convention onAltTextImageProgress/
+    // onContrastPageProgress already established.
+    onParseComplete?: (durationMs: number) => void
   ): Promise<AuditReport> {
     let parsed: PdfParseResult | null = null;
     let externalValidatorTempDir: string | null = null;
@@ -1806,8 +1815,11 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
 
         // Parse the buffer
         logger.info(`[PdfAudit] Parsing buffer...`);
+        const parseStartedAt = Date.now();
         const parseResult = await this.parseBuffer(buffer, fileName, wrappedOnProgress);
-        logger.info(`[PdfAudit] Buffer parsed successfully`);
+        const parseDurationMs = Date.now() - parseStartedAt;
+        logger.info(`[PdfAudit] Buffer parsed successfully (${parseDurationMs}ms)`);
+        onParseComplete?.(parseDurationMs);
 
         // Write temp file for veraPDF/pdfa11y if either binary is available.
         // Both are CLI tools that require a real file path on disk.
