@@ -188,6 +188,23 @@ interface TocRun {
   items: TocRunItem[];
 }
 
+// One whole-document struct-tree walk's worth of lookups, built once per
+// fixTocStructure call and threaded through resolveTocRowElements/
+// explainGapWithOtherElements/findParentStructElement/findTocRuns instead of
+// each of those re-walking the tree from structRoot on every row/gap-entry --
+// see buildTocStructIndex's own doc comment for the real incident (T2's
+// apply_fixes event-loop lag, up to 68s on one re-audit and 60s+ repeated in
+// apply_fixes) this exists to fix.
+interface TocStructIndex {
+  // Every indirect struct element in the tree, in traversal (document) order
+  // -- mirrors what a single traverseStructTree pass would visit.
+  allNodes: Array<{ ref: PDFRef; dict: PDFDict }>;
+  // mcid -> every node whose own /K DIRECTLY contains that mcid (same match
+  // rule as structElemHasMcid, collected for every mcid in one pass instead
+  // of one traverseStructTree call per row per candidate mcid).
+  byDirectMcid: Map<number, Array<{ ref: PDFRef; dict: PDFDict }>>;
+}
+
 // ─── Service ─────────────────────────────────────────────────────────────────
 
 export class PdfStructureWriterService {
@@ -1797,7 +1814,20 @@ export class PdfStructureWriterService {
     const rows = extractTocRowCandidates(content);
     if (rows.length === 0) return fail(`No TOC row candidates found on page ${pageNumber}`);
 
-    const { resolved, declined } = this.resolveTocRowElements(doc, structRoot, pageNumber, rows);
+    // Built once per call (not once per row/gap-entry) -- see
+    // TocStructIndex's own doc comment for the incident this fixes. Rebuilt
+    // fresh on every fixTocStructure call rather than cached across a whole
+    // apply_fixes round: a round can interleave OTHER suggestion types
+    // (e.g. fixTocEntryLink) between two toc-structure-fix calls, and those
+    // splice new /Link wrappers into the very elements this index would
+    // otherwise serve stale -- see resolveTocRowElements' own doc comment on
+    // the /Link-wrapper walk-up for a confirmed real case of exactly that
+    // shape. Rebuilding per call keeps every lookup correct against the
+    // live tree while still cutting a single page's own N-row,
+    // N+1-whole-tree-walk cost down to one.
+    const index = this.buildTocStructIndex(doc, structRoot);
+
+    const { resolved, declined } = this.resolveTocRowElements(doc, index, pageNumber, rows);
     if (resolved.length === 0) {
       return fail(
         `Found ${rows.length} TOC row candidate(s) on page ${pageNumber}, but none resolved to a safe, ` +
@@ -1808,7 +1838,7 @@ export class PdfStructureWriterService {
     const catalogStructTreeRootRaw = doc.catalog.get(PDFName.of('StructTreeRoot'));
     const structRootRef = catalogStructTreeRootRaw instanceof PDFRef ? catalogStructTreeRootRaw : null;
     const resolvedRefNumbers = new Set(resolved.map(r => r.ref.objectNumber));
-    const runs = this.findTocRuns(doc, structRoot, structRootRef, resolvedRefNumbers);
+    const runs = this.findTocRuns(doc, structRoot, index, structRootRef, resolvedRefNumbers);
 
     let runsFixed = 0;
     let rowsFixed = 0;
@@ -1839,6 +1869,64 @@ export class PdfStructureWriterService {
         : `${runsFixed}/${runs.length} run(s) fixed (${rowsFixed} row(s)); ${declineSummary.length} decline(s)`,
       error: declineSummary.length > 0 ? declineSummary.join('; ') : undefined,
     };
+  }
+
+  /**
+   * Builds the whole-document lookups resolveTocRowElements/
+   * explainGapWithOtherElements/findParentStructElement/findTocRuns all
+   * need, in exactly ONE traverseStructTree pass instead of one pass per
+   * row, per gap-entry, and per /Link-wrapper walk-up.
+   *
+   * Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf, 377 pages) had 81 of
+   * its pages misdetected as TOC pages (TocDetector false-positive, fixed
+   * separately), and fixTocStructure's lack of any index meant each of
+   * those pages' own TOC-row candidates re-walked the ENTIRE struct tree
+   * from scratch -- resolveTocRowElements once per row, and
+   * explainGapWithOtherElements once per unexplained-gap entry on top of
+   * that. CloudWatch showed apply_fixes stuck on toc-structure-fix alone
+   * for ~17 minutes straight, with the worker's own 30s heartbeat timer
+   * failing to tick for 60+ seconds at a stretch -- this is the fix for
+   * that specific blocking, independent of the TocDetector precision fix
+   * that stops most of these pages from reaching fixTocStructure at all.
+   */
+  private buildTocStructIndex(doc: PDFDocument, structRoot: PDFDict): TocStructIndex {
+    const allNodes: Array<{ ref: PDFRef; dict: PDFDict }> = [];
+    const byDirectMcid = new Map<number, Array<{ ref: PDFRef; dict: PDFDict }>>();
+    this.traverseStructTree(doc, structRoot, (node, ref) => {
+      if (!ref) return;
+      allNodes.push({ ref, dict: node });
+      for (const mcid of this.collectDirectMcids(doc, node)) {
+        const bucket = byDirectMcid.get(mcid);
+        if (bucket) bucket.push({ ref, dict: node });
+        else byDirectMcid.set(mcid, [{ ref, dict: node }]);
+      }
+    });
+    return { allNodes, byDirectMcid };
+  }
+
+  /**
+   * Every mcid this element's own /K DIRECTLY contains (bare integer entry
+   * or an MCR dict's own /MCID attribute) -- the collect-ALL counterpart of
+   * structElemHasMcid's single-mcid check, used to pre-index every element
+   * by every mcid it directly owns in one buildTocStructIndex pass.
+   */
+  private collectDirectMcids(doc: PDFDocument, node: PDFDict): number[] {
+    const kRaw = node.get(PDFName.of('K'));
+    const k = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+    const items: PDFObject[] = k instanceof PDFArray ? k.asArray() : k !== undefined ? [k as PDFObject] : [];
+
+    const out: number[] = [];
+    for (const itemRaw of items) {
+      const item = itemRaw instanceof PDFRef ? doc.context.lookup(itemRaw) : itemRaw;
+      if (item instanceof PDFNumber) {
+        out.push(item.asNumber());
+      } else if (item instanceof PDFDict) {
+        const mRaw = item.get(PDFName.of('MCID'));
+        const m = mRaw instanceof PDFRef ? doc.context.lookup(mRaw) : mRaw;
+        if (m instanceof PDFNumber) out.push(m.asNumber());
+      }
+    }
+    return out;
   }
 
   /**
@@ -1873,7 +1961,7 @@ export class PdfStructureWriterService {
    */
   private resolveTocRowElements(
     doc: PDFDocument,
-    structRoot: PDFDict,
+    index: TocStructIndex,
     pageNumber: number,
     rows: TocRowCandidate[],
   ): {
@@ -1892,12 +1980,11 @@ export class PdfStructureWriterService {
 
     for (const row of rows) {
       const candidates: Array<{ ref: PDFRef; dict: PDFDict }> = [];
-      this.traverseStructTree(doc, structRoot, (node, ref) => {
-        if (!ref || !this.structElemHasMcid(doc, node, row.labelMcid)) return;
+      for (const { ref, dict: node } of index.byDirectMcid.get(row.labelMcid) ?? []) {
         const pg = this.resolveElementPageRef(doc, node);
         const onPage = pg ? pg.toString() === pageRef.toString() : this.resolvesToPageViaMcid(doc, node, pageNumber);
         if (onPage) candidates.push({ ref, dict: node });
-      });
+      }
 
       if (candidates.length === 0) {
         declined.push({ row, reason: `No struct element's own /K contains MCID ${row.labelMcid} (label "${row.label}") on page ${pageNumber}` });
@@ -1931,7 +2018,7 @@ export class PdfStructureWriterService {
       // through the /Link child once the search starts from its parent).
       const matchedTag = matchedDict.get(PDFName.of('S'));
       const isLinkWrapper = matchedTag instanceof PDFName && matchedTag.asString() === '/Link';
-      const owner = isLinkWrapper ? this.findParentStructElement(doc, structRoot, matchedRef) : null;
+      const owner = isLinkWrapper ? this.findParentStructElement(index, matchedRef) : null;
       const ref = owner?.ref ?? matchedRef;
       const dict = owner?.dict ?? matchedDict;
 
@@ -1968,7 +2055,7 @@ export class PdfStructureWriterService {
         && elementMcids.length <= row.mcids.length
         && row.mcids.slice(row.mcids.length - elementMcids.length).every((m, i) => m === elementMcids[i]);
       const gap = isTrailingSubset ? row.mcids.slice(0, row.mcids.length - elementMcids.length) : null;
-      const gapExplained = gap !== null && (gap.length === 0 || this.explainGapWithOtherElements(doc, structRoot, ref, gap));
+      const gapExplained = gap !== null && (gap.length === 0 || this.explainGapWithOtherElements(doc, index, ref, gap));
 
       if (!gap || !gapExplained) {
         declined.push({
@@ -2011,34 +2098,31 @@ export class PdfStructureWriterService {
    * declines rather than guesses on an unexpected shape, same as every
    * other check in this file).
    */
-  private findParentStructElement(doc: PDFDocument, structRoot: PDFDict, childRef: PDFRef): { ref: PDFRef; dict: PDFDict } | null {
-    let found: { ref: PDFRef; dict: PDFDict } | null = null;
-    this.traverseStructTree(doc, structRoot, (node, ref) => {
-      if (!ref) return;
+  private findParentStructElement(index: TocStructIndex, childRef: PDFRef): { ref: PDFRef; dict: PDFDict } | null {
+    for (const { ref, dict: node } of index.allNodes) {
       const kRaw = node.get(PDFName.of('K'));
       const kids = kRaw instanceof PDFArray ? kRaw.asArray() : kRaw ? [kRaw] : [];
       for (const kid of kids) {
         if (kid instanceof PDFRef && kid.objectNumber === childRef.objectNumber) {
-          found = { ref, dict: node };
-          return true;
+          return { ref, dict: node };
         }
       }
-    });
-    return found;
+    }
+    return null;
   }
 
-  private explainGapWithOtherElements(doc: PDFDocument, structRoot: PDFDict, excludeRef: PDFRef, gap: number[]): boolean {
+  private explainGapWithOtherElements(doc: PDFDocument, index: TocStructIndex, excludeRef: PDFRef, gap: number[]): boolean {
     let remaining = gap;
     for (let i = 0; i < gap.length && remaining.length > 0; i++) {
       let consumed = 0;
-      this.traverseStructTree(doc, structRoot, (node, ref) => {
-        if (!ref || ref.objectNumber === excludeRef.objectNumber) return;
+      for (const { ref, dict: node } of index.allNodes) {
+        if (ref.objectNumber === excludeRef.objectNumber) continue;
         const mcids = this.collectLeafMcids(doc, node);
         if (mcids.length > 0 && mcids.length <= remaining.length && mcids.every((m, j) => m === remaining[j])) {
           consumed = mcids.length;
-          return true;
+          break;
         }
-      });
+      }
       if (consumed === 0) return false;
       remaining = remaining.slice(consumed);
     }
@@ -2062,15 +2146,21 @@ export class PdfStructureWriterService {
   private findTocRuns(
     doc: PDFDocument,
     structRoot: PDFDict,
+    index: TocStructIndex,
     structRootRef: PDFRef | null,
     rowRefNumbers: Set<number>,
   ): TocRun[] {
     const runs: TocRun[] = [];
 
-    this.traverseStructTree(doc, structRoot, (node, ref) => {
-      const parentRef = ref ?? structRootRef;
+    // Scans one node's own /K for a maximal run of rowRefNumbers kids,
+    // flushing a TocRun whenever a non-row sibling breaks it -- same body
+    // the original per-call traverseStructTree visitor ran, now applied to
+    // the struct root once (traverseStructTree always visits it first, with
+    // ref null, falling back to structRootRef) and then to every node in
+    // the pre-built index, in the same document order the root traversal
+    // would have visited them.
+    const scanNode = (node: PDFDict, parentRef: PDFRef | null): void => {
       if (!parentRef) return;
-
       const kids = this.normalizeKidsForIndexScan(doc, node.get(PDFName.of('K')));
       let current: TocRunItem[] = [];
       const flush = () => {
@@ -2089,7 +2179,12 @@ export class PdfStructureWriterService {
         }
       }
       flush();
-    });
+    };
+
+    scanNode(structRoot, structRootRef);
+    for (const { ref, dict } of index.allNodes) {
+      scanNode(dict, ref);
+    }
 
     return runs;
   }
