@@ -156,7 +156,20 @@ function getStructTreeRoot(doc: PDFDocument): PDFDict | undefined {
   return resolved instanceof PDFDict ? resolved : undefined;
 }
 
-export function findVaryingHeaderFooterCandidates(doc: PDFDocument): VaryingHeaderFooterCandidate[] {
+/**
+ * Real incident, 2026-11-28: T2 (377 pages) averaged ~38s per
+ * header-footer-varying-artifact-fix apply call -- this function's own
+ * struct-tree walk + per-page content-stream decode, run fresh on every
+ * call (see fixHeaderFooterVaryingTaggedAsContent's own doc comment for the
+ * hoist-to-once-per-round fix for THAT part). Even hoisted, one ~38s
+ * uninterrupted stretch is still a real event-loop block, so this yields
+ * after every NEWLY-decoded page (getPageContent's cache means a page is
+ * only ever decoded once, so this caps the walk's own worst uninterrupted
+ * stretch to one page's decode) -- same macrotask-yield idiom as
+ * image-extractor.service.ts:699 (a microtask-only await does not give
+ * queued I/O a turn; only a real setImmediate does).
+ */
+export async function findVaryingHeaderFooterCandidates(doc: PDFDocument): Promise<VaryingHeaderFooterCandidate[]> {
   const structRoot = getStructTreeRoot(doc);
   if (!structRoot) return [];
 
@@ -164,10 +177,11 @@ export function findVaryingHeaderFooterCandidates(doc: PDFDocument): VaryingHead
   doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
 
   const pageContentCache = new Map<number, string | null>();
-  function getPageContent(pageNumber: number): string | null {
+  async function getPageContent(pageNumber: number): Promise<string | null> {
     if (pageContentCache.has(pageNumber)) return pageContentCache.get(pageNumber) ?? null;
     const content = decodePageContent(doc, pageNumber);
     pageContentCache.set(pageNumber, content);
+    await new Promise<void>(resolve => setImmediate(resolve));
     return content;
   }
 
@@ -193,7 +207,7 @@ export function findVaryingHeaderFooterCandidates(doc: PDFDocument): VaryingHead
     return out;
   }
 
-  function visit(ref: PDFRef, dict: PDFDict): void {
+  async function visit(ref: PDFRef, dict: PDFDict): Promise<void> {
     const key = ref.toString();
     if (visited.has(key)) return;
     visited.add(key);
@@ -203,7 +217,7 @@ export function findVaryingHeaderFooterCandidates(doc: PDFDocument): VaryingHead
       const pgRaw = dict.get(PDFName.of('Pg'));
       const page = pgRaw instanceof PDFRef ? pageByRef.get(pgRaw.toString()) ?? null : null;
       if (page !== null) {
-        const content = getPageContent(page);
+        const content = await getPageContent(page);
         if (content) {
           const text = bareMcids.map((mc) => extractTextForMcid(content, mc)).join('').trim();
           if (text) {
@@ -225,11 +239,11 @@ export function findVaryingHeaderFooterCandidates(doc: PDFDocument): VaryingHead
       return;
     }
 
-    for (const child of structChildren(dict)) visit(child.ref, child.dict);
+    for (const child of structChildren(dict)) await visit(child.ref, child.dict);
   }
 
   for (const child of structChildren(structRoot)) {
-    visit(child.ref, child.dict);
+    await visit(child.ref, child.dict);
   }
 
   return candidates;

@@ -40,11 +40,11 @@ import {
 import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
-import { findVaryingHeaderFooterCandidates } from './header-footer-varying-content';
+import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
 import { normalizeForComparison } from './validators/pdf-header-footer-content.validator';
 import { findStructureParentMismatches } from './structure-parent-mismatch';
 import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
-import { findDuplicateFigureTiles } from './duplicate-figure-tiles';
+import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { extractTocRowCandidates, type TocRowCandidate } from './toc-entry-extractor';
 import { buildContentIdBBoxMap, type ContentIdMaps } from '../zone-extractor/tagged-pdf-extractor';
 import { parseIssueElement as parseHeadingStyleMismatchIssueElement } from './heading-style-classifier';
@@ -3749,16 +3749,26 @@ export class PdfStructureWriterService {
    *
    * Re-confirms the group fresh via findDuplicateFigureTiles at apply time
    * -- same "bail rather than guess" posture as every other mechanical
-   * fixer in this file.
+   * fixer in this file -- UNLESS `precomputedGroups` is given (the whole
+   * approval round's own duplicate-figure-tiles-fix batch, computed once
+   * upfront by ai-analysis.service.ts rather than once per issue -- see
+   * findDuplicateFigureTiles's own doc comment for the incident this
+   * avoids re-paying). A precomputed group is still re-validated below
+   * (primary/duplicates still real Figures, same parent, alt text still
+   * identical) before being trusted, since an earlier suggestion in the
+   * SAME round (e.g. an alt-text fix touching one of these exact Figures)
+   * can invalidate it after the batch was computed -- declines rather than
+   * applying a stale match, leaving the issue for the next round's
+   * re-detection.
    */
-  fixDuplicateFigureTiles(doc: PDFDocument, issue: AuditIssue): FixResult {
+  async fixDuplicateFigureTiles(doc: PDFDocument, issue: AuditIssue, precomputedGroups?: DuplicateFigureTileGroup[]): Promise<FixResult> {
     const match = issue.element ? /^duplicate-figure-tiles_r(\d+)$/.exec(issue.element) : null;
     if (!match) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Unrecognized element id "${issue.element}"` };
     }
     const objectNumber = parseInt(match[1], 10);
 
-    const groups = findDuplicateFigureTiles(doc);
+    const groups = precomputedGroups ?? await findDuplicateFigureTiles(doc);
     const target = groups.find(g => g.primaryRef.objectNumber === objectNumber);
     if (!target) {
       return {
@@ -3770,6 +3780,34 @@ export class PdfStructureWriterService {
     const primaryDict = doc.context.lookup(target.primaryRef);
     if (!(primaryDict instanceof PDFDict)) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Primary Figure does not resolve to a dictionary' };
+    }
+
+    if (precomputedGroups) {
+      const primaryTag = primaryDict.get(PDFName.of('S'))?.toString().replace(/^\//, '');
+      if (primaryTag !== 'Figure') {
+        return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Stale batch result: primary Figure has since been retagged -- left for next round' };
+      }
+      const parentDictNow = doc.context.lookup(target.parentRef);
+      const parentKRaw = parentDictNow instanceof PDFDict ? parentDictNow.get(PDFName.of('K')) : undefined;
+      const parentKResolved = parentKRaw instanceof PDFRef ? doc.context.lookup(parentKRaw) : parentKRaw;
+      const currentParentKidRefs = parentKResolved instanceof PDFArray
+        ? parentKResolved.asArray().filter((e): e is PDFRef => e instanceof PDFRef)
+        : parentKRaw instanceof PDFRef ? [parentKRaw] : [];
+      const currentParentKids = new Set(currentParentKidRefs.map(r => r.objectNumber));
+      for (const dupRef of target.duplicateRefs) {
+        if (!currentParentKids.has(dupRef.objectNumber)) {
+          return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Stale batch result: a duplicate Figure is no longer a child of the recorded parent -- left for next round' };
+        }
+        const dupDict = doc.context.lookup(dupRef);
+        if (!(dupDict instanceof PDFDict)) {
+          return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Stale batch result: a duplicate Figure no longer resolves to a dictionary -- left for next round' };
+        }
+        const altRaw = dupDict.get(PDFName.of('Alt'));
+        const altText = altRaw instanceof PDFString || altRaw instanceof PDFHexString ? altRaw.decodeText().trim() : '';
+        if (altText !== target.altText) {
+          return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Stale batch result: a duplicate Figure\'s alt text no longer matches the primary\'s -- an earlier suggestion this round changed it; left for next round' };
+        }
+      }
     }
 
     const kEntriesOf = (dict: PDFDict): PDFObject[] => {
@@ -4097,8 +4135,18 @@ export class PdfStructureWriterService {
    * only declines that page, never blocks the others already committed or
    * still to come -- same per-occurrence rollback scope fixIndexStructure
    * uses for its own many-runs-per-issue shape, just at page granularity.
+   *
+   * `precomputedCandidates`, when given (the whole approval round's own
+   * header-footer-varying-artifact-fix batch, computed once upfront by
+   * ai-analysis.service.ts rather than once per issue -- see
+   * findVaryingHeaderFooterCandidates's own doc comment for the incident
+   * this avoids re-paying), is used INSTEAD of re-deriving from the struct
+   * tree -- but every per-page precondition check below (BDC span
+   * re-location, /ParentTree slot availability) already re-validates
+   * against the CURRENT tree regardless, so a stale candidate still
+   * declines safely rather than applying.
    */
-  fixHeaderFooterVaryingTaggedAsContent(doc: PDFDocument, issue: AuditIssue): FixResult {
+  async fixHeaderFooterVaryingTaggedAsContent(doc: PDFDocument, issue: AuditIssue, precomputedCandidates?: VaryingHeaderFooterCandidate[]): Promise<FixResult> {
     const contextMatch = /^Region:\s*(header|footer);\s*Pages:\s*(.+)$/.exec(issue.context ?? '');
     if (!contextMatch) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Issue context is not in the expected "Region: ...; Pages: ..." form' };
@@ -4113,8 +4161,9 @@ export class PdfStructureWriterService {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'No pages parsed from issue context' };
     }
 
-    const candidatesByPage = new Map<number, ReturnType<typeof findVaryingHeaderFooterCandidates>[number][]>();
-    for (const c of findVaryingHeaderFooterCandidates(doc)) {
+    const candidatesByPage = new Map<number, VaryingHeaderFooterCandidate[]>();
+    const allCandidates = precomputedCandidates ?? await findVaryingHeaderFooterCandidates(doc);
+    for (const c of allCandidates) {
       if (c.region !== region) continue;
       if (normalizeForComparison(c.text) !== normalizedText) continue;
       const list = candidatesByPage.get(c.page) ?? [];
@@ -4124,6 +4173,16 @@ export class PdfStructureWriterService {
 
     let pagesFixed = 0;
     const declines: string[] = [];
+    // Review request, 2026-11-29: a precomputed candidate's own BDC span or
+    // /ParentTree slot going missing is exactly staleness (an earlier
+    // suggestion in the SAME round already mutated this page's content
+    // stream or struct tree) -- but ONLY when precomputedCandidates was
+    // actually given. The single-issue controller endpoint (no batch at
+    // all, candidate just derived fresh above) hitting the identical check
+    // is a genuine real-time failure, not staleness, and must not be
+    // worded or counted as one. See ai-analysis.service.ts's own
+    // isStaleBatchResult comment for how this prefix is consumed.
+    const stalePrefix = precomputedCandidates ? 'Stale batch result: ' : '';
 
     for (const pageNumber of pages) {
       const matches = candidatesByPage.get(pageNumber) ?? [];
@@ -4150,7 +4209,7 @@ export class PdfStructureWriterService {
       for (const mcid of candidate.mcids) {
         const span = findBdcTagSpanForMcid(originalContent, mcid);
         if (!span) {
-          declines.push(`page ${pageNumber}: could not re-locate BDC span for MCID ${mcid}`);
+          declines.push(`page ${pageNumber}: ${stalePrefix}could not re-locate BDC span for MCID ${mcid}`);
           preconditionsOk = false;
           break;
         }
@@ -4160,7 +4219,7 @@ export class PdfStructureWriterService {
 
       const pageTreeArr = this.resolveParentTreePageArray(doc, pageNumber);
       if (!pageTreeArr || candidate.mcids.some((mcid) => mcid >= pageTreeArr.size())) {
-        declines.push(`page ${pageNumber}: /ParentTree has no slot for one or more of this occurrence's MCIDs`);
+        declines.push(`page ${pageNumber}: ${stalePrefix}/ParentTree has no slot for one or more of this occurrence's MCIDs`);
         continue;
       }
 
@@ -6674,6 +6733,17 @@ export class PdfStructureWriterService {
     const allHeadings: Array<{ pageIndex: number; topY: number | null; text: string }> = [];
     for (const h of headingNodes) {
       const { text, topY } = await this.resolveRealHeadingInfo(doc, parsedPdf, h.node, h.pageIndex, pageMapsCache);
+      // Real incident, 2026-11-28: T2 (377 pages) averaged ~8.5s per
+      // bookmark-title-regenerate apply call purely from being called once
+      // per generic-bookmark ISSUE despite this method already fixing
+      // every qualifying bookmark on its first call (see the hoist-to-
+      // once-per-round fix in ai-analysis.service.ts). Even hoisted, this
+      // loop's own per-heading pdfjs read is still worth yielding between
+      // -- a microtask-only await (e.g. one that resolves immediately, as
+      // a cache hit above effectively does) does NOT give queued I/O a
+      // turn; only a real setImmediate does, same idiom as
+      // image-extractor.service.ts:699.
+      await new Promise<void>(resolve => setImmediate(resolve));
       // Also skips a heading whose extracted text is ITSELF generic-shaped
       // (e.g. real tagged text literally reading "Section 3") -- never
       // worth using one unhelpful title to replace another.
@@ -6704,7 +6774,10 @@ export class PdfStructureWriterService {
     };
 
     let updated = 0;
-    const visitOutlineItem = (itemRef: PDFRef): void => {
+    // Yields every item -- individually cheap (dict field reads, no page
+    // decode), but part of the same apply call this method's own doc
+    // comment flags as worth capping to short uninterrupted stretches.
+    const visitOutlineItem = async (itemRef: PDFRef): Promise<void> => {
       const item = doc.context.lookup(itemRef);
       if (!(item instanceof PDFDict)) return;
 
@@ -6720,15 +6793,16 @@ export class PdfStructureWriterService {
           updated++;
         }
       }
+      await new Promise<void>(resolve => setImmediate(resolve));
 
       const firstChild = item.get(PDFName.of('First'));
-      if (firstChild instanceof PDFRef) visitOutlineItem(firstChild);
+      if (firstChild instanceof PDFRef) await visitOutlineItem(firstChild);
       const next = item.get(PDFName.of('Next'));
-      if (next instanceof PDFRef) visitOutlineItem(next);
+      if (next instanceof PDFRef) await visitOutlineItem(next);
     };
 
     const firstTopLevel = outlines.get(PDFName.of('First'));
-    if (firstTopLevel instanceof PDFRef) visitOutlineItem(firstTopLevel);
+    if (firstTopLevel instanceof PDFRef) await visitOutlineItem(firstTopLevel);
 
     logger.info(`[StructureWriter] regenerateGenericBookmarkTitles: ${updated} title(s) regenerated`);
     return { updated };

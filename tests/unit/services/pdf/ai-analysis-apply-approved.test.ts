@@ -28,11 +28,20 @@ vi.mock('../../../../src/services/pdf/image-extractor.service');
 vi.mock('../../../../src/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
+const mockFindDuplicateFigureTiles = vi.fn();
+vi.mock('../../../../src/services/pdf/duplicate-figure-tiles', () => ({
+  findDuplicateFigureTiles: (...args: unknown[]) => mockFindDuplicateFigureTiles(...args),
+}));
+const mockFindVaryingHeaderFooterCandidates = vi.fn();
+vi.mock('../../../../src/services/pdf/header-footer-varying-content', () => ({
+  findVaryingHeaderFooterCandidates: (...args: unknown[]) => mockFindVaryingHeaderFooterCandidates(...args),
+}));
 
 import prisma from '../../../../src/lib/prisma';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
+import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { remediationCycleHistoryService } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { logger } from '../../../../src/lib/logger';
 
@@ -1344,6 +1353,153 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
         where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
         data: { status: 'applied', appliedAt: expect.any(Date), updatedAt: expect.any(Date) },
       });
+    });
+  });
+
+  // Real incident, 2026-11-28: T2 (377 pages) averaged ~40s/call on
+  // duplicate-figure-tiles-fix (4 calls) and ~38s/call on
+  // header-footer-varying-artifact-fix (2 calls), each re-running a full
+  // struct-tree walk fresh every call despite the result being the same
+  // document-wide computation every time. Fixed the same way as
+  // drop-empty-figure-fix/table-artifact-fix above: batch once upfront.
+  describe('duplicate-figure-tiles-fix / header-footer-varying-artifact-fix batching', () => {
+    it('calls findDuplicateFigureTiles exactly once for multiple duplicate-figure-tiles-fix issues in the same round', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'dup-1', suggestionType: 'duplicate-figure-tiles-fix', value: null },
+        { issueId: 'dup-2', suggestionType: 'duplicate-figure-tiles-fix', value: null },
+        { issueId: 'dup-3', suggestionType: 'duplicate-figure-tiles-fix', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      mockFindDuplicateFigureTiles.mockResolvedValue([{ primaryRef: { objectNumber: 1 } }]);
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfStructureWriterService.fixDuplicateFigureTiles).mockResolvedValue({ issueId: '', success: true, before: '', after: 'merged' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(mockFindDuplicateFigureTiles).toHaveBeenCalledTimes(1);
+      expect(pdfStructureWriterService.fixDuplicateFigureTiles).toHaveBeenCalledTimes(3);
+      // Every call receives the SAME precomputed batch as its 3rd argument.
+      const groupsArgs = vi.mocked(pdfStructureWriterService.fixDuplicateFigureTiles).mock.calls.map(c => c[2]);
+      expect(groupsArgs[0]).toBe(groupsArgs[1]);
+      expect(groupsArgs[1]).toBe(groupsArgs[2]);
+      expect(result.applied).toBe(3);
+    });
+
+    // Review request, 2026-11-29: confirms what happens to a target that
+    // fails re-validation -- skipped cleanly (left 'approved' for the next
+    // round's fresh re-detection), counted separately from a real failure
+    // (never calls prisma.aiAnalysis.update / recordApplyFailure, never
+    // extends the circuit breaker's consecutive-failure streak), and
+    // surfaced via a per-round, per-type staleSkipped count a CloudWatch
+    // search can find.
+    it('exempts a stale batch target from recordApplyFailure and the circuit breaker, counting it separately as staleSkipped', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'dup-1', suggestionType: 'duplicate-figure-tiles-fix', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      mockFindDuplicateFigureTiles.mockResolvedValue([{ primaryRef: { objectNumber: 1 } }]);
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfStructureWriterService.fixDuplicateFigureTiles).mockResolvedValue({
+        issueId: 'dup-1', success: false, before: 'unknown', after: 'unknown',
+        error: 'Stale batch result: a duplicate Figure is no longer a child of the recorded parent -- left for next round',
+      } as any);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.failed).toBe(1);
+      expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('staleSkipped={"duplicate-figure-tiles-fix":1}'));
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
+    });
+
+    it('never calls findDuplicateFigureTiles when no duplicate-figure-tiles-fix issues are approved this round', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-1', suggestionType: 'alt-text', value: 'A red apple' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(mockFindDuplicateFigureTiles).not.toHaveBeenCalled();
+    });
+
+    it('calls findVaryingHeaderFooterCandidates exactly once for multiple header-footer-varying-artifact-fix issues in the same round', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'hf-1', suggestionType: 'header-footer-varying-artifact-fix', value: null },
+        { issueId: 'hf-2', suggestionType: 'header-footer-varying-artifact-fix', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      mockFindVaryingHeaderFooterCandidates.mockResolvedValue([]);
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent).mockResolvedValue({ issueId: '', success: true, before: '', after: 'retagged' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(mockFindVaryingHeaderFooterCandidates).toHaveBeenCalledTimes(1);
+      expect(pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent).toHaveBeenCalledTimes(2);
+      expect(result.applied).toBe(2);
+    });
+  });
+
+  // Real incident, 2026-11-28: T2 averaged ~8.5s/call on
+  // bookmark-title-regenerate (19 calls, ~162s total) despite the writer
+  // already fixing every qualifying bookmark on its first call -- calls
+  // 2-19 redid the full pdf-lib+pdfjs re-parse and struct-tree/outline
+  // walks for zero new work.
+  describe('bookmark-title-regenerate batching', () => {
+    it('calls regenerateGenericBookmarkTitles exactly once for multiple bookmark-title-regenerate issues, reusing the result for all', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'bm-1', suggestionType: 'bookmark-title-regenerate', value: null },
+        { issueId: 'bm-2', suggestionType: 'bookmark-title-regenerate', value: null },
+        { issueId: 'bm-3', suggestionType: 'bookmark-title-regenerate', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({} as any);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined as any);
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfStructureWriterService.regenerateGenericBookmarkTitles).mockResolvedValue({ updated: 3 });
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(pdfStructureWriterService.regenerateGenericBookmarkTitles).toHaveBeenCalledTimes(1);
+      expect(pdfParserService.parseBuffer).toHaveBeenCalledTimes(1);
+      expect(result.applied).toBe(3);
+    });
+
+    it('skips the batch entirely (never calls regenerateGenericBookmarkTitles) when bookmark-generate is also approved this round', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'bm-1', suggestionType: 'bookmark-title-regenerate', value: null },
+        { issueId: 'bg-1', suggestionType: 'bookmark-generate', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfStructureWriterService.generateBookmarksFromHeadings).mockResolvedValue({ generated: 2 } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(pdfStructureWriterService.regenerateGenericBookmarkTitles).not.toHaveBeenCalled();
+      expect(pdfParserService.parseBuffer).toHaveBeenCalledTimes(1); // only bookmark-generate's own parse
+      // The skipped bookmark-title-regenerate issue fails cleanly, not silently.
+      expect(result.failed).toBe(1);
+      expect(result.errors[0].reason).toContain('bookmark-generate is also approved');
     });
   });
 });

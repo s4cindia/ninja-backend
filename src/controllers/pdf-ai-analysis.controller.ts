@@ -638,7 +638,7 @@ export class PdfAiAnalysisController {
         const result = pdfStructureWriterService.fixSpanIllegalNesting(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'duplicate-figure-tiles-fix') {
-        const result = pdfStructureWriterService.fixDuplicateFigureTiles(doc, originalIssue);
+        const result = await pdfStructureWriterService.fixDuplicateFigureTiles(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'hyphenated-line-break-fix') {
         const result = pdfStructureWriterService.fixHyphenatedLineBreak(doc, originalIssue);
@@ -653,7 +653,7 @@ export class PdfAiAnalysisController {
         const result = pdfStructureWriterService.fixTocStructure(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'header-footer-varying-artifact-fix') {
-        const result = pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue);
+        const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'footnote-structure-fix') {
         const result = pdfStructureWriterService.fixFootnoteStructure(doc, originalIssue);
