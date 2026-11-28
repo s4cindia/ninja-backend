@@ -34,6 +34,7 @@ import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.serv
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
 import { remediationCycleHistoryService } from '../../../../src/services/pdf/remediation-cycle-history.service';
+import { logger } from '../../../../src/lib/logger';
 
 const jobRow = { id: 'job-1', output: { fileName: 'doc.pdf', auditReport: { issues: [] } } };
 
@@ -314,6 +315,149 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
         expect.objectContaining({ applyErrorsJson: undefined, suggestionTypeBreakdown: { 'alt-text': { applied: 1, failed: 0 } } })
       );
+    });
+  });
+
+  // Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf) had 81 TocDetector
+  // false-positive TOC pages whose toc-structure-fix suggestions ALL
+  // correctly declined, but each decline still cost real time -- a round
+  // with no circuit breaker kept attempting every remaining one regardless.
+  describe('circuit breaker for repeated same-type failures', () => {
+    it('skips the rest of a suggestionType after CIRCUIT_BREAKER_CONSECUTIVE_FAILURES (20) consecutive failures, leaving them for operator review', async () => {
+      const rows = Array.from({ length: 25 }, (_, i) => ({
+        issueId: `toc-${i}`,
+        suggestionType: 'alt-text',
+        value: 'placeholder',
+        issueFingerprint: `ALT-TEXT-QUALITY:img_p${i}_0_Im1`,
+      }));
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue(rows as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: false, error: 'declined' } as any);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      // 20 real attempts (each calling setAltText), then 5 skipped by the
+      // breaker -- all 25 still count as failed, just not all real attempts.
+      expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(20);
+      expect(result.failed).toBe(25);
+      const skippedErrors = result.errors.filter(e => e.reason.includes('Skipped'));
+      expect(skippedErrors).toHaveLength(5);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped for suggestionType=alt-text'));
+
+      // A skipped suggestion is left exactly as queried (approved/pending)
+      // for the next round or operator review -- never marked 'failed',
+      // unlike a REAL attempt (which calls recordApplyFailure, bumping
+      // failedAttempts and only reaching 'failed' after MAX_APPLY_ATTEMPTS).
+      // No prisma.aiAnalysis.update call at all for a skipped issueId proves
+      // its DB row's status was never touched.
+      const skippedIssueIds = new Set(skippedErrors.map(e => e.issueId));
+      expect(skippedIssueIds.size).toBe(5);
+      for (const call of vi.mocked(prisma.aiAnalysis.update).mock.calls) {
+        expect(skippedIssueIds.has(call[0].where.jobId_issueId.issueId)).toBe(false);
+      }
+    });
+
+    it('does not cross-contaminate: a different suggestionType is unaffected by another type tripping the breaker', async () => {
+      const failingRows = Array.from({ length: 21 }, (_, i) => ({
+        issueId: `alt-${i}`,
+        suggestionType: 'alt-text',
+        value: 'placeholder',
+      }));
+      const rows = [
+        ...failingRows,
+        { issueId: 'link-1', suggestionType: 'link-text', value: 'Download the report' },
+      ];
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue(rows as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: false, error: 'declined' } as any);
+      vi.mocked(pdfModifierService.setLinkAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(pdfModifierService.setLinkAltText).toHaveBeenCalledTimes(1);
+      expect(result.applied).toBe(1);
+    });
+
+    it('a success resets the consecutive-failure streak for that suggestionType', async () => {
+      // Explicit page-number-ordered issueFingerprints -- the apply loop
+      // sorts deterministically by fingerprint/page (see the "deterministic
+      // page order" test above), so without these the plain issueId strings
+      // ("fail-*" / "succeed-1" / "fail2-*") would sort alphabetically and
+      // "succeed-1" would land at the very end, not in the middle.
+      const rows = [
+        ...Array.from({ length: 19 }, (_, i) => ({
+          issueId: `fail-${i}`, suggestionType: 'alt-text', value: 'x',
+          issueFingerprint: `ALT-TEXT-QUALITY:img_p${i + 1}_0_Im1`,
+        })),
+        { issueId: 'succeed-1', suggestionType: 'alt-text', value: 'y', issueFingerprint: 'ALT-TEXT-QUALITY:img_p20_0_Im1' },
+        ...Array.from({ length: 19 }, (_, i) => ({
+          issueId: `fail2-${i}`, suggestionType: 'alt-text', value: 'z',
+          issueFingerprint: `ALT-TEXT-QUALITY:img_p${i + 21}_0_Im1`,
+        })),
+      ];
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue(rows as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockImplementation(async (_doc: any, elementId: string) =>
+        elementId === 'succeed-1'
+          ? ({ success: true, description: 'set' } as any)
+          : ({ success: false, error: 'declined' } as any)
+      );
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      // 19 failures (streak=19, below threshold) + 1 success (resets to 0) +
+      // 19 more failures (streak=19 again) = 39 real attempts, 0 skipped --
+      // the breaker never trips since no run of 20 consecutive failures
+      // actually occurs.
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+      expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(39);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
+    });
+  });
+
+  describe('slow-apply logging (>5s, immediate)', () => {
+    it('logs a single slow applyOneSuggestion call immediately, with suggestionType/issueId/duration', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'slow-1', suggestionType: 'alt-text', value: 'A red apple' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockImplementation(
+        () => new Promise((resolve) => setTimeout(() => resolve({ success: true, description: 'set' } as any), 5010))
+      );
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringMatching(/slow apply.*suggestionType=alt-text issueId=slow-1 took \d+ms/)
+      );
+    }, 10000);
+
+    it('does not log when every call stays under the 5s threshold', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'fast-1', suggestionType: 'alt-text', value: 'A red apple' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('slow apply'));
     });
   });
 
