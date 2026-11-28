@@ -126,7 +126,20 @@ function findFigureParents(doc: PDFDocument): Map<string, { parentRef: PDFRef; p
   return result;
 }
 
-export function findDuplicateFigureTiles(doc: PDFDocument): DuplicateFigureTileGroup[] {
+/**
+ * Real incident, 2026-11-28: T2 (377 pages) averaged ~40s per
+ * duplicate-figure-tiles-fix apply call -- this function's own per-page
+ * loop over the WHOLE document, run fresh on every call (see
+ * fixDuplicateFigureTiles's own doc comment for the hoist-to-once-per-round
+ * fix for THAT part). Even hoisted to once per round, one ~40s
+ * uninterrupted stretch is still a real event-loop block on its own, so
+ * this yields after every page -- same macrotask-yield idiom as
+ * image-extractor.service.ts:699 (a microtask-only await, e.g. one that
+ * resolves immediately, does NOT give queued I/O -- the ECS health check's
+ * Redis ping, the memory heartbeat's own write -- a turn; only a real
+ * setImmediate does).
+ */
+export async function findDuplicateFigureTiles(doc: PDFDocument): Promise<DuplicateFigureTileGroup[]> {
   const figureParents = findFigureParents(doc);
   if (figureParents.size === 0) return [];
 
@@ -134,6 +147,7 @@ export function findDuplicateFigureTiles(doc: PDFDocument): DuplicateFigureTileG
   const pageCount = doc.getPageCount();
 
   for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
+    await new Promise<void>(resolve => setImmediate(resolve));
     const figuresOnPage = extractStructureTagsForPage(doc, pageNumber).filter(e => e.tag === 'Figure');
     if (figuresOnPage.length < 2) continue;
 

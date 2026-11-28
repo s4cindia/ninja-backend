@@ -30,7 +30,7 @@ class PdfDuplicateFigureTilesValidator {
 
   async validate(parsedPdf: ParsedPDF): Promise<DuplicateFigureTilesValidationResult> {
     this.issueCounter = 0;
-    const groups = findDuplicateFigureTiles(parsedPdf.pdfLibDoc);
+    const groups = await findDuplicateFigureTiles(parsedPdf.pdfLibDoc);
 
     const issues: AuditIssue[] = groups.map(g => ({
       id: `duplicate-figure-tiles-${++this.issueCounter}`,
