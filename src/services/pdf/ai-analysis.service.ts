@@ -49,6 +49,13 @@ import { AuditIssue } from '../audit/base-audit.service';
 import type { PdfParseResult, PdfPage } from './pdf-comprehensive-parser.service';
 import { classifyTableHeaderOrientation, findRegularHeaderRowIndex, type TableInfo } from './structure-analyzer.service';
 import { TABLE_LIKELY_FORMULA_CODE } from './validators/pdf-table.validator';
+import {
+  applyTableStructHeaders,
+  applyTableStructSummary,
+  planTableStructSuggestion,
+  TABLE_STRUCT_NO_HEADERS_CODE,
+  TABLE_STRUCT_SUMMARY_MISSING_CODE,
+} from './table-struct-check';
 import type { ParsedPDF } from './pdf-parser.service';
 import type { TextRunMatch } from './contrast-content-stream';
 import { computeCompliantColor } from './color-contrast-correction';
@@ -1250,6 +1257,12 @@ const TableSummaryResult = z.object({
   summary: z.string().trim().min(1).max(150),
   confidence: z.number().min(0).max(1).optional(),
   rationale: z.string().optional(),
+});
+// Struct-native table summary drafts (table-struct-check.ts): reviewed by an
+// operator before use, so a slightly long draft is kept for them to edit
+// rather than discarded the way TableSummaryResult's 150-char cap would.
+const TableStructSummaryResult = TableSummaryResult.extend({
+  summary: z.string().trim().min(1).max(400),
 });
 
 // Same MAX_TOKENS-truncation trap as the schemas above, confirmed live
@@ -2519,6 +2532,12 @@ class AiAnalysisService {
         model: 'rule-based',
         applyMode: config.altTextMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf',
       };
+    }
+
+    if (code === TABLE_STRUCT_NO_HEADERS_CODE || code === TABLE_STRUCT_SUMMARY_MISSING_CODE) {
+      const doc = parsed.parsedPdf?.pdfLibDoc;
+      if (!doc) return null;
+      return this.analyzeTableStructIssue(code, issue, doc, config.tableFixMode);
     }
 
     if (TABLE_SUMMARY_CODES.has(code)) {
@@ -3957,6 +3976,125 @@ class AiAnalysisService {
         };
       }
       logger.warn(`[AiAnalysis] analyzeAltTextImprovement failed: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  /**
+   * TABLE-STRUCT-NO-HEADERS / TABLE-STRUCT-SUMMARY-MISSING (table-struct-
+   * check.ts). Headers: deterministic promotion when the table's shape gives
+   * a safe basis, else guidance. Summary: the table's own "Table N" caption
+   * when it has one (deterministic); else an AI draft from the cell text,
+   * which is never auto-applied -- it is offered to the operator for review;
+   * else guidance only. No filler summaries.
+   */
+  private async analyzeTableStructIssue(
+    code: string,
+    issue: AuditIssue,
+    doc: PDFDocument,
+    tableFixMode: AiRemediationConfig['tableFixMode'],
+  ): Promise<AiSuggestionResult | null> {
+    const input = planTableStructSuggestion(doc, code, issue.element);
+    if (!input) return null;
+    const autoMode: 'apply-to-pdf' | 'guidance-only' = tableFixMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf';
+
+    switch (input.kind) {
+      case 'header-fix':
+        return {
+          suggestionType: 'table-struct-header-fix',
+          guidance: input.plan.headerColumn
+            ? 'The first row will be tagged as column headers (TH, Scope Column) and the first column as row headers (TH, Scope Row).'
+            : 'The first row will be tagged as column headers (TH, Scope Column).',
+          confidence: 0.85,
+          rationale: input.plan.headerColumn
+            ? 'Rule-based: every first-row cell is a label spanning the full width, and the data cells are marks or numbers under text row labels'
+            : 'Rule-based: every first-row cell is a label spanning the full table width',
+          model: 'rule-based',
+          applyMode: autoMode,
+        };
+      case 'header-guidance':
+        return {
+          suggestionType: 'table-struct-header-fix',
+          guidance: 'This table has no header cells, and its layout does not show which row or column holds the labels. Tag the header cells as TH with a Scope attribute in Acrobat Pro.',
+          confidence: 0.5,
+          rationale: 'No safe structural basis for choosing the header cells automatically',
+          model: 'rule-based',
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+        };
+      case 'summary-caption': {
+        const summaryMode = tableFixMode === 'apply-to-pdf' || tableFixMode === 'summaries-to-pdf-headers-as-guidance' ? 'apply-to-pdf' : 'guidance-only';
+        return {
+          suggestionType: 'table-struct-summary-fix',
+          value: input.caption,
+          guidance: summaryMode === 'guidance-only' ? `Add table summary: "${input.caption}"` : undefined,
+          confidence: 0.9,
+          rationale: 'Taken from the table\'s own "Table N" caption in the document',
+          model: 'rule-based',
+          applyMode: summaryMode,
+        };
+      }
+      case 'summary-draft': {
+        const draft = await this.draftTableStructSummary(input.tableText);
+        if (!draft) {
+          return {
+            suggestionType: 'table-struct-summary-fix',
+            guidance: 'This table has no caption to summarise it from. Add a Summary describing what the table contains in Acrobat Pro.',
+            confidence: 0.5,
+            rationale: 'No caption; AI draft unavailable',
+            model: 'rule-based',
+            applyMode: 'guidance-only',
+            requiresManualReview: true,
+          };
+        }
+        return {
+          suggestionType: 'table-struct-summary-fix',
+          value: draft.summary,
+          guidance: `AI-drafted summary, review before applying: "${draft.summary}"`,
+          confidence: draft.confidence,
+          rationale: 'Drafted by AI from the table\'s own cell text (the table has no caption); needs operator review',
+          model: 'gemini-flash',
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+          usage: draft.usage,
+        };
+      }
+      case 'summary-guidance':
+        return {
+          suggestionType: 'table-struct-summary-fix',
+          guidance: 'This table has no caption and no readable cell text. Add a Summary describing what the table contains in Acrobat Pro.',
+          confidence: 0.5,
+          rationale: 'Nothing in the document to draft a summary from',
+          model: 'rule-based',
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+        };
+    }
+  }
+
+  private async draftTableStructSummary(
+    tableText: string,
+  ): Promise<{ summary: string; confidence: number; usage?: { promptTokens: number; completionTokens: number } } | null> {
+    const prompt =
+      'You are an accessibility expert. Write a 1-2 sentence summary for this table, describing what it ' +
+      'contains and how it is organised (what the rows and columns represent). Use only what the cells say; ' +
+      'do not invent content.\n\n' +
+      tableText;
+    try {
+      const { data, usage } = await geminiService.generateWithSchema(prompt, TableStructSummaryResult, {
+        model: 'flash',
+        maxOutputTokens: 2048,
+        responseSchema: TABLE_SUMMARY_SCHEMA,
+      });
+      const summary = data.summary.trim();
+      if (!summary) return null;
+      return {
+        summary,
+        confidence: data.confidence ?? 0.7,
+        usage: usage ? { promptTokens: usage.promptTokens, completionTokens: usage.completionTokens } : undefined,
+      };
+    } catch (err) {
+      logger.warn(`[AiAnalysis] draftTableStructSummary failed: ${err instanceof Error ? err.message : String(err)}`);
       return null;
     }
   }
@@ -5999,7 +6137,7 @@ class AiAnalysisService {
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -6159,6 +6297,12 @@ class AiAnalysisService {
         } else if (suggestionType === 'table-header-scope-fix') {
           const results = pdfStructureWriterService.fixTableHeaderScope(doc, [originalIssue], preResolvedTableTargets);
           const r = results[0];
+          modification = { success: r.success, description: r.after, error: r.error };
+        } else if (suggestionType === 'table-struct-header-fix') {
+          const r = applyTableStructHeaders(doc, elementId);
+          modification = { success: r.success, description: r.after, error: r.error };
+        } else if (suggestionType === 'table-struct-summary-fix') {
+          const r = applyTableStructSummary(doc, elementId, value);
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-artifact-fix') {
           // Already applied above, batched with every other table-artifact-fix

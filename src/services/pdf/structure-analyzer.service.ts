@@ -1,6 +1,7 @@
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFString, PDFRef } from 'pdf-lib';
 import { pdfParserService, ParsedPDF } from './pdf-parser.service';
 import { textExtractorService, TextLine, TextBlock, TextItem, DocumentText } from './text-extractor.service';
+import { getTableTextAttribute } from './table-attributes';
 
 // detectTabularContent's minimum bar for a second (and beyond) column to
 // count as "genuinely part of the table" rather than rare incidental
@@ -1445,10 +1446,14 @@ class StructureAnalyzerService {
           if (matchingTable) {
             matchingTable.structureElementIndex = elementIndex;
 
-            const summaryRef = node.get(PDFName.of('Summary'));
-            if (summaryRef instanceof PDFString) {
+            // Read from the /Table-owner attribute, where checkers read it. A
+            // legacy direct /Summary key (older Ninja output) deliberately
+            // doesn't count, so the table is re-flagged and setTableSummary
+            // migrates it into the attribute.
+            const summaryText = getTableTextAttribute(pdfDoc, node, 'Summary');
+            if (summaryText) {
               matchingTable.hasSummary = true;
-              matchingTable.summary = summaryRef.decodeText();
+              matchingTable.summary = summaryText;
             }
 
             const captionRef = node.get(PDFName.of('Caption'));
@@ -1492,6 +1497,16 @@ class StructureAnalyzerService {
               await this.findTaggedTables(resolved, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber);
             }
           }
+        }
+      } else if (kids instanceof PDFRef || kids instanceof PDFDict) {
+        // A single struct child stored directly (not in an array) -- e.g. an
+        // InDesign paragraph tag wrapping exactly one /Table (all three of
+        // T1's tables). Skipping it hid the table from every check here and
+        // shifted this page's table indices out of step with findTargetTable,
+        // which does count it.
+        const resolved = kids instanceof PDFRef ? pdfDoc.context.lookup(kids) : kids;
+        if (resolved instanceof PDFDict) {
+          await this.findTaggedTables(resolved, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber);
         }
       }
     } catch (err) {

@@ -43,6 +43,7 @@ import { pdfTableCellTreeValidator } from './validators/pdf-table-cell-tree.vali
 import { pdfFontToUnicodeValidator } from './validators/pdf-font-tounicode.validator';
 import { pdfTabOrderValidator } from './validators/pdf-tab-order.validator';
 import { pdfTableHeaderScopeValidator } from './validators/pdf-table-header-scope.validator';
+import { pdfTableStructValidator } from './validators/pdf-table-struct.validator';
 import { pdfStructureValidator } from './validators/pdf-structure.validator';
 import { pdfLinkValidator } from './validators/pdf-link.validator';
 import { pdfLinkCompletenessValidator } from './validators/pdf-link-completeness.validator';
@@ -828,6 +829,25 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
             logger.error(`[PdfAudit] PdfTableHeaderScopeValidator failed:`, error);
             result.validatorErrors.push({ validator: 'PdfTableHeaderScopeValidator', error: errorMessage });
+          }
+        }
+
+        // 4c. Table Struct Validator: every /Table in the structure tree
+        // with no TH or no Summary attribute, including tables the layout-
+        // based PdfTableValidator never sees (see table-struct-check.ts).
+        // Runs after it so it can skip tables that validator already
+        // reported, avoiding duplicate issues for one defect.
+        if (willRunTables) {
+          try {
+            const existingTableIssues = [...result.tableIssues];
+            const structResult = await pdfTableStructValidator.validate(parsedPdf, existingTableIssues);
+            result.tableIssues.push(...structResult.issues);
+            result.issues.push(...structResult.issues);
+            logger.info(`[PdfAudit] PdfTableStructValidator found ${structResult.issues.length} issues`);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfTableStructValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfTableStructValidator', error: errorMessage });
           }
         }
       };

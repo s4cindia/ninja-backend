@@ -24,6 +24,15 @@ import { pdfParserService } from '../services/pdf/pdf-parser.service';
 import type { ParsedPDF } from '../services/pdf/pdf-parser.service';
 import type { TableInfo } from '../services/pdf/structure-analyzer.service';
 import { TABLE_LIKELY_FORMULA_CODE } from '../services/pdf/validators/pdf-table.validator';
+import { applyTableStructHeaders, applyTableStructSummary } from '../services/pdf/table-struct-check';
+
+/**
+ * Guidance-only suggestion types an operator may still apply through
+ * applySuggestion after confirming review (manualReviewCompleted: true).
+ * table-struct-summary-fix: an AI-drafted table summary (no caption to take
+ * it from) is never auto-applied, but must be appliable once reviewed.
+ */
+const REVIEWED_APPLY_SUGGESTION_TYPES = new Set(['table-struct-summary-fix']);
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { aiConfig } from '../config/ai.config';
 import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
@@ -471,7 +480,14 @@ export class PdfAiAnalysisController {
       });
 
       if (!analysis) throw AppError.notFound('AI analysis record not found');
-      if (analysis.applyMode === 'guidance-only') {
+      // A reviewed draft: stored guidance-only so Auto Mode and bulk apply
+      // never write it unreviewed, but an operator who has reviewed (and
+      // possibly edited) it applies it here by confirming the review.
+      const reviewedDraftApply =
+        REVIEWED_APPLY_SUGGESTION_TYPES.has(analysis.suggestionType) &&
+        analysis.requiresManualReview === true &&
+        (req.body as { manualReviewCompleted?: boolean }).manualReviewCompleted === true;
+      if (analysis.applyMode === 'guidance-only' && !reviewedDraftApply) {
         throw AppError.badRequest('This suggestion is guidance-only and cannot be applied to the PDF');
       }
 
@@ -520,6 +536,9 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'table-header-scope-fix') {
         const results = pdfStructureWriterService.fixTableHeaderScope(doc, [originalIssue]);
         const r = results[0];
+        modification = { success: r.success, description: r.after, error: r.error };
+      } else if (suggestionType === 'table-struct-header-fix') {
+        const r = applyTableStructHeaders(doc, elementId);
         modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'table-artifact-fix') {
         const results = pdfStructureWriterService.markTableAsArtifact(doc, [originalIssue]);
@@ -786,6 +805,9 @@ export class PdfAiAnalysisController {
           modification = await pdfModifierService.setAltText(doc, elementId, value);
         } else if (suggestionType === 'table-summary') {
           modification = await pdfModifierService.setTableSummary(doc, elementId, value);
+        } else if (suggestionType === 'table-struct-summary-fix') {
+          const r = applyTableStructSummary(doc, elementId, value);
+          modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'formula-actualtext') {
           // A table region redirected to a formula suggestion is tagged
           // /Table, not /Formula — see TABLE_LIKELY_FORMULA_CODE's doc comment.
