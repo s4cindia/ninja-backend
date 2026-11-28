@@ -342,8 +342,21 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       // breaker -- all 25 still count as failed, just not all real attempts.
       expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(20);
       expect(result.failed).toBe(25);
-      expect(result.errors.filter(e => e.reason.includes('Skipped'))).toHaveLength(5);
+      const skippedErrors = result.errors.filter(e => e.reason.includes('Skipped'));
+      expect(skippedErrors).toHaveLength(5);
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped for suggestionType=alt-text'));
+
+      // A skipped suggestion is left exactly as queried (approved/pending)
+      // for the next round or operator review -- never marked 'failed',
+      // unlike a REAL attempt (which calls recordApplyFailure, bumping
+      // failedAttempts and only reaching 'failed' after MAX_APPLY_ATTEMPTS).
+      // No prisma.aiAnalysis.update call at all for a skipped issueId proves
+      // its DB row's status was never touched.
+      const skippedIssueIds = new Set(skippedErrors.map(e => e.issueId));
+      expect(skippedIssueIds.size).toBe(5);
+      for (const call of vi.mocked(prisma.aiAnalysis.update).mock.calls) {
+        expect(skippedIssueIds.has(call[0].where.jobId_issueId.issueId)).toBe(false);
+      }
     });
 
     it('does not cross-contaminate: a different suggestionType is unaffected by another type tripping the breaker', async () => {
