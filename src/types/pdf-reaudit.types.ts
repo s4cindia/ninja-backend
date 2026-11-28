@@ -22,6 +22,15 @@ export interface ReauditComparisonResult {
   /** The fresh audit report the comparison was computed from — callers should persist this as the job's new auditReport so score/Matterhorn/issues reflect the current document, not just the diff counts. Absent on failure. */
   reauditReport?: AuditReport;
   error?: string;
+  /** Wall-clock ms spent in the re-audit's own parseBuffer call -- see
+   *  pdfReauditService's own onParseComplete comment for the incident this
+   *  diagnoses (T2's 81.5s max event-loop lag with no visibility into
+   *  which part was responsible). Absent on failure. */
+  parseMs?: number;
+  /** Wall-clock ms per validator lane label (e.g. "Structure & Tags",
+   *  "Alt Text", "Color Contrast") -- same incident as parseMs. Absent on
+   *  failure. */
+  timingByValidatorLaneMs?: Record<string, number>;
 }
 
 /**

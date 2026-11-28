@@ -163,7 +163,9 @@ router.get('/reports/cost/:jobId/rounds', authenticate, async (req: Request, res
 // GET /api/v1/admin/reports/apply-timing/:jobId
 // Diagnostic read of RemediationCycleEvent's per-round apply_fixes timing
 // (timingBySuggestionTypeMs, saveMs) -- added to verify PR #916's
-// event-loop-lag fix without needing direct staging DB access.
+// event-loop-lag fix without needing direct staging DB access. Also
+// returns 'reaudit' rounds' own timing (parseMs, timingByValidatorLaneMs)
+// -- same diagnostic need, T2's re-audit stage, added alongside.
 router.get('/reports/apply-timing/:jobId', authenticate, async (req: Request, res: Response) => {
   try {
     if (!isAdmin(req)) return forbidden(res);
@@ -187,7 +189,16 @@ router.get('/reports/apply-timing/:jobId', authenticate, async (req: Request, re
         timingBySuggestionTypeMs: e.timingBySuggestionTypeMs,
         saveMs: e.saveMs,
       }));
-    return res.json({ success: true, data: { jobId: req.params.jobId, rounds } });
+    const reauditRounds = events
+      .filter((e) => e.action === 'reaudit')
+      .map((e) => ({
+        cycleNumber: e.cycleNumber,
+        startedAt: e.startedAt,
+        completedAt: e.completedAt,
+        parseMs: e.parseMs,
+        timingByValidatorLaneMs: e.timingByValidatorLaneMs,
+      }));
+    return res.json({ success: true, data: { jobId: req.params.jobId, rounds, reauditRounds } });
   } catch (err) {
     return internalError(res, 'GET /admin/reports/apply-timing/:jobId', err);
   }

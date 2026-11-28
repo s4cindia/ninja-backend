@@ -239,8 +239,14 @@ describe('admin/reports.routes', () => {
       expect(mockListForJob).not.toHaveBeenCalled();
     });
 
-    it('returns only apply_fixes events, shaped to the timing fields', async () => {
+    it('splits apply_fixes and reaudit events into their own shaped arrays, ignoring other actions', async () => {
       mockListForJob.mockResolvedValue([
+        {
+          action: 'ai_analysis',
+          cycleNumber: 1,
+          startedAt: new Date('2026-11-27T00:00:00Z'),
+          completedAt: new Date('2026-11-27T00:00:05Z'),
+        },
         {
           action: 'reaudit',
           cycleNumber: 1,
@@ -250,6 +256,8 @@ describe('admin/reports.routes', () => {
           failedCount: null,
           timingBySuggestionTypeMs: null,
           saveMs: null,
+          parseMs: 1234,
+          timingByValidatorLaneMs: { 'Structure & Tags': 500, 'Alt Text': 300 },
         },
         {
           action: 'apply_fixes',
@@ -272,6 +280,12 @@ describe('admin/reports.routes', () => {
         appliedCount: 5,
         saveMs: 300,
         timingBySuggestionTypeMs: { ALT_TEXT: { count: 5, totalMs: 1200 } },
+      });
+      expect(res.body.data.reauditRounds).toHaveLength(1);
+      expect(res.body.data.reauditRounds[0]).toMatchObject({
+        cycleNumber: 1,
+        parseMs: 1234,
+        timingByValidatorLaneMs: { 'Structure & Tags': 500, 'Alt Text': 300 },
       });
     });
   });
