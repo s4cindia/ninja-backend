@@ -86,6 +86,31 @@ const REGRESSION_METRICS = [
   // in MUST_BE_ZERO_METRICS below, same "unconditional, not just
   // don't-get-worse" reasoning as figures_content_empty/mcrs_page_unresolved.
   'links_without_contents',
+  // measure.py v0.5 (2026-11-29, QC Theme E: tables and lists). All
+  // structure-tree or content-stream counts, higher-is-worse:
+  //  - th_without_scope: was always tracked, but before v0.5 it read /Scope
+  //    only from a bare /A dictionary and so counted every TH Ninja's own
+  //    writer scoped (it always emits the /A array form) as unscoped.
+  //  - tables_without_summary: Summary in the /Table-owner attribute dict,
+  //    which is what Acrobat's "Table summary" rule reads.
+  //  - lbl_lbody_not_in_li / l_illegal_children / li_illegal_children: list
+  //    legality beyond li_not_in_l (Acrobat's "List items" rule).
+  //  - nested_mcid_spans / artifact_inside_tagged: marked-content nesting
+  //    defects in page content streams.
+  //  - figures_labelled_table: a Figure carrying (or next to) a "Table N"
+  //    label -- a table tagged as a Figure.
+  //  - pdfx_claim: a stale PDF/X conformance claim (0 or 1).
+  // A baseline finalized before v0.5 has none of these keys, and check only
+  // compares keys the baseline recorded -- re-finalize baselines to gate them.
+  'th_without_scope',
+  'tables_without_summary',
+  'lbl_lbody_not_in_li',
+  'l_illegal_children',
+  'li_illegal_children',
+  'nested_mcid_spans',
+  'artifact_inside_tagged',
+  'figures_labelled_table',
+  'pdfx_claim',
 ] as const;
 
 // Every other metric in measure.py's own output is informational (reported

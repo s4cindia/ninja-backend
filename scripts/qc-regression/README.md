@@ -105,6 +105,27 @@ metrics would see (they only look at the output in isolation).
 v0.2+, only computed when `--source` is given) but are informational
 only for now, not gated.
 
+## measure.py v0.5 -- tables, lists and marked-content nesting (QC Theme E)
+
+| Metric | Counts | Checker rule it tracks |
+| --- | --- | --- |
+| `th_without_scope` | TH with no `/Scope` in a `/Table`-owner attribute | PDF/UA table headers. **Reader fix:** before v0.5 only a bare `/A` dictionary was read, so every TH Ninja scoped (its writer always emits the `/A` array form) counted as unscoped. Values from older captures are not comparable. |
+| `tables_without_summary` | `/Table` with no `/Summary` in its `/A << /O /Table >>` dict | Acrobat "Table summary" |
+| `tables_summary_legacy_key` | `/Table` with `/Summary` as a direct key (ignored by checkers) | informational |
+| `lbl_lbody_not_in_li` | Lbl/LBody whose parent isn't LI | Acrobat "List items" |
+| `l_illegal_children` | child of L that isn't LI, L or Caption | Acrobat "List items" |
+| `li_illegal_children` | child of LI that isn't Lbl or LBody (e.g. a nested L placed directly in the LI) | ISO 32000-1 14.8.4.3.3 |
+| `nested_mcid_spans` | MCID-bearing BDC opened inside another one (page content streams only) | content belongs to two elements |
+| `artifact_inside_tagged` | `/Artifact` sequence opened inside an MCID-bearing one (page content streams only) | Matterhorn 01-003 |
+| `figures_labelled_table` | Figure whose own content contains, or whose adjacent sibling starts with, "Table N" | table tagged as Figure |
+| `pdfx_claim` | 1 if Info `GTS_PDFX*` keys or XMP `pdfx`/`pdfxid` properties remain | stale PDF/X claim |
+
+All are in `REGRESSION_METRICS`. A baseline finalized before v0.5 doesn't
+have these keys and `check` only compares keys a baseline recorded, so
+re-finalize baselines after this version lands (and expect the old
+structural `th_without_scope` value to change). Synthetic-PDF unit tests:
+`python scripts/qc-regression/test_measure.py -v`.
+
 ## `alt_cross_run_divergent` / `alt_missing_one_run` -- catching ungrounded fabrication
 
 Real bug, 2026-11-26: `draftComplexImageBaseline` (`ai-analysis.service.ts`)

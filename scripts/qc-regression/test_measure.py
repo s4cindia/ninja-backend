@@ -1,0 +1,126 @@
+"""Unit tests for measure.py's structural metrics, on synthetic PDFs only.
+
+Run: python scripts/qc-regression/test_measure.py -v   (needs pikepdf)
+"""
+import os
+import sys
+import tempfile
+import unittest
+
+import pikepdf
+from pikepdf import Array, Dictionary, Name, String
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import measure  # noqa: E402
+
+
+def build_pdf(path):
+    """One page, a small structure tree exercising every metric under test."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(400, 600))
+    page = pdf.pages[0]
+    font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+    page.obj.Resources = Dictionary(Font=Dictionary(F1=font))
+    content = b"""
+/P <</MCID 0>> BDC BT /F1 10 Tf 50 500 Td (Table 1 Sales) Tj ET
+  /Figure <</MCID 1>> BDC 0 0 10 10 re f EMC
+  /Artifact BMC 0 0 5 5 re f EMC
+EMC
+/P <</MCID 2>> BDC BT /F1 10 Tf 50 400 Td (cell) Tj ET EMC
+"""
+    page.obj.Contents = pdf.make_stream(content)
+    page.obj.StructParents = 0
+    pg = page.obj
+
+    def el(s, kids, **extra):
+        d = Dictionary(Type=Name.StructElem, S=Name("/" + s), Pg=pg, K=Array(kids), **extra)
+        return pdf.make_indirect(d)
+
+    # Table: one TH with Scope in an /A ARRAY (Ninja's own writer shape), one
+    # TH with no Scope; Summary as a legacy direct key, not in /A.
+    th_scoped = el("TH", [], A=Array([Dictionary(O=Name.Table, Scope=Name.Column)]))
+    th_bare = el("TH", [])
+    tr = el("TR", [th_scoped, th_bare])
+    table = el("Table", [tr], Summary=String("legacy"))
+    # Second table with a proper attribute Summary (single dict /A).
+    td = el("TD", [])
+    tr2 = el("TR", [td])
+    table2 = el("Table", [tr2], A=Dictionary(O=Name.Table, Summary=String("ok")))
+
+    # Lists: LI > [LBody, L] (nested L directly in LI), L > P, Lbl under P.
+    inner_li = el("LI", [el("LBody", [])])
+    inner_l = el("L", [inner_li])
+    li = el("LI", [el("LBody", []), inner_l])
+    stray_p = el("P", [])
+    lst = el("L", [li, stray_p])
+    note = el("P", [el("Lbl", [])])
+
+    # A Figure (MCID 1) whose preceding sibling P (MCID 0) starts "Table 1".
+    # MCID 1 is opened inside MCID 0's span, and an Artifact inside that:
+    # one nested-MCID and one artifact-inside-tagged occurrence.
+    caption = el("P", [0])
+    fig = el("Figure", [1])
+    body = el("P", [2])
+
+    doc = el("Document", [table, table2, lst, note, caption, fig, body])
+    root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot, K=Array([doc])))
+    root.ParentTree = pdf.make_indirect(Dictionary(Nums=Array([0, Array([caption, fig, body])])))
+    pdf.Root.StructTreeRoot = root
+    pdf.Root.MarkInfo = Dictionary(Marked=True)
+    pdf.trailer.Info = pdf.make_indirect(Dictionary(GTS_PDFXVersion=String("PDF/X-1:2001")))
+    pdf.save(path)
+
+
+class MeasureMetricsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        path = os.path.join(cls.tmp.name, "synthetic.pdf")
+        build_pdf(path)
+        cls.m, cls.det, _ = measure.measure(path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_scope_read_from_attribute_array(self):
+        # Only the bare TH lacks Scope; the array-form /A one must count as scoped.
+        self.assertEqual(self.m["th_without_scope"], 1)
+
+    def test_table_summary_location(self):
+        self.assertEqual(self.m["tables"], 2)
+        self.assertEqual(self.m["tables_without_summary"], 1)
+        self.assertEqual(self.m["tables_summary_legacy_key"], 1)
+
+    def test_list_legality(self):
+        self.assertEqual(self.m["li_not_in_l"], 0)
+        self.assertEqual(self.m["li_illegal_children"], 1)   # L directly in LI
+        self.assertEqual(self.m["l_illegal_children"], 1)    # P directly in L
+        self.assertEqual(self.m["lbl_lbody_not_in_li"], 1)   # Lbl under P
+
+    def test_marked_content_nesting(self):
+        self.assertEqual(self.m["nested_mcid_spans"], 1)
+        self.assertEqual(self.m["artifact_inside_tagged"], 1)
+
+    def test_figure_labelled_table(self):
+        self.assertEqual(self.m["figures_labelled_table"], 1)
+
+    def test_pdfx_claim(self):
+        self.assertEqual(self.m["pdfx_claim"], 1)
+
+
+class PdfxClaimAbsentTest(unittest.TestCase):
+    def test_no_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "plain.pdf")
+            pdf = pikepdf.new()
+            pdf.add_blank_page()
+            pdf.save(path)
+            m, _, _ = measure.measure(path)
+        self.assertEqual(m["pdfx_claim"], 0)
+        self.assertEqual(m["nested_mcid_spans"], 0)
+        self.assertEqual(m["artifact_inside_tagged"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
