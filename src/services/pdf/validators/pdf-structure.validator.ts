@@ -18,6 +18,7 @@ import { decodePageContent } from '../pdf-content-stream-io';
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
+import { findPdfXClaims, PDFX_CLAIM_CODE } from '../pdfx-claim';
 
 // validateUntaggedContent's own recurring-decorative-curve refinement (see
 // that method's doc comment for the full reasoning): a curve-containing
@@ -287,6 +288,28 @@ class PDFStructureValidator {
         matterhornCheckpoint: '06-002',
         matterhornHow: 'M',
       }));
+    }
+
+    // Stale PDF/X claim (QC F-18): a print source's PDF/X declaration is no
+    // longer true once the file is remediated (rewritten as PDF 1.7 with a
+    // structure tree); see pdfx-claim.ts.
+    try {
+      const claims = findPdfXClaims(parsedPdf.pdfLibDoc);
+      const found = [...claims.infoKeys.map((k) => `Info ${k}`), ...claims.xmpProperties.map((p) => `XMP ${p}`)];
+      if (found.length > 0) {
+        issues.push(this.createIssue({
+          source: 'pdf-structure',
+          severity: 'minor',
+          code: PDFX_CLAIM_CODE,
+          message: `Document declares PDF/X conformance (${found.join(', ')}), which the remediated PDF 1.7 output no longer meets`,
+          location: 'Document metadata',
+          suggestion: 'Remove the PDF/X identifiers from the Info dictionary and XMP metadata.',
+          category: 'metadata',
+          pageNumber: 1,
+        }));
+      }
+    } catch (err) {
+      logger.debug(`[PDFStructureValidator] Could not check for a PDF/X claim: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // Validate heading hierarchy (Matterhorn 14-003, WCAG 2.4.6)

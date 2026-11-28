@@ -25,6 +25,7 @@ import type { ParsedPDF } from '../services/pdf/pdf-parser.service';
 import type { TableInfo } from '../services/pdf/structure-analyzer.service';
 import { TABLE_LIKELY_FORMULA_CODE } from '../services/pdf/validators/pdf-table.validator';
 import { applyTableStructHeaders, applyTableStructSummary } from '../services/pdf/table-struct-check';
+import { stripPdfXClaims } from '../services/pdf/pdfx-claim';
 
 /**
  * Guidance-only suggestion types an operator may still apply through
@@ -729,6 +730,9 @@ export class PdfAiAnalysisController {
         modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'pdfua-identifier') {
         modification = await pdfModifierService.writePdfUaIdentifier(doc);
+      } else if (suggestionType === 'pdfx-claim-strip-fix') {
+        const r = stripPdfXClaims(doc);
+        modification = { success: r.success, description: r.removed.length ? `Removed ${r.removed.join(', ')}` : 'No PDF/X claim present', error: r.error };
       } else if (suggestionType === 'display-doc-title-fix') {
         modification = await pdfModifierService.setDisplayDocTitle(doc, true);
       } else if (suggestionType === 'font-tounicode-synthesis-fix') {

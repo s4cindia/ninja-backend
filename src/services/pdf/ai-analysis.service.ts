@@ -51,6 +51,7 @@ import { AuditIssue } from '../audit/base-audit.service';
 import type { PdfParseResult, PdfPage } from './pdf-comprehensive-parser.service';
 import { classifyTableHeaderOrientation, findRegularHeaderRowIndex, type TableInfo } from './structure-analyzer.service';
 import { TABLE_LIKELY_FORMULA_CODE } from './validators/pdf-table.validator';
+import { PDFX_CLAIM_CODE, stripPdfXClaims } from './pdfx-claim';
 import {
   applyTableStructHeaders,
   applyTableStructSummary,
@@ -3022,6 +3023,17 @@ class AiAnalysisService {
         guidance: 'PDF/UA-1 identifier (pdfuaid:part=1) will be written to the XMP metadata stream.',
         confidence: 1.0,
         rationale: 'Deterministic fix — adds pdfuaid:part=1 to XMP metadata to declare PDF/UA-1 conformance',
+        model: 'rule-based',
+        applyMode: 'apply-to-pdf',
+      };
+    }
+
+    if (code === PDFX_CLAIM_CODE) {
+      return {
+        suggestionType: 'pdfx-claim-strip-fix',
+        guidance: 'The PDF/X conformance claim will be removed from the Info dictionary and XMP metadata; the remediated PDF 1.7 file no longer meets it.',
+        confidence: 1.0,
+        rationale: 'Deterministic fix -- removes only the GTS_PDFX* Info keys and XMP properties (pdfx-claim.ts), leaving the OutputIntent and all other metadata as is',
         model: 'rule-based',
         applyMode: 'apply-to-pdf',
       };
@@ -6187,7 +6199,7 @@ class AiAnalysisService {
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'pdfx-claim-strip-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -6664,6 +6676,9 @@ class AiAnalysisService {
           }
         } else if (suggestionType === 'pdfua-identifier') {
           modification = await pdfModifierService.writePdfUaIdentifier(doc);
+        } else if (suggestionType === 'pdfx-claim-strip-fix') {
+          const r = stripPdfXClaims(doc);
+          modification = { success: r.success, description: r.removed.length ? `Removed ${r.removed.join(', ')}` : 'No PDF/X claim present', error: r.error };
         } else if (suggestionType === 'display-doc-title-fix') {
           modification = await pdfModifierService.setDisplayDocTitle(doc, true);
         } else if (suggestionType === 'font-tounicode-synthesis-fix') {
