@@ -18,6 +18,7 @@ const mockGetStuckIssues = vi.fn();
 const mockGetScoreTrend = vi.fn();
 const mockJobFindUnique = vi.fn();
 const mockTeamReviewFindMany = vi.fn();
+const mockListForJob = vi.fn();
 
 vi.mock('../../../../src/services/reports/throughput-report.service', () => ({
   throughputReportService: { getReport: (...args: unknown[]) => mockGetReport(...args) },
@@ -44,6 +45,10 @@ vi.mock('../../../../src/services/reports/quality-report.service', () => ({
     getStuckIssues: (...args: unknown[]) => mockGetStuckIssues(...args),
     getScoreTrend: (...args: unknown[]) => mockGetScoreTrend(...args),
   },
+}));
+
+vi.mock('../../../../src/services/pdf/remediation-cycle-history.service', () => ({
+  remediationCycleHistoryService: { listForJob: (...args: unknown[]) => mockListForJob(...args) },
 }));
 
 vi.mock('../../../../src/lib/prisma', () => ({
@@ -92,6 +97,7 @@ describe('admin/reports.routes', () => {
     mockGetScoreTrend.mockResolvedValue([]);
     mockJobFindUnique.mockResolvedValue({ tenantId: 't-1' });
     mockTeamReviewFindMany.mockResolvedValue([]);
+    mockListForJob.mockResolvedValue([]);
   });
 
   it('returns 403 for a non-ADMIN caller', async () => {
@@ -215,6 +221,58 @@ describe('admin/reports.routes', () => {
       expect(res.status).toBe(200);
       expect(mockGetRoundCostTrend).toHaveBeenCalledWith('job-1');
       expect(res.body.data.jobId).toBe('job-1');
+    });
+  });
+
+  describe('GET /admin/reports/apply-timing/:jobId', () => {
+    it('returns 403 for a non-ADMIN caller', async () => {
+      mockUser = { ...mockUser, role: 'USER' };
+      const res = await request(buildApp()).get('/admin/reports/apply-timing/job-1');
+      expect(res.status).toBe(403);
+      expect(mockListForJob).not.toHaveBeenCalled();
+    });
+
+    it('returns 404 without calling the service when the job belongs to a different tenant', async () => {
+      mockJobFindUnique.mockResolvedValue({ tenantId: 'some-other-tenant' });
+      const res = await request(buildApp()).get('/admin/reports/apply-timing/job-1');
+      expect(res.status).toBe(404);
+      expect(mockListForJob).not.toHaveBeenCalled();
+    });
+
+    it('returns only apply_fixes events, shaped to the timing fields', async () => {
+      mockListForJob.mockResolvedValue([
+        {
+          action: 'reaudit',
+          cycleNumber: 1,
+          startedAt: new Date('2026-11-28T00:00:00Z'),
+          completedAt: new Date('2026-11-28T00:00:05Z'),
+          appliedCount: null,
+          failedCount: null,
+          timingBySuggestionTypeMs: null,
+          saveMs: null,
+        },
+        {
+          action: 'apply_fixes',
+          cycleNumber: 1,
+          startedAt: new Date('2026-11-28T00:00:10Z'),
+          completedAt: new Date('2026-11-28T00:00:20Z'),
+          appliedCount: 5,
+          failedCount: 0,
+          timingBySuggestionTypeMs: { ALT_TEXT: { count: 5, totalMs: 1200 } },
+          saveMs: 300,
+        },
+      ]);
+      const res = await request(buildApp()).get('/admin/reports/apply-timing/job-1');
+      expect(res.status).toBe(200);
+      expect(mockListForJob).toHaveBeenCalledWith('job-1');
+      expect(res.body.data.jobId).toBe('job-1');
+      expect(res.body.data.rounds).toHaveLength(1);
+      expect(res.body.data.rounds[0]).toMatchObject({
+        cycleNumber: 1,
+        appliedCount: 5,
+        saveMs: 300,
+        timingBySuggestionTypeMs: { ALT_TEXT: { count: 5, totalMs: 1200 } },
+      });
     });
   });
 

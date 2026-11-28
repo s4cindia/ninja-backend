@@ -17,6 +17,7 @@ import { teamActivityReportService } from '../../services/reports/team-activity-
 import { costReportService } from '../../services/reports/cost-report.service';
 import { reliabilityReportService } from '../../services/reports/reliability-report.service';
 import { qualityReportService } from '../../services/reports/quality-report.service';
+import { remediationCycleHistoryService } from '../../services/pdf/remediation-cycle-history.service';
 
 const router = Router();
 
@@ -156,6 +157,39 @@ router.get('/reports/cost/:jobId/rounds', authenticate, async (req: Request, res
     return res.json({ success: true, data: { jobId: req.params.jobId, rounds: trend } });
   } catch (err) {
     return internalError(res, 'GET /admin/reports/cost/:jobId/rounds', err);
+  }
+});
+
+// GET /api/v1/admin/reports/apply-timing/:jobId
+// Diagnostic read of RemediationCycleEvent's per-round apply_fixes timing
+// (timingBySuggestionTypeMs, saveMs) -- added to verify PR #916's
+// event-loop-lag fix without needing direct staging DB access.
+router.get('/reports/apply-timing/:jobId', authenticate, async (req: Request, res: Response) => {
+  try {
+    if (!isAdmin(req)) return forbidden(res);
+    const user = getUserFromReq(req);
+    if (!user?.tenantId) return noTenant(res);
+
+    const job = await prisma.job.findUnique({ where: { id: req.params.jobId }, select: { tenantId: true } });
+    if (!job || job.tenantId !== user.tenantId) {
+      return res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Job not found' } });
+    }
+
+    const events = await remediationCycleHistoryService.listForJob(req.params.jobId);
+    const rounds = events
+      .filter((e) => e.action === 'apply_fixes')
+      .map((e) => ({
+        cycleNumber: e.cycleNumber,
+        startedAt: e.startedAt,
+        completedAt: e.completedAt,
+        appliedCount: e.appliedCount,
+        failedCount: e.failedCount,
+        timingBySuggestionTypeMs: e.timingBySuggestionTypeMs,
+        saveMs: e.saveMs,
+      }));
+    return res.json({ success: true, data: { jobId: req.params.jobId, rounds } });
+  } catch (err) {
+    return internalError(res, 'GET /admin/reports/apply-timing/:jobId', err);
   }
 });
 
