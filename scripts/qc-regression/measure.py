@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 
 import pikepdf
 
-VERSION = "0.3.0"
+VERSION = "0.5.0"
 
 STANDARD_TYPES = {
     "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC", "TOCI",
@@ -58,6 +58,8 @@ FILENAME_RE = re.compile(r"\.(?:png|jpe?g|gif|tiff?|bmp|eps|ai|psd)\b", re.I)
 MARGIN_BAND = 0.10          # top/bottom fraction of the page treated as header/footer
 RUNNING_HEAD_MIN_PAGES = 4  # a margin string repeated on this many pages is a running head
 FLOAT_SHARE = 0.05          # top-level block smaller than this share of the tree is a float
+TABLE_LABEL_IN_RE = re.compile(rb"\bTable\s+\d+(?:\.\d+)?\b")
+TABLE_LABEL_START_RE = re.compile(rb"\s*Table\s+\d+(?:\.\d+)?\b")
 PAGE_NUM_RE = re.compile(rb"^\s*(?:\d{1,4}|[ivxlcdm]{1,7})\s*$", re.I)
 
 
@@ -86,6 +88,29 @@ def norm_margin(b):
     return re.sub(rb"[\d\s]+", b"", b.lower())
 
 
+def attribute_dicts(n):
+    """The attribute dictionaries of a structure element.
+
+    /A may be a single dictionary, an array of dictionaries (optionally each
+    followed by a revision number), or references to either. Ninja's own
+    writer always emits the array form, so a reader that only accepts a bare
+    dictionary misses every attribute Ninja writes.
+    """
+    a = n.get("/A")
+    if a is None:
+        return []
+    items = list(a) if isinstance(a, pikepdf.Array) else [a]
+    return [x for x in items if isinstance(x, pikepdf.Dictionary)]
+
+
+def table_attribute(n, key):
+    """Value of a /Table-owner attribute (e.g. /Scope, /Summary), or None."""
+    for d in attribute_dicts(n):
+        if str(d.get("/O", "")) == "/Table" and key in d:
+            return d[key]
+    return None
+
+
 def string_bytes(operands):
     out = b""
     for a in operands:
@@ -112,6 +137,14 @@ class PageScan:
         self.mcid = defaultdict(lambda: {"text": b"", "image": 0, "vector": 0, "form": 0})
         self.text_ops = Counter()        # tagged / artifact / untagged
         self.image_draws = 0
+        # Marked-content nesting defects in the page content stream itself
+        # (Form XObject contents are not descended into):
+        #   nested_mcid: an MCID-bearing BDC opened inside another one --
+        #     the inner content then belongs to two structure elements.
+        #   artifact_in_tagged: an /Artifact sequence opened inside an
+        #     MCID-bearing one (PDF/UA, Matterhorn 01-003).
+        self.nested_mcid = 0
+        self.artifact_in_tagged = 0
         self._margin_raw = []            # (y, state, bytes) per text show in the margin bands
         self.margin = []                 # (state, line bytes) per header/footer line
         box = page.obj.get("/CropBox", page.obj.get("/MediaBox", [0, 0, 612, 792]))
@@ -165,12 +198,18 @@ class PageScan:
                         m = int(p.MCID)
                     except Exception:
                         m = None
+                inside_mcid = any(isinstance(s, int) for s in stack)
                 if tag == "/Artifact":
+                    self.artifact_in_tagged += inside_mcid
                     stack.append("artifact")
                 else:
+                    self.nested_mcid += inside_mcid and m is not None
                     stack.append(m if m is not None else "other")
             elif o == "BMC":
-                stack.append("artifact" if operands and str(operands[0]) == "/Artifact" else "other")
+                is_artifact = bool(operands) and str(operands[0]) == "/Artifact"
+                if is_artifact:
+                    self.artifact_in_tagged += any(isinstance(s, int) for s in stack)
+                stack.append("artifact" if is_artifact else "other")
             elif o == "EMC":
                 if stack:
                     stack.pop()
@@ -327,10 +366,16 @@ class Doc:
             r = self.role(raw)
             pgref = n.get("/Pg")
             pg = self.pg.get(pgref.objgen) if pgref is not None else inherited_pg
+            scope = table_attribute(n, "/Scope")
+            scope_value = str(scope) if scope is not None else None
+            summary = table_attribute(n, "/Summary")
+            summary_value = str(summary) if summary is not None and str(summary).strip() else None
             e = {"raw": raw, "role": r, "parent": parent_role, "page": pg, "depth": depth,
                  "alt": str(n.Alt) if "/Alt" in n else None,
                  "actual": str(n.ActualText) if "/ActualText" in n else None,
-                 "scope": str(n.A.get("/Scope")) if isinstance(n.get("/A"), pikepdf.Dictionary) and "/Scope" in n.A else None,
+                 "scope": scope_value,
+                 "summary": summary_value,
+                 "summary_legacy_key": "/Summary" in n,
                  "mcrs": [], "objr": 0, "children": [], "size": 1, "index": len(out)}
             out.append(e)
             for k in kids_of(n):
@@ -413,6 +458,12 @@ def measure(path, source_doc=None):
     mi = root.get("/MarkInfo", pikepdf.Dictionary())
     m["marked"] = int(bool(mi.get("/Marked", False)))
     m["pdfua_identifier"] = int("pdfuaid" in xmp)
+    # A PDF/X conformance claim (Info GTS_PDFX* keys, or the XMP pdfx/pdfxid
+    # properties) carried over from a print source. Ninja rewrites the file
+    # as PDF 1.7 with a structure tree, so the claim is no longer true.
+    info = d.pdf.trailer.get("/Info", pikepdf.Dictionary())
+    info_pdfx = any(k in info for k in ("/GTS_PDFXVersion", "/GTS_PDFXConformance"))
+    m["pdfx_claim"] = int(info_pdfx or bool(re.search(r"GTS_PDFX|pdfxid:", xmp)))
     m["pages_without_tabs_s"] = sum(1 for p in d.pages if str(p.obj.get("/Tabs", "")) != "/S")
     m["has_page_labels"] = int("/PageLabels" in root)
     outline_count = 0
@@ -431,11 +482,21 @@ def measure(path, source_doc=None):
     text_ops = Counter()
     image_draws = 0
     margin_by_page = {}
+    nested_mcid = Counter()
+    artifact_in_tagged = Counter()
     for i in range(1, len(d.pages) + 1):
         sc = d.scan(i)
         text_ops.update(sc.text_ops)
         image_draws += sc.image_draws
         margin_by_page[i] = sc.margin
+        if sc.nested_mcid:
+            nested_mcid[i] = sc.nested_mcid
+        if sc.artifact_in_tagged:
+            artifact_in_tagged[i] = sc.artifact_in_tagged
+    m["nested_mcid_spans"] = sum(nested_mcid.values())
+    m["artifact_inside_tagged"] = sum(artifact_in_tagged.values())
+    det["nested_mcid_spans_pages"] = sorted(nested_mcid)
+    det["artifact_inside_tagged_pages"] = sorted(artifact_in_tagged)
     m["text_ops_tagged"] = text_ops["tagged"]
     m["text_ops_artifact"] = text_ops["artifact"]
     m["text_ops_untagged"] = text_ops["untagged"]
@@ -497,6 +558,17 @@ def measure(path, source_doc=None):
     figs = [e for e in els if e["role"] == "Figure"]
     m["figures"] = len(figs)
     fig_rows = []
+    parent_of = {c["index"]: e for e in els for c in e["children"]}
+
+    def own_text(e):
+        out = b""
+        for p, mcid in d.mcids_under(e):
+            r = d.scan(p).mcid.get(mcid) if p else None
+            if r:
+                out += r["text"]
+        return out
+
+    labelled_table = []
     content_kinds = Counter()
     alt_norm = Counter()
     for e in figs:
@@ -525,11 +597,24 @@ def measure(path, source_doc=None):
         else:
             kind = "empty"
         content_kinds[kind] += 1
+        # A Figure that is really a table: a "Table N" label either inside
+        # its own tagged content (a caption swallowed into the Figure, as on
+        # T1's Table 9.1) or starting an adjacent sibling element.
+        # Known limitation: matched against raw content-stream string bytes,
+        # not ToUnicode-decoded text, so a label set in a CID or custom-
+        # encoded font is missed. Undercounts, never overcounts.
+        sibs = parent_of[e["index"]]["children"] if e["index"] in parent_of else []
+        pos = next((j for j, c in enumerate(sibs) if c is e), -1)
+        neighbours = [sibs[j] for j in (pos - 1, pos + 1) if pos >= 0 and 0 <= j < len(sibs)]
+        if TABLE_LABEL_IN_RE.search(txt) or any(TABLE_LABEL_START_RE.match(own_text(c)) for c in neighbours):
+            labelled_table.append(d.first_page(e))
         alt = (e["alt"] or "").strip()
         if alt:
             alt_norm[re.sub(r"\W+", " ", alt.lower()).strip()] += 1
         fig_rows.append({"page": d.first_page(e), "kind": kind, "alt": alt,
                          "alt_len": len(alt), "has_actual_text": e["actual"] is not None})
+    m["figures_labelled_table"] = len(labelled_table)
+    det["figures_labelled_table_pages"] = sorted(p or 0 for p in labelled_table)
     with_alt = [r for r in fig_rows if r["alt"]]
     m["figures_with_alt"] = len(with_alt)
     m["figures_without_alt"] = len(fig_rows) - len(with_alt)
@@ -570,6 +655,14 @@ def measure(path, source_doc=None):
     ths = [e for e in els if e["role"] == "TH"]
     m["th_without_scope"] = sum(1 for e in ths if not e["scope"])
     det["tables_without_th"] = [d.first_page(t) for t in tables if not has_desc(t, "TH")]
+    # Acrobat's "Table summary" rule reads /Summary from the /Table-owner
+    # attribute dictionary (/A << /O /Table /Summary (...) >>). A /Summary key
+    # set directly on the element is not part of the format and is ignored
+    # by checkers; it is counted separately so a fix can be seen moving
+    # tables from one bucket to the other.
+    m["tables_without_summary"] = sum(1 for t in tables if not t["summary"])
+    m["tables_summary_legacy_key"] = sum(1 for t in tables if t["summary_legacy_key"])
+    det["tables_without_summary"] = [d.first_page(t) for t in tables if not t["summary"]]
 
     # ---- lists ---------------------------------------------------------------
     lis = [e for e in els if e["role"] == "LI"]
@@ -578,6 +671,20 @@ def measure(path, source_doc=None):
     m["li_not_in_l"] = sum(1 for e in lis if e["parent"] != "L")
     m["lists_without_li"] = sum(1 for e in els if e["role"] == "L" and not any(c["role"] in ("LI", "L") for c in e["children"]))
     det["li_not_in_l_pages"] = sorted({e["page"] or d.first_page(e) or 0 for e in lis if e["parent"] != "L"})
+    # List legality beyond LI-in-L (ISO 32000-1 14.8.4.3.3, Acrobat's
+    # "List items" rule): Lbl/LBody belong in an LI; an L holds only LI, L
+    # or Caption; an LI holds only Lbl or LBody (a nested list goes inside
+    # the LBody, not directly in the LI).
+    lbl_lbody_bad = [e for e in els if e["role"] in ("Lbl", "LBody") and e["parent"] != "LI"]
+    l_bad = [(e, c) for e in els if e["role"] == "L" for c in e["children"]
+             if c["role"] not in ("LI", "L", "Caption")]
+    li_bad = [(e, c) for e in lis for c in e["children"] if c["role"] not in ("Lbl", "LBody")]
+    m["lbl_lbody_not_in_li"] = len(lbl_lbody_bad)
+    m["l_illegal_children"] = len(l_bad)
+    m["li_illegal_children"] = len(li_bad)
+    det["lbl_lbody_not_in_li_pages"] = sorted({d.first_page(e) or 0 for e in lbl_lbody_bad})
+    det["l_illegal_children"] = sorted({(d.first_page(e) or 0, c["role"]) for e, c in l_bad})
+    det["li_illegal_children"] = sorted({(d.first_page(e) or 0, c["role"]) for e, c in li_bad})
 
     # ---- headings ------------------------------------------------------------
     levels = []
@@ -659,7 +766,10 @@ def measure(path, source_doc=None):
 
 DELTA_KEYS = ["figures", "figures_with_alt", "figures_without_alt", "tables_without_th", "li_not_in_l",
               "top_level_floats", "reading_order_backward_jumps", "pages_running_head_tagged_as_content",
-              "text_ops_untagged", "bookmarks", "heading_level_skips", "alt_noise_words"]
+              "text_ops_untagged", "bookmarks", "heading_level_skips", "alt_noise_words",
+              "th_without_scope", "tables_without_summary", "lbl_lbody_not_in_li", "l_illegal_children",
+              "li_illegal_children", "nested_mcid_spans", "artifact_inside_tagged", "figures_labelled_table",
+              "pdfx_claim"]
 
 
 def main():
