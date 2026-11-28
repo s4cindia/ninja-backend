@@ -179,19 +179,27 @@ describe('PdfStructureWriterService.fixReadingOrderFloatInterruption', () => {
     writePageContent(
       doc,
       1,
-      '/P <</MCID 0>> BDC (wide)Tj EMC\n/P <</MCID 1>> BDC (carved out)Tj EMC\n/P <</MCID 2>> BDC (wide)Tj EMC\n'
+      '/P <</MCID 0>> BDC (wide)Tj EMC\n/P <</MCID 1>> BDC (carved out)Tj EMC\n/P <</MCID 2>> BDC (next)Tj EMC\n' +
+      '/P <</MCID 3>> BDC (carved out)Tj EMC\n/P <</MCID 4>> BDC (wide)Tj EMC\n'
     );
-    writePageContent(doc, 2, '/P <</MCID 3>> BDC (D)Tj EMC\n');
+    writePageContent(doc, 2, '/P <</MCID 5>> BDC (next)Tj EMC\n');
 
     const wide = doc.context.register(doc.context.obj({
       S: PDFName.of('TX'),
       Pg: page1.ref,
-      K: doc.context.obj([PDFNumber.of(0), PDFNumber.of(2)]),
+      K: doc.context.obj([PDFNumber.of(0), PDFNumber.of(4)]),
     }));
-    const d = makeLeaf(doc, 'P', page2.ref, 3);
+    // `wide` surrounds the carved-out content (0 ... 4), but the next sibling
+    // starts (MCID 2) before the carved-out content ends (MCID 3): no position
+    // keeps both intact, so this still has no anchor.
+    const d = doc.context.register(doc.context.obj({
+      S: PDFName.of('P'),
+      Pg: page1.ref,
+      K: doc.context.obj([PDFNumber.of(2), doc.context.obj({ Type: PDFName.of('MCR'), Pg: page2.ref, MCID: PDFNumber.of(5) })]),
+    }));
     const flowRef = doc.context.register(doc.context.obj({ S: PDFName.of('Story'), K: doc.context.obj([wide, d]) }));
 
-    const tableCell = makeLeaf(doc, 'TD', page1.ref, 1);
+    const tableCell = doc.context.register(doc.context.obj({ S: PDFName.of('TD'), Pg: page1.ref, K: doc.context.obj([PDFNumber.of(1), PDFNumber.of(3)]) }));
     const tableWrapperRef = doc.context.register(doc.context.obj({ S: PDFName.of('Story'), K: tableCell }));
 
     const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([flowRef, tableWrapperRef]) }));

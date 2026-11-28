@@ -71,6 +71,15 @@
  * page+MCID range exactly -- anything else (the range doesn't fit cleanly
  * between two consecutive children, e.g. because it is nested inside one
  * of them) is reported detect-only with anchor === null.
+ *
+ * One exception, added for QC finding F-24 (2026-11-29): a float carved out
+ * of the middle of ONE host element's own content -- T1's SWOT table and
+ * four figures, each inside a single /TX or /TXL paragraph that usually
+ * continues across a page break -- goes immediately after that whole host
+ * (afterInterruptedHost), the nearest position that keeps both intact, and
+ * is not re-flagged once there (isSettledAfterHost). Ordering decisions
+ * compare (page, MCID) positions, honouring each MCR's own /Pg, and ignore a
+ * float's leading running head (anchoringRange).
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
@@ -100,8 +109,12 @@ export interface FloatInterruption {
    * split point is only found there. insertIntoKidsAfter only ever needs
    * the one ref to splice after; a `beforeRef` isn't separately required by
    * the fixer, so isn't carried here.
+   *
+   * `mode` is 'after-interrupted-host' when the float was carved out of one
+   * paragraph's own content and is placed after that whole paragraph (see
+   * afterInterruptedHost); absent for an ordinary between-two-siblings split.
    */
-  anchor: { afterRef: PDFRef; spliceParent: PDFRef } | null;
+  anchor: { afterRef: PDFRef; spliceParent: PDFRef; mode?: 'after-interrupted-host' } | null;
 }
 
 interface SubtreeRange {
@@ -109,7 +122,31 @@ interface SubtreeRange {
   maxMcid: number;
   minPage: number;
   maxPage: number;
+  /**
+   * Earliest and latest content position, ordered by (page, MCID). MCIDs
+   * are only comparable within one page (ISO 32000-1 14.7.4.2), so ordering
+   * decisions compare these, never the pooled min/max MCIDs above: for a
+   * sibling spanning a page break under a producer that restarts MCIDs per
+   * page, the pooled maxMcid can come from the EARLIER page and wrongly
+   * appear to end after a target that starts on the later one.
+   */
+  first: Position;
+  last: Position;
 }
+
+/** A content position: [page number, MCID]. */
+type Position = readonly [number, number];
+
+function comparePositions(a: Position, b: Position): number {
+  return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1];
+}
+
+// Header/footer bands, as fractions of the page height (same ratios as
+// smart-triage/artifact-marker.ts).
+const HEADER_BAND_RATIO = 0.12;
+const FOOTER_BAND_RATIO = 0.10;
+// How many leading/trailing positions of a float to test for page furniture.
+const MAX_FURNITURE_PROBE = 3;
 
 function getStructTreeRoot(doc: PDFDocument): PDFDict | undefined {
   const root = doc.catalog.get(PDFName.of('StructTreeRoot'));
@@ -146,28 +183,6 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     return content;
   }
 
-  function collectDirectMcids(kObj: ReturnType<PDFDict['get']>): number[] {
-    const resolved = kObj instanceof PDFRef ? doc.context.lookup(kObj) : kObj;
-    const out: number[] = [];
-    if (resolved instanceof PDFNumber) {
-      out.push(resolved.asNumber());
-      return out;
-    }
-    if (resolved instanceof PDFArray) {
-      for (const item of resolved.asArray()) {
-        const r = item instanceof PDFRef ? doc.context.lookup(item) : item;
-        if (r instanceof PDFNumber) {
-          out.push(r.asNumber());
-        } else if (r instanceof PDFDict && r.get(PDFName.of('S')) === undefined && r.get(PDFName.of('MCID')) !== undefined) {
-          const mcidVal = r.get(PDFName.of('MCID'));
-          const resolvedMcid = mcidVal instanceof PDFRef ? doc.context.lookup(mcidVal) : mcidVal;
-          if (resolvedMcid instanceof PDFNumber) out.push(resolvedMcid.asNumber());
-        }
-      }
-    }
-    return out;
-  }
-
   function computeRange(ref: PDFRef, dict: PDFDict, inheritedPage: number | null): SubtreeRange | null {
     const key = ref.toString();
     if (rangeCache.has(key)) return rangeCache.get(key) ?? null;
@@ -175,20 +190,24 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     visiting.add(key);
 
     let minMcid = Infinity, maxMcid = -Infinity, minPage = Infinity, maxPage = -Infinity;
+    const bounds: { first: Position | null; last: Position | null } = { first: null, last: null };
+    const extend = (p: Position): void => {
+      if (!bounds.first || comparePositions(p, bounds.first) < 0) bounds.first = p;
+      if (!bounds.last || comparePositions(p, bounds.last) > 0) bounds.last = p;
+    };
 
-    const pgRaw = dict.get(PDFName.of('Pg'));
-    const pgRef = pgRaw instanceof PDFRef ? pgRaw : null;
-    const ownPage = pgRef ? pageByRef.get(pgRef.toString()) ?? null : null;
-    const effectivePage = ownPage ?? inheritedPage;
+    const effectivePage = pageOf(dict, inheritedPage);
 
-    if (typeof effectivePage === 'number') {
-      const mcids = collectDirectMcids(dict.get(PDFName.of('K')));
-      for (const m of mcids) {
-        minMcid = Math.min(minMcid, m);
-        maxMcid = Math.max(maxMcid, m);
-        minPage = Math.min(minPage, effectivePage);
-        maxPage = Math.max(maxPage, effectivePage);
-      }
+    // Own content, each MCID on ITS page: a marked-content reference (MCR)
+    // dict carries its own /Pg, which is how one paragraph's content spans a
+    // page break. Assigning every MCID to the element's /Pg (or dropping them
+    // all when the element has none) put the continuation on the wrong page.
+    for (const [page, m] of ownPositions(dict, inheritedPage)) {
+      minMcid = Math.min(minMcid, m);
+      maxMcid = Math.max(maxMcid, m);
+      minPage = Math.min(minPage, page);
+      maxPage = Math.max(maxPage, page);
+      extend([page, m]);
     }
 
     const kRaw = dict.get(PDFName.of('K'));
@@ -213,13 +232,146 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
         maxMcid = Math.max(maxMcid, childRange.maxMcid);
         minPage = Math.min(minPage, childRange.minPage);
         maxPage = Math.max(maxPage, childRange.maxPage);
+        extend(childRange.first);
+        extend(childRange.last);
       }
     }
 
     visiting.delete(key);
-    const result = minMcid === Infinity ? null : { minMcid, maxMcid, minPage, maxPage };
+    const { first, last } = bounds;
+    const result: SubtreeRange | null =
+      minMcid === Infinity || !first || !last ? null : { minMcid, maxMcid, minPage, maxPage, first, last };
     rangeCache.set(key, result);
     return result;
+  }
+
+  function pageOf(dict: PDFDict, inheritedPage: number | null): number | null {
+    const pg = dict.get(PDFName.of('Pg'));
+    return (pg instanceof PDFRef ? pageByRef.get(pg.toString()) : undefined) ?? inheritedPage;
+  }
+
+  /** Positions of an element's OWN marked content (direct MCIDs / MCRs), not its children's. */
+  function ownPositions(dict: PDFDict, inheritedPage: number | null): Position[] {
+    const page = pageOf(dict, inheritedPage);
+    const kRaw = dict.get(PDFName.of('K'));
+    const kResolved = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+    const items = kResolved instanceof PDFArray ? kResolved.asArray() : kRaw !== undefined ? [kRaw] : [];
+    const out: Position[] = [];
+    for (const item of items) {
+      const r = item instanceof PDFRef ? doc.context.lookup(item) : item;
+      if (r instanceof PDFNumber) {
+        if (page !== null) out.push([page, r.asNumber()]);
+      } else if (r instanceof PDFDict && r.get(PDFName.of('S')) === undefined) {
+        const mcidRaw = r.get(PDFName.of('MCID'));
+        const mcid = mcidRaw instanceof PDFRef ? doc.context.lookup(mcidRaw) : mcidRaw;
+        const mcrPage = pageOf(r, page);
+        if (mcid instanceof PDFNumber && mcrPage !== null) out.push([mcrPage, mcid.asNumber()]);
+      }
+    }
+    return out;
+  }
+
+  /** Every content position in an element's subtree, in (page, MCID) order. */
+  function subtreePositions(dict: PDFDict, inheritedPage: number | null, depth = 0): Position[] {
+    if (depth > 16) return [];
+    const page = pageOf(dict, inheritedPage);
+    const out = ownPositions(dict, inheritedPage);
+    for (const child of directStructChildren(dict)) out.push(...subtreePositions(child.dict, page, depth + 1));
+    return out.sort(comparePositions);
+  }
+
+  const furnitureCache = new Map<string, boolean>();
+  /**
+   * True when the MCID's content sits in the page's header or footer band --
+   * a running head or folio tagged as real content. Unlocatable content is
+   * not furniture (never guessed).
+   */
+  function isFurniture([page, mcid]: Position): boolean {
+    const key = `${page}:${mcid}`;
+    const cached = furnitureCache.get(key);
+    if (cached !== undefined) return cached;
+    let result = false;
+    const content = getPageContent(page);
+    if (content) {
+      const box = locateMcidBoundingBoxes(content, new Set([mcid]), { allowSinglePointBoxes: true }).get(mcid);
+      if (box) {
+        const media = doc.getPage(page - 1).getMediaBox();
+        const top = media.y + media.height;
+        result = box.minY >= top - media.height * HEADER_BAND_RATIO || box.maxY <= media.y + media.height * FOOTER_BAND_RATIO;
+      }
+    }
+    furnitureCache.set(key, result);
+    return result;
+  }
+
+  /**
+   * The float's range for ANCHORING, ignoring a few leading
+   * positions that are page furniture (a running head or folio tagged as
+   * content and swept into the float's block -- the shape QC finding F-24
+   * first showed on T1). Such content belongs to the page, not the float, and
+   * would otherwise make the float appear to start before the paragraph it
+   * actually follows. Detection is unchanged; only placement uses this.
+   */
+  function anchoringRange(dict: PDFDict, range: SubtreeRange): SubtreeRange {
+    const positions = subtreePositions(dict, null);
+    if (positions.length < 2) return range;
+    // Leading positions only: a running head opens the page, so it is what
+    // makes a float appear to start too early. Trimming trailing content too
+    // could turn a genuinely multi-page float into a single-page one and
+    // slip it past tryGeometricAnchor's multi-page decline.
+    let start = 0;
+    while (start < Math.min(MAX_FURNITURE_PROBE, positions.length - 1) && isFurniture(positions[start])) start++;
+    if (start === 0) return range;
+    const kept = positions.slice(start);
+    return {
+      minMcid: Math.min(...kept.map((p) => p[1])),
+      maxMcid: Math.max(...kept.map((p) => p[1])),
+      minPage: kept[0][0],
+      maxPage: kept[kept.length - 1][0],
+      first: kept[0],
+      last: kept[kept.length - 1],
+    };
+  }
+
+  /**
+   * Fallback for a float carved out of the middle of ONE host element's own
+   * content -- the case findAnchorRecursive otherwise declines (QC finding
+   * F-24: T1's SWOT table and four figures each sit inside a single /TX or
+   * /TXL paragraph's own MCID run, typically one that continues across a
+   * page break, so no split point exists between two of the container's
+   * children). A paragraph can't be split structurally without rewriting its
+   * content, so the float goes immediately AFTER the whole host paragraph:
+   * the nearest position that keeps both the paragraph and the float intact.
+   *
+   * Only when the host genuinely surrounds the float with its OWN content
+   * (own MCIDs both before the float's first position and after its last).
+   * Floats from the same host that were already relocated after it, and
+   * whose content comes earlier, are stepped over, so several floats from
+   * one paragraph end up in content order. Declines when the sibling that
+   * would follow the float starts before the float ends (overlap).
+   */
+  function afterInterruptedHost(
+    containerRef: PDFRef,
+    children: Array<{ ref: PDFRef; dict: PDFDict; range: SubtreeRange | null }>,
+    hostIndex: number,
+    target: SubtreeRange,
+  ): { afterRef: PDFRef; spliceParent: PDFRef; mode: 'after-interrupted-host' } | null {
+    const host = children[hostIndex];
+    if (!host.range) return null;
+    const own = ownPositions(host.dict, null);
+    const surrounds =
+      own.some((p) => comparePositions(p, target.first) < 0) && own.some((p) => comparePositions(p, target.last) > 0);
+    if (!surrounds) return null;
+
+    let k = hostIndex;
+    while (k + 1 < children.length) {
+      const r = children[k + 1].range;
+      if (r && comparePositions(r.first, target.first) < 0 && comparePositions(r.last, host.range.last) <= 0) k++;
+      else break;
+    }
+    const next = children[k + 1]?.range;
+    if (next && comparePositions(next.first, target.last) <= 0) return null;
+    return { afterRef: children[k].ref, spliceParent: containerRef, mode: 'after-interrupted-host' };
   }
 
   // Resolve a container's own DIRECT struct-element children (refs + dicts,
@@ -284,12 +436,9 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       const after = siblings[k + 1].range;
       if (!before || !after) continue;
 
-      const beforeEndsBeforeTarget =
-        before.maxPage < target.minPage ||
-        (before.maxPage === target.minPage && before.maxMcid < target.minMcid);
-      const afterStartsAfterTarget =
-        after.minPage > target.maxPage ||
-        (after.minPage === target.maxPage && after.minMcid > target.maxMcid);
+      // Ordered (page, MCID) positions -- see SubtreeRange.first/last.
+      const beforeEndsBeforeTarget = comparePositions(before.last, target.first) < 0;
+      const afterStartsAfterTarget = comparePositions(after.first, target.last) > 0;
 
       if (beforeEndsBeforeTarget && afterStartsAfterTarget) {
         return { afterRef: siblings[k].ref };
@@ -436,7 +585,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     containerDict: PDFDict,
     target: SubtreeRange,
     depth: number,
-  ): { afterRef: PDFRef; spliceParent: PDFRef } | null {
+  ): FloatInterruption["anchor"] {
     if (depth > 4) return null;
 
     const children = directStructChildren(containerDict).map(c => ({
@@ -459,7 +608,9 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       return tryGeometricAnchor(containerRef, children.map(c => ({ ref: c.ref, range: c.range })), target);
     }
 
-    return findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1);
+    const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1);
+    if (nested) return nested;
+    return afterInterruptedHost(containerRef, children, hostIndex, target);
   }
 
   const results: FloatInterruption[] = [];
@@ -498,6 +649,21 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       // its own 27 real instances before this fix).
       const claimed = new Set<number>();
 
+      const isSettledAfterHost = (hostIdx: number, targetIdx: number): boolean => {
+        const host = ranges[hostIdx].range;
+        const target = ranges[targetIdx].range;
+        if (!host || !target) return false;
+        for (let k = hostIdx + 1; k < targetIdx; k++) {
+          const between = ranges[k].range;
+          if (!between || !isContained(host, between)) return false;
+        }
+        const own = ownPositions(children[hostIdx].dict, null);
+        return (
+          own.some((p) => comparePositions(p, target.first) < 0) &&
+          own.some((p) => comparePositions(p, target.last) > 0)
+        );
+      };
+
       for (let i = 0; i < ranges.length; i++) {
         const container = ranges[i];
         if (!container.range) continue;
@@ -515,8 +681,16 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           // deliberately NOT also accepted here (tried and reverted: real
           // false-positive flood at unrelated nesting levels).
           if (!isContained(container.range, target.range)) continue;
+          // Already in the position afterInterruptedHost places it: right
+          // after the paragraph it was carved out of (only other floats from
+          // that same paragraph in between). Flagging it again would undo
+          // nothing and loop every round.
+          if (isSettledAfterHost(i, j)) {
+            claimed.add(j);
+            continue;
+          }
 
-          const anchor = findAnchorRecursive(container.ref, children[i].dict, target.range, 0);
+          const anchor = findAnchorRecursive(container.ref, children[i].dict, anchoringRange(children[j].dict, target.range), 0);
 
           results.push({
             misplacedRef: target.ref,
