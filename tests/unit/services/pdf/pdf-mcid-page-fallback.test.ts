@@ -27,12 +27,13 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, PDFString } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { pageContentMcids, decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
+import { getTableTextAttribute } from '../../../../src/services/pdf/table-attributes';
 
 // 1×1 PNG (base64 → bytes without Buffer, which isn't in the test tsconfig scope)
 const PNG = Uint8Array.from(
@@ -115,8 +116,9 @@ describe('MCID-based page resolution fallback (no /Pg anywhere in the subtree)',
     const res = await pdfModifierService.setTableSummary(doc, 'table_p1_0', 'A single-cell table');
     expect(res.success).toBe(true);
 
-    const summary = table.get(PDFName.of('Summary'));
-    expect(summary instanceof PDFString && summary.decodeText()).toBe('A single-cell table');
+    // Summary is written into the /Table-owner attribute (where checkers read it), not as a direct key.
+    expect(getTableTextAttribute(doc, table, 'Summary')).toBe('A single-cell table');
+    expect(table.get(PDFName.of('Summary'))).toBeUndefined();
   });
 
   it('fixSimpleTableHeaders (table-header-fix) succeeds via the same fallback', async () => {
@@ -159,7 +161,7 @@ describe('MCID-based page resolution fallback (no /Pg anywhere in the subtree)',
     // for page 2 must not be satisfied by a false/absent match there.
     const res = await pdfModifierService.setTableSummary(doc, 'table_p2_0', 'wrong page');
     expect(res.success).toBe(false);
-    expect(table.get(PDFName.of('Summary'))).toBeUndefined();
+    expect(getTableTextAttribute(doc, table, 'Summary')).toBeNull();
   });
 
   /**
@@ -212,12 +214,12 @@ describe('MCID-based page resolution fallback (no /Pg anywhere in the subtree)',
 
     const resPage1 = await pdfModifierService.setTableSummary(doc, 'table_p1_0', 'Mostly page 1');
     expect(resPage1.success).toBe(true);
-    expect((table.get(PDFName.of('Summary')) as PDFString).decodeText()).toBe('Mostly page 1');
+    expect(getTableTextAttribute(doc, table, 'Summary')).toBe('Mostly page 1');
 
     // Reset and check the minority page does NOT also falsely match.
-    table.delete(PDFName.of('Summary'));
+    table.delete(PDFName.of('A'));
     const resPage2 = await pdfModifierService.setTableSummary(doc, 'table_p2_0', 'wrongly claims page 2');
     expect(resPage2.success).toBe(false);
-    expect(table.get(PDFName.of('Summary'))).toBeUndefined();
+    expect(getTableTextAttribute(doc, table, 'Summary')).toBeNull();
   });
 });

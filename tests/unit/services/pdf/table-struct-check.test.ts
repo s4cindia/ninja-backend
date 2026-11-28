@@ -1,0 +1,359 @@
+/**
+ * Structure-tree-native table checks and fixes (QC Theme E, items 1 and 2).
+ * Synthetic pdf-lib fixtures only, shaped like the real defect: a /Table
+ * that is the single (non-array) /K child of a RoleMap-mapped InDesign
+ * paragraph tag, with its "Table N" caption as that paragraph's preceding
+ * sibling, every cell TD, and no Summary.
+ */
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef, PDFString, StandardFonts, rgb } from 'pdf-lib';
+import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
+import { structureAnalyzerService } from '../../../../src/services/pdf/structure-analyzer.service';
+import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import {
+  applyTableStructHeaders,
+  applyTableStructSummary,
+  findStructTables,
+  planTableHeaders,
+  planTableStructSuggestion,
+  tableStructElementId,
+  TABLE_STRUCT_NO_HEADERS_CODE,
+  TABLE_STRUCT_SUMMARY_MISSING_CODE,
+} from '../../../../src/services/pdf/table-struct-check';
+import { attributeDicts, getTableAttribute, getTableTextAttribute, setTableAttribute } from '../../../../src/services/pdf/table-attributes';
+import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
+import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
+import { geminiService } from '../../../../src/services/ai/gemini.service';
+import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
+import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
+
+interface Fixture {
+  doc: PDFDocument;
+  table: PDFDict;
+  tableRef: PDFRef;
+  cells: PDFDict[][];
+}
+
+/** Builds one page with a caption P and a table, every cell's text in its own MCID. */
+async function build(opts: {
+  rows: string[][];
+  caption?: string;
+  tableTag?: string;
+  tableA?: 'inline-layout';
+  cellA?: Record<string, Record<string, number>>; // "r,c" -> table attrs (e.g. ColSpan)
+}): Promise<Fixture> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([400, 600]);
+  const pg = page.ref;
+  const ctx = doc.context;
+  let mcid = 0;
+  let y = 560;
+  const content: string[] = [];
+  const mcidText = (text: string): number => {
+    const id = mcid++;
+    content.push(`/P <</MCID ${id}>> BDC BT /F1 9 Tf 40 ${y} Td (${text}) Tj ET EMC`);
+    y -= 12;
+    return id;
+  };
+
+  const docKids: PDFRef[] = [];
+  if (opts.caption) {
+    const capMcid = mcidText(opts.caption);
+    docKids.push(ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('TT'), Pg: pg, K: PDFNumber.of(capMcid) })));
+  }
+
+  const cells: PDFDict[][] = [];
+  const rowRefs: PDFRef[] = [];
+  opts.rows.forEach((row, r) => {
+    const cellRefs: PDFRef[] = [];
+    const rowDicts: PDFDict[] = [];
+    row.forEach((text, c) => {
+      const cell = ctx.obj({ Type: 'StructElem', S: PDFName.of('TD'), Pg: pg }) as PDFDict;
+      if (text !== '') cell.set(PDFName.of('K'), PDFNumber.of(mcidText(text)));
+      const attrs = opts.cellA?.[`${r},${c}`];
+      if (attrs) {
+        const a = ctx.obj({ O: PDFName.of('Table') }) as PDFDict;
+        for (const [k, v] of Object.entries(attrs)) a.set(PDFName.of(k), PDFNumber.of(v));
+        cell.set(PDFName.of('A'), a);
+      }
+      cellRefs.push(ctx.register(cell));
+      rowDicts.push(cell);
+    });
+    cells.push(rowDicts);
+    rowRefs.push(ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('TR'), Pg: pg, K: cellRefs })));
+  });
+
+  const table = ctx.obj({ Type: 'StructElem', S: PDFName.of(opts.tableTag ?? 'Table'), Pg: pg, K: rowRefs }) as PDFDict;
+  if (opts.tableA === 'inline-layout') {
+    table.set(PDFName.of('A'), ctx.obj({ O: PDFName.of('Layout'), Placement: PDFName.of('Block') }));
+  }
+  const tableRef = ctx.register(table);
+  // Single, non-array /K: the wrapper's only struct child is the table.
+  docKids.push(ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('_No_paragraph_style_'), Pg: pg, K: tableRef })));
+
+  const docElem = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('Document'), K: docKids }));
+  const roleMap = ctx.obj({ TT: PDFName.of('P'), _No_paragraph_style_: PDFName.of('P'), MyTable: PDFName.of('Table') });
+  const root = ctx.register(ctx.obj({ Type: 'StructTreeRoot', K: docElem, RoleMap: roleMap }));
+  doc.catalog.set(PDFName.of('StructTreeRoot'), root);
+  writePageContent(doc, 1, content.join('\n'));
+  return { doc, table, tableRef, cells };
+}
+
+const PROSE = [
+  ['Approach', 'Year', 'Description'],
+  ['Integrative', '1990', 'Both sides gain'],
+  ['Distributive', '1985', 'Fixed pie'],
+];
+const MATRIX = [
+  ['Factor', 'Strength', 'Weakness', 'Opportunity', 'Threat'],
+  ['Price', 'x', '', 'x', ''],
+  ['Brand', '', 'x', '', 'x'],
+];
+
+describe('findStructTables', () => {
+  it('finds a /Table that is the single non-array /K child of a role-mapped wrapper, with its caption', async () => {
+    const { doc, tableRef } = await build({ rows: PROSE, caption: 'Table 4.1 Negotiation approaches' });
+    const tables = findStructTables(doc);
+    expect(tables).toHaveLength(1);
+    expect(tables[0].ref.objectNumber).toBe(tableRef.objectNumber);
+    expect(tables[0].pageNumber).toBe(1);
+    expect(tables[0].legacyId).toBe('table_p1_0');
+    expect(tables[0].thCount).toBe(0);
+    expect(tables[0].summary).toBeNull();
+    expect(tables[0].caption).toBe('Table 4.1 Negotiation approaches');
+    expect(tables[0].rows.map((r) => r.map((c) => c.text))).toEqual(PROSE);
+  });
+
+  it('resolves a RoleMap-mapped table tag, which the page-index addressing cannot reach', async () => {
+    const { doc } = await build({ rows: PROSE, tableTag: 'MyTable' });
+    const [t] = findStructTables(doc);
+    expect(t).toBeDefined();
+    expect(t.legacyId).toBeNull();
+  });
+
+  it('ignores a neighbour that does not start with "Table N"', async () => {
+    const { doc } = await build({ rows: PROSE, caption: 'See the approaches below' });
+    expect(findStructTables(doc)[0].caption).toBeNull();
+  });
+});
+
+describe('planTableHeaders', () => {
+  it('prose table: header row only', async () => {
+    const [t] = findStructTables((await build({ rows: PROSE })).doc);
+    expect(planTableHeaders(t)).toEqual({ headerRow: true, headerColumn: false });
+  });
+
+  it('matrix of marks under text row labels: header row and header column', async () => {
+    const [t] = findStructTables((await build({ rows: MATRIX })).doc);
+    expect(planTableHeaders(t)).toEqual({ headerRow: true, headerColumn: true });
+  });
+
+  it('a trailing full-width source-note row does not count as data', async () => {
+    const rows = [...MATRIX, ['Source: field survey']];
+    const [t] = findStructTables((await build({ rows, cellA: { '3,0': { ColSpan: 5 } } })).doc);
+    expect(planTableHeaders(t)).toEqual({ headerRow: true, headerColumn: true });
+  });
+
+  it('declines when a first-row cell is empty', async () => {
+    const [t] = findStructTables((await build({ rows: [['', 'Year'], ['A', '1990']] })).doc);
+    expect(planTableHeaders(t)).toBeNull();
+  });
+
+  it('declines a single-row table', async () => {
+    const [t] = findStructTables((await build({ rows: [['A', 'B']] })).doc);
+    expect(planTableHeaders(t)).toBeNull();
+  });
+});
+
+describe('applyTableStructHeaders', () => {
+  it('promotes row 0 to TH with Scope Column, written in the /A attribute array', async () => {
+    const { doc, tableRef, cells } = await build({ rows: PROSE });
+    const r = applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    expect(r.success).toBe(true);
+    for (const cell of cells[0]) {
+      expect(cell.get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+      expect(getTableAttribute(doc, cell, 'Scope')).toEqual(PDFName.of('Column'));
+      expect(cell.get(PDFName.of('A'))).toBeInstanceOf(PDFArray);
+    }
+    expect(cells[1][0].get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+  });
+
+  it('matrix: also promotes column 0 of each data row to TH with Scope Row', async () => {
+    const { doc, tableRef, cells } = await build({ rows: MATRIX });
+    expect(applyTableStructHeaders(doc, tableStructElementId(tableRef)).success).toBe(true);
+    expect(getTableAttribute(doc, cells[0][0], 'Scope')).toEqual(PDFName.of('Column'));
+    for (const row of cells.slice(1)) {
+      expect(row[0].get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+      expect(getTableAttribute(doc, row[0], 'Scope')).toEqual(PDFName.of('Row'));
+      expect(row[1].get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+    }
+  });
+
+  it('keeps a cell\'s existing table attributes (ColSpan) when adding Scope', async () => {
+    const rows = [['Region', 'Totals'], ['North', '12']];
+    const { doc, tableRef, cells } = await build({ rows, cellA: { '0,1': { ColSpan: 1 } } });
+    applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    expect(getTableAttribute(doc, cells[0][1], 'ColSpan')).toEqual(PDFNumber.of(1));
+    expect(getTableAttribute(doc, cells[0][1], 'Scope')).toEqual(PDFName.of('Column'));
+  });
+
+  it('is idempotent: a table that already has TH is left alone', async () => {
+    const { doc, tableRef, cells } = await build({ rows: PROSE });
+    applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    const second = applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    expect(second.success).toBe(true);
+    expect(second.after).toMatch(/already has header cells/);
+    expect(cells[1][0].get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+  });
+
+  it('fails cleanly on an unknown id', async () => {
+    const { doc } = await build({ rows: PROSE });
+    expect(applyTableStructHeaders(doc, 'table-struct_r99999').success).toBe(false);
+    expect(applyTableStructHeaders(doc, 'table_p1_0').success).toBe(false);
+  });
+});
+
+describe('table attributes and Summary', () => {
+  it('writes Summary into the /Table-owner attribute and keeps an inline Layout attribute dict', async () => {
+    const { doc, table, tableRef } = await build({ rows: PROSE, tableA: 'inline-layout' });
+    const r = applyTableStructSummary(doc, tableStructElementId(tableRef), 'Table 4.1 Negotiation approaches');
+    expect(r.success).toBe(true);
+    expect(getTableTextAttribute(doc, table, 'Summary')).toBe('Table 4.1 Negotiation approaches');
+    const owners = attributeDicts(doc, table).map((d) => d.get(PDFName.of('O'))?.toString());
+    expect(owners).toEqual(['/Layout', '/Table']);
+    expect(table.get(PDFName.of('Summary'))).toBeUndefined();
+  });
+
+  it('migrates a legacy direct /Summary key into the attribute', async () => {
+    const { doc, table, tableRef } = await build({ rows: PROSE });
+    table.set(PDFName.of('Summary'), PDFString.of('old'));
+    const r = applyTableStructSummary(doc, tableStructElementId(tableRef), 'new');
+    expect(r.before).toBe('old');
+    expect(table.get(PDFName.of('Summary'))).toBeUndefined();
+    expect(getTableTextAttribute(doc, table, 'Summary')).toBe('new');
+  });
+
+  it('setTableAttribute updates an existing /Table owner dict in place', async () => {
+    const { doc, cells } = await build({ rows: PROSE, cellA: { '0,0': { ColSpan: 2 } } });
+    setTableAttribute(doc, cells[0][0], 'Scope', PDFName.of('Column'));
+    expect(attributeDicts(doc, cells[0][0])).toHaveLength(1);
+  });
+
+  it('refuses an empty summary', async () => {
+    const { doc, tableRef } = await build({ rows: PROSE });
+    expect(applyTableStructSummary(doc, tableStructElementId(tableRef), '  ').success).toBe(false);
+  });
+});
+
+describe('pdfTableStructValidator', () => {
+  const parsed = (doc: PDFDocument) => ({ pdfLibDoc: doc }) as unknown as ParsedPDF;
+
+  it('raises no-headers and no-summary issues for a bare table', async () => {
+    const { doc, tableRef } = await build({ rows: PROSE, caption: 'Table 4.1 Approaches' });
+    const { issues } = await pdfTableStructValidator.validate(parsed(doc));
+    expect(issues.map((i) => i.code).sort()).toEqual([TABLE_STRUCT_NO_HEADERS_CODE, TABLE_STRUCT_SUMMARY_MISSING_CODE].sort());
+    expect(new Set(issues.map((i) => i.element))).toEqual(new Set([tableStructElementId(tableRef)]));
+    expect(issues.every((i) => i.pageNumber === 1)).toBe(true);
+  });
+
+  it('raises nothing once the table has TH and a Summary attribute', async () => {
+    const { doc, tableRef } = await build({ rows: PROSE });
+    applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    applyTableStructSummary(doc, tableStructElementId(tableRef), 'Approaches by year');
+    expect((await pdfTableStructValidator.validate(parsed(doc))).issues).toEqual([]);
+  });
+
+  it('a legacy direct /Summary key does not count as a summary', async () => {
+    const { doc, table } = await build({ rows: PROSE });
+    table.set(PDFName.of('Summary'), PDFString.of('old'));
+    const { issues } = await pdfTableStructValidator.validate(parsed(doc));
+    expect(issues.some((i) => i.code === TABLE_STRUCT_SUMMARY_MISSING_CODE)).toBe(true);
+  });
+
+  it('skips a defect the layout-based table validator already reported for the same table', async () => {
+    const { doc } = await build({ rows: PROSE });
+    const existing = [
+      { id: 'pdf-table-1', source: 'pdf-table', severity: 'serious', code: 'MATTERHORN-15-002', message: '', element: 'table_p1_0' },
+    ] as AuditIssue[];
+    const { issues } = await pdfTableStructValidator.validate(parsed(doc), existing);
+    expect(issues.map((i) => i.code)).toEqual([TABLE_STRUCT_SUMMARY_MISSING_CODE]);
+  });
+});
+
+describe('structureAnalyzerService sees a /Table that is a single non-array /K child', () => {
+  it('matches the wrapped table (previously never descended into, so never validated)', async () => {
+    const src = await PDFDocument.create();
+    const page = src.addPage([400, 600]);
+    const font = await src.embedFont(StandardFonts.Helvetica);
+    const grid = [['Name', 'Age', 'City'], ['Alice', '30', 'NYC'], ['Bob', '25', 'LA'], ['Carol', '35', 'SF']];
+    let y = 500;
+    for (const row of grid) {
+      row.forEach((text, i) => page.drawText(text, { x: [60, 200, 340][i], y, size: 12, font, color: rgb(0, 0, 0) }));
+      y -= 20;
+    }
+    const ctx = src.context;
+    const td = ctx.obj({ S: PDFName.of('TD'), Pg: page.ref });
+    const tr = ctx.obj({ S: PDFName.of('TR'), K: [td] });
+    const tableRef = ctx.register(ctx.obj({ S: PDFName.of('Table'), K: [tr] }));
+    const wrapper = ctx.obj({ S: PDFName.of('P'), K: tableRef }); // single ref, not an array
+    const docElem = ctx.obj({ S: PDFName.of('Document'), K: [wrapper] });
+    src.catalog.set(PDFName.of('StructTreeRoot'), ctx.register(ctx.obj({ Type: PDFName.of('StructTreeRoot'), K: [docElem] })));
+
+    const parsedPdf = await pdfParserService.parseBuffer(Buffer.from(await src.save()), 'wrapped-table.pdf');
+    try {
+      const structure = await structureAnalyzerService.analyzeStructure(parsedPdf, {
+        analyzeHeadings: false, analyzeTables: true, analyzeLists: false,
+        analyzeLinks: false, analyzeReadingOrder: false, analyzeLanguage: false,
+      });
+      expect(structure.tables).toHaveLength(1);
+      expect(structure.tables[0].id).toBe('table_p1_0');
+    } finally {
+      await pdfParserService.close(parsedPdf);
+    }
+  });
+});
+
+describe('suggestions (analyzeTableStructIssue)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const svc = aiAnalysisService as any;
+  afterEach(() => vi.restoreAllMocks());
+  const issueFor = (code: string, ref: PDFRef) => ({ id: 'x', source: 'pdf-table-struct', severity: 'minor', code, message: '', element: tableStructElementId(ref) }) as AuditIssue;
+
+  it('header fix is rule-based and auto-applied unless tables are guidance-only', async () => {
+    const { doc, tableRef } = await build({ rows: MATRIX });
+    const s = await svc.analyzeTableStructIssue(TABLE_STRUCT_NO_HEADERS_CODE, issueFor(TABLE_STRUCT_NO_HEADERS_CODE, tableRef), doc, 'summaries-to-pdf-headers-as-guidance');
+    expect(s).toMatchObject({ suggestionType: 'table-struct-header-fix', applyMode: 'apply-to-pdf', model: 'rule-based' });
+    const g = await svc.analyzeTableStructIssue(TABLE_STRUCT_NO_HEADERS_CODE, issueFor(TABLE_STRUCT_NO_HEADERS_CODE, tableRef), doc, 'guidance-only');
+    expect(g.applyMode).toBe('guidance-only');
+  });
+
+  it('summary from the caption, with no AI call', async () => {
+    const spy = vi.spyOn(geminiService, 'generateWithSchema');
+    const { doc, tableRef } = await build({ rows: PROSE, caption: 'Table 4.1 Negotiation approaches' });
+    const s = await svc.analyzeTableStructIssue(TABLE_STRUCT_SUMMARY_MISSING_CODE, issueFor(TABLE_STRUCT_SUMMARY_MISSING_CODE, tableRef), doc, 'summaries-to-pdf-headers-as-guidance');
+    expect(s).toMatchObject({ suggestionType: 'table-struct-summary-fix', value: 'Table 4.1 Negotiation approaches', applyMode: 'apply-to-pdf' });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('no caption: an AI draft from the cell text, never auto-applied, flagged for review', async () => {
+    const spy = vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({ data: { summary: 'Negotiation approaches by year.', confidence: 0.8 }, attempts: 1 } as never);
+    const { doc, tableRef } = await build({ rows: PROSE });
+    const s = await svc.analyzeTableStructIssue(TABLE_STRUCT_SUMMARY_MISSING_CODE, issueFor(TABLE_STRUCT_SUMMARY_MISSING_CODE, tableRef), doc, 'apply-to-pdf');
+    expect(s).toMatchObject({ value: 'Negotiation approaches by year.', applyMode: 'guidance-only', requiresManualReview: true });
+    expect(String(spy.mock.calls[0][0])).toContain('Integrative');
+  });
+
+  it('no caption and the AI draft fails: guidance only, no filler value', async () => {
+    vi.spyOn(geminiService, 'generateWithSchema').mockRejectedValue(new Error('boom'));
+    const { doc, tableRef } = await build({ rows: PROSE });
+    const s = await svc.analyzeTableStructIssue(TABLE_STRUCT_SUMMARY_MISSING_CODE, issueFor(TABLE_STRUCT_SUMMARY_MISSING_CODE, tableRef), doc, 'apply-to-pdf');
+    expect(s.value).toBeUndefined();
+    expect(s).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true });
+  });
+
+  it('planTableStructSuggestion returns null once the defect is gone', async () => {
+    const { doc, tableRef } = await build({ rows: PROSE });
+    applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    expect(planTableStructSuggestion(doc, TABLE_STRUCT_NO_HEADERS_CODE, tableStructElementId(tableRef))).toBeNull();
+  });
+});

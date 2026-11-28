@@ -24,6 +24,7 @@ import { pdfParserService } from '../services/pdf/pdf-parser.service';
 import type { ParsedPDF } from '../services/pdf/pdf-parser.service';
 import type { TableInfo } from '../services/pdf/structure-analyzer.service';
 import { TABLE_LIKELY_FORMULA_CODE } from '../services/pdf/validators/pdf-table.validator';
+import { applyTableStructHeaders, applyTableStructSummary } from '../services/pdf/table-struct-check';
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { aiConfig } from '../config/ai.config';
 import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
@@ -521,6 +522,9 @@ export class PdfAiAnalysisController {
         const results = pdfStructureWriterService.fixTableHeaderScope(doc, [originalIssue]);
         const r = results[0];
         modification = { success: r.success, description: r.after, error: r.error };
+      } else if (suggestionType === 'table-struct-header-fix') {
+        const r = applyTableStructHeaders(doc, elementId);
+        modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'table-artifact-fix') {
         const results = pdfStructureWriterService.markTableAsArtifact(doc, [originalIssue]);
         const r = results[0];
@@ -786,6 +790,9 @@ export class PdfAiAnalysisController {
           modification = await pdfModifierService.setAltText(doc, elementId, value);
         } else if (suggestionType === 'table-summary') {
           modification = await pdfModifierService.setTableSummary(doc, elementId, value);
+        } else if (suggestionType === 'table-struct-summary-fix') {
+          const r = applyTableStructSummary(doc, elementId, value);
+          modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'formula-actualtext') {
           // A table region redirected to a formula suggestion is tagged
           // /Table, not /Formula — see TABLE_LIKELY_FORMULA_CODE's doc comment.

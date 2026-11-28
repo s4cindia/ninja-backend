@@ -12,6 +12,7 @@ import { XMLParser, XMLBuilder } from 'fast-xml-parser';
 import { logger } from '../../lib/logger';
 import { decodePageContent as decodePageContentShared, pageContentMcids } from './pdf-content-stream-io';
 import type { AuditIssue } from '../audit/base-audit.service';
+import { setTableSummaryAttribute } from './table-attributes';
 
 // Minimal valid XMP skeleton with pdfuaid and dc namespaces pre-declared
 const MINIMAL_XMP_TEMPLATE = `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>
@@ -1398,9 +1399,12 @@ export class PdfModifierService {
         };
       }
 
-      const summaryEntry = target.get(PDFName.of('Summary'));
-      const before = summaryEntry instanceof PDFString ? summaryEntry.decodeText() : 'None';
-      target.set(PDFName.of('Summary'), PDFString.of(escapePdfString(summary)));
+      // Summary is a /Table-owner ATTRIBUTE (/A << /O /Table /Summary ... >>),
+      // which is what Acrobat's "Table summary" rule reads -- this used to be
+      // written as a direct element key, which no checker reads, so Acrobat
+      // kept failing tables Ninja reported as fixed (T1, QC Theme E). Any
+      // legacy direct key is migrated into the attribute and removed.
+      const before = setTableSummaryAttribute(doc, target, summary) ?? 'None';
 
       logger.info(`[PdfModifier] Set summary on Table (page ${targetPage}, index ${targetIndex})`);
 

@@ -1,0 +1,505 @@
+/**
+ * Structure-tree-native table checks and fixes (QC Theme E, items 1 and 2).
+ *
+ * Why this exists alongside structure-analyzer.service.ts's table analysis:
+ * that path only validates /Table elements it can pair with a layout-detected
+ * text block (analyzeTables returns `structureMatched` tables only), skips a
+ * /Table that is the single (non-array) /K child of its parent, ignores the
+ * RoleMap, and seeds "has header row" from bold text in the layout -- so a
+ * tagged table with zero TH and a bold first line is never flagged. On T1
+ * all three real tables (each nested as the sole child of a P-mapped
+ * InDesign paragraph tag) shipped with no TH and no Summary, and Ninja's
+ * report never mentioned them (F-14). This module walks the structure tree
+ * directly and sees every /Table.
+ *
+ * Detection is pure (no mutation). The two fixers re-find their table by
+ * object number at apply time, never trusting cached positions.
+ */
+
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObject, PDFRef } from 'pdf-lib';
+import { decodePageContent, extractMcidText } from './pdf-content-stream-io';
+import { isValidStructureTag } from './structure-tag-inventory.service';
+import { getTableAttribute, getTableTextAttribute, setTableAttribute, setTableSummaryAttribute } from './table-attributes';
+
+export const TABLE_STRUCT_NO_HEADERS_CODE = 'TABLE-STRUCT-NO-HEADERS';
+export const TABLE_STRUCT_SUMMARY_MISSING_CODE = 'TABLE-STRUCT-SUMMARY-MISSING';
+
+/** `table-struct_r{objectNumber}` -- the issue element id both fixers resolve. */
+export function tableStructElementId(ref: PDFRef): string {
+  return `table-struct_r${ref.objectNumber}`;
+}
+
+export function parseTableStructElementId(id: string | undefined): number | null {
+  const m = id?.match(/^table-struct_r(\d+)$/);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+export interface StructTableCell {
+  ref: PDFRef | null;
+  dict: PDFDict;
+  /** Raw /S without the leading slash, e.g. 'TD' or an InDesign custom tag. */
+  rawTag: string;
+  /** RoleMap-resolved standard role ('TH' or 'TD'). */
+  role: 'TH' | 'TD';
+  rowIndex: number;
+  /** Logical column, accounting for ColSpan of earlier cells in the row (not RowSpan). */
+  colIndex: number;
+  colSpan: number;
+  text: string;
+}
+
+export interface StructTable {
+  ref: PDFRef;
+  dict: PDFDict;
+  pageNumber: number | null;
+  /**
+   * The `table_p{page}_{index}` id the older layout-based table issues use
+   * for this same element (index among literal /Table elements on the page,
+   * page from the element's own or shallowest-subtree /Pg -- the rule
+   * findTargetTable and pdf-table-header-scope.validator share), or null
+   * when that rule can't address it (custom tag, or no /Pg anywhere).
+   */
+  legacyId: string | null;
+  rows: StructTableCell[][];
+  thCount: number;
+  /** Summary from the /Table-owner attribute (what checkers read), or null. */
+  summary: string | null;
+  /** A "Table N ..." caption found for this table, or null. */
+  caption: string | null;
+}
+
+export interface HeaderPlan {
+  /** Promote row 0 to TH, Scope Column. */
+  headerRow: boolean;
+  /** Promote column 0 of every data row to TH, Scope Row. */
+  headerColumn: boolean;
+}
+
+// "Table 6.1", "Table 12", "TABLE 3-2" at the start of a caption.
+const CAPTION_RE = /^\s*table\s+\d+(?:[.\-–]\d+)*\b/i;
+const MAX_CAPTION_CHARS = 300;
+// A data cell that is a mark or a number, not prose: ticks, crosses, dashes,
+// short codes, numbers, percentages, currency.
+const MARK_OR_NUMBER_RE = /^[\s\d.,%$€£¥+\-–—()/:]*$/;
+const MAX_MARK_CHARS = 3;
+
+type Ctx = {
+  doc: PDFDocument;
+  roleMap: Map<string, string>;
+  pageByRef: Map<string, number>;
+  contentCache: Map<number, string | null>;
+};
+
+function lookup(doc: PDFDocument, obj: PDFObject | undefined): PDFObject | undefined {
+  return obj instanceof PDFRef ? doc.context.lookup(obj) : obj;
+}
+
+function kids(doc: PDFDocument, node: PDFDict): PDFObject[] {
+  const k = node.get(PDFName.of('K'));
+  if (k === undefined) return [];
+  const resolved = lookup(doc, k);
+  // A single struct child may be stored as a ref (resolving to a dict) -- keep the ref.
+  if (resolved instanceof PDFArray) return resolved.asArray();
+  return [k];
+}
+
+function rawTagOf(node: PDFDict): string | null {
+  const s = node.get(PDFName.of('S'));
+  return s instanceof PDFName ? s.toString().replace(/^\//, '') : null;
+}
+
+function resolveRole(ctx: Ctx, raw: string): string {
+  let name = raw;
+  const seen = new Set<string>();
+  while (!isValidStructureTag(name) && ctx.roleMap.has(name) && !seen.has(name)) {
+    seen.add(name);
+    name = ctx.roleMap.get(name)!;
+  }
+  return name;
+}
+
+function readRoleMap(doc: PDFDocument, root: PDFDict): Map<string, string> {
+  const out = new Map<string, string>();
+  const rm = lookup(doc, root.get(PDFName.of('RoleMap')));
+  if (!(rm instanceof PDFDict)) return out;
+  for (const [k, v] of rm.entries()) {
+    const target = lookup(doc, v);
+    if (target instanceof PDFName) out.set(k.toString().replace(/^\//, ''), target.toString().replace(/^\//, ''));
+  }
+  return out;
+}
+
+function pageNumberOf(ctx: Ctx, pg: PDFObject | undefined): number | null {
+  return pg instanceof PDFRef ? ctx.pageByRef.get(pg.toString()) ?? null : null;
+}
+
+/** Own /Pg, else the shallowest /Pg in the subtree (level by level) -- same rule as resolveElementPageRef. */
+function ownOrSubtreePage(ctx: Ctx, node: PDFDict, depth = 6): number | null {
+  const own = pageNumberOf(ctx, node.get(PDFName.of('Pg')));
+  if (own !== null) return own;
+  let level: PDFDict[] = [node];
+  for (let d = 0; d < depth && level.length > 0; d++) {
+    const next: PDFDict[] = [];
+    for (const n of level) {
+      for (const kid of kids(ctx.doc, n)) {
+        const c = lookup(ctx.doc, kid);
+        if (c instanceof PDFDict) next.push(c);
+      }
+    }
+    for (const c of next) {
+      const p = pageNumberOf(ctx, c.get(PDFName.of('Pg')));
+      if (p !== null) return p;
+    }
+    level = next;
+  }
+  return null;
+}
+
+function pageContent(ctx: Ctx, page: number): string | null {
+  if (!ctx.contentCache.has(page)) {
+    let content: string | null = null;
+    try {
+      content = decodePageContent(ctx.doc, page);
+    } catch {
+      content = null;
+    }
+    ctx.contentCache.set(page, content);
+  }
+  return ctx.contentCache.get(page) ?? null;
+}
+
+/** Text under a struct element: its MCIDs (and nested elements') in /K order, via the page content streams. */
+function elementText(ctx: Ctx, node: PDFDict, inheritedPage: number | null, depth = 0): string {
+  if (depth > 12) return '';
+  const page = pageNumberOf(ctx, node.get(PDFName.of('Pg'))) ?? inheritedPage;
+  const parts: string[] = [];
+  for (const kid of kids(ctx.doc, node)) {
+    const k = lookup(ctx.doc, kid);
+    if (k instanceof PDFNumber) {
+      const content = page !== null ? pageContent(ctx, page) : null;
+      if (content) parts.push(extractMcidText(content, k.asNumber()));
+    } else if (k instanceof PDFDict) {
+      const mcid = k.get(PDFName.of('MCID'));
+      if (mcid instanceof PDFNumber) {
+        const mcrPage = pageNumberOf(ctx, k.get(PDFName.of('Pg'))) ?? page;
+        const content = mcrPage !== null ? pageContent(ctx, mcrPage) : null;
+        if (content) parts.push(extractMcidText(content, mcid.asNumber()));
+      } else if (k.get(PDFName.of('S')) !== undefined) {
+        parts.push(elementText(ctx, k, page, depth + 1));
+      }
+    }
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function colSpanOf(ctx: Ctx, cell: PDFDict): number {
+  const v = lookup(ctx.doc, getTableAttribute(ctx.doc, cell, 'ColSpan'));
+  const n = v instanceof PDFNumber ? v.asNumber() : 1;
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
+
+function collectRows(ctx: Ctx, table: PDFDict, page: number | null): StructTableCell[][] {
+  const rows: StructTableCell[][] = [];
+  const visitRowContainer = (node: PDFDict, depth: number): void => {
+    for (const kid of kids(ctx.doc, node)) {
+      const child = lookup(ctx.doc, kid);
+      if (!(child instanceof PDFDict)) continue;
+      const raw = rawTagOf(child);
+      if (!raw) continue;
+      const role = resolveRole(ctx, raw);
+      if ((role === 'THead' || role === 'TBody' || role === 'TFoot') && depth < 2) {
+        visitRowContainer(child, depth + 1);
+      } else if (role === 'TR') {
+        const rowIndex = rows.length;
+        const row: StructTableCell[] = [];
+        let col = 0;
+        for (const cellKid of kids(ctx.doc, child)) {
+          const cell = lookup(ctx.doc, cellKid);
+          if (!(cell instanceof PDFDict)) continue;
+          const cellRaw = rawTagOf(cell);
+          if (!cellRaw) continue;
+          const cellRole = resolveRole(ctx, cellRaw);
+          if (cellRole !== 'TH' && cellRole !== 'TD') continue;
+          const colSpan = colSpanOf(ctx, cell);
+          row.push({
+            ref: cellKid instanceof PDFRef ? cellKid : null,
+            dict: cell,
+            rawTag: cellRaw,
+            role: cellRole,
+            rowIndex,
+            colIndex: col,
+            colSpan,
+            text: elementText(ctx, cell, pageNumberOf(ctx, child.get(PDFName.of('Pg'))) ?? page),
+          });
+          col += colSpan;
+        }
+        rows.push(row);
+      }
+    }
+  };
+  visitRowContainer(table, 0);
+  return rows;
+}
+
+/** A legible "Table N" caption: printable text, not a decode artefact. */
+function legibleCaption(text: string): string | null {
+  const t = text.replace(/\s+/g, ' ').trim();
+  if (!CAPTION_RE.test(t)) return null;
+  const printable = [...t].filter((ch) => ch >= ' ' && ch !== '�').length;
+  if (printable / t.length < 0.95) return null;
+  return t.length > MAX_CAPTION_CHARS ? `${t.slice(0, MAX_CAPTION_CHARS - 1).trimEnd()}…` : t;
+}
+
+type Frame = { node: PDFDict; parent: Frame | null; structSiblings: PDFDict[]; index: number; page: number | null };
+
+/**
+ * The table's caption: a /Caption child of the table, else the nearest
+ * struct sibling (preceding first, then following) whose text starts
+ * "Table N", looked for at the table's own level and then at each wrapper
+ * level above it while the table is its wrapper's only struct child (T1's
+ * tables sit alone inside a P-mapped InDesign paragraph tag, with the
+ * caption as that paragraph's preceding sibling).
+ */
+function findCaption(ctx: Ctx, frame: Frame): string | null {
+  for (const kid of kids(ctx.doc, frame.node)) {
+    const c = lookup(ctx.doc, kid);
+    if (c instanceof PDFDict && rawTagOf(c) && resolveRole(ctx, rawTagOf(c)!) === 'Caption') {
+      const cap = legibleCaption(elementText(ctx, c, frame.page));
+      if (cap) return cap;
+    }
+  }
+  let f: Frame | null = frame;
+  for (let level = 0; f && level < 4; level++) {
+    const order = [f.index - 1, f.index + 1];
+    for (const i of order) {
+      const sib = f.structSiblings[i];
+      if (!sib) continue;
+      const cap = legibleCaption(elementText(ctx, sib, f.page));
+      if (cap) return cap;
+    }
+    // Climb only through a wrapper whose sole struct child is this node.
+    if (!f.parent || f.structSiblings.length !== 1) break;
+    f = f.parent;
+  }
+  return null;
+}
+
+/** Every /Table element (RoleMap-resolved) in document order. */
+export function findStructTables(doc: PDFDocument): StructTable[] {
+  const rootRaw = doc.catalog.get(PDFName.of('StructTreeRoot'));
+  const root = lookup(doc, rootRaw);
+  if (!(root instanceof PDFDict)) return [];
+
+  const pageByRef = new Map<string, number>();
+  doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
+  const ctx: Ctx = { doc, roleMap: readRoleMap(doc, root), pageByRef, contentCache: new Map() };
+
+  const tables: StructTable[] = [];
+  const legacyIndexByPage = new Map<number, number>();
+  const seen = new Set<string>();
+
+  const visitChildren = (parentFrame: Frame | null, node: PDFDict, page: number | null, depth: number): void => {
+    if (depth > 64) return;
+    const structKids: Array<{ dict: PDFDict; ref: PDFRef | null }> = [];
+    for (const kid of kids(doc, node)) {
+      const c = lookup(doc, kid);
+      if (!(c instanceof PDFDict) || !rawTagOf(c)) continue;
+      if (kid instanceof PDFRef) {
+        if (seen.has(kid.toString())) continue;
+        seen.add(kid.toString());
+      }
+      structKids.push({ dict: c, ref: kid instanceof PDFRef ? kid : null });
+    }
+    const siblings = structKids.map((k) => k.dict);
+    structKids.forEach(({ dict, ref }, index) => {
+      const childPage = pageNumberOf(ctx, dict.get(PDFName.of('Pg'))) ?? page;
+      const frame: Frame = { node: dict, parent: parentFrame, structSiblings: siblings, index, page: childPage };
+      const raw = rawTagOf(dict)!;
+      if (resolveRole(ctx, raw) === 'Table' && ref) {
+        const ownPage = ownOrSubtreePage(ctx, dict);
+        let legacyId: string | null = null;
+        if (raw === 'Table' && ownPage !== null) {
+          const idx = legacyIndexByPage.get(ownPage) ?? 0;
+          legacyIndexByPage.set(ownPage, idx + 1);
+          legacyId = `table_p${ownPage}_${idx}`;
+        }
+        const tablePage = ownPage ?? childPage;
+        const rows = collectRows(ctx, dict, tablePage);
+        tables.push({
+          ref,
+          dict,
+          pageNumber: tablePage,
+          legacyId,
+          rows,
+          thCount: rows.reduce((n, r) => n + r.filter((c) => c.role === 'TH').length, 0),
+          summary: getTableTextAttribute(doc, dict, 'Summary'),
+          caption: findCaption(ctx, { ...frame, page: tablePage }),
+        });
+      }
+      visitChildren(frame, dict, childPage, depth + 1);
+    });
+  };
+
+  visitChildren(null, root, null, 0);
+  return tables;
+}
+
+function logicalWidth(row: StructTableCell[]): number {
+  return row.reduce((w, c) => w + c.colSpan, 0);
+}
+
+/**
+ * Decides which headers a table with no TH should get, or null when the
+ * shape gives no safe basis (left as guidance for an operator).
+ *
+ * Row 0 is a header row when the table has at least one data row and every
+ * row-0 cell has text and row 0 spans the table's full width. A trailing
+ * single full-width row (a source note, as on T1's Table 4.1) is not a data
+ * row.
+ *
+ * Column 0 is also a header column when every data row starts with a text
+ * label and every other data cell is a mark or a number (at most a few
+ * characters) -- a matrix such as T1's SWOT Table 6.1, whose cells are ticks
+ * under row and column labels. A table of prose cells never qualifies: there
+ * column 0 is as likely to be data as a label.
+ */
+export function planTableHeaders(table: StructTable): HeaderPlan | null {
+  const rows = table.rows.filter((r) => r.length > 0);
+  if (rows.length < 2) return null;
+  const width = Math.max(...rows.map(logicalWidth));
+  let dataRows = rows.slice(1);
+  while (dataRows.length > 0) {
+    const last = dataRows[dataRows.length - 1];
+    if (last.length === 1 && last[0].colSpan >= width && width > 1) dataRows = dataRows.slice(0, -1);
+    else break;
+  }
+  if (dataRows.length === 0) return null;
+
+  const header = rows[0];
+  const headerRow = logicalWidth(header) === width && header.every((c) => c.text.trim().length > 0);
+  if (!headerRow) return null;
+
+  const labelled = dataRows.every((r) => r[0] && r[0].colIndex === 0 && /\p{L}/u.test(r[0].text));
+  const others = dataRows.flatMap((r) => r.slice(1));
+  const marksOnly =
+    others.length > 0 &&
+    others.every((c) => {
+      const t = c.text.trim();
+      return t.length <= MAX_MARK_CHARS || MARK_OR_NUMBER_RE.test(t);
+    });
+  return { headerRow: true, headerColumn: width > 1 && labelled && marksOnly };
+}
+
+export interface TableStructFixOutcome {
+  success: boolean;
+  before: string;
+  after: string;
+  error?: string;
+}
+
+function findByObjectNumber(doc: PDFDocument, objNum: number): StructTable | null {
+  return findStructTables(doc).find((t) => t.ref.objectNumber === objNum) ?? null;
+}
+
+function promote(doc: PDFDocument, cell: StructTableCell, scope: 'Row' | 'Column'): void {
+  cell.dict.set(PDFName.of('S'), PDFName.of('TH'));
+  setTableAttribute(doc, cell.dict, 'Scope', PDFName.of(scope));
+}
+
+/** Promotes header cells per planTableHeaders, writing Scope on each. Idempotent. */
+export function applyTableStructHeaders(doc: PDFDocument, elementId: string | undefined): TableStructFixOutcome {
+  const objNum = parseTableStructElementId(elementId);
+  if (objNum === null) {
+    return { success: false, before: 'unknown', after: 'unknown', error: `Unrecognised table element id "${elementId}"` };
+  }
+  const table = findByObjectNumber(doc, objNum);
+  if (!table) return { success: false, before: 'unknown', after: 'unknown', error: `No /Table element with object number ${objNum}` };
+  if (table.thCount > 0) {
+    return { success: true, before: `${table.thCount} header cell(s)`, after: 'Table already has header cells; nothing changed' };
+  }
+  const plan = planTableHeaders(table);
+  if (!plan) {
+    return { success: false, before: 'no header cells', after: 'unchanged', error: 'Table shape gives no safe basis for choosing header cells' };
+  }
+
+  const rows = table.rows.filter((r) => r.length > 0);
+  let promoted = 0;
+  for (const cell of rows[0]) {
+    promote(doc, cell, 'Column');
+    promoted++;
+  }
+  if (plan.headerColumn) {
+    for (const row of rows.slice(1)) {
+      const first = row[0];
+      if (first && first.colIndex === 0 && first.role === 'TD' && /\p{L}/u.test(first.text)) {
+        promote(doc, first, 'Row');
+        promoted++;
+      }
+    }
+  }
+  return {
+    success: true,
+    before: 'no header cells (every cell TD)',
+    after: `Promoted ${promoted} cell(s) to TH: row 0 (Scope Column)${plan.headerColumn ? ' and column 0 (Scope Row)' : ''}`,
+  };
+}
+
+/** Writes the Summary into the table's /Table-owner attribute (and drops a legacy direct /Summary key). */
+export function applyTableStructSummary(doc: PDFDocument, elementId: string | undefined, summary: string | null | undefined): TableStructFixOutcome {
+  const objNum = parseTableStructElementId(elementId);
+  if (objNum === null) {
+    return { success: false, before: 'unknown', after: 'unknown', error: `Unrecognised table element id "${elementId}"` };
+  }
+  const text = summary?.trim();
+  if (!text) return { success: false, before: 'unknown', after: 'unknown', error: 'No summary text to write' };
+  const table = findByObjectNumber(doc, objNum);
+  if (!table) return { success: false, before: 'unknown', after: 'unknown', error: `No /Table element with object number ${objNum}` };
+  const before = setTableSummaryAttribute(doc, table.dict, text);
+  return { success: true, before: before ?? 'None', after: text };
+}
+
+/**
+ * What a TABLE-STRUCT-* issue should become, decided from the table as it
+ * stands (no AI): a deterministic header promotion, header guidance, a
+ * caption-based summary, or the cell text for an AI-drafted summary that an
+ * operator must review. Never a filler summary ("a table with N rows").
+ */
+export type TableStructSuggestionInput =
+  | { kind: 'header-fix'; plan: HeaderPlan; table: StructTable }
+  | { kind: 'header-guidance'; table: StructTable }
+  | { kind: 'summary-caption'; caption: string; table: StructTable }
+  | { kind: 'summary-draft'; tableText: string; table: StructTable }
+  | { kind: 'summary-guidance'; table: StructTable };
+
+export function planTableStructSuggestion(
+  doc: PDFDocument,
+  code: string,
+  elementId: string | undefined,
+): TableStructSuggestionInput | null {
+  const objNum = parseTableStructElementId(elementId);
+  if (objNum === null) return null;
+  const table = findByObjectNumber(doc, objNum);
+  if (!table) return null;
+
+  if (code === TABLE_STRUCT_NO_HEADERS_CODE) {
+    if (table.thCount > 0) return null;
+    const plan = planTableHeaders(table);
+    return plan ? { kind: 'header-fix', plan, table } : { kind: 'header-guidance', table };
+  }
+  if (code === TABLE_STRUCT_SUMMARY_MISSING_CODE) {
+    if (table.summary) return null;
+    if (table.caption) return { kind: 'summary-caption', caption: table.caption, table };
+    const hasText = table.rows.some((r) => r.some((c) => c.text.trim().length > 0));
+    return hasText ? { kind: 'summary-draft', tableText: tableAsText(table), table } : { kind: 'summary-guidance', table };
+  }
+  return null;
+}
+
+/** Plain-text rendering of a table's cells, row by row, for drafting a summary or description. */
+export function tableAsText(table: StructTable, maxChars = 4000): string {
+  const lines = table.rows
+    .filter((r) => r.length > 0)
+    .map((r, i) => `Row ${i + 1}: ${r.map((c) => `${c.role === 'TH' ? '[header] ' : ''}${c.text || '(empty)'}`).join(' | ')}`);
+  const out = lines.join('\n');
+  return out.length > maxChars ? `${out.slice(0, maxChars)}\n…` : out;
+}
