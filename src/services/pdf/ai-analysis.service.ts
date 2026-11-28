@@ -26,6 +26,8 @@ import { PDFDict, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService } from './pdf-modifier.service';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
+import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
+import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
 import {
   collectHeadingStyleData,
   computeContentStreamBodyMedianFontSize,
@@ -6052,6 +6054,54 @@ class AiAnalysisService {
       );
     }
 
+    // Same "batch the whole-document scan once, not once per issue" fix as
+    // drop-empty-figure-fix above, for the other two suggestion types that
+    // showed the identical pattern in T2's own per-round timing (2026-11-28):
+    // duplicate-figure-tiles-fix averaged ~40s/call (4 calls), header-footer-
+    // varying-artifact-fix ~38s/call (2 calls) -- each re-running a full
+    // struct-tree walk fresh every call. Passed through to the writer
+    // (which still re-validates every precomputed target against the
+    // CURRENT tree before trusting it -- see fixDuplicateFigureTiles'/
+    // fixHeaderFooterVaryingTaggedAsContent's own doc comments) rather than
+    // looked up by a precomputed result map the way dropEmptyFigureFix is,
+    // since both writers' own per-target revalidation needs the full
+    // candidate list, not a single pre-matched result.
+    const duplicateFigureTilesIssues = approved.filter(a => a.suggestionType === 'duplicate-figure-tiles-fix');
+    let duplicateFigureTilesGroups: DuplicateFigureTileGroup[] = [];
+    if (duplicateFigureTilesIssues.length > 0) {
+      duplicateFigureTilesGroups = await findDuplicateFigureTiles(doc);
+    }
+
+    const headerFooterVaryingIssues = approved.filter(a => a.suggestionType === 'header-footer-varying-artifact-fix');
+    let headerFooterVaryingCandidates: VaryingHeaderFooterCandidate[] = [];
+    if (headerFooterVaryingIssues.length > 0) {
+      headerFooterVaryingCandidates = await findVaryingHeaderFooterCandidates(doc);
+    }
+
+    // bookmark-title-regenerate: same batching, but the writer itself is
+    // ALREADY whole-document (fixes every qualifying generic bookmark on
+    // its first call) -- the fix here is purely "call it once for the
+    // whole round" rather than once per issue (19 calls on T2, ~162s
+    // total, each re-paying a full pdf-lib+pdfjs re-parse plus struct-tree
+    // and outline walks that calls 2-19 redo for zero new work). Skipped
+    // entirely when bookmark-generate is ALSO approved this round: that
+    // rebuilds the whole /Outlines tree from scratch, so pre-regenerating
+    // titles on the tree about to be replaced is pure waste either way.
+    const bookmarkTitleRegenerateIssues = approved.filter(a => a.suggestionType === 'bookmark-title-regenerate');
+    const bookmarkGenerateAlsoApproved = approved.some(a => a.suggestionType === 'bookmark-generate');
+    let bookmarkTitleRegenerateResult: { updated: number } | null = null;
+    if (bookmarkTitleRegenerateIssues.length > 0 && !bookmarkGenerateAlsoApproved) {
+      let parsedForBookmarkTitleBatch: ParsedPDF | null = null;
+      try {
+        parsedForBookmarkTitleBatch = await pdfParserService.parseBuffer(pdfBuffer, fileName);
+        bookmarkTitleRegenerateResult = await pdfStructureWriterService.regenerateGenericBookmarkTitles(doc, parsedForBookmarkTitleBatch);
+      } finally {
+        if (parsedForBookmarkTitleBatch) {
+          await pdfParserService.close(parsedForBookmarkTitleBatch).catch(() => {});
+        }
+      }
+    }
+
     // Precomputed ONCE, upfront, across every color-contrast-fix suggestion
     // in THIS approval run -- see resolveColorContrastTargets/
     // locateTextRunsForPage's own doc comments for why: calling
@@ -6347,26 +6397,18 @@ class AiAnalysisService {
             }
           }
         } else if (suggestionType === 'bookmark-title-regenerate') {
-          // Same bulk-apply shape as bookmark-generate above: this runs
-          // document-wide regardless of which specific BOOKMARK-GENERIC-TEXT
-          // issue triggered it, bailing per-bookmark on its own (ambiguous
-          // target page, or the target heading is itself still a
-          // fallback/placeholder) rather than guessing -- see
-          // regenerateGenericBookmarkTitles's own doc comment.
-          let parsedForBookmarkTitles: ParsedPDF | null = null;
-          try {
-            parsedForBookmarkTitles = await pdfParserService.parseBuffer(pdfBuffer, fileName);
-            const result = await pdfStructureWriterService.regenerateGenericBookmarkTitles(doc, parsedForBookmarkTitles);
-            modification = {
-              success: result.updated > 0,
-              description: `Regenerated ${result.updated} bookmark title(s) from real heading text`,
-              error: result.updated === 0 ? 'No unambiguous tagged-heading match found for any generic bookmark' : undefined,
-            };
-          } finally {
-            if (parsedForBookmarkTitles) {
-              await pdfParserService.close(parsedForBookmarkTitles).catch(() => {});
-            }
-          }
+          // Already applied above, once for the whole approval round -- see
+          // bookmarkTitleRegenerateResult's own comment for why
+          // (regenerateGenericBookmarkTitles runs document-wide regardless
+          // of which specific issue triggered it, and the batch is skipped
+          // entirely when bookmark-generate is also approved this round).
+          modification = bookmarkTitleRegenerateResult
+            ? {
+                success: bookmarkTitleRegenerateResult.updated > 0,
+                description: `Regenerated ${bookmarkTitleRegenerateResult.updated} bookmark title(s) from real heading text`,
+                error: bookmarkTitleRegenerateResult.updated === 0 ? 'No unambiguous tagged-heading match found for any generic bookmark' : undefined,
+              }
+            : { success: false, error: 'bookmark-generate is also approved this round -- generic titles will be replaced by a fresh outline rebuild' };
         } else if (suggestionType === 'heading-multiple-h1-fix') {
           const result = pdfStructureWriterService.fixMultipleH1(doc, originalIssue);
           modification = { success: result.success, description: result.after, error: result.error };
@@ -6404,8 +6446,10 @@ class AiAnalysisService {
         } else if (suggestionType === 'duplicate-figure-tiles-fix') {
           // Struct-tree-only (merge duplicate Figures' /K into the
           // primary, remove duplicates) -- see fixDuplicateFigureTiles's
-          // own doc comment.
-          const result = pdfStructureWriterService.fixDuplicateFigureTiles(doc, originalIssue);
+          // own doc comment. duplicateFigureTilesGroups is the whole
+          // round's own batch, computed once upfront -- still re-validated
+          // per-target inside the writer before being trusted.
+          const result = await pdfStructureWriterService.fixDuplicateFigureTiles(doc, originalIssue, duplicateFigureTilesGroups);
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'hyphenated-line-break-fix') {
           // Content-stream-level, /ActualText-only (no Tj/TJ bytes
@@ -6428,11 +6472,13 @@ class AiAnalysisService {
           const result = pdfStructureWriterService.fixTocStructure(doc, originalIssue);
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'header-footer-varying-artifact-fix') {
-          // Re-derives every occurrence fresh from the current struct tree
-          // (never trusts stale analysis-time data) and fixes each page
-          // independently -- see fixHeaderFooterVaryingTaggedAsContent's own
-          // doc comment for the full algorithm.
-          const result = pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue);
+          // headerFooterVaryingCandidates is the whole round's own batch,
+          // computed once upfront -- fixHeaderFooterVaryingTaggedAsContent
+          // still re-validates every page's own preconditions (BDC span,
+          // /ParentTree slot) against the current struct tree before
+          // applying, same as before, and fixes each page independently --
+          // see its own doc comment for the full algorithm.
+          const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue, headerFooterVaryingCandidates);
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'footnote-structure-fix') {
           // Struct-tree-only (no content-stream bytes touched, no new MCIDs;
