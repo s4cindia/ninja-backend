@@ -139,6 +139,32 @@ describe('reading-order float carved out of one paragraph (after-interrupted-hos
   });
 });
 
+describe('settled-after-host exemption does not hide a nested position (review finding on #924)', () => {
+  it('a float right after a mixed-content host still gets the between-children anchor inside it', async () => {
+    // Story owns MCIDs 0 and 9 itself and has paragraph children 2 and 4 on
+    // page 1, plus a page-2 child (10). The float (3) belongs between the two
+    // paragraphs, inside the Story -- not "settled" after it.
+    const { doc, p1, p2 } = await twoPages(
+      [{ mcid: 0, y: 750 }, { mcid: 2, y: 650 }, { mcid: 3, y: 600 }, { mcid: 4, y: 550 }, { mcid: 9, y: 300 }],
+      [{ mcid: 10, y: 700 }],
+    );
+    const para2 = el(doc, 'P', [[p1, 2]]);
+    const para4 = el(doc, 'P', [[p1, 4]]);
+    const page2 = el(doc, 'P', [[p2, 10]]);
+    const ownMcrs = [[p1, 0], [p1, 9]].map(([pg, m]) => doc.context.obj({ Type: PDFName.of('MCR'), Pg: pg as PDFRef, MCID: PDFNumber.of(m as number) }));
+    const story = doc.context.register(doc.context.obj({ S: PDFName.of('Story'), K: doc.context.obj([ownMcrs[0], para2, para4, ownMcrs[1], page2]) }));
+    setParents(doc, story);
+    const float = wrap(doc, 'Sect', [el(doc, 'Figure', [[p1, 3]])]);
+    finish(doc, [story, float]);
+
+    const [r] = findFloatInterruptions(doc);
+    expect(r?.misplacedRef.objectNumber).toBe(float.objectNumber);
+    expect(r.anchor).not.toBeNull();
+    expect(r.anchor!.mode).toBeUndefined();
+    expect(r.anchor!.afterRef.objectNumber).toBe(para2.objectNumber);
+  });
+});
+
 describe('ordering by (page, MCID), not pooled MCIDs', () => {
   it('finds the between-two anchor when a page-spanning sibling restarts MCIDs on the next page', async () => {
     // Producer numbers MCIDs per page: host is MCID 9 on page 1 and MCID 2 on

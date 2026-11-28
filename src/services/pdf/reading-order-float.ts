@@ -684,13 +684,15 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           // Already in the position afterInterruptedHost places it: right
           // after the paragraph it was carved out of (only other floats from
           // that same paragraph in between). Flagging it again would undo
-          // nothing and loop every round.
-          if (isSettledAfterHost(i, j)) {
+          // nothing and loop every round. Only when the host offers no
+          // better, nested position (a host with both own MCIDs and child
+          // paragraphs can bracket the float between two of its children --
+          // review finding on #924), which is reported as usual.
+          const anchor = findAnchorRecursive(container.ref, children[i].dict, anchoringRange(children[j].dict, target.range), 0);
+          if (!anchor && isSettledAfterHost(i, j)) {
             claimed.add(j);
             continue;
           }
-
-          const anchor = findAnchorRecursive(container.ref, children[i].dict, anchoringRange(children[j].dict, target.range), 0);
 
           results.push({
             misplacedRef: target.ref,
