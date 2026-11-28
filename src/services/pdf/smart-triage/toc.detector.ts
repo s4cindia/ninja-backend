@@ -32,6 +32,35 @@ const DOT_LEADER_RE = /[.·•]{3,}|…{2,}|\s{2,}\d+\s*$/;
 // PDFs emit page numbers as standalone items ("31"), with whitespace ("  31"), or after dots ("....31")
 const TRAILING_NUM_RE = /\d{1,4}\s*$/;
 
+// A real TOC lives in the front matter (before the first real chapter/
+// destination) or, more rarely, in a clearly marked back-matter "Contents"
+// section -- never scattered through the body. Real incident, 2026-11-28:
+// T2 (Math_Weir_PDF.pdf, 377 pages) had 81 pages scattered throughout the
+// book misdetected as TOC purely from dot-leader/page-ref content signals --
+// a maths/STEM book's dense numbered tables and reference lists trip the
+// same two signals a real TOC row does, with position only a soft 10%-
+// weighted bonus (W_POSITION) that a page could cross HIGH_CONFIDENCE
+// without at all (dot-leaders + page-refs alone = 0.70). Each false page
+// then fed fixTocStructure's own apply attempts, which correctly declined
+// every one but at real per-attempt struct-tree-walk cost -- see
+// buildTocStructIndex's own doc comment (pdf-structure-writer.service.ts)
+// for that incident's full event-loop-blocking story. isPlausibleTocLocation
+// below is a HARD pre-filter, checked before scoring a page at all (and
+// before it can ever reach the LLM-confirmation path) -- W_POSITION's own
+// soft bonus is left as-is for pages that pass the gate, since it's now
+// redundant for front matter (every front-matter page already passes) and
+// harmless for the rarer back-matter case.
+// Used only when NEITHER page labels NOR an outline give a real boundary --
+// the weakest, last-resort case. A fixed page count/ratio is deliberately
+// NOT the primary signal: a long preface legitimately pushes a real TOC
+// past any fixed cutoff (frontMatterEndFromPageLabels/firstOutlineDestination
+// below adapt to wherever the front matter actually ends).
+const FRONT_MATTER_FALLBACK_RATIO = 0.10;
+const FRONT_MATTER_FALLBACK_MAX_PAGES = 20;
+const BACK_MATTER_WINDOW_RATIO = 0.15; // last 15% of pages, only with an explicit "Contents" title match
+const CONTENTS_TITLE_RE = /\btable of contents\b|\bcontents\b/i;
+const ROMAN_NUMERAL_LABEL_RE = /^[ivxlcdm]+$/i;
+
 export class TocDetector {
   /**
    * Returns the set of physical page numbers that are TOC pages.
@@ -40,14 +69,37 @@ export class TocDetector {
     const outline = parsed.parsedPdf?.structure.outline ?? [];
     const outlineTitles = this.flattenOutlineTitles(outline);
     const firstOutlineDestination = this.firstDestination(outline);
+    const totalPages = parsed.pages.length;
+
+    // frontMatterEnd takes the MORE GENEROUS of two real, length-adapting
+    // signals (never a fixed page count where both are absent) -- see
+    // frontMatterEndFromPageLabels' own doc comment for why page labels
+    // alone can under-cover a book with unnumbered or arabic-numbered front
+    // matter pages before chapter 1's own outline destination. Only when
+    // NEITHER signal exists does this fall back to a small fixed window.
+    // firstOutlineDestination reads parsed.parsedPdf.structure.outline
+    // read-only -- detection never writes to or restructures the outline
+    // itself, here or anywhere else in this file.
+    const romanFrontMatterEnd = this.frontMatterEndFromPageLabels(parsed.parsedPdf?.structure.pageLabels);
+    const outlineFrontMatterEnd = firstOutlineDestination > 0 ? firstOutlineDestination - 1 : null;
+    const frontMatterEnd = romanFrontMatterEnd !== null || outlineFrontMatterEnd !== null
+      ? Math.max(romanFrontMatterEnd ?? 0, outlineFrontMatterEnd ?? 0)
+      : Math.min(FRONT_MATTER_FALLBACK_MAX_PAGES, Math.ceil(totalPages * FRONT_MATTER_FALLBACK_RATIO));
+    const backMatterStart = totalPages - Math.ceil(totalPages * BACK_MATTER_WINDOW_RATIO);
 
     const tocPages = new Set<number>();
     let llmCandidateCount = 0;
 
     for (const page of parsed.pages) {
-      // Score every page — we can't rely on page.tables (from the structure analyzer)
-      // because the table validator detects TOC-as-Table via PDF structure tags, which
-      // may not be reflected in the content-based page.tables array.
+      if (!this.isPlausibleTocLocation(page, frontMatterEnd, backMatterStart)) {
+        logger.debug(`[TocDetector] Page ${page.pageNumber} → not TOC (outside front-matter/marked-back-matter window, never scored)`);
+        continue;
+      }
+
+      // Score every page in the plausible window — we can't rely on page.tables
+      // (from the structure analyzer) because the table validator detects
+      // TOC-as-Table via PDF structure tags, which may not be reflected in the
+      // content-based page.tables array.
       const score = this.scorePage(page, outlineTitles, firstOutlineDestination);
 
       if (score >= HIGH_CONFIDENCE) {
@@ -73,6 +125,21 @@ export class TocDetector {
     }
 
     return tocPages;
+  }
+
+  /**
+   * Hard pre-filter: true only if `page` sits in the front matter (on or
+   * before frontMatterEnd), or in the back-matter window AND its own text
+   * contains an explicit "Contents"/"Table of Contents" title -- the
+   * "clearly marked" requirement for the rarer back-matter case, since
+   * position alone means nothing that close to the back of the book.
+   */
+  private isPlausibleTocLocation(page: PdfPage, frontMatterEnd: number, backMatterStart: number): boolean {
+    if (page.pageNumber <= frontMatterEnd) return true;
+    if (page.pageNumber >= backMatterStart) {
+      return page.content.some(c => CONTENTS_TITLE_RE.test(c.text));
+    }
+    return false;
   }
 
   private scorePage(
@@ -176,6 +243,30 @@ Respond with JSON only: { "isToc": true|false, "confidence": "HIGH"|"MEDIUM"|"LO
       if (item.destination !== undefined && item.destination > 0) return item.destination;
     }
     return 0;
+  }
+
+  /**
+   * Front matter conventionally numbers in roman numerals (i, ii, iii, ...),
+   * resetting to arabic "1" where the main body actually starts -- so the
+   * last page of the longest LEADING run of roman-numeral page labels is a
+   * real, length-adapting front-matter boundary, never a fixed page count.
+   * Deliberately NOT the sole signal: a book can have unnumbered or
+   * already-arabic front-matter pages (a title page, a dedication) before
+   * chapter 1's own outline destination, which this alone would miss --
+   * detectTocPages takes the MORE GENEROUS of this and
+   * firstOutlineDestination, never just one. Returns null (no signal, not
+   * 0) when there's no /PageLabels data, or the very first label isn't
+   * roman, so the caller can tell "no roman front matter" apart from
+   * "zero-length roman front matter" (which can't actually happen here).
+   */
+  private frontMatterEndFromPageLabels(pageLabels: string[] | undefined): number | null {
+    if (!pageLabels || pageLabels.length === 0) return null;
+    let end = 0;
+    for (const label of pageLabels) {
+      if (ROMAN_NUMERAL_LABEL_RE.test(label.trim())) end++;
+      else break;
+    }
+    return end > 0 ? end : null;
   }
 }
 
