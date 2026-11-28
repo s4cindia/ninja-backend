@@ -600,6 +600,9 @@ def measure(path, source_doc=None):
         # A Figure that is really a table: a "Table N" label either inside
         # its own tagged content (a caption swallowed into the Figure, as on
         # T1's Table 9.1) or starting an adjacent sibling element.
+        # Known limitation: matched against raw content-stream string bytes,
+        # not ToUnicode-decoded text, so a label set in a CID or custom-
+        # encoded font is missed. Undercounts, never overcounts.
         sibs = parent_of[e["index"]]["children"] if e["index"] in parent_of else []
         pos = next((j for j, c in enumerate(sibs) if c is e), -1)
         neighbours = [sibs[j] for j in (pos - 1, pos + 1) if pos >= 0 and 0 <= j < len(sibs)]

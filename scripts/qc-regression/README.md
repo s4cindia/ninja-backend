@@ -117,7 +117,7 @@ only for now, not gated.
 | `li_illegal_children` | child of LI that isn't Lbl or LBody (e.g. a nested L placed directly in the LI) | ISO 32000-1 14.8.4.3.3 |
 | `nested_mcid_spans` | MCID-bearing BDC opened inside another one (page content streams only) | content belongs to two elements |
 | `artifact_inside_tagged` | `/Artifact` sequence opened inside an MCID-bearing one (page content streams only) | Matterhorn 01-003 |
-| `figures_labelled_table` | Figure whose own content contains, or whose adjacent sibling starts with, "Table N" | table tagged as Figure |
+| `figures_labelled_table` | Figure whose own content contains, or whose adjacent sibling starts with, "Table N". Matched on raw string bytes, not ToUnicode-decoded text: labels in CID/custom-encoded fonts are missed (undercounts only) | table tagged as Figure |
 | `pdfx_claim` | 1 if Info `GTS_PDFX*` keys or XMP `pdfx`/`pdfxid` properties remain | stale PDF/X claim |
 
 All are in `REGRESSION_METRICS`. A baseline finalized before v0.5 doesn't
