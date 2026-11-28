@@ -54,11 +54,17 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   CONTRAST_CODES: new Set(),
 }));
 
+vi.mock('../../../src/services/pdf/table-struct-check', () => ({
+  applyTableStructHeaders: vi.fn(),
+  applyTableStructSummary: vi.fn().mockReturnValue({ success: true, before: 'None', after: 'reviewed summary' }),
+}));
+
 import prisma from '../../../src/lib/prisma';
 import { aiAnalysisService } from '../../../src/services/pdf/ai-analysis.service';
 import { pdfStructureWriterService } from '../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfModifierService } from '../../../src/services/pdf/pdf-modifier.service';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
+import { applyTableStructSummary } from '../../../src/services/pdf/table-struct-check';
 
 function makeRes(): Response {
   const res: any = {};
@@ -185,5 +191,53 @@ describe('PdfAiAnalysisController.applySuggestion -- manualReviewCompleted (Them
 
     const call = vi.mocked(prisma.aiAnalysis.update).mock.calls[0][0];
     expect(call.data).not.toHaveProperty('manualReviewCompletedAt');
+  });
+});
+
+
+// QC Theme E (#922 review finding): an AI-drafted table summary is stored
+// guidance-only so Auto Mode never writes it unreviewed, but an operator who
+// has reviewed (and possibly edited) it must be able to apply it here.
+describe('PdfAiAnalysisController.applySuggestion -- reviewed table-summary drafts', () => {
+  let next: NextFunction;
+  const draftRow = (overrides: Record<string, unknown> = {}) => ({
+    jobId: 'job-1',
+    issueId: 'issue-1',
+    suggestionType: 'table-struct-summary-fix',
+    applyMode: 'guidance-only',
+    status: 'pending',
+    failedAttempts: 0,
+    value: 'AI draft',
+    requiresManualReview: true,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    next = vi.fn();
+    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({ status: 'applied' } as any);
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
+  });
+
+  it('applies the operator-edited value once review is confirmed, and records the review', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(draftRow() as any);
+    const res = makeRes();
+    await pdfAiAnalysisController.applySuggestion(makeReq({ value: 'Edited summary', manualReviewCompleted: true }), res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(applyTableStructSummary).toHaveBeenCalledWith(expect.anything(), 'issue-1', 'Edited summary');
+    expect(vi.mocked(prisma.aiAnalysis.update).mock.calls[0][0].data).toHaveProperty('manualReviewCompletedAt');
+  });
+
+  it('still rejects the draft without a review confirmation', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(draftRow() as any);
+    await pdfAiAnalysisController.applySuggestion(makeReq({ value: 'Edited summary' }), makeRes(), next);
+    expect((next as any).mock.calls[0][0].message).toContain('guidance-only');
+    expect(applyTableStructSummary).not.toHaveBeenCalled();
+  });
+
+  it('does not open other guidance-only suggestion types', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(draftRow({ suggestionType: 'link-text' }) as any);
+    await pdfAiAnalysisController.applySuggestion(makeReq({ value: 'x', manualReviewCompleted: true }), makeRes(), next);
+    expect((next as any).mock.calls[0][0].message).toContain('guidance-only');
   });
 });

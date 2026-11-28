@@ -189,6 +189,15 @@ describe('applyTableStructHeaders', () => {
     }
   });
 
+  it('matrix with a trailing full-width source note: the note stays a TD (review finding on #922)', async () => {
+    const rows = [...MATRIX, ['Source: field survey']];
+    const { doc, tableRef, cells } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
+    expect(applyTableStructHeaders(doc, tableStructElementId(tableRef)).after).toMatch(/column 0/);
+    expect(cells[1][0].get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+    expect(cells[3][0].get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+    expect(getTableAttribute(doc, cells[3][0], 'Scope')).toBeUndefined();
+  });
+
   it('keeps a cell\'s existing table attributes (ColSpan) when adding Scope', async () => {
     const rows = [['Region', 'Totals'], ['North', '12']];
     const { doc, tableRef, cells } = await build({ rows, cellA: { '0,1': { ColSpan: 1 } } });

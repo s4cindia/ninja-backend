@@ -363,16 +363,22 @@ function logicalWidth(row: StructTableCell[]): number {
  * under row and column labels. A table of prose cells never qualifies: there
  * column 0 is as likely to be data as a label.
  */
-export function planTableHeaders(table: StructTable): HeaderPlan | null {
+/** Non-empty rows, the table's logical width, and its data rows (row 0 and trailing full-width notes excluded). */
+function headerAndDataRows(table: StructTable): { rows: StructTableCell[][]; width: number; dataRows: StructTableCell[][] } {
   const rows = table.rows.filter((r) => r.length > 0);
-  if (rows.length < 2) return null;
-  const width = Math.max(...rows.map(logicalWidth));
+  const width = rows.length > 0 ? Math.max(...rows.map(logicalWidth)) : 0;
   let dataRows = rows.slice(1);
   while (dataRows.length > 0) {
     const last = dataRows[dataRows.length - 1];
     if (last.length === 1 && last[0].colSpan >= width && width > 1) dataRows = dataRows.slice(0, -1);
     else break;
   }
+  return { rows, width, dataRows };
+}
+
+export function planTableHeaders(table: StructTable): HeaderPlan | null {
+  const { rows, width, dataRows } = headerAndDataRows(table);
+  if (rows.length < 2) return null;
   if (dataRows.length === 0) return null;
 
   const header = rows[0];
@@ -422,14 +428,15 @@ export function applyTableStructHeaders(doc: PDFDocument, elementId: string | un
     return { success: false, before: 'no header cells', after: 'unchanged', error: 'Table shape gives no safe basis for choosing header cells' };
   }
 
-  const rows = table.rows.filter((r) => r.length > 0);
+  const { rows, dataRows } = headerAndDataRows(table);
   let promoted = 0;
   for (const cell of rows[0]) {
     promote(doc, cell, 'Column');
     promoted++;
   }
   if (plan.headerColumn) {
-    for (const row of rows.slice(1)) {
+    // Data rows only: a trailing full-width source note labels nothing.
+    for (const row of dataRows) {
       const first = row[0];
       if (first && first.colIndex === 0 && first.role === 'TD' && /\p{L}/u.test(first.text)) {
         promote(doc, first, 'Row');
