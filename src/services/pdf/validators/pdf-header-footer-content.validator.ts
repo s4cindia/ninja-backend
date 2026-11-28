@@ -386,7 +386,7 @@ class PdfHeaderFooterContentValidator {
     // the pdfjs-item-based grouping above). Independent of the exact-match
     // groups/loop above -- nothing here is read or written by it.
     if (parsed.parsedPdf?.pdfLibDoc) {
-      const candidates = findVaryingHeaderFooterCandidates(parsed.parsedPdf.pdfLibDoc);
+      const candidates = await findVaryingHeaderFooterCandidates(parsed.parsedPdf.pdfLibDoc);
       const slots: VaryingSlot[] = [];
       for (const c of candidates) {
         // c.y is device-space, bottom-left origin (see header-footer-varying-

@@ -32,7 +32,7 @@ describe('findVaryingHeaderFooterCandidates', () => {
     const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: candidateRef }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
-    const results = findVaryingHeaderFooterCandidates(doc);
+    const results = await findVaryingHeaderFooterCandidates(doc);
     expect(results).toHaveLength(1);
     expect(results[0].text).toBe('Chapter 1');
     expect(results[0].region).toBe('header');
@@ -58,7 +58,7 @@ describe('findVaryingHeaderFooterCandidates', () => {
     const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: parentRef }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
-    const results = findVaryingHeaderFooterCandidates(doc);
+    const results = await findVaryingHeaderFooterCandidates(doc);
     expect(results).toHaveLength(1);
     expect(results[0].ref.objectNumber).toBe(childRef.objectNumber);
     expect(results[0].text).toBe('Nested');
@@ -73,7 +73,7 @@ describe('findVaryingHeaderFooterCandidates', () => {
     const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: candidateRef }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
-    expect(findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
+    expect(await findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
   });
 
   it('recognizes the footer band symmetrically', async () => {
@@ -85,7 +85,7 @@ describe('findVaryingHeaderFooterCandidates', () => {
     const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: candidateRef }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
-    const results = findVaryingHeaderFooterCandidates(doc);
+    const results = await findVaryingHeaderFooterCandidates(doc);
     expect(results).toHaveLength(1);
     expect(results[0].region).toBe('footer');
   });
@@ -98,13 +98,13 @@ describe('findVaryingHeaderFooterCandidates', () => {
     const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: candidateRef }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
-    expect(findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
+    expect(await findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
   });
 
   it('returns no results for a document with no structure tree', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);
-    expect(findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
+    expect(await findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
   });
 
   it('skips a bare-MCID-only element whose assembled text is empty after trimming', async () => {
@@ -120,6 +120,6 @@ describe('findVaryingHeaderFooterCandidates', () => {
     const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: candidateRef }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
-    expect(findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
+    expect(await findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
   });
 });

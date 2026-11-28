@@ -104,7 +104,7 @@ describe('fixHeaderFooterVaryingTaggedAsContent', () => {
   it('retags every MCID of the confirmed occurrence as /Artifact, removes the struct element, and nulls its ParentTree slots', async () => {
     const { doc, parentRef, leftRef, runningHeadRef, rightRef, structTreeRootRef } = await buildOnePageDoc();
 
-    const result = pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
+    const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
       doc,
       issueFor('header', [1], 'running head')
     );
@@ -142,7 +142,7 @@ describe('fixHeaderFooterVaryingTaggedAsContent', () => {
 
     // Issue claims pages 1 AND 2, but this doc only has page 1 -- page 2
     // can never resolve a matching candidate.
-    const result = pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
+    const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
       doc,
       issueFor('header', [1, 2], 'running head')
     );
@@ -161,7 +161,7 @@ describe('fixHeaderFooterVaryingTaggedAsContent', () => {
   it('declines cleanly (no mutation) when the issue\'s own text no longer matches any current candidate', async () => {
     const { doc, parentRef, leftRef, runningHeadRef, rightRef } = await buildOnePageDoc();
 
-    const result = pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
+    const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
       doc,
       issueFor('header', [1], 'some other text entirely')
     );
@@ -177,7 +177,7 @@ describe('fixHeaderFooterVaryingTaggedAsContent', () => {
   it('fails cleanly when the issue context is not in the expected form', async () => {
     const { doc } = await buildOnePageDoc();
     const badIssue = { ...issueFor('header', [1], 'running head'), context: 'not the right shape' };
-    const result = pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, badIssue);
+    const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, badIssue);
     expect(result.success).toBe(false);
     expect(result.error).toContain('expected');
   });
@@ -190,7 +190,7 @@ describe('fixHeaderFooterVaryingTaggedAsContent', () => {
       throw new Error('forced failure');
     });
 
-    const result = pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
+    const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
       doc,
       issueFor('header', [1], 'running head')
     );
