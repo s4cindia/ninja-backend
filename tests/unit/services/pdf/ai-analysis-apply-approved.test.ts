@@ -1388,6 +1388,34 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       expect(result.applied).toBe(3);
     });
 
+    // Review request, 2026-11-29: confirms what happens to a target that
+    // fails re-validation -- skipped cleanly (left 'approved' for the next
+    // round's fresh re-detection), counted separately from a real failure
+    // (never calls prisma.aiAnalysis.update / recordApplyFailure, never
+    // extends the circuit breaker's consecutive-failure streak), and
+    // surfaced via a per-round, per-type staleSkipped count a CloudWatch
+    // search can find.
+    it('exempts a stale batch target from recordApplyFailure and the circuit breaker, counting it separately as staleSkipped', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'dup-1', suggestionType: 'duplicate-figure-tiles-fix', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      mockFindDuplicateFigureTiles.mockResolvedValue([{ primaryRef: { objectNumber: 1 } }]);
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfStructureWriterService.fixDuplicateFigureTiles).mockResolvedValue({
+        issueId: 'dup-1', success: false, before: 'unknown', after: 'unknown',
+        error: 'Stale batch result: a duplicate Figure is no longer a child of the recorded parent -- left for next round',
+      } as any);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.failed).toBe(1);
+      expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('staleSkipped={"duplicate-figure-tiles-fix":1}'));
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
+    });
+
     it('never calls findDuplicateFigureTiles when no duplicate-figure-tiles-fix issues are approved this round', async () => {
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
         { issueId: 'issue-1', suggestionType: 'alt-text', value: 'A red apple' },

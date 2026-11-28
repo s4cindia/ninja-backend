@@ -6246,6 +6246,22 @@ class AiAnalysisService {
       }
     };
 
+    // Review request, 2026-11-29: CloudWatch visibility into how often a
+    // precomputed round-level batch (duplicateFigureTilesGroups/
+    // headerFooterVaryingCandidates, see their own comments) goes stale
+    // because an earlier suggestion in the SAME round changed the exact
+    // target -- see the modification-failure branch below for the full
+    // exemption reasoning (not counted as a real failure, not persisted).
+    // Every one of this file's own "Stale batch result: ..." error strings
+    // (fixDuplicateFigureTiles/fixHeaderFooterVaryingTaggedAsContent in
+    // pdf-structure-writer.service.ts) is a deliberate, matched prefix.
+    const staleSkippedByType: Record<string, number> = {};
+    // .includes, not .startsWith: header-footer-varying-artifact-fix joins
+    // multiple per-page decline reasons with '; ', so a stale marker isn't
+    // necessarily the first fragment.
+    const isStaleBatchResult = (reason: string | undefined): boolean =>
+      reason?.includes('Stale batch result') ?? false;
+
     // Throttled live-progress broadcast for the UI's apply-fixes progress
     // indicator -- both the manual "Apply AI Fixes" button and the Auto Mode
     // loop's own apply step go through this same per-suggestion loop. One
@@ -6736,11 +6752,31 @@ class AiAnalysisService {
           });
         } else {
           failed++;
-          recordSuggestionOutcome(suggestionType, false);
           const reason = modification.error ?? 'Unknown error';
           errors.push({ issueId, suggestionType, reason });
-          logger.warn(`[AiAnalysis] applyApprovedSuggestions: failed to apply ${suggestionType} for ${issueId}: ${reason}`);
-          await this.recordApplyFailure(jobId, issueId, analysis.failedAttempts, reason);
+          // A precomputed-batch target going stale (duplicateFigureTilesGroups/
+          // headerFooterVaryingCandidates, computed once upfront -- see their
+          // own comments) is a benign side effect of batching, not a sign
+          // this fixer is broken: an earlier suggestion in the SAME round
+          // changed the exact thing this one was about to touch. Review
+          // request, 2026-11-29: counted separately (staleSkippedByType,
+          // logged per round below) and exempted from BOTH the circuit
+          // breaker's consecutive-failure counter (it isn't an expensive,
+          // repeated real failure) and recordApplyFailure (it must NOT count
+          // toward MAX_APPLY_ATTEMPTS -- the underlying issue may be
+          // perfectly fixable; only the batch's own snapshot was stale).
+          // Left untouched in the DB (still 'approved'), so the next round's
+          // fresh re-detection picks it up again, same "left for operator
+          // review, never silently applied" posture the circuit breaker
+          // itself already uses for ITS OWN skip path.
+          if (isStaleBatchResult(reason)) {
+            staleSkippedByType[suggestionType] = (staleSkippedByType[suggestionType] ?? 0) + 1;
+            logger.warn(`[AiAnalysis] applyApprovedSuggestions: stale batch target for ${suggestionType} (${issueId}): ${reason}`);
+          } else {
+            recordSuggestionOutcome(suggestionType, false);
+            logger.warn(`[AiAnalysis] applyApprovedSuggestions: failed to apply ${suggestionType} for ${issueId}: ${reason}`);
+            await this.recordApplyFailure(jobId, issueId, analysis.failedAttempts, reason);
+          }
         }
       } catch (err) {
         failed++;
@@ -6844,6 +6880,10 @@ class AiAnalysisService {
       else entry.applied += 1;
       suggestionTypeBreakdown[analysis.suggestionType] = entry;
     }
+    if (Object.keys(staleSkippedByType).length > 0) {
+      logger.warn(`[AiAnalysis] applyApprovedSuggestions: staleSkipped=${JSON.stringify(staleSkippedByType)}`);
+    }
+
     // Capped so a round with thousands of failures doesn't blow up the
     // history row -- the count is preserved even when the list is cut.
     const APPLY_ERRORS_CAP = 50;

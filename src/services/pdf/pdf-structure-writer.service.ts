@@ -4173,6 +4173,16 @@ export class PdfStructureWriterService {
 
     let pagesFixed = 0;
     const declines: string[] = [];
+    // Review request, 2026-11-29: a precomputed candidate's own BDC span or
+    // /ParentTree slot going missing is exactly staleness (an earlier
+    // suggestion in the SAME round already mutated this page's content
+    // stream or struct tree) -- but ONLY when precomputedCandidates was
+    // actually given. The single-issue controller endpoint (no batch at
+    // all, candidate just derived fresh above) hitting the identical check
+    // is a genuine real-time failure, not staleness, and must not be
+    // worded or counted as one. See ai-analysis.service.ts's own
+    // isStaleBatchResult comment for how this prefix is consumed.
+    const stalePrefix = precomputedCandidates ? 'Stale batch result: ' : '';
 
     for (const pageNumber of pages) {
       const matches = candidatesByPage.get(pageNumber) ?? [];
@@ -4199,7 +4209,7 @@ export class PdfStructureWriterService {
       for (const mcid of candidate.mcids) {
         const span = findBdcTagSpanForMcid(originalContent, mcid);
         if (!span) {
-          declines.push(`page ${pageNumber}: could not re-locate BDC span for MCID ${mcid}`);
+          declines.push(`page ${pageNumber}: ${stalePrefix}could not re-locate BDC span for MCID ${mcid}`);
           preconditionsOk = false;
           break;
         }
@@ -4209,7 +4219,7 @@ export class PdfStructureWriterService {
 
       const pageTreeArr = this.resolveParentTreePageArray(doc, pageNumber);
       if (!pageTreeArr || candidate.mcids.some((mcid) => mcid >= pageTreeArr.size())) {
-        declines.push(`page ${pageNumber}: /ParentTree has no slot for one or more of this occurrence's MCIDs`);
+        declines.push(`page ${pageNumber}: ${stalePrefix}/ParentTree has no slot for one or more of this occurrence's MCIDs`);
         continue;
       }
 

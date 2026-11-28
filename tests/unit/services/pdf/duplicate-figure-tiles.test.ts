@@ -211,6 +211,66 @@ describe('findDuplicateFigureTiles', () => {
       expect(result.success).toBe(true);
     });
 
+    // Review request, 2026-11-29: direct proof the batched (new) path
+    // produces byte-identical output to the per-issue (old) path when
+    // nothing goes stale -- not just "both independently pass their own
+    // assertions" (the two tests above), but the SAME starting document,
+    // fixed two different ways, saved to literally identical bytes.
+    async function buildTwoGroupDupDoc() {
+      const doc = await makeDoc(2);
+      const page1 = doc.getPage(0);
+      const page2 = doc.getPage(1);
+      const fig1 = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page1.ref, K: 1, Alt: PDFString.of('A photo of a mountain') }));
+      const fig2 = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page1.ref, K: 2, Alt: PDFString.of('A photo of a mountain') }));
+      const div1Ref = doc.context.register(doc.context.obj({ S: PDFName.of('Div'), K: [fig1, fig2] }));
+      const fig3 = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page2.ref, K: 1, Alt: PDFString.of('A photo of a lake') }));
+      const fig4 = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page2.ref, K: 2, Alt: PDFString.of('A photo of a lake') }));
+      const div2Ref = doc.context.register(doc.context.obj({ S: PDFName.of('Div'), K: [fig3, fig4] }));
+      const root = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [div1Ref, div2Ref] });
+      doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(root));
+      writePageContent(
+        doc, 1,
+        '<</MCID 1>>BDC q 1 0 0 1 100 500 cm 0 0 m 70 0 l S Q EMC ' +
+        '<</MCID 2>>BDC q 1 0 0 1 170 500 cm 0 0 m 70 0 l S Q EMC'
+      );
+      writePageContent(
+        doc, 2,
+        '<</MCID 1>>BDC q 1 0 0 1 100 500 cm 0 0 m 70 0 l S Q EMC ' +
+        '<</MCID 2>>BDC q 1 0 0 1 170 500 cm 0 0 m 70 0 l S Q EMC'
+      );
+      return { doc, fig1, fig3 };
+    }
+
+    it('produces byte-identical output whether fixed old-style (fresh per issue) or new-style (one precomputed batch)', async () => {
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      const issueFor = (primaryObjNum: number, pageNumber: number) => ({
+        id: `issue-${primaryObjNum}`, source: 'pdf-duplicate-figure-tiles', severity: 'moderate', code: 'DUPLICATE-FIGURE-TILES',
+        message: 'test', element: `duplicate-figure-tiles_r${primaryObjNum}`, pageNumber,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any);
+
+      // OLD style: fresh findDuplicateFigureTiles re-walk inside every call
+      // (no 3rd argument).
+      const built1 = await buildTwoGroupDupDoc();
+      const resultOld1 = await pdfStructureWriterService.fixDuplicateFigureTiles(built1.doc, issueFor(built1.fig1.objectNumber, 1));
+      const resultOld2 = await pdfStructureWriterService.fixDuplicateFigureTiles(built1.doc, issueFor(built1.fig3.objectNumber, 2));
+
+      // NEW style: one precomputed batch, reused for both issues.
+      const built2 = await buildTwoGroupDupDoc();
+      const batch = await findDuplicateFigureTiles(built2.doc);
+      const resultNew1 = await pdfStructureWriterService.fixDuplicateFigureTiles(built2.doc, issueFor(built2.fig1.objectNumber, 1), batch);
+      const resultNew2 = await pdfStructureWriterService.fixDuplicateFigureTiles(built2.doc, issueFor(built2.fig3.objectNumber, 2), batch);
+
+      expect(resultOld1.success).toBe(true);
+      expect(resultOld2.success).toBe(true);
+      expect(resultNew1.success).toBe(true);
+      expect(resultNew2.success).toBe(true);
+
+      const oldBytes = await built1.doc.save();
+      const newBytes = await built2.doc.save();
+      expect(Buffer.from(newBytes).equals(Buffer.from(oldBytes))).toBe(true);
+    });
+
     it('declines a stale precomputed group when a duplicate Figure is no longer a child of the recorded parent', async () => {
       const { doc, fig1, fig2, divRef } = await buildDupDoc();
       const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');

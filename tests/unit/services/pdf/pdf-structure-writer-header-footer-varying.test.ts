@@ -10,6 +10,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { PDFDocument, PDFName, PDFRef, PDFDict, PDFArray, PDFNumber, PDFNull } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { findVaryingHeaderFooterCandidates } from '../../../../src/services/pdf/header-footer-varying-content';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
@@ -135,6 +136,33 @@ describe('fixHeaderFooterVaryingTaggedAsContent', () => {
     expect(pageArr.get(1)).toBe(PDFNull);
     expect(pageArr.get(2)).toBe(PDFNull);
     expect(pageArr.get(3)).toBeInstanceOf(PDFRef);
+  });
+
+  // Review request, 2026-11-29: direct proof the batched (new) path
+  // produces byte-identical output to the per-issue (old) path when
+  // nothing goes stale -- the SAME starting document, fixed two different
+  // ways, saved to literally identical bytes.
+  it('produces byte-identical output whether fixed old-style (fresh re-derive) or new-style (one precomputed batch)', async () => {
+    const built1 = await buildOnePageDoc();
+    const resultOld = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
+      built1.doc,
+      issueFor('header', [1], 'running head')
+    );
+
+    const built2 = await buildOnePageDoc();
+    const candidates = await findVaryingHeaderFooterCandidates(built2.doc);
+    const resultNew = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(
+      built2.doc,
+      issueFor('header', [1], 'running head'),
+      candidates
+    );
+
+    expect(resultOld.success).toBe(true);
+    expect(resultNew.success).toBe(true);
+
+    const oldBytes = await built1.doc.save();
+    const newBytes = await built2.doc.save();
+    expect(Buffer.from(newBytes).equals(Buffer.from(oldBytes))).toBe(true);
   });
 
   it('declines a page whose claimed occurrence can no longer be found, without touching other pages that do still match', async () => {
