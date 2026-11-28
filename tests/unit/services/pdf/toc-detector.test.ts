@@ -45,7 +45,11 @@ function page(pageNumber: number, content: PdfPage['content']): PdfPage {
   };
 }
 
-function buildParsed(pages: PdfPage[], firstOutlineDestination?: number): PdfParseResult {
+function buildParsed(
+  pages: PdfPage[],
+  firstOutlineDestination?: number,
+  pageLabels?: string[]
+): PdfParseResult {
   const outline = firstOutlineDestination
     ? [{ title: 'Chapter One', destination: firstOutlineDestination }]
     : undefined;
@@ -53,8 +57,23 @@ function buildParsed(pages: PdfPage[], firstOutlineDestination?: number): PdfPar
     metadata: {} as PdfParseResult['metadata'],
     pages,
     isTagged: true,
-    parsedPdf: outline ? ({ structure: { outline } } as unknown as PdfParseResult['parsedPdf']) : undefined,
+    parsedPdf: (outline || pageLabels)
+      ? ({ structure: { outline, pageLabels } } as unknown as PdfParseResult['parsedPdf'])
+      : undefined,
   };
+}
+
+function romanNumeral(n: number): string {
+  const table: Array<[number, string]> = [[10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']];
+  let result = '';
+  let remaining = n;
+  for (const [value, symbol] of table) {
+    while (remaining >= value) {
+      result += symbol;
+      remaining -= value;
+    }
+  }
+  return result;
 }
 
 describe('TocDetector position gate', () => {
@@ -105,5 +124,36 @@ describe('TocDetector position gate', () => {
     const result = await tocDetector.detectTocPages(parsed);
     expect(result.has(5)).toBe(true);
     expect(result.has(50)).toBe(false);
+  });
+
+  it('detects a TOC page past the old fixed 20-page cutoff via a long roman-numeral front matter, with no outline at all', async () => {
+    // A long preface: pages 1-24 labeled i..xxiv (roman), page 25 onward "1",
+    // "2", ... -- no outline/bookmarks at all. The real TOC sits at page 22,
+    // well past FRONT_MATTER_FALLBACK_MAX_PAGES (20); a fixed-page-count gate
+    // would wrongly reject it. A scattered page 60 with the same score must
+    // still be rejected.
+    const pageLabels = [
+      ...Array.from({ length: 24 }, (_, i) => romanNumeral(i + 1)),
+      ...Array.from({ length: 76 }, (_, i) => String(i + 1)),
+    ];
+    const pages = Array.from({ length: 100 }, (_, i) => page(i + 1, []));
+    pages[21] = page(22, tocLikeContent('Chapter One'));
+    pages[59] = page(60, tocLikeContent('Some Table'));
+    const parsed = buildParsed(pages, undefined, pageLabels);
+    const result = await tocDetector.detectTocPages(parsed);
+    expect(result.has(22)).toBe(true);
+    expect(result.has(60)).toBe(false);
+  });
+
+  it('takes the more generous of the page-label and outline-destination boundaries, not just one', async () => {
+    // Roman numerals end at page 8, but the outline's first chapter starts
+    // later, at page 15 -- a real TOC on page 12 (arabic-numbered, past the
+    // roman run, but still before chapter 1) must still be detected.
+    const pageLabels = [...Array.from({ length: 8 }, (_, i) => romanNumeral(i + 1)), ...Array.from({ length: 92 }, (_, i) => String(i + 1))];
+    const pages = Array.from({ length: 100 }, (_, i) => page(i + 1, []));
+    pages[11] = page(12, tocLikeContent('Chapter One'));
+    const parsed = buildParsed(pages, 15, pageLabels);
+    const result = await tocDetector.detectTocPages(parsed);
+    expect(result.has(12)).toBe(true);
   });
 });

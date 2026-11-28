@@ -50,10 +50,16 @@ const TRAILING_NUM_RE = /\d{1,4}\s*$/;
 // soft bonus is left as-is for pages that pass the gate, since it's now
 // redundant for front matter (every front-matter page already passes) and
 // harmless for the rarer back-matter case.
-const FRONT_MATTER_FALLBACK_RATIO = 0.10; // used only when there's no outline to anchor on
+// Used only when NEITHER page labels NOR an outline give a real boundary --
+// the weakest, last-resort case. A fixed page count/ratio is deliberately
+// NOT the primary signal: a long preface legitimately pushes a real TOC
+// past any fixed cutoff (frontMatterEndFromPageLabels/firstOutlineDestination
+// below adapt to wherever the front matter actually ends).
+const FRONT_MATTER_FALLBACK_RATIO = 0.10;
 const FRONT_MATTER_FALLBACK_MAX_PAGES = 20;
 const BACK_MATTER_WINDOW_RATIO = 0.15; // last 15% of pages, only with an explicit "Contents" title match
 const CONTENTS_TITLE_RE = /\btable of contents\b|\bcontents\b/i;
+const ROMAN_NUMERAL_LABEL_RE = /^[ivxlcdm]+$/i;
 
 export class TocDetector {
   /**
@@ -65,11 +71,19 @@ export class TocDetector {
     const firstOutlineDestination = this.firstDestination(outline);
     const totalPages = parsed.pages.length;
 
-    // Same boundary the position scoring signal already uses
-    // (page.pageNumber < firstOutlineDestination), just promoted to a hard
-    // gate -- see this file's own header comment for why.
-    const frontMatterEnd = firstOutlineDestination > 0
-      ? firstOutlineDestination - 1
+    // frontMatterEnd takes the MORE GENEROUS of two real, length-adapting
+    // signals (never a fixed page count where both are absent) -- see
+    // frontMatterEndFromPageLabels' own doc comment for why page labels
+    // alone can under-cover a book with unnumbered or arabic-numbered front
+    // matter pages before chapter 1's own outline destination. Only when
+    // NEITHER signal exists does this fall back to a small fixed window.
+    // firstOutlineDestination reads parsed.parsedPdf.structure.outline
+    // read-only -- detection never writes to or restructures the outline
+    // itself, here or anywhere else in this file.
+    const romanFrontMatterEnd = this.frontMatterEndFromPageLabels(parsed.parsedPdf?.structure.pageLabels);
+    const outlineFrontMatterEnd = firstOutlineDestination > 0 ? firstOutlineDestination - 1 : null;
+    const frontMatterEnd = romanFrontMatterEnd !== null || outlineFrontMatterEnd !== null
+      ? Math.max(romanFrontMatterEnd ?? 0, outlineFrontMatterEnd ?? 0)
       : Math.min(FRONT_MATTER_FALLBACK_MAX_PAGES, Math.ceil(totalPages * FRONT_MATTER_FALLBACK_RATIO));
     const backMatterStart = totalPages - Math.ceil(totalPages * BACK_MATTER_WINDOW_RATIO);
 
@@ -229,6 +243,30 @@ Respond with JSON only: { "isToc": true|false, "confidence": "HIGH"|"MEDIUM"|"LO
       if (item.destination !== undefined && item.destination > 0) return item.destination;
     }
     return 0;
+  }
+
+  /**
+   * Front matter conventionally numbers in roman numerals (i, ii, iii, ...),
+   * resetting to arabic "1" where the main body actually starts -- so the
+   * last page of the longest LEADING run of roman-numeral page labels is a
+   * real, length-adapting front-matter boundary, never a fixed page count.
+   * Deliberately NOT the sole signal: a book can have unnumbered or
+   * already-arabic front-matter pages (a title page, a dedication) before
+   * chapter 1's own outline destination, which this alone would miss --
+   * detectTocPages takes the MORE GENEROUS of this and
+   * firstOutlineDestination, never just one. Returns null (no signal, not
+   * 0) when there's no /PageLabels data, or the very first label isn't
+   * roman, so the caller can tell "no roman front matter" apart from
+   * "zero-length roman front matter" (which can't actually happen here).
+   */
+  private frontMatterEndFromPageLabels(pageLabels: string[] | undefined): number | null {
+    if (!pageLabels || pageLabels.length === 0) return null;
+    let end = 0;
+    for (const label of pageLabels) {
+      if (ROMAN_NUMERAL_LABEL_RE.test(label.trim())) end++;
+      else break;
+    }
+    return end > 0 ? end : null;
   }
 }
 
