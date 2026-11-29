@@ -32,6 +32,7 @@ import { PDFName, PDFDict, PDFArray, PDFNumber, PDFRef } from 'pdf-lib';
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';
 import { logger } from '../../../lib/logger';
+import { documentRoleResolver, elementRole } from '../structure-role';
 
 export interface InlineFigureTreeValidationResult {
   issues: AuditIssue[];
@@ -51,6 +52,7 @@ class PdfInlineFigureTreeValidator {
     if (!structRoot) {
       return { issues: [], metadata: { totalFigures: 0, disconnectedFigures: 0 } };
     }
+    const resolveRole = documentRoleResolver(doc.context, structRoot);
 
     const pageByRef = new Map<string, number>();
     doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
@@ -105,8 +107,8 @@ class PdfInlineFigureTreeValidator {
             if (seenFigures.has(key)) continue;
             const resolved = doc.context.lookup(entry);
             if (!(resolved instanceof PDFDict)) continue;
-            const rawS = resolved.get(PDFName.of('S'))?.toString().replace(/^\//, '');
-            if (rawS !== 'Figure') continue;
+            // Resolved through /RoleMap: a custom tag mapped to /Figure is a Figure.
+            if (elementRole(resolved, resolveRole) !== 'Figure') continue;
             seenFigures.add(key);
             totalFigures++;
             if (reachable.has(key)) continue; // correctly connected -- nothing to report
