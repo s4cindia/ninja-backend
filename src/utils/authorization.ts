@@ -78,6 +78,25 @@ export const authorizeJobAccess = async (jobId: string, userId: string, options:
   throw new Error('Job not found or access denied');
 };
 
+/**
+ * Whether `user` may take a Team Leader action on the job (certify/revoke,
+ * upload or remove the certification evidence): the owner, an ADMIN in the
+ * job's tenant, or the owner's own Team Leader. The same rule as
+ * authorizeJobForTeamLeaderAction, as a boolean for the UI to show or hide
+ * those controls. Never throws. The routes still enforce the rule.
+ */
+export async function canTakeTeamLeaderAction(
+  jobId: string,
+  user: { id: string; role?: string; tenantId?: string },
+): Promise<boolean> {
+  try {
+    await authorizeJobAccess(jobId, user.id, { role: user.role, tenantId: user.tenantId, allowTeamLeaderAction: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const authorizeJobAccessOptional = async (jobId: string, userId?: string) => {
   const whereClause: { id: string; userId?: string } = { id: jobId };
   

@@ -9,6 +9,8 @@ import { AuthenticatedRequest } from '../types/authenticated-request';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
 import { certifyJob, getCertificationState, revokeCertification } from '../services/certification/certification.service';
+import { getCurrentRemediatedFileHash } from '../services/certification/remediated-file-hash';
+import { canTakeTeamLeaderAction } from '../utils/authorization';
 import type { CertifyJobBody, RevokeCertificationBody } from '../schemas/certification.schemas';
 
 function sendError(res: Response, err: unknown, fallbackMessage: string, logLabel: string): Response {
@@ -44,11 +46,27 @@ export class CertificationController {
     }
   }
 
-  /** GET /api/v1/pdf/:jobId/certification -- re-validates the active one first. */
+  /**
+   * GET /api/v1/pdf/:jobId/certification -- re-validates the active one
+   * first. Also returns, for the certification UI:
+   *   - currentRemediatedSha256: the job's remediated PDF as it is now (null
+   *     if none), to tell evidence made against an earlier version;
+   *   - viewerCanAct: whether this viewer may certify/revoke and manage the
+   *     evidence (owner, ADMIN or the owner's Team Leader).
+   */
   async get(req: AuthenticatedRequest, res: Response): Promise<Response> {
     try {
-      const state = await getCertificationState(req.params.jobId);
-      return res.status(200).json({ success: true, data: state });
+      const jobId = req.params.jobId;
+      // State first: it may hash the PDF, which warms the cache for the read below.
+      const state = await getCertificationState(jobId);
+      const [current, viewerCanAct] = await Promise.all([
+        getCurrentRemediatedFileHash(jobId),
+        canTakeTeamLeaderAction(jobId, { id: req.user!.id, role: req.user!.role, tenantId: req.user!.tenantId }),
+      ]);
+      return res.status(200).json({
+        success: true,
+        data: { ...state, currentRemediatedSha256: current?.sha256 ?? null, viewerCanAct },
+      });
     } catch (err) {
       return sendError(res, err, 'Failed to load certification', 'get');
     }
