@@ -16,7 +16,7 @@ vi.mock('../../../src/lib/prisma', () => ({
 }));
 
 import prisma from '../../../src/lib/prisma';
-import { authorizeJobAccess } from '../../../src/utils/authorization';
+import { authorizeJobAccess, canTakeTeamLeaderAction } from '../../../src/utils/authorization';
 import { authorizeJobForTeamLeaderAction } from '../../../src/middleware/authorize-job.middleware';
 
 const findJob = vi.mocked(prisma.job.findFirst);
@@ -53,6 +53,23 @@ beforeEach(() => {
     if (where.tenantId !== undefined) return where.tenantId === JOB.tenantId ? JOB : null;
     return null;
   }) as never);
+});
+
+describe('canTakeTeamLeaderAction (the UI flag for the same rule)', () => {
+  it.each([
+    ['the owner', { id: 'exec-1', tenantId: 'tenant-1' }, true],
+    ["the owner's Team Leader", { id: 'leader-1', tenantId: 'tenant-1' }, true],
+    ['an ADMIN in the tenant', { id: 'admin-1', role: 'ADMIN', tenantId: 'tenant-1' }, true],
+    ['a VIEWER on the same team', { id: 'viewer-1', tenantId: 'tenant-1' }, false],
+    ['a Team Leader of another team', { id: 'leader-2', tenantId: 'tenant-1' }, false],
+    ["the owner's Team Leader from another tenant", { id: 'leader-1', tenantId: 'tenant-2' }, false],
+  ] as const)('%s -> %s, without throwing', async (_label, user, expected) => {
+    await expect(canTakeTeamLeaderAction('job-1', user)).resolves.toBe(expected);
+  });
+
+  it('is false for a job that does not exist', async () => {
+    await expect(canTakeTeamLeaderAction('job-x', { id: 'exec-1', tenantId: 'tenant-1' })).resolves.toBe(false);
+  });
 });
 
 describe('authorizeJobAccess with allowTeamLeaderAction', () => {

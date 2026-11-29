@@ -18,6 +18,7 @@ import {
   getJobAcrobatReport,
   deleteJobAcrobatReport,
 } from '../services/certification/job-acrobat-report.service';
+import { getCurrentRemediatedFileHash } from '../services/certification/remediated-file-hash';
 import type { JobAcrobatReportUploadUrlBody, JobAcrobatReportConfirmBody } from '../schemas/job-acrobat-report.schemas';
 
 function sendError(res: Response, err: unknown, fallbackMessage: string, logLabel: string): Response {
@@ -64,11 +65,21 @@ export class AcrobatReportController {
     }
   }
 
-  /** GET /api/v1/pdf/:jobId/acrobat-report -- null (not 404) when none uploaded. */
+  /**
+   * GET /api/v1/pdf/:jobId/acrobat-report -- null (not 404) when none
+   * uploaded. A report also carries currentRemediatedSha256 (the job's
+   * remediated PDF as it is now, null if none), so the UI can tell a report
+   * made against an earlier version of the PDF.
+   */
   async getReport(req: AuthenticatedRequest, res: Response): Promise<Response> {
     try {
       const report = await getJobAcrobatReport(req.params.jobId);
-      return res.status(200).json({ success: true, data: report });
+      if (!report) return res.status(200).json({ success: true, data: null });
+      const current = await getCurrentRemediatedFileHash(req.params.jobId);
+      return res.status(200).json({
+        success: true,
+        data: { ...report, currentRemediatedSha256: current?.sha256 ?? null },
+      });
     } catch (err) {
       return sendError(res, err, 'Failed to load Acrobat report', 'getReport');
     }
