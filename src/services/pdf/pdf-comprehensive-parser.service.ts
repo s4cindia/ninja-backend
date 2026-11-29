@@ -13,7 +13,8 @@ import { pdfParserService, ParsedPDF, PDFMetadata as BasePDFMetadata } from './p
 import { textExtractorService, PageText } from './text-extractor.service';
 import { imageExtractorService, ImageInfo } from './image-extractor.service';
 import { structureAnalyzerService, HeadingInfo, TableInfo, ListInfo, LinkInfo } from './structure-analyzer.service';
-import { PDFDict, PDFName, PDFArray, PDFString } from 'pdf-lib';
+import { PDFDict, PDFName, PDFArray, PDFString, PDFHexString, PDFRef } from 'pdf-lib';
+import { documentRoleResolver } from './structure-role';
 import { AppError } from '../../utils/app-error';
 import fs from 'fs/promises';
 
@@ -30,7 +31,14 @@ export interface PdfMetadata extends BasePDFMetadata {
  * Structure tree node representing PDF tag structure
  */
 export interface PdfStructureNode {
+  /** The element's raw /S, as written (a custom tag stays custom). */
   type: string;
+  /**
+   * The standard type /S resolves to through the StructTreeRoot /RoleMap
+   * (equal to `type` when it is already standard or unmapped). A check about
+   * what an element IS (e.g. "every Note has an /ID") reads this.
+   */
+  role?: string;
   id?: string;
   title?: string;
   alt?: string;
@@ -372,7 +380,12 @@ class PdfComprehensiveParserService {
         return [];
       }
 
-      const structTreeRoot = catalog.get(PDFName.of('StructTreeRoot'));
+      // StructTreeRoot and the elements under it are normally indirect
+      // objects (references), so each one is dereferenced. Before this, a
+      // real file produced an empty tree here, so every check reading it
+      // (the Matterhorn 19-003/004 Note ID checks) silently never ran.
+      const rootRaw = catalog.get(PDFName.of('StructTreeRoot'));
+      const structTreeRoot = rootRaw instanceof PDFRef ? pdfLibDoc.context.lookup(rootRaw) : rootRaw;
       if (!(structTreeRoot instanceof PDFDict)) {
         return [];
       }
@@ -382,7 +395,8 @@ class PdfComprehensiveParserService {
         return [];
       }
 
-      return this.parseStructureElement(k, pdfLibDoc.context);
+      const resolveRole = documentRoleResolver(pdfLibDoc.context, structTreeRoot);
+      return this.parseStructureElement(k, pdfLibDoc.context, resolveRole, new Set());
     } catch (error) {
       logger.warn(`[PdfComprehensiveParser] Structure tree extraction failed:`, error);
       return [];
@@ -392,18 +406,29 @@ class PdfComprehensiveParserService {
   /**
    * Parse structure element recursively
    *
-   * @param element - PDF element
+   * @param element - PDF element (an indirect reference is dereferenced)
    * @param context - PDF context
+   * @param resolveRole - raw /S -> standard type through the document's /RoleMap
+   * @param seen - references already parsed (a malformed tree can cycle)
    * @returns Structure nodes
    */
   private parseStructureElement(
     element: unknown,
-    context: import('pdf-lib').PDFContext
+    context: import('pdf-lib').PDFContext,
+    resolveRole: (rawType: string) => string,
+    seen: Set<string>
   ): PdfStructureNode[] {
+    if (element instanceof PDFRef) {
+      const key = element.toString();
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return this.parseStructureElement(context.lookup(element), context, resolveRole, seen);
+    }
+
     if (element instanceof PDFArray) {
       const nodes: PdfStructureNode[] = [];
       for (const item of element.asArray()) {
-        nodes.push(...this.parseStructureElement(item, context));
+        nodes.push(...this.parseStructureElement(item, context, resolveRole, seen));
       }
       return nodes;
     }
@@ -413,15 +438,16 @@ class PdfComprehensiveParserService {
         type: 'unknown',
       };
 
-      // Get structure type
+      // Get structure type: the raw /S, and what it resolves to through /RoleMap
       const sType = element.get(PDFName.of('S'));
       if (sType instanceof PDFName) {
         node.type = sType.asString().replace('/', '');
+        node.role = resolveRole(node.type);
       }
 
-      // Get ID
+      // Get ID (a byte string: literal or hex)
       const id = element.get(PDFName.of('ID'));
-      if (id instanceof PDFString) {
+      if (id instanceof PDFString || id instanceof PDFHexString) {
         node.id = id.decodeText();
       }
 
@@ -452,7 +478,7 @@ class PdfComprehensiveParserService {
       // Get children
       const k = element.get(PDFName.of('K'));
       if (k) {
-        node.children = this.parseStructureElement(k, context);
+        node.children = this.parseStructureElement(k, context, resolveRole, seen);
       }
 
       return [node];

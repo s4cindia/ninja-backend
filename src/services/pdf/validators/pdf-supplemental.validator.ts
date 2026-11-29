@@ -66,7 +66,8 @@ class PdfSupplementalValidator {
    * CP19-003: Note tag missing its ID entry.
    * CP19-004: Note tag ID entry is non-unique.
    *
-   * Walks the structure tree looking for elements with type "Note".
+   * Walks the structure tree looking for elements whose role (/S resolved
+   * through /RoleMap) is "Note".
    * Each Note element must have a non-empty, document-unique /ID attribute.
    */
   private checkNoteIds(parsed: PdfParseResult): AuditIssue[] {
@@ -106,7 +107,8 @@ class PdfSupplementalValidator {
     issues: AuditIssue[]
   ): void {
     for (const node of nodes) {
-      if (node.type === 'Note') {
+      // The resolved role, so a custom tag mapped to /Note (e.g. /TFN) is checked as the Note it is.
+      if ((node.role ?? node.type) === 'Note') {
         if (!node.id || node.id.trim() === '') {
           issues.push(
             this.createIssue({
