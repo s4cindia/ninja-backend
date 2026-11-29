@@ -70,6 +70,129 @@ export function locateXObjectInvocation(content: string, xObjectName: string, oc
   return matches[0];
 }
 
+/** One open marked-content sequence: its tag and, when it carries one, its MCID. */
+export interface OpenMarkedContent {
+  tag: string;
+  mcid: number | null;
+}
+
+const PDF_DELIMITERS = new Set(['(', ')', '<', '>', '[', ']', '{', '}', '/', '%']);
+const PDF_WHITESPACE = new Set([' ', '\t', '\r', '\n', '\f', '\0']);
+
+/**
+ * The marked-content sequences open at byte `offset` of a page's content
+ * stream, outermost first (QC Theme E, item 7).
+ *
+ * A real tokenizer, not an operator regex: it recognizes all three ways a
+ * sequence opens -- `/Tag BMC`, `/Tag <<...>> BDC` and `/Tag /Name BDC` (a
+ * named property list, which InDesign writes as `/PlacedGraphic /MC0 BDC`
+ * around every placed image) -- and skips literal strings, hex strings,
+ * inline dictionaries, inline images and comments, so text that happens to
+ * read "EMC" or "BDC" can't unbalance the stack. A regex walk that misses
+ * the named-property form still pops on its EMC, closing the enclosing
+ * Figure's sequence early: the image then looks untagged, and
+ * buildFigureFromImage wrapped it in a second, nested Figure MCID (T1's
+ * nested Figure MCIDs on pp72 and 74).
+ *
+ * An MCID is read only from an inline property dictionary; a named property
+ * list is reported with `mcid: null`.
+ */
+export function markedContentStackAt(content: string, offset: number): OpenMarkedContent[] {
+  const stack: OpenMarkedContent[] = [];
+  const operands: string[] = [];
+  const end = Math.min(offset, content.length);
+  let i = 0;
+
+  const skipLiteralString = (): void => {
+    let depth = 0;
+    while (i < content.length) {
+      const ch = content[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth === 0) { i++; return; }
+      i++;
+    }
+  };
+  const readDict = (): string => {
+    const start = i;
+    let depth = 0;
+    while (i < content.length) {
+      if (content[i] === '(') { skipLiteralString(); continue; }
+      if (content.startsWith('<<', i)) { depth++; i += 2; continue; }
+      if (content.startsWith('>>', i)) { depth--; i += 2; if (depth === 0) break; continue; }
+      i++;
+    }
+    return content.slice(start, i);
+  };
+
+  while (i < end) {
+    const ch = content[i];
+    if (PDF_WHITESPACE.has(ch)) { i++; continue; }
+    if (ch === '%') {
+      while (i < content.length && content[i] !== '\n' && content[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '(') { skipLiteralString(); operands.push('()'); continue; }
+    if (ch === '<' && content[i + 1] === '<') { operands.push(readDict()); continue; }
+    if (ch === '<') {
+      const close = content.indexOf('>', i);
+      i = close < 0 ? content.length : close + 1;
+      operands.push('<>');
+      continue;
+    }
+    if (ch === '[' || ch === ']' || ch === '{' || ch === '}' || ch === '>' || ch === ')') {
+      operands.push(ch);
+      i++;
+      continue;
+    }
+    // A name or a bare token (number, boolean or operator).
+    const start = i;
+    i++;
+    while (i < content.length && !PDF_WHITESPACE.has(content[i]) && !PDF_DELIMITERS.has(content[i])) i++;
+    const token = content.slice(start, i);
+    if (token.startsWith('/') || /^[+-]?(\d+\.?\d*|\.\d+)$/.test(token) || token === 'true' || token === 'false' || token === 'null') {
+      operands.push(token);
+      continue;
+    }
+    if (token === 'BMC') {
+      stack.push({ tag: (operands[operands.length - 1] ?? '').replace(/^\//, ''), mcid: null });
+    } else if (token === 'BDC') {
+      const props = operands[operands.length - 1] ?? '';
+      const mcid = props.startsWith('<<') ? /\/MCID\s+(\d+)/.exec(props) : null;
+      stack.push({ tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: mcid ? Number(mcid[1]) : null });
+    } else if (token === 'EMC') {
+      stack.pop();
+    } else if (token === 'ID') {
+      // Inline image data runs to the first EI that stands alone as a token.
+      const ei = /\sEI(?=[\s]|$)/g;
+      ei.lastIndex = i;
+      const m = ei.exec(content);
+      i = m ? m.index + m[0].length : content.length;
+    }
+    operands.length = 0;
+  }
+  return stack;
+}
+
+/**
+ * The innermost open marked-content sequence at `offset` that carries an
+ * MCID, or null. A non-null result means content there is already tagged:
+ * wrapping it in a new MCID would nest one MCID inside another, which PDF/UA
+ * forbids and which leaves two Figures for one picture.
+ *
+ * Artifact sequences (no MCID) are deliberately not reported: Seam-C marks
+ * every image in an untagged source as an artifact, and buildFigureFromImage
+ * is how those images get a Figure today.
+ */
+export function enclosingMcidAt(content: string, offset: number): { tag: string; mcid: number } | null {
+  const stack = markedContentStackAt(content, offset);
+  for (let k = stack.length - 1; k >= 0; k--) {
+    const mcid = stack[k].mcid;
+    if (mcid !== null) return { tag: stack[k].tag, mcid };
+  }
+  return null;
+}
+
 interface McidPositionCandidate {
   mcid: number;
   x: number;

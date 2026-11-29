@@ -73,7 +73,7 @@ import {
   type CellCoverageResult,
 } from './table-content-tagger';
 import type { TableCell, TableInfo } from './structure-analyzer.service';
-import { locateXObjectInvocation, findNearestMcidCandidatesForPosition } from './figure-content-tagger';
+import { locateXObjectInvocation, findNearestMcidCandidatesForPosition, enclosingMcidAt } from './figure-content-tagger';
 import { locateTextRun, locateEnclosingTextObject, computeCtmAt, findPrecedingColor, type TextRunMatch } from './contrast-content-stream';
 import { MIN_APPLY_CONFIDENCE, resolveSourceColor } from './pdf-contrast-writer.service';
 import { verifyStillNoDetectableInk } from './color-contrast-verification';
@@ -3209,6 +3209,19 @@ export class PdfStructureWriterService {
         const range = locateXObjectInvocation(pageContent, xObjectName, occurrence);
         if (!range) {
           results.push({ issueId: img.imageId, success: false, before: 'unknown', after: 'unknown', error: `No "/${xObjectName} Do" invocation found at occurrence ${occurrence} on page ${pageNumber}` });
+          continue;
+        }
+        // An image whose Do already sits inside a sequence carrying an MCID
+        // (typically an existing Figure's) is already tagged, whatever the
+        // caller's Figure lookup concluded -- wrapping it would nest a second
+        // Figure MCID inside the first (QC Theme E, item 7). Declined without
+        // touching the page.
+        const enclosing = enclosingMcidAt(pageContent, range.start);
+        if (enclosing) {
+          results.push({
+            issueId: img.imageId, success: false, before: 'unknown', after: 'unknown',
+            error: `"/${xObjectName} Do" on page ${pageNumber} is already inside tagged content (/${enclosing.tag} MCID ${enclosing.mcid}) -- not nesting a second Figure MCID inside it`,
+          });
           continue;
         }
         // Try every nearby-text MCID candidate, nearest first, not just the
