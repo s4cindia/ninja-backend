@@ -1,8 +1,9 @@
 import { Request, Response } from 'express';
-import * as fs from 'fs';
 import { nanoid } from 'nanoid';
 import { FileStatus } from '@prisma/client';
 import { epubAuditService } from '../services/epub/epub-audit.service';
+import { runEpubAuditInProcess, type EpubAuditFile } from '../services/epub/epub-audit-job.service';
+import { areQueuesAvailable, getAccessibilityQueue, JOB_TYPES } from '../queues';
 import { remediationService } from '../services/epub/remediation.service';
 import { autoRemediationService } from '../services/epub/auto-remediation.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -386,8 +387,13 @@ export const epubController = {
         },
       });
 
-      processAuditInBackground(job.id, fileRecord).catch((error) => {
-        logger.error(`Background audit failed for job ${job.id}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      enqueueEpubAudit(job, fileRecord).catch(async (error) => {
+        logger.error(`Failed to start the audit for job ${job.id}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        await prisma.job.update({
+          where: { id: job.id },
+          data: { status: 'FAILED', error: error instanceof Error ? error.message : 'Unknown error', completedAt: new Date() },
+        }).catch(() => {});
+        await prisma.file.update({ where: { id: fileRecord.id }, data: { status: FileStatus.ERROR } }).catch(() => {});
       });
 
     } catch (error) {
@@ -2733,84 +2739,31 @@ Return JSON only (no markdown):
   },
 };
 
-// FIX 2: Interface with nullable path field (at module level)
-interface FileRecord {
-  id: string;
-  originalName: string;
-  storageType: string;
-  storagePath: string | null;
-  path: string | null;  // Changed from 'path: string' to allow null
-}
-
-// Background processing function (at module level, outside epubController)
-async function processAuditInBackground(
-  jobId: string,
-  file: FileRecord
+/**
+ * Hands the audit to the worker process (accessibility queue), the way PDF
+ * audits go; without Redis (local development) it runs in this process.
+ * One attempt, as before: the old in-process path never retried, and a
+ * retry after an Ace timeout would only multiply the wait.
+ */
+async function enqueueEpubAudit(
+  job: { id: string; tenantId: string; userId: string },
+  file: EpubAuditFile,
 ): Promise<void> {
-  try {
-    await prisma.job.update({
-      where: { id: jobId },
-      data: { status: 'PROCESSING', startedAt: new Date() },
-    });
-
-    // FIX 3: Get file buffer with proper null checks
-    let fileBuffer: Buffer;
-    if (file.storageType === 'S3' && file.storagePath) {
-      logger.info(`Background: Fetching file from S3: ${file.storagePath}`);
-      fileBuffer = await s3Service.getFileBuffer(file.storagePath);
-    } else if (file.path) {
-      logger.info(`Background: Reading file from local path: ${file.path}`);
-      fileBuffer = await fs.promises.readFile(file.path);
-    } else {
-      throw new Error('No valid file path available (neither S3 nor local)');
-    }
-
-    await fileStorageService.saveFile(jobId, file.originalName, fileBuffer);
-
-    const result = await epubAuditService.runAudit(
-      fileBuffer,
-      jobId,
-      file.originalName
+  if (areQueuesAvailable()) {
+    await getAccessibilityQueue().add(
+      'epub-audit',
+      {
+        type: JOB_TYPES.EPUB_ACCESSIBILITY,
+        tenantId: job.tenantId,
+        userId: job.userId,
+        fileId: file.id,
+        options: { dbJobId: job.id, fileName: file.originalName },
+      },
+      { jobId: job.id, attempts: 1 },
     );
-
-    await prisma.job.update({
-      where: { id: jobId },
-      data: {
-        status: 'COMPLETED',
-        output: JSON.parse(JSON.stringify(result)),
-        completedAt: new Date(),
-      },
-    });
-
-    try {
-      await remediationService.createRemediationPlan(jobId);
-      logger.info(`Auto-created remediation plan for job ${jobId}`);
-    } catch (remediationError) {
-      logger.warn(`Failed to auto-create remediation plan for job ${jobId}: ${remediationError instanceof Error ? remediationError.message : 'Unknown error'}`);
-    }
-
-    await prisma.file.update({
-      where: { id: file.id },
-      data: { status: FileStatus.PROCESSED },
-    });
-
-    logger.info(`Background audit completed for job ${jobId}`);
-  } catch (error) {
-    logger.error(`Audit processing failed for job ${jobId}: ${error instanceof Error ? error.message : 'Unknown error'}`);
-
-    await prisma.job.update({
-      where: { id: jobId },
-      data: {
-        status: 'FAILED',
-        error: error instanceof Error ? error.message : 'Unknown error',
-        completedAt: new Date(),
-      },
-    }).catch(() => {});
-
-    // Rollback file status to ERROR
-    await prisma.file.update({
-      where: { id: file.id },
-      data: { status: FileStatus.ERROR },
-    }).catch(() => {});
+    logger.info(`[EPUB] Job ${job.id} (from fileId ${file.id}) enqueued for audit in the worker`);
+  } else {
+    logger.warn(`[EPUB] Redis not available -- auditing job ${job.id} in-process`);
+    await runEpubAuditInProcess(job.id, file);
   }
 }
