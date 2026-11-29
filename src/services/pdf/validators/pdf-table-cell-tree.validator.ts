@@ -37,6 +37,7 @@ import { PDFName, PDFDict, PDFArray, PDFNumber, PDFRef } from 'pdf-lib';
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';
 import { logger } from '../../../lib/logger';
+import { documentRoleResolver, elementRole } from '../structure-role';
 
 export interface TableCellTreeValidationResult {
   issues: AuditIssue[];
@@ -100,6 +101,9 @@ class PdfTableCellTreeValidator {
     if (!structRoot) {
       return { issues: [], metadata: { totalCells: 0, disconnectedCells: 0, totalRows: 0, disconnectedRows: 0 } };
     }
+    // Cell and row checks match on the role /S resolves to through /RoleMap:
+    // a custom tag mapped to /TD, /TH or /TR is that element.
+    const resolveRole = documentRoleResolver(doc.context, structRoot);
 
     const pageByRef = new Map<string, number>();
     doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
@@ -158,7 +162,8 @@ class PdfTableCellTreeValidator {
             const resolved = doc.context.lookup(entry);
             if (!(resolved instanceof PDFDict)) continue;
             const rawS = resolved.get(PDFName.of('S'))?.toString().replace(/^\//, '');
-            if (rawS !== 'TD' && rawS !== 'TH') continue;
+            const role = elementRole(resolved, resolveRole);
+            if (role !== 'TD' && role !== 'TH') continue;
             seenCells.add(key);
             totalCells++;
             if (reachable.has(key)) continue; // correctly connected -- nothing to report
@@ -219,7 +224,7 @@ class PdfTableCellTreeValidator {
     for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
       if (!(obj instanceof PDFDict)) continue;
       if (obj.get(PDFName.of('Type'))?.toString() !== '/StructElem') continue;
-      if (obj.get(PDFName.of('S'))?.toString().replace(/^\//, '') !== 'TR') continue;
+      if (elementRole(obj, resolveRole) !== 'TR') continue;
       totalRows++;
       const key = ref.toString();
       if (reachable.has(key)) continue; // correctly connected -- nothing to report
