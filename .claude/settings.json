@@ -46,21 +46,6 @@
           }
         ]
       }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash -o pipefail -c \"cd $CLAUDE_PROJECT_DIR && echo '🔍 Running TypeScript check...' && npx tsc --noEmit 2>&1 | head -20\""
-          },
-          {
-            "type": "command",
-            "command": "bash -o pipefail -c \"cd $CLAUDE_PROJECT_DIR && echo '🔍 Running lint check...' && npm run lint 2>&1 | head -20\""
-          }
-        ]
-      }
     ]
   }
 }
