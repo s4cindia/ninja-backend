@@ -5,6 +5,9 @@
  * Page content is raw content-stream text; {F1} {F2} {F3} are replaced by
  * the resource names of Helvetica, Helvetica-Bold and Helvetica-Oblique.
  * Use mc(tag, mcid, text, font) for a marked-content text run.
+ *
+ * `xobjects` adds image and form XObjects to every page's resources, drawn
+ * from page content with `/Name Do` (see figureImage()).
  */
 
 import {
@@ -34,6 +37,21 @@ export interface SynthElement {
 
 export interface SynthOutline { title: string; page: number; children?: SynthOutline[] }
 
+/** An image XObject: raw samples, 8 bits per component. */
+export interface SynthImage {
+  image: {
+    width: number;
+    height: number;
+    colorSpace: 'DeviceRGB' | 'DeviceGray' | 'DeviceCMYK';
+    data: Uint8Array;
+    /** A DeviceGray soft mask, width x height bytes. */
+    smask?: Uint8Array;
+  };
+}
+
+/** A form XObject: content (which may hold its own marked content) and its BBox. */
+export interface SynthForm { form: { content: string; bbox: [number, number, number, number] } }
+
 export interface SynthPdf {
   pages: string[];
   tree?: SynthElement[];
@@ -50,10 +68,16 @@ export interface SynthPdf {
   untagged?: boolean;
   /** Make the first element's first child point back at the element (a cycle). */
   cycle?: boolean;
+  /** Image and form XObjects, by resource name, available on every page. */
+  xobjects?: Record<string, SynthImage | SynthForm>;
 }
 
 export const mc = (tag: string, mcid: number, text: string, font = '{F1}', y = 700) =>
   `/${tag} <</MCID ${mcid}>> BDC BT ${font} 12 Tf 72 ${y} Td (${text}) Tj ET EMC\n`;
+
+/** Draws XObject `name` as marked content `mcid`, scaled to w x h at (x, y). */
+export const figureImage = (name: string, mcid: number, x: number, y: number, w: number, h: number, tag = 'Figure') =>
+  `/${tag} <</MCID ${mcid}>> BDC q ${w} 0 0 ${h} ${x} ${y} cm /${name} Do Q EMC\n`;
 
 export const artifact = (text: string, y = 760) =>
   `/Artifact BMC BT {F1} 9 Tf 72 ${y} Td (${text}) Tj ET EMC\n`;
@@ -84,9 +108,40 @@ export async function buildTaggedPdf(spec: SynthPdf): Promise<Uint8Array> {
   ];
   const pageRefs: PDFRef[] = [];
 
+  const xobjectRefs: Record<string, PDFRef> = {};
+  for (const [name, x] of Object.entries(spec.xobjects ?? {})) {
+    if ('image' in x) {
+      const { width, height, colorSpace, data, smask } = x.image;
+      const dict: Record<string, unknown> = { Type: 'XObject', Subtype: 'Image', Width: width, Height: height, ColorSpace: colorSpace, BitsPerComponent: 8 };
+      if (smask) {
+        dict.SMask = doc.context.register(doc.context.stream(smask, {
+          Type: 'XObject', Subtype: 'Image', Width: width, Height: height, ColorSpace: 'DeviceGray', BitsPerComponent: 8,
+        }));
+      }
+      xobjectRefs[name] = doc.context.register(doc.context.stream(data, dict as never));
+    }
+    // Forms are registered per page below, once that page's font names exist.
+  }
+
   for (const content of spec.pages) {
     const page = doc.addPage([612, 792]);
     const keys = fonts.map((f, i) => page.node.newFontDictionary(`F${i + 1}`, f.ref).decodeText());
+    if (spec.xobjects) {
+      const xdict = doc.context.obj({});
+      for (const [name, x] of Object.entries(spec.xobjects)) {
+        if ('form' in x) {
+          const body = x.form.content.replace(/\{F([123])\}/g, (_m, k) => `/${keys[Number(k) - 1]}`);
+          const res = doc.context.obj({});
+          res.set(PDFName.of('Font'), page.node.Resources()!.lookup(PDFName.of('Font'))!);
+          xdict.set(PDFName.of(name), doc.context.register(doc.context.stream(body, {
+            Type: 'XObject', Subtype: 'Form', BBox: x.form.bbox, Resources: res,
+          } as never)));
+        } else {
+          xdict.set(PDFName.of(name), xobjectRefs[name]);
+        }
+      }
+      page.node.Resources()!.set(PDFName.of('XObject'), xdict);
+    }
     const body = content.replace(/\{F([123])\}/g, (_m, n) => `/${keys[Number(n) - 1]}`);
     page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(body)));
     pageRefs.push(page.ref);
