@@ -38,7 +38,7 @@ function infoDict(doc: PDFDocument): PDFDict | undefined {
 }
 
 /** The document-level XMP packet, decoded through its own /Filter, or null. */
-function readXmp(doc: PDFDocument): { ref: PDFRef | null; xml: string } | null {
+export function readXmp(doc: PDFDocument): { ref: PDFRef | null; xml: string } | null {
   const raw = doc.catalog.get(PDFName.of('Metadata'));
   const stream = lookup(doc, raw);
   let bytes: Uint8Array | null = null;

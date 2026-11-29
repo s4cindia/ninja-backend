@@ -40,6 +40,7 @@ import {
 import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
+import { declaredPdfUaPart, retargetFootnotesToNote } from './footnote-note-target';
 import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
 import { normalizeForComparison } from './validators/pdf-header-footer-content.validator';
 import { findStructureParentMismatches } from './structure-parent-mismatch';
@@ -2295,7 +2296,13 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * ROLEMAP-FOOTNOTE-FLATTENED fix -- Matterhorn 01-006 / PDF/UA-2 (ISO
+   * ROLEMAP-FOOTNOTE-FLATTENED fix. Target type by the document's declared
+   * PDF/UA part: anything but PDF/UA-2 gets /Note plus a unique /ID per
+   * instance (footnote-note-target.ts -- /FENote is not a standard type in
+   * a PDF/UA-1, PDF 1.7 file). The rest of this comment describes the
+   * PDF/UA-2 path.
+   *
+   * PDF/UA-2 path: Matterhorn 01-006 / PDF/UA-2 (ISO
    * 14289-2:2024) SS8.2.5.14 "Footnotes and Endnotes (FENote)". S4 Carlisle's
    * own manual QC report flagged footnotes as structurally non-conformant;
    * pdf-rolemap-integrity.validator.ts's own header comment explains why
@@ -2435,6 +2442,16 @@ export class PdfStructureWriterService {
         error: `No raw "/${customTag}"-tagged elements found in the structure tree -- /RoleMap declares it but no ` +
           'instance actually uses it (already fixed, or this issue is stale)',
       };
+    }
+
+    // Everything below is the PDF/UA-2 /FENote path. A document not
+    // declaring PDF/UA-2 (Ninja's own output declares PDF/UA-1, PDF 1.7)
+    // gets the PDF/UA-1 standard type /Note with a unique /ID per instance
+    // instead -- see footnote-note-target.ts (QC Theme E, PR (f) part iii).
+    if (declaredPdfUaPart(doc) !== 2) {
+      const r = retargetFootnotesToNote(doc, structRoot, rm, customTag, elements.map((e) => e.ref));
+      logger.info(`[StructureWriter] fixFootnoteStructure: ${r.after}`);
+      return { issueId: issue.id, success: true, before: r.before, after: r.after };
     }
 
     const before = rm.get(PDFName.of(customTag))?.toString() ?? 'missing';

@@ -11,10 +11,11 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { PDFDocument, PDFName, PDFArray, PDFRef, PDFDict } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFArray, PDFRef, PDFDict, PDFString } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
+import { declaredPdfUaPart } from '../../../../src/services/pdf/footnote-note-target';
 
 function footnoteIssue(element = 'TFN'): AuditIssue {
   return {
@@ -71,6 +72,18 @@ function noteTypeAttr(doc: PDFDocument, ref: PDFRef): { owner: string | undefine
   };
 }
 
+/** Declares pdfuaid:part in a catalog XMP stream (element form; Flate-compressed when `compress`). */
+function setPdfUaPart(doc: PDFDocument, part: number, compress = false): void {
+  const xml = '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/">' +
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" ' +
+    `xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/"><pdfuaid:part>${part}</pdfuaid:part></rdf:Description>` +
+    '</rdf:RDF></x:xmpmeta><?xpacket end="w"?>';
+  const dict = { Type: 'Metadata', Subtype: 'XML' };
+  const stream = compress ? doc.context.flateStream(xml, dict) : doc.context.stream(xml, dict);
+  doc.catalog.set(PDFName.of('Metadata'), doc.context.register(stream));
+}
+
+
 /**
  * Builds a document with:
  *   - one page whose content stream has 5 BDC/EMC spans (MCIDs 5-9)
@@ -85,7 +98,7 @@ function noteTypeAttr(doc: PDFDocument, ref: PDFRef): { owner: string | undefine
  *             structural split point at all).
  *   - /RoleMap: { TFN: /P }
  */
-async function buildFootnoteDoc(): Promise<{
+async function buildFootnoteDoc(pdfuaPart?: number): Promise<{
   doc: PDFDocument;
   sectRef: PDFRef;
   tfn1: PDFRef;
@@ -117,13 +130,14 @@ async function buildFootnoteDoc(): Promise<{
     doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: doc.context.obj([sectRef]), RoleMap: roleMapDict })
   );
   doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+  if (pdfuaPart !== undefined) setPdfUaPart(doc, pdfuaPart);
 
   return { doc, sectRef, tfn1, tfn2, tfn3 };
 }
 
 describe('PdfStructureWriterService.fixFootnoteStructure', () => {
-  it('retargets /RoleMap TFN -> /FENote, sets NoteType on every instance, and splits only the clean-numeric-label instance', async () => {
-    const { doc, tfn1, tfn2, tfn3 } = await buildFootnoteDoc();
+  it('PDF/UA-2: retargets /RoleMap TFN -> /FENote, sets NoteType on every instance, and splits only the clean-numeric-label instance', async () => {
+    const { doc, tfn1, tfn2, tfn3 } = await buildFootnoteDoc(2);
 
     const result = pdfStructureWriterService.fixFootnoteStructure(doc, footnoteIssue());
 
@@ -250,6 +264,7 @@ describe('PdfStructureWriterService.fixFootnoteStructure', () => {
       doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: doc.context.obj([sectRef]), RoleMap: roleMapDict })
     );
     doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+    setPdfUaPart(doc, 2); // the /Lbl split only exists on the PDF/UA-2 /FENote path
 
     const originalTfn1Kids = kidsOf(doc, tfn1).map((k) => (k as { asNumber: () => number }).asNumber());
 
@@ -298,5 +313,121 @@ describe('PdfStructureWriterService.fixFootnoteStructure', () => {
       expect(dict.get(PDFName.of('K'))).toBeUndefined();
       expect(dict.get(PDFName.of('P'))).toBeUndefined();
     }
+  });
+});
+
+describe('fixFootnoteStructure: PDF/UA-1 (and undeclared) documents get /Note with unique IDs', () => {
+  const idOf = (doc: PDFDocument, ref: PDFRef) => {
+    const v = doc.context.lookup(ref, PDFDict).get(PDFName.of('ID'));
+    return v instanceof PDFString ? v.decodeText() : undefined;
+  };
+  /** The StructTreeRoot /IDTree as id -> object number (flat or nested). */
+  function idTree(doc: PDFDocument): Map<string, number> {
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+    const out = new Map<string, number>();
+    const rec = (n: unknown) => {
+      const d = n instanceof PDFRef ? doc.context.lookup(n) : n;
+      if (!(d instanceof PDFDict)) return;
+      const names = d.get(PDFName.of('Names'));
+      if (names instanceof PDFArray) {
+        const a = names.asArray();
+        for (let i = 0; i + 1 < a.length; i += 2) out.set((a[i] as PDFString).decodeText(), (a[i + 1] as PDFRef).objectNumber);
+      }
+      const kids = d.get(PDFName.of('Kids'));
+      if (kids instanceof PDFArray) kids.asArray().forEach(rec);
+    };
+    rec(root.get(PDFName.of('IDTree')));
+    return out;
+  }
+  const roleMapTarget = (doc: PDFDocument) => {
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+    return (root.get(PDFName.of('RoleMap')) as PDFDict).get(PDFName.of('TFN'))?.toString();
+  };
+
+  const setups: Array<[string, (doc: PDFDocument) => void]> = [
+    ['declared PDF/UA-1', (doc) => setPdfUaPart(doc, 1)],
+    ['declared PDF/UA-1 in a Flate-compressed XMP stream', (doc) => setPdfUaPart(doc, 1, true)],
+    ['no PDF/UA declaration', () => undefined],
+  ];
+  for (const [label, setup] of setups) {
+    it(`${label}: /RoleMap TFN -> /Note, a unique /ID on every instance indexed in /IDTree, no NoteType, no /Lbl split`, async () => {
+      const { doc, tfn1, tfn2, tfn3 } = await buildFootnoteDoc();
+      setup(doc);
+
+      const result = pdfStructureWriterService.fixFootnoteStructure(doc, footnoteIssue());
+
+      expect(result.success).toBe(true);
+      expect(result.after).toContain('/TFN -> /Note');
+      expect(roleMapTarget(doc)).toBe('/Note');
+      const ids = [tfn1, tfn2, tfn3].map((r) => idOf(doc, r));
+      expect(ids.every((id) => typeof id === 'string' && id.length > 0)).toBe(true);
+      expect(new Set(ids).size).toBe(3);
+      const tree = idTree(doc);
+      [tfn1, tfn2, tfn3].forEach((r, i) => expect(tree.get(ids[i]!)).toBe(r.objectNumber));
+      for (const r of [tfn1, tfn2, tfn3]) {
+        expect(noteTypeAttr(doc, r)).toBeNull();
+        expect(doc.context.lookup(r, PDFDict).get(PDFName.of('A'))).toBeUndefined();
+      }
+      // Content untouched: no /Lbl or /LBody, same MCIDs.
+      const mcids = (r: PDFRef) => kidsOf(doc, r).map((k) => (k as { asNumber: () => number }).asNumber());
+      expect(mcids(tfn1)).toEqual([5, 6]);
+      expect(mcids(tfn2)).toEqual([7, 8]);
+      expect(mcids(tfn3)).toEqual([9]);
+    });
+  }
+
+  it('keeps existing /IDTree entries, avoids an ID already used elsewhere, and keeps a footnote\'s own unique ID', async () => {
+    const { doc, sectRef, tfn1, tfn2, tfn3 } = await buildFootnoteDoc();
+    setPdfUaPart(doc, 1);
+    // Another element already uses the ID tfn1 would get; tfn2 already has a unique one.
+    const other = doc.context.register(doc.context.obj({ S: PDFName.of('P'), K: 0, ID: PDFString.of(`note-${tfn1.objectNumber}`) }));
+    doc.context.lookup(other, PDFDict).set(PDFName.of('P'), sectRef);
+    (doc.context.lookup(sectRef, PDFDict).get(PDFName.of('K')) as PDFArray).push(other);
+    doc.context.lookup(tfn2, PDFDict).set(PDFName.of('ID'), PDFString.of('fn-two'));
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+    root.set(PDFName.of('IDTree'), doc.context.obj({
+      Kids: [doc.context.obj({ Names: [PDFString.of(`note-${tfn1.objectNumber}`), other] })],
+    }));
+
+    expect(pdfStructureWriterService.fixFootnoteStructure(doc, footnoteIssue()).success).toBe(true);
+
+    const tree = idTree(doc);
+    expect(tree.get(`note-${tfn1.objectNumber}`)).toBe(other.objectNumber);
+    expect(idOf(doc, tfn1)).toBe(`note-${tfn1.objectNumber}-2`);
+    expect(idOf(doc, tfn2)).toBe('fn-two');
+    expect(tree.get('fn-two')).toBe(tfn2.objectNumber);
+    expect(tree.get(idOf(doc, tfn3)!)).toBe(tfn3.objectNumber);
+    const keys = [...tree.keys()];
+    expect(keys).toEqual([...keys].sort());
+  });
+
+  it('replaces a duplicated existing ID so every footnote ID ends up unique', async () => {
+    const { doc, tfn1, tfn2, tfn3 } = await buildFootnoteDoc();
+    setPdfUaPart(doc, 1);
+    for (const r of [tfn1, tfn2]) doc.context.lookup(r, PDFDict).set(PDFName.of('ID'), PDFString.of('dup'));
+
+    expect(pdfStructureWriterService.fixFootnoteStructure(doc, footnoteIssue()).success).toBe(true);
+
+    const ids = [tfn1, tfn2, tfn3].map((r) => idOf(doc, r));
+    expect(new Set(ids).size).toBe(3);
+    const tree = idTree(doc);
+    [tfn1, tfn2, tfn3].forEach((r, i) => expect(tree.get(ids[i]!)).toBe(r.objectNumber));
+  });
+});
+
+describe('declaredPdfUaPart', () => {
+  const withXmp = async (xml: string) => {
+    const doc = await PDFDocument.create();
+    doc.catalog.set(PDFName.of('Metadata'), doc.context.register(doc.context.stream(xml, { Type: 'Metadata', Subtype: 'XML' })));
+    return doc;
+  };
+  it('reads the element form, the attribute form and a non-default prefix', async () => {
+    expect(declaredPdfUaPart(await withXmp('<rdf:Description xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/"><pdfuaid:part>2</pdfuaid:part></rdf:Description>'))).toBe(2);
+    expect(declaredPdfUaPart(await withXmp('<rdf:Description xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/" pdfuaid:part="1"/>'))).toBe(1);
+    expect(declaredPdfUaPart(await withXmp('<rdf:Description xmlns:ua="http://www.aiim.org/pdfua/ns/id/" ua:part="2"/>'))).toBe(2);
+  });
+  it('is undefined without XMP or without a part', async () => {
+    expect(declaredPdfUaPart(await PDFDocument.create())).toBeUndefined();
+    expect(declaredPdfUaPart(await withXmp('<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"/>'))).toBeUndefined();
   });
 });

@@ -2948,7 +2948,7 @@ class AiAnalysisService {
       // defect, the confirmed spec details, and why confidence is 0.8.
       return {
         suggestionType: 'footnote-structure-fix',
-        guidance: "This custom footnote style's /RoleMap entry will be retargeted to /FENote, a NoteType=/Footnote attribute will be set on every instance, and a clean leading footnote number will be split into its own /Lbl where the existing structure safely allows it.",
+        guidance: "This custom footnote style's /RoleMap entry will be retargeted to /Note with a unique /ID on every instance (PDF/UA-1). In a document declaring PDF/UA-2 it is retargeted to /FENote instead, with a NoteType=/Footnote attribute on every instance and a clean leading footnote number split into its own /Lbl where the existing structure safely allows it.",
         confidence: 0.8,
         rationale: 'Deterministic structural fix for the retarget and attribute -- but the /Lbl split is a per-instance heuristic that intentionally declines rather than guesses, and the bidirectional /Ref cross-reference (PDF/UA-2 8.2.5.14-2/-3) is a documented, deliberate residual gap not attempted here',
         model: 'rule-based',
