@@ -1,0 +1,217 @@
+/**
+ * Book Model (EPUB-from-certified-PDF, Phase 1, PR 2): the format-neutral
+ * intermediate representation between a source adapter (v1: the tagged PDF
+ * reader + pdf-to-book-model) and the EPUB writer (PR 4).
+ *
+ * Plain JSON throughout, so it can cross a worker-thread boundary (PR 5b
+ * runs reading and conversion in a worker thread and only the model comes
+ * back).
+ *
+ * What the model deliberately does not hold:
+ *   - publisher metadata (creators, publisher, EPUB ISBN): job settings, added
+ *     by the build orchestrator, not read from the PDF;
+ *   - conformance claims (dcterms:conformsTo, a11y:certifiedBy): added at
+ *     release, never by the converter;
+ *   - image bytes: a figure carries an ImageRef that PR 3 resolves.
+ *
+ * Heading levels are the certified PDF's own. Any per-file renumbering is a
+ * writer decision; the nav needs the source levels either way.
+ */
+
+import type { OutlineEntry } from './tagged-pdf-tree-reader';
+
+// ─── Inlines ─────────────────────────────────────────────────────────────
+
+export type LinkTarget =
+  | { kind: 'uri'; uri: string }
+  /** An internal destination; the writer resolves it to an anchor after the chapter split. */
+  | { kind: 'page'; pageIndex: number };
+
+export type Inline =
+  | { kind: 'text'; text: string }
+  | { kind: 'em'; children: Inline[] }
+  | { kind: 'strong'; children: Inline[] }
+  /** A change of language (the element's /Lang differs from its context). */
+  | { kind: 'span'; lang: string; children: Inline[] }
+  /** An abbreviation with its expansion (/E). */
+  | { kind: 'abbr'; title: string; children: Inline[] }
+  | { kind: 'link'; target: LinkTarget; children: Inline[] };
+
+// ─── Blocks ──────────────────────────────────────────────────────────────
+
+interface BlockBase {
+  /** An XML id: the element's own /ID (sanitised) or, for headings, a generated one. */
+  id: string | null;
+  /** The page the block's content starts on (for page-list and internal links). */
+  pageIndex: number | null;
+  /** Set only where it differs from the enclosing language. */
+  lang: string | null;
+}
+
+export type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
+export interface HeadingBlock extends BlockBase {
+  kind: 'heading';
+  level: HeadingLevel;
+  inlines: Inline[];
+}
+
+export interface ParaBlock extends BlockBase {
+  kind: 'para';
+  inlines: Inline[];
+}
+
+export interface BlockQuoteBlock extends BlockBase {
+  kind: 'blockquote';
+  blocks: Block[];
+}
+
+export type ListNumbering = 'decimal' | 'upper-roman' | 'lower-roman' | 'upper-alpha' | 'lower-alpha' | 'disc' | 'circle' | 'square' | 'none';
+
+export interface ListItem {
+  /** The item's label (Lbl) as printed, e.g. "1." or "•"; null when untagged. */
+  label: string | null;
+  blocks: Block[];
+}
+
+export interface ListBlock extends BlockBase {
+  kind: 'list';
+  ordered: boolean;
+  /** From /ListNumbering when the PDF gives it, else null (ordered was inferred from labels). */
+  numbering: ListNumbering | null;
+  items: ListItem[];
+}
+
+export interface TableCell {
+  header: boolean;
+  /** TH /Scope: Row, Column or Both. */
+  scope: 'row' | 'col' | 'both' | null;
+  rowSpan: number;
+  colSpan: number;
+  /** /Headers: ids of the header cells (sanitised the same way as every other id). */
+  headers: string[];
+  id: string | null;
+  blocks: Block[];
+}
+
+export interface TableRow {
+  cells: TableCell[];
+}
+
+export interface TableBlock extends BlockBase {
+  kind: 'table';
+  caption: Inline[] | null;
+  /** Table /Summary attribute. */
+  summary: string | null;
+  head: TableRow[];
+  body: TableRow[];
+  foot: TableRow[];
+}
+
+/** Where a figure's image is in the PDF; PR 3 extracts or renders it. */
+export interface ImageRef {
+  /** Unique within the book, e.g. "img-0001". */
+  id: string;
+  pageIndex: number | null;
+  /** The figure's marked content, in order. Empty: render the element's region instead. */
+  content: { pageIndex: number | null; mcid: number; inXObject: boolean }[];
+}
+
+export interface FigureBlock extends BlockBase {
+  kind: 'figure';
+  /** The certified alt text (/Alt, else /ActualText). Null or empty: no alt (reported as an error). */
+  alt: string | null;
+  /** From a Formula element: an image with alt text in v1 (MathML is v2). */
+  formula: boolean;
+  caption: Inline[] | null;
+  image: ImageRef;
+}
+
+export interface AsideBlock extends BlockBase {
+  kind: 'aside';
+  /** sidebar: an Aside element; note: a Note/FENote (note references are Phase 2). */
+  role: 'sidebar' | 'note';
+  blocks: Block[];
+}
+
+export type Block = HeadingBlock | ParaBlock | BlockQuoteBlock | ListBlock | TableBlock | FigureBlock | AsideBlock;
+
+// ─── Divisions (one XHTML file each) ─────────────────────────────────────
+
+export interface BookDivision {
+  /** "d001", "d002", ... in reading order. */
+  id: string;
+  /** Plain text of the division's first heading, or null (front matter before any heading, or a continuation). */
+  title: string | null;
+  /** A part of an over-long division split by the size cap; it continues the previous one. */
+  continuation: boolean;
+  startPageIndex: number | null;
+  blocks: Block[];
+}
+
+// ─── Report ──────────────────────────────────────────────────────────────
+
+/** error: blocks the build (enforced by the orchestrator); warning: shown for review; info: logged. */
+export type IssueSeverity = 'error' | 'warning' | 'info';
+
+export interface ConversionIssue {
+  code: string;
+  severity: IssueSeverity;
+  message: string;
+  count: number;
+  /** Up to a few examples (page, id or tag), never document text beyond a short excerpt. */
+  samples: string[];
+}
+
+export interface TextCoverage {
+  /** Non-whitespace characters in all tagged content. */
+  sourceChars: number;
+  /** ...that ended up in the model (text replaced by /ActualText counts as converted). */
+  convertedChars: number;
+  /** ...inside figures and formulas, replaced by alt text. */
+  figureChars: number;
+  /** ...in TOC/TOCI (the nav is generated), Artifact elements and form fields. */
+  droppedChars: number;
+  /** convertedChars / (sourceChars - figureChars - droppedChars); 1 when there is nothing to convert. */
+  ratio: number;
+}
+
+export interface ConversionStats {
+  divisions: number;
+  /** The heading level chapters were split at, or null (no level occurs more than once). */
+  splitLevel: HeadingLevel | null;
+  headingsByLevel: Record<string, number>;
+  paragraphs: number;
+  lists: number;
+  tables: number;
+  figures: number;
+  links: number;
+  asides: number;
+  /** Raw tags converted as paragraphs (or passed through inline) because they map to no standard type. */
+  unknownTags: Record<string, number>;
+  coverage: TextCoverage;
+}
+
+export interface ConversionReport {
+  stats: ConversionStats;
+  issues: ConversionIssue[];
+}
+
+// ─── The model ───────────────────────────────────────────────────────────
+
+export interface BookModel {
+  metadata: {
+    /** XMP dc:title, else the Info title; null when neither is set (reported). */
+    title: string | null;
+    /** The PDF's /Lang, as a BCP 47 tag. Required: a PDF without it is refused. */
+    language: string;
+  };
+  divisions: BookDivision[];
+  source: {
+    pageCount: number;
+    pageLabels: string[] | null;
+    /** The PDF's bookmarks, for comparison with the heading-built nav. */
+    outline: OutlineEntry[];
+  };
+  report: ConversionReport;
+}
