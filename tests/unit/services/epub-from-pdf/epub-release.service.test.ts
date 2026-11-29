@@ -16,7 +16,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
   },
 }));
 vi.mock('../../../../src/utils/team-roster', () => ({ isTeamLeaderOfExecutive: vi.fn() }));
-vi.mock('../../../../src/utils/authorization', () => ({ authorizeJobAccess: vi.fn() }));
+vi.mock('../../../../src/utils/authorization', () => ({ canTakeTeamLeaderAction: vi.fn() }));
 vi.mock('../../../../src/services/pdf/ai-remediation-tenant-config.service', () => ({
   getEffectiveAiRemediationConfig: vi.fn(),
 }));
@@ -26,7 +26,7 @@ vi.mock('../../../../src/services/certification/certification.service', () => ({
 
 import prisma from '../../../../src/lib/prisma';
 import { isTeamLeaderOfExecutive } from '../../../../src/utils/team-roster';
-import { authorizeJobAccess } from '../../../../src/utils/authorization';
+import { canTakeTeamLeaderAction } from '../../../../src/utils/authorization';
 import { getEffectiveAiRemediationConfig } from '../../../../src/services/pdf/ai-remediation-tenant-config.service';
 import { getCertificationState } from '../../../../src/services/certification/certification.service';
 import {
@@ -222,26 +222,26 @@ describe('getEpubReleaseState', () => {
   });
 
   it('lets a viewer who passes the withdraw rule withdraw a recorded release, valid or not', async () => {
-    vi.mocked(authorizeJobAccess).mockResolvedValue({} as never);
+    vi.mocked(canTakeTeamLeaderAction).mockResolvedValue(true);
     given({ jobOver: released });
     await expect(getEpubReleaseState('job-1', { id: 'exec-1', tenantId: 'tenant-1' })).resolves.toMatchObject({ viewerCanWithdraw: true });
-    expect(authorizeJobAccess).toHaveBeenCalledWith('job-1', 'exec-1', { role: undefined, tenantId: 'tenant-1', allowTeamLeaderAction: true });
+    expect(canTakeTeamLeaderAction).toHaveBeenCalledWith('job-1', { id: 'exec-1', tenantId: 'tenant-1' });
 
     given({ jobOver: { ...released, epubReleaseCertificationId: 'cert-0' } });
     await expect(getEpubReleaseState('job-1', LEADER)).resolves.toMatchObject({ released: false, viewerCanWithdraw: true });
   });
 
   it('does not let a viewer the withdraw route refuses withdraw', async () => {
-    vi.mocked(authorizeJobAccess).mockRejectedValue(new Error('Job not found or access denied'));
+    vi.mocked(canTakeTeamLeaderAction).mockResolvedValue(false);
     given({ jobOver: released });
     await expect(getEpubReleaseState('job-1', { id: 'viewer-1', tenantId: 'tenant-1' })).resolves.toMatchObject({ viewerCanWithdraw: false });
   });
 
   it('offers no withdraw when nothing is released', async () => {
-    vi.mocked(authorizeJobAccess).mockResolvedValue({} as never);
+    vi.mocked(canTakeTeamLeaderAction).mockResolvedValue(true);
     given();
     await expect(getEpubReleaseState('job-1', LEADER)).resolves.toMatchObject({ viewerCanWithdraw: false });
-    expect(authorizeJobAccess).not.toHaveBeenCalled();
+    expect(canTakeTeamLeaderAction).not.toHaveBeenCalled();
   });
 
   it('lets the viewer release once everything holds', async () => {
