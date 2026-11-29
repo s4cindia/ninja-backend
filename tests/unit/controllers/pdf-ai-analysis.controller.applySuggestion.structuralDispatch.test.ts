@@ -68,6 +68,7 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   CONTRAST_CODES: new Set(),
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'already tagged',
+  isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
 }));
 
 const { structResult } = vi.hoisted(() => ({

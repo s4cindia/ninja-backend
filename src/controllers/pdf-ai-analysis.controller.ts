@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite } from '../services/pdf/ai-analysis.service';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
@@ -864,6 +864,22 @@ export class PdfAiAnalysisController {
         const notApplicable = await prisma.aiAnalysis.update({
           where: { jobId_issueId: { jobId, issueId } },
           data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ALREADY_TAGGED_REASON, updatedAt: new Date() },
+        });
+        res.json({ success: true, data: { ...notApplicable, modification } });
+        return;
+      }
+
+      if (!modification.success && isDeclinedExistingOverwrite(modification.error)) {
+        // setAltText/setLinkAltText correctly declined: a real, non-generic
+        // existing alt/link-description was found and the guard refused to
+        // silently replace it. Terminal not-applicable with the reason, same
+        // shape as the alreadyTagged branch above (and applyApprovedSuggestions'
+        // own bulk path) -- not a failure: no failedAttempts bump, no
+        // retry-cap pressure, and the operator sees why nothing changed.
+        logger.info(`[ApplySuggestion] ${suggestionType} for ${issueId} not applicable: ${modification.error}`);
+        const notApplicable = await prisma.aiAnalysis.update({
+          where: { jobId_issueId: { jobId, issueId } },
+          data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date() },
         });
         res.json({ success: true, data: { ...notApplicable, modification } });
         return;

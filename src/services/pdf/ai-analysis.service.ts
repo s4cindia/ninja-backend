@@ -203,6 +203,23 @@ const DIAGRAM_OR_CHART_TYPES = new Set(['diagram', ...CHART_TYPES]);
 export const NOT_APPLICABLE_STATUS = 'not-applicable';
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
+/**
+ * Matches setAltText/setLinkAltText's own "declining to overwrite
+ * automatically" decline text (pdf-modifier.service.ts) -- the shared
+ * marker both the bulk apply loop (applyApprovedSuggestions, below) and
+ * the single-suggestion apply endpoint (pdf-ai-analysis.controller.ts) use
+ * to tell "existing real alt/description, correctly left alone" apart from
+ * an actual failure. Review request, 2026-11-29: must resolve to terminal
+ * NOT_APPLICABLE_STATUS like ALREADY_TAGGED_REASON above, not 'failed' --
+ * neither the circuit breaker's consecutive-failure counter nor
+ * recordApplyFailure's MAX_APPLY_ATTEMPTS cap should ever see this, and the
+ * row must not stay 'approved' either (Auto Mode's convergence check counts
+ * pending/approved rows as outstanding work, so it would stall otherwise).
+ */
+const DECLINED_EXISTING_ALT_REASON_MARKER = 'declining to overwrite automatically';
+export const isDeclinedExistingOverwrite = (reason: string | undefined): boolean =>
+  reason?.includes(DECLINED_EXISTING_ALT_REASON_MARKER) ?? false;
+
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
 const ALT_TEXT_MISSING_CODES = new Set(['MATTERHORN-13-001', 'MATTERHORN-13-002', 'ALT-TEXT-MISSING']);
@@ -5987,6 +6004,12 @@ class AiAnalysisService {
       : new Set<string>();
     const alreadyTaggedSkippedByType: Record<string, number> = {};
     const alreadyTaggedIssueIds = new Set<string>();
+    // Real existing alt/link-description setAltText or setLinkAltText
+    // declined to overwrite (isDeclinedExistingOverwrite, above) -- same
+    // no-op shape as alreadyTaggedSkippedByType: not applied, not failed,
+    // not counted by the circuit breaker or the retry cap.
+    const declinedExistingContentByType: Record<string, number> = {};
+    const declinedExistingContentIssueIds = new Set<string>();
 
     // table-artifact-fix, table-from-layout-fix, table-header-fix, and
     // table-header-fix-column issues all resolve their target /Table struct
@@ -6875,6 +6898,21 @@ class AiAnalysisService {
             // human reject does.
             data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
           });
+        } else if (isDeclinedExistingOverwrite(modification.error)) {
+          // setAltText/setLinkAltText correctly declined: a real, non-generic
+          // alt/link-description already exists and the guard refused to
+          // silently replace it. Neither applied nor failed, same no-op shape
+          // as the alreadyTaggedImageIds pre-pass above -- not counted by the
+          // circuit breaker or the retry cap, and NOT left 'approved' (which
+          // Auto Mode's convergence check would otherwise count as
+          // outstanding work, stalling the job on something it will never
+          // auto-resolve).
+          declinedExistingContentByType[suggestionType] = (declinedExistingContentByType[suggestionType] ?? 0) + 1;
+          declinedExistingContentIssueIds.add(issueId);
+          await prisma.aiAnalysis.update({
+            where: { jobId_issueId: { jobId, issueId } },
+            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date() },
+          });
         } else {
           failed++;
           const reason = modification.error ?? 'Unknown error';
@@ -7001,6 +7039,7 @@ class AiAnalysisService {
     const suggestionTypeBreakdown: Record<string, { applied: number; failed: number }> = {};
     for (const analysis of approved) {
       if (alreadyTaggedIssueIds.has(analysis.issueId)) continue; // a no-op skip is neither
+      if (declinedExistingContentIssueIds.has(analysis.issueId)) continue; // same -- correctly declined, not applied or failed
       const entry = suggestionTypeBreakdown[analysis.suggestionType] ?? { applied: 0, failed: 0 };
       if (failedIssueIds.has(analysis.issueId)) entry.failed += 1;
       else entry.applied += 1;
@@ -7013,6 +7052,9 @@ class AiAnalysisService {
     logger.warn(`[AiAnalysis] applyApprovedSuggestions: staleSkipped=${JSON.stringify(staleSkippedByType)}`);
     if (Object.keys(alreadyTaggedSkippedByType).length > 0) {
       logger.info(`[AiAnalysis] applyApprovedSuggestions: alreadyTaggedSkipped=${JSON.stringify(alreadyTaggedSkippedByType)}`);
+    }
+    if (Object.keys(declinedExistingContentByType).length > 0) {
+      logger.info(`[AiAnalysis] applyApprovedSuggestions: declinedExistingContent=${JSON.stringify(declinedExistingContentByType)}`);
     }
 
     // See RemediationCycleEvent.concurrentSuggestionTypes' own doc comment:

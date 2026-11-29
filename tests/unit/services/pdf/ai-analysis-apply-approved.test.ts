@@ -525,6 +525,78 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       }
       expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('alreadyTaggedSkipped={"alt-text-decorative":5,"alt-text":20}'));
     });
+
+    // Review request, 2026-11-29 (alt-text/link-description overwrite
+    // fix): setAltText/setLinkAltText's own never-replace-existing-content
+    // guard (pdf-modifier.service.ts) returns success:false with a
+    // "declining to overwrite automatically" reason -- same shape as any
+    // other modification failure. Counting those as real failures would (a)
+    // trip the circuit breaker on a title with many pre-existing real alt
+    // texts, even though nothing is actually broken, and (b) leave the row
+    // 'approved' forever if left untouched, which Auto Mode's convergence
+    // check counts as outstanding work -- stalling the job on something it
+    // will never auto-resolve. Must be a third, no-op bucket: not applied,
+    // not failed, not counted by the breaker or recordApplyFailure's retry
+    // cap, and terminal (not-applicable) so the round -- and the job -- can
+    // converge.
+    it('a declined existing-content overwrite is a no-op skip: not applied, not failed, not counted by the breaker or the retry cap, and the job converges', async () => {
+      const declinedReason = 'Figure (img_p1_0_Im1) already has non-empty alt text ("A publisher-written description") -- declining to overwrite automatically; needs operator review';
+      const realFailureReason = 'PDF has no structure tree — alt text cannot be applied programmatically';
+      const rows = [
+        ...Array.from({ length: 25 }, (_, i) => ({
+          issueId: `declined-${i}`, suggestionType: 'alt-text-improvement', value: 'AI-guessed replacement',
+          issueFingerprint: `ALT-TEXT-QUALITY:img_p${i + 1}_0_Im1`,
+        })),
+        ...Array.from({ length: 3 }, (_, i) => ({
+          issueId: `fail-${i}`, suggestionType: 'alt-text-improvement', value: 'AI-guessed replacement', failedAttempts: 0,
+          issueFingerprint: `ALT-TEXT-QUALITY:img_p${i + 26}_0_Im1`,
+        })),
+      ];
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue(rows as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockImplementation(async (_doc: any, elementId: string) =>
+        String(elementId).startsWith('fail-')
+          ? ({ success: false, error: realFailureReason } as any)
+          : ({ success: false, error: declinedReason } as any)
+      );
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      // All 28 were genuinely attempted -- the breaker never tripped, so
+      // nothing was skipped before even calling setAltText.
+      expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(28);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
+
+      // Only the 3 real failures count as failed; the 25 declines count as
+      // neither applied nor failed.
+      expect(result.applied).toBe(0);
+      expect(result.failed).toBe(3);
+      expect(result.errors).toHaveLength(3);
+      expect(result.errors.every(e => e.issueId.startsWith('fail-'))).toBe(true);
+
+      // Each declined row ends terminal not-applicable with its reason --
+      // never left 'approved' (which would stall Auto Mode's convergence
+      // check) and never routed through recordApplyFailure (no
+      // failedAttempts bump, no retry-cap pressure).
+      const declinedUpdates = vi.mocked(prisma.aiAnalysis.update).mock.calls
+        .filter(call => call[0].where.jobId_issueId.issueId.startsWith('declined-'));
+      expect(declinedUpdates).toHaveLength(25);
+      for (const [arg] of declinedUpdates) {
+        expect(arg.data).toEqual({ status: 'not-applicable', lastErrorReason: declinedReason, updatedAt: expect.any(Date) });
+      }
+      // The 3 real failures go through the ordinary failedAttempts path
+      // instead -- never marked not-applicable.
+      const failureUpdates = vi.mocked(prisma.aiAnalysis.update).mock.calls
+        .filter(call => call[0].where.jobId_issueId.issueId.startsWith('fail-'));
+      expect(failureUpdates).toHaveLength(3);
+      for (const [arg] of failureUpdates) {
+        expect(arg.data).toMatchObject({ failedAttempts: 1, lastErrorReason: realFailureReason });
+        expect(arg.data.status).toBeUndefined();
+      }
+      expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('declinedExistingContent={"alt-text-improvement":25}'));
+    });
   });
 
   describe('slow-apply logging (>5s, immediate)', () => {

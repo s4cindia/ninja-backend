@@ -55,6 +55,7 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   CONTRAST_CODES: new Set(),
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'Not applicable: the image is already inside tagged content',
+  isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
 }));
 
 vi.mock('../../../src/services/pdf/table-struct-check', () => ({
@@ -283,4 +284,52 @@ describe('PdfAiAnalysisController.applySuggestion -- image already inside tagged
       expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
     });
   }
+});
+
+describe('PdfAiAnalysisController.applySuggestion -- declined existing-content overwrite (never silently replace real alt/link-description)', () => {
+  let next: NextFunction;
+
+  const row = (suggestionType: string) => ({
+    jobId: 'job-1', issueId: 'issue-1', suggestionType, applyMode: 'apply-to-pdf',
+    status: 'approved', failedAttempts: 1, value: 'AI-guessed replacement', element: 'img_p74_0_Im0',
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    next = vi.fn();
+    vi.mocked(aiAnalysisService.ensureFigureForImages).mockResolvedValue(new Set());
+  });
+
+  it('answers a declined alt-text-improvement apply as not-applicable: terminal status with the reason, no PDF write, no failedAttempts bump', async () => {
+    const declinedReason = 'Figure (img_p74_0_Im0) already has non-empty alt text ("A publisher-written description") -- declining to overwrite automatically; needs operator review';
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(row('alt-text-improvement') as any);
+    vi.mocked(prisma.aiAnalysis.update).mockImplementation((async (args: any) => ({ ...row('alt-text-improvement'), ...args.data })) as any);
+    vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: false, error: declinedReason } as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.applySuggestion(makeReq(), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+      success: true,
+      data: expect.objectContaining({ status: 'not-applicable', modification: expect.objectContaining({ success: false, error: declinedReason }) }),
+    }));
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledTimes(1);
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+      where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+      data: { status: 'not-applicable', lastErrorReason: declinedReason, updatedAt: expect.any(Date) },
+    });
+    expect(pdfModifierService.savePDF).not.toHaveBeenCalled();
+    expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
+  });
+
+  it('a real failure (not a decline) still throws and records the attempt normally, unaffected by the decline handling', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(row('alt-text-improvement') as any);
+    vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: false, error: 'PDF has no structure tree' } as any);
+
+    await pdfAiAnalysisController.applySuggestion(makeReq(), makeRes(), next);
+
+    expect(next).toHaveBeenCalled();
+    expect(aiAnalysisService.recordApplyFailure).toHaveBeenCalledWith('job-1', 'issue-1', 1, 'PDF has no structure tree');
+  });
 });
