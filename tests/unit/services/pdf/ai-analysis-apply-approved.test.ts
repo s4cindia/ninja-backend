@@ -308,6 +308,39 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       );
     });
 
+    // Follow-up, 2026-11-29: timingBySuggestionTypeMs's per-type totalMs
+    // alone can't say which SINGLE call was slowest -- a type applied
+    // under real concurrency (color-contrast-fix) can have a large total
+    // with no single call anywhere near it. longestBlock is the direct
+    // per-call max instead, and maxEventLoopLagMs is measured with its
+    // own histogram scoped to this whole call.
+    it('reports the single slowest applyOneSuggestion call as longestBlock, and a maxEventLoopLagMs for the whole call', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-1', suggestionType: 'alt-text', value: 'A red apple' },
+        { issueId: 'issue-2', suggestionType: 'link-text', value: 'Download the report' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { success: true, description: 'set' } as any;
+      });
+      vi.mocked(pdfModifierService.setLinkAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          longestBlock: { name: 'alt-text', durationMs: expect.any(Number) },
+          maxEventLoopLagMs: expect.any(Number),
+          concurrentSuggestionTypes: [],
+        })
+      );
+    });
+
     it('omits applyErrorsJson (undefined, not an empty array) when nothing failed', async () => {
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
         { issueId: 'issue-1', suggestionType: 'alt-text', value: 'A red apple' },
@@ -862,6 +895,43 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
         expect.objectContaining({ id: 'contrast-1' }),
         expect.objectContaining({ id: 'contrast-2' }),
       ])
+    );
+  });
+
+  // See RemediationCycleEvent.concurrentSuggestionTypes' own doc comment:
+  // color-contrast-fix is the one type applied under real Promise.all/
+  // pLimit concurrency (the page-grouped "Phase 2" pass below the main
+  // sequential loop), so a reader of timingBySuggestionTypeMs needs to
+  // know not to compare its totalMs against the round's own wall-clock.
+  it('flags color-contrast-fix as concurrentSuggestionTypes when any is approved this round', async () => {
+    const jobWithIssues = {
+      id: 'job-1',
+      output: {
+        fileName: 'doc.pdf',
+        auditReport: {
+          issues: [
+            { id: 'contrast-1', code: 'COLOR-CONTRAST', pageNumber: 1, contrastData: { foreground: '#ff0000', background: '#ffffff', ratio: 3.7, requiredRatio: 4.5, isLargeText: false } },
+          ],
+        },
+      },
+    };
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobWithIssues as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'contrast-1', suggestionType: 'color-contrast-fix', value: '#cc0000' },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+    vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+    const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
+    vi.mocked(resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(pdfContrastWriterService.fixColorContrast).mockResolvedValue({ issueId: 'contrast-1', success: true, before: 'a', after: 'b' });
+
+    await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+    expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ concurrentSuggestionTypes: ['color-contrast-fix'] })
     );
   });
 
@@ -1474,7 +1544,12 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
       expect(result.failed).toBe(1);
       expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
-      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('staleSkipped={"duplicate-figure-tiles-fix":1}'));
+      // Pre-seeded with every batch-eligible suggestionType (including the
+      // two that saw zero stale-skips this round), not just the one that
+      // actually went stale -- see staleSkippedByType's own doc comment.
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('staleSkipped={"duplicate-figure-tiles-fix":1,"header-footer-varying-artifact-fix":0,"bookmark-title-regenerate":0}')
+      );
       expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
     });
 

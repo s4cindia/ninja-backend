@@ -60,6 +60,22 @@ export interface LogCycleEventInput {
    * diagnose. */
   parseMs?: number;
   timingByValidatorLaneMs?: Record<string, number>;
+  /** Peak event-loop delay for exactly this event's own stage work --
+   * populated on all three actions. See the Prisma field's own doc
+   * comment. */
+  maxEventLoopLagMs?: number;
+  /** The single slowest unit of work inside this event (name + ms) --
+   * populated on 'apply_fixes'/'reaudit' only. See the Prisma field's own
+   * doc comment. */
+  longestBlock?: { name: string; durationMs: number };
+  /** Per-batch-eligible-suggestionType stale-skip count, always present
+   * (zeros included) -- only ever populated on 'apply_fixes'. See the
+   * Prisma field's own doc comment. */
+  staleSkippedByType?: Record<string, number>;
+  /** Suggestion types this apply_fixes round ran under real concurrency --
+   * only ever populated on 'apply_fixes'. See the Prisma field's own doc
+   * comment. */
+  concurrentSuggestionTypes?: string[];
 }
 
 class RemediationCycleHistoryService {

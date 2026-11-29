@@ -188,6 +188,10 @@ router.get('/reports/apply-timing/:jobId', authenticate, async (req: Request, re
         failedCount: e.failedCount,
         timingBySuggestionTypeMs: e.timingBySuggestionTypeMs,
         saveMs: e.saveMs,
+        maxEventLoopLagMs: e.maxEventLoopLagMs,
+        longestBlock: e.longestBlock,
+        staleSkippedByType: e.staleSkippedByType,
+        concurrentSuggestionTypes: e.concurrentSuggestionTypes,
       }));
     const reauditRounds = events
       .filter((e) => e.action === 'reaudit')
@@ -197,8 +201,24 @@ router.get('/reports/apply-timing/:jobId', authenticate, async (req: Request, re
         completedAt: e.completedAt,
         parseMs: e.parseMs,
         timingByValidatorLaneMs: e.timingByValidatorLaneMs,
+        maxEventLoopLagMs: e.maxEventLoopLagMs,
+        longestBlock: e.longestBlock,
       }));
-    return res.json({ success: true, data: { jobId: req.params.jobId, rounds, reauditRounds } });
+    // Cost (and this stage's own max event-loop lag) is only ever logged on
+    // 'ai_analysis' -- see RemediationCycleEvent.costUsd's own doc comment.
+    // Surfaced alongside apply/reaudit here, same shape, so a single
+    // response gives the whole round picture instead of requiring a
+    // separate /reports/cost/:jobId/rounds call just to see per-round spend.
+    const aiAnalysisRounds = events
+      .filter((e) => e.action === 'ai_analysis')
+      .map((e) => ({
+        cycleNumber: e.cycleNumber,
+        startedAt: e.startedAt,
+        completedAt: e.completedAt,
+        costUsd: e.costUsd,
+        maxEventLoopLagMs: e.maxEventLoopLagMs,
+      }));
+    return res.json({ success: true, data: { jobId: req.params.jobId, rounds, reauditRounds, aiAnalysisRounds } });
   } catch (err) {
     return internalError(res, 'GET /admin/reports/apply-timing/:jobId', err);
   }

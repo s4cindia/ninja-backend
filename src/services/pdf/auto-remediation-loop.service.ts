@@ -225,6 +225,23 @@ function tallyByCode(issues: AuditIssue[]): Record<string, number> {
   return counts;
 }
 
+/** The single slowest validator lane this reaudit round, as { name,
+ * durationMs } -- see RemediationCycleEvent.longestBlock's own doc
+ * comment. Reaudit has no per-item breakdown the way apply_fixes does
+ * (validator lanes, not individual suggestions), so the lane itself is
+ * the finest grain available. Null when there's nothing to report (an
+ * empty or missing timingByValidatorLaneMs). */
+function longestValidatorLane(timingByValidatorLaneMs: Record<string, number> | undefined): { name: string; durationMs: number } | null {
+  if (!timingByValidatorLaneMs) return null;
+  let longest: { name: string; durationMs: number } | null = null;
+  for (const [name, durationMs] of Object.entries(timingByValidatorLaneMs)) {
+    if (!longest || durationMs > longest.durationMs) {
+      longest = { name, durationMs };
+    }
+  }
+  return longest;
+}
+
 export type AutoStopReason = 'converged' | 'round_limit' | 'budget_limit' | 'manual_stop' | 'stalled' | 'error';
 
 /**
@@ -1089,7 +1106,11 @@ class AutoRemediationLoopService {
         // blip) and the next tick is expected to simply succeed. The
         // NUL-byte case this investigation started from is fixed at its
         // real source (lib/prisma.ts's sanitizer), not here.
+        const watchdogReauditEventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
+        watchdogReauditEventLoopDelay.enable();
         const comparison = await pdfReauditService.reauditAndCompare(jobId, buffer, fileName);
+        watchdogReauditEventLoopDelay.disable();
+        const watchdogReauditMaxEventLoopLagMs = Math.round(watchdogReauditEventLoopDelay.max / 1e6);
         const freshJob = await prisma.job.findUnique({ where: { id: jobId } });
         const freshOutput = (freshJob?.output ?? {}) as Record<string, unknown>;
         const { resolvedCount, remainingCount, regressionCount, resolutionRate } = comparison.metrics;
@@ -1127,6 +1148,8 @@ class AutoRemediationLoopService {
           startedAt,
           parseMs: comparison.parseMs,
           timingByValidatorLaneMs: comparison.timingByValidatorLaneMs,
+          maxEventLoopLagMs: Number.isFinite(watchdogReauditMaxEventLoopLagMs) ? watchdogReauditMaxEventLoopLagMs : undefined,
+          longestBlock: longestValidatorLane(comparison.timingByValidatorLaneMs) ?? undefined,
         });
         logger.info(`[AutoRemediationLoop] Reconciled stale post-remediation status for job ${jobId}: ${resolvedCount} resolved, ${regressionCount} regressions`);
       } catch (err) {
@@ -1654,6 +1677,12 @@ class AutoRemediationLoopService {
   ): Promise<{ actionableFound: number; applied: number; resolvedCount: number; regressionCount: number }> {
     const roundStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_ai_analysis`;
+    // Scoped to exactly this call -- independent of the separate continuous
+    // job.output.memoryHeartbeat sampler, which only ever retains its
+    // latest tick. See RemediationCycleEvent.maxEventLoopLagMs's own doc
+    // comment.
+    const aiAnalysisEventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
+    aiAnalysisEventLoopDelay.enable();
     const analysis = await aiAnalysisService.analyzeJob(
       jobId,
       tenantId,
@@ -1664,6 +1693,8 @@ class AutoRemediationLoopService {
         ...(bookmarkModeOverride !== undefined && { bookmarkMode: bookmarkModeOverride }),
       },
     );
+    aiAnalysisEventLoopDelay.disable();
+    const aiAnalysisMaxEventLoopLagMs = Math.round(aiAnalysisEventLoopDelay.max / 1e6);
     // This round's AI spend (Operational Reports Group 2 -- see
     // OPERATIONAL_REPORTS_DESIGN.md's costUsd field). analyzeJob just wrote
     // job.output.aiAnalysisStats fresh for THIS round (overwritten, not
@@ -1681,6 +1712,7 @@ class AutoRemediationLoopService {
       costUsd: roundCostUsd,
       triggeredBy: AUTO_MODE_ACTOR,
       startedAt: roundStartedAt,
+      maxEventLoopLagMs: Number.isFinite(aiAnalysisMaxEventLoopLagMs) ? aiAnalysisMaxEventLoopLagMs : undefined,
     });
 
     // analyzeJob only touches an AiAnalysis row for an issue it currently
@@ -1873,10 +1905,17 @@ class AutoRemediationLoopService {
 
     const reauditStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_reaudit`;
+    // Scoped to exactly this call -- see RemediationCycleEvent.
+    // maxEventLoopLagMs's own doc comment. Disabled in both the success
+    // and thrown-exception paths below, not just one, so a reaudit that
+    // throws still reports what it measured up to that point.
+    const reauditEventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
+    reauditEventLoopDelay.enable();
     let comparison: Awaited<ReturnType<typeof pdfReauditService.reauditAndCompare>>;
     try {
       comparison = await pdfReauditService.reauditAndCompare(jobId, modifiedBuffer, fileName);
     } catch (err) {
+      reauditEventLoopDelay.disable();
       // Real incident (2026-11-27, Math_Weir_PDF.pdf): a THROWN exception
       // here (distinct from the comparison.success: false RETURN case
       // handled by the write below) left postRemediationStatus stuck at
@@ -1906,6 +1945,8 @@ class AutoRemediationLoopService {
       });
       throw err;
     }
+    reauditEventLoopDelay.disable();
+    const reauditMaxEventLoopLagMs = Math.round(reauditEventLoopDelay.max / 1e6);
     const latestJob = await prisma.job.findUnique({ where: { id: jobId } });
     const latestOutput = (latestJob?.output ?? {}) as Record<string, unknown>;
     const { resolvedCount, remainingCount, regressionCount, resolutionRate } = comparison.metrics;
@@ -1945,6 +1986,8 @@ class AutoRemediationLoopService {
       startedAt: reauditStartedAt,
       parseMs: comparison.parseMs,
       timingByValidatorLaneMs: comparison.timingByValidatorLaneMs,
+      maxEventLoopLagMs: Number.isFinite(reauditMaxEventLoopLagMs) ? reauditMaxEventLoopLagMs : undefined,
+      longestBlock: longestValidatorLane(comparison.timingByValidatorLaneMs) ?? undefined,
     });
 
     if (!comparison.success) {

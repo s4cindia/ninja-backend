@@ -6583,6 +6583,13 @@ export class PdfStructureWriterService {
         ? extracted.slice(0, 200)
         : `Section — p.${h.pageIndex + 1}`;
       headings.push({ level: h.level, title, pageIndex: h.pageIndex, fallback: !extracted });
+      // Real incident, 2026-11-29: this method's own 8.09s single-call
+      // block on T2 (377pp, 290 headings) -- resolveRealHeadingInfo's
+      // pdfjs page read is a microtask-only await on a cache hit, which
+      // does NOT give queued I/O a turn; only a real setImmediate does,
+      // same idiom as regenerateGenericBookmarkTitles's own Pass 2 loop
+      // just above and image-extractor.service.ts:699.
+      await new Promise<void>(resolve => setImmediate(resolve));
     }
 
     if (headings.length === 0) {

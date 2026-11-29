@@ -568,6 +568,8 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
       },
       metrics: { totalOriginal: 3, totalNew: 7, resolvedCount: 3, remainingCount: 0, regressionCount: 4, resolutionRate: 100 },
       reauditReport: { issues: [] } as any,
+      parseMs: 1000,
+      timingByValidatorLaneMs: { 'Structure & Tags': 500, 'Color Contrast': 4000, 'Alt Text': 1200 },
     } as any);
     vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', tenantId: 'tenant-1', output: {} } as any);
     mockEmptyRound();
@@ -579,6 +581,11 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
         action: 'reaudit',
         resolvedByCode: { 'MATTERHORN-13-001': 2, 'COLOR-CONTRAST': 1 },
         regressionsByCode: { 'SPAN-ILLEGAL-NESTING': 3, 'DUPLICATE-FIGURE-TILES': 1 },
+        // longestBlock is the slowest validator LANE (reaudit has no
+        // per-item breakdown the way apply_fixes does) -- here, Color
+        // Contrast's 4000ms beats Structure & Tags/Alt Text.
+        longestBlock: { name: 'Color Contrast', durationMs: 4000 },
+        maxEventLoopLagMs: expect.any(Number),
       })
     );
   });
@@ -2405,6 +2412,8 @@ describe('autoRemediationLoopService.reconcileStalePostRemediation', () => {
       comparison: { resolved: [], remaining: [], regressions: [] },
       metrics: { totalOriginal: 0, totalNew: 0, resolvedCount: 3, remainingCount: 1, regressionCount: 0, resolutionRate: 75 },
       reauditReport: { issues: [{ id: 'issue-1' }] } as any,
+      parseMs: 800,
+      timingByValidatorLaneMs: { 'Structure & Tags': 200, 'Color Contrast': 3000 },
     } as any);
 
     await autoRemediationLoopService.reconcileStalePostRemediation();
@@ -2421,7 +2430,11 @@ describe('autoRemediationLoopService.reconcileStalePostRemediation', () => {
       },
     });
     expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ jobId: 'job-1', cycleNumber: 5, action: 'reaudit', source: 'watchdog', status: 'completed', triggeredBy: 'watchdog' })
+      expect.objectContaining({
+        jobId: 'job-1', cycleNumber: 5, action: 'reaudit', source: 'watchdog', status: 'completed', triggeredBy: 'watchdog',
+        longestBlock: { name: 'Color Contrast', durationMs: 3000 },
+        maxEventLoopLagMs: expect.any(Number),
+      })
     );
     expect(remediationCycleLockService.releaseLock).toHaveBeenCalledWith('job-1', 5);
   });
