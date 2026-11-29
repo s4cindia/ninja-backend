@@ -1,0 +1,203 @@
+/**
+ * EPUB writer (EPUB-from-PDF Phase 1, PR 4): synthetic tagged PDF -> Book
+ * Model -> figure images -> EPUB, checked structurally and with EPUBCheck.
+ *
+ * EPUBCheck runs when EPUBCHECK_JAR points at epubcheck.jar (5.x, Java 11+;
+ * EPUBCHECK_JAVA can name the java binary). CI sets it (pr-checks.yml) and
+ * the test fails there if it's missing, so CI never skips it silently.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
+import JSZip from 'jszip';
+import { buildTaggedPdf, figureImage, mc, type SynthImage } from './fixtures/build-tagged-pdf';
+import { readTaggedPdfTree } from '../../../../src/services/epub-from-pdf/tagged-pdf-tree-reader';
+import { buildBookModel } from '../../../../src/services/epub-from-pdf/pdf-to-book-model';
+import { collectImageRefs, extractFigureImages, type ImageAsset } from '../../../../src/services/epub-from-pdf/figure-images';
+import { writeEpub, EpubWriterError, type EpubPublication } from '../../../../src/services/epub-from-pdf/epub-writer';
+import type { BookModel } from '../../../../src/services/epub-from-pdf/book-model';
+
+const execFileAsync = promisify(execFile);
+
+const ISBN = '9780306406157';
+const UUID = '0f8e2a6c-4b1d-4c3e-9a7f-5d2b8c1e6a90';
+const PUB: EpubPublication = { isbn: ISBN, placeholderUuid: UUID, creators: ['A. Synthetic Author'], publisher: 'Synthetic Press', modified: new Date('2026-11-30T12:00:00.000Z') };
+
+function gradient(width: number, height: number): SynthImage {
+  const data = new Uint8Array(width * height * 3);
+  for (let i = 0; i < data.length; i += 3) { data[i] = i % 255; data[i + 1] = 128; data[i + 2] = 200; }
+  return { image: { width, height, colorSpace: 'DeviceRGB', data } };
+}
+
+let tmp: string;
+let model: BookModel;
+let assets: Record<string, ImageAsset>;
+
+beforeAll(async () => {
+  tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'epub-writer-'));
+  const pdf = await buildTaggedPdf({
+    lang: 'en-GB',
+    title: 'A Synthetic Book',
+    xobjects: { Photo: gradient(250, 170) },
+    pages: [
+      mc('H1', 0, 'A Synthetic Book', '{F2}', 740),
+      mc('H2', 0, 'Chapter One', '{F2}', 740) + mc('P', 1, 'Opening text with a', '{F1}', 720) + mc('Link', 2, 'link to chapter two', '{F1}', 710) +
+        mc('Span', 3, 'Guten Tag', '{F3}', 700) + mc('Lbl', 4, '1.', '{F1}', 680) + mc('LBody', 5, 'First point', '{F1}', 680) +
+        mc('Lbl', 6, '2.', '{F1}', 670) + mc('LBody', 7, 'Second point', '{F1}', 670) +
+        mc('TH', 8, 'Year', '{F2}', 640) + mc('TH', 9, 'Value', '{F2}', 640) + mc('TD', 10, '2026', '{F1}', 630) + mc('TD', 11, '42 & more', '{F1}', 630) +
+        figureImage('Photo', 12, 72, 380, 250, 170) + mc('Caption', 13, 'Figure 1: A gradient', '{F1}', 360) +
+        mc('H3', 14, 'A section', '{F2}', 330) + mc('P', 15, 'Section text.', '{F1}', 320),
+      mc('H2', 0, 'Chapter Two', '{F2}', 740) + mc('P', 1, 'Closing text.', '{F1}', 720),
+    ],
+    tree: [{
+      tag: 'Document', kids: [
+        { tag: 'H1', page: 0, kids: [{ mcid: 0 }] },
+        { tag: 'H2', page: 1, kids: [{ mcid: 0 }] },
+        { tag: 'P', page: 1, kids: [{ mcid: 1 }, { tag: 'Link', kids: [{ mcid: 2 }, { link: { destPage: 2 }, page: 1 }] }, { tag: 'Span', lang: 'de-DE', kids: [{ mcid: 3 }] }] },
+        { tag: 'L', page: 1, attrs: { O: '/List', ListNumbering: '/Decimal' }, kids: [
+          { tag: 'LI', kids: [{ tag: 'Lbl', kids: [{ mcid: 4 }] }, { tag: 'LBody', kids: [{ mcid: 5 }] }] },
+          { tag: 'LI', kids: [{ tag: 'Lbl', kids: [{ mcid: 6 }] }, { tag: 'LBody', kids: [{ mcid: 7 }] }] },
+        ] },
+        { tag: 'Table', page: 1, kids: [
+          { tag: 'TR', kids: [{ tag: 'TH', attrs: { O: '/Table', Scope: '/Column' }, kids: [{ mcid: 8 }] }, { tag: 'TH', attrs: { O: '/Table', Scope: '/Column' }, kids: [{ mcid: 9 }] }] },
+          { tag: 'TR', kids: [{ tag: 'TD', kids: [{ mcid: 10 }] }, { tag: 'TD', kids: [{ mcid: 11 }] }] },
+        ] },
+        { tag: 'Figure', page: 1, alt: 'A colour gradient', kids: [{ mcid: 12 }] },
+        { tag: 'Caption', page: 1, kids: [{ mcid: 13 }] },
+        { tag: 'H3', page: 1, kids: [{ mcid: 14 }] },
+        { tag: 'P', page: 1, kids: [{ mcid: 15 }] },
+        { tag: 'H2', page: 2, kids: [{ mcid: 0 }] },
+        { tag: 'P', page: 2, kids: [{ mcid: 1 }] },
+      ],
+    }],
+  });
+  model = await buildBookModel(await readTaggedPdfTree(pdf));
+  const images = await extractFigureImages(pdf, collectImageRefs(model), path.join(tmp, 'work'));
+  assets = images.assets;
+}, 60_000);
+
+afterAll(async () => { await fs.rm(tmp, { recursive: true, force: true }); });
+
+async function open(file: string) {
+  const zip = await JSZip.loadAsync(await fs.readFile(file));
+  return { zip, text: (name: string) => zip.file(name)!.async('string') };
+}
+
+describe('writeEpub', () => {
+  it('packages the book: mimetype first and stored, container, OPF, nav, one file per division, css, images', async () => {
+    const out = path.join(tmp, 'book.epub');
+    const result = await writeEpub(model, assets, PUB, out);
+
+    const raw = await fs.readFile(out);
+    expect(raw.subarray(30, 38).toString('latin1')).toBe('mimetype');
+    expect(raw.subarray(38, 58).toString('latin1')).toBe('application/epub+zip');
+    expect(raw.readUInt16LE(8)).toBe(0); // compression method: stored
+
+    expect(result.files).toEqual([
+      'mimetype', 'META-INF/container.xml',
+      'OEBPS/text/d001.xhtml', 'OEBPS/text/d002.xhtml', 'OEBPS/text/d003.xhtml',
+      'OEBPS/nav.xhtml', 'OEBPS/css/book.css', 'OEBPS/images/img-0001.jpg', 'OEBPS/package.opf',
+    ]);
+    expect(result).toMatchObject({ identifier: `urn:isbn:${ISBN}`, placeholderIdentifier: false, navEntries: 4, bytes: raw.length });
+    expect(result.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('writes package metadata, accessibility metadata, and no conformance claim', async () => {
+    const out = path.join(tmp, 'meta.epub');
+    const result = await writeEpub(model, assets, PUB, out);
+    const opf = await (await open(out)).text('OEBPS/package.opf');
+
+    expect(opf).toContain(`<dc:identifier id="pub-id">urn:isbn:${ISBN}</dc:identifier>`);
+    expect(opf).toContain('<dc:title>A Synthetic Book</dc:title>');
+    expect(opf).toContain('<dc:language>en-GB</dc:language>');
+    expect(opf).toContain('<dc:creator id="creator-1">A. Synthetic Author</dc:creator>');
+    expect(opf).toContain('<dc:publisher>Synthetic Press</dc:publisher>');
+    expect(opf).toContain('<meta property="dcterms:modified">2026-11-30T12:00:00Z</meta>');
+    for (const m of ['accessMode">textual', 'accessMode">visual', 'accessModeSufficient">textual<', 'accessibilityFeature">structuralNavigation',
+      'accessibilityFeature">tableOfContents', 'accessibilityFeature">readingOrder', 'accessibilityFeature">alternativeText', 'accessibilityHazard">unknown']) {
+      expect(opf).toContain(`<meta property="schema:${m}`);
+    }
+    expect(opf).toContain('Its 1 image has alternative text.');
+    expect(opf).not.toMatch(/conformsTo|certifiedBy/);
+    expect(opf).toContain('<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>');
+    expect(opf).toContain('<item id="img-img-0001" href="images/img-0001.jpg" media-type="image/jpeg"/>');
+    expect(opf).toMatch(/<spine>\s*<itemref idref="d001"\/>\s*<itemref idref="d002"\/>\s*<itemref idref="d003"\/>\s*<\/spine>/);
+    expect(result.accessibility.features).toContain('alternativeText');
+  });
+
+  it('builds the nav from the certified heading levels, nested', async () => {
+    const out = path.join(tmp, 'nav.epub');
+    await writeEpub(model, assets, PUB, out);
+    const nav = await (await open(out)).text('OEBPS/nav.xhtml');
+    const ids = model.divisions.flatMap((d) => d.blocks.filter((b) => b.kind === 'heading').map((b) => `${d.id}:${b.id}`));
+    const [title, ch1, sec, ch2] = ids.map((s) => s.split(':'));
+    expect(nav).toContain('<nav epub:type="toc" role="doc-toc" id="toc" aria-labelledby="toc-title">');
+    expect(nav.replace(/\s+/g, ' ')).toContain(
+      `<ol> <li><a href="text/${title[0]}.xhtml#${title[1]}">A Synthetic Book</a> <ol> ` +
+      `<li><a href="text/${ch1[0]}.xhtml#${ch1[1]}">Chapter One</a> <ol> <li><a href="text/${sec[0]}.xhtml#${sec[1]}">A section</a></li> </ol> </li> ` +
+      `<li><a href="text/${ch2[0]}.xhtml#${ch2[1]}">Chapter Two</a></li> </ol> </li> </ol>`);
+  });
+
+  it('writes the chapter XHTML: levels as certified, list, table, figure, language span, resolved page link', async () => {
+    const out = path.join(tmp, 'xhtml.epub');
+    await writeEpub(model, assets, PUB, out);
+    const d002 = await (await open(out)).text('OEBPS/text/d002.xhtml');
+    const d003 = await (await open(out)).text('OEBPS/text/d003.xhtml');
+
+    expect(d002).toContain('<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en-GB" xml:lang="en-GB">');
+    expect(d002).toContain('<title>Chapter One - A Synthetic Book</title>');
+    expect(d002).toMatch(/<section id="d002" aria-labelledby="h-\d+">\n<h2 id="h-\d+">Chapter One<\/h2>/);
+    expect(d002).toMatch(/<h3 id="h-\d+">A section<\/h3>/);
+    expect(d002).toMatch(/<a href="d003\.xhtml#h-\d+">link to chapter two<\/a>/);
+    expect(d002).toContain('<span lang="de-DE" xml:lang="de-DE"><em>Guten Tag</em></span>');
+    expect(d002).toContain('<ol><li>First point</li><li>Second point</li></ol>');
+    expect(d002).toContain('<th scope="col">Year</th>');
+    expect(d002).toContain('<td>42 &amp; more</td>');
+    expect(d002).toContain('<figure><img src="../images/img-0001.jpg" alt="A colour gradient" width="250" height="170"/><figcaption>Figure 1: A gradient</figcaption></figure>');
+    expect(d003).toContain('<p>Closing text.</p>');
+  });
+
+  it('uses the placeholder identifier without an ISBN, and leaves the caller\'s model unchanged', async () => {
+    const before = JSON.stringify(model);
+    const result = await writeEpub(model, assets, { ...PUB, isbn: null }, path.join(tmp, 'placeholder.epub'));
+    expect(result).toMatchObject({ identifier: `urn:uuid:${UUID}`, placeholderIdentifier: true });
+    expect(JSON.stringify(model)).toBe(before);
+  });
+
+  it('refuses a book with no title, an invalid ISBN, or a figure with no image', async () => {
+    const out = path.join(tmp, 'bad.epub');
+    await expect(writeEpub({ ...model, metadata: { ...model.metadata, title: null } }, assets, PUB, out)).rejects.toMatchObject({ code: 'TITLE_MISSING' });
+    await expect(writeEpub(model, assets, { ...PUB, isbn: '9780306406158' }, out)).rejects.toMatchObject({ code: 'INVALID_IDENTIFIER' });
+    await expect(writeEpub(model, {}, PUB, out)).rejects.toBeInstanceOf(EpubWriterError);
+  });
+
+  it('passes EPUBCheck with no errors', async () => {
+    const jar = process.env.EPUBCHECK_JAR;
+    if (!jar) {
+      if (process.env.CI) throw new Error('EPUBCHECK_JAR is not set: CI must run EPUBCheck (see pr-checks.yml).');
+      console.warn('EPUBCHECK_JAR not set: skipping the EPUBCheck run locally.');
+      return;
+    }
+    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub')];
+    await writeEpub(model, assets, PUB, outs[0]);
+    await writeEpub(model, assets, { ...PUB, isbn: null, creators: [], publisher: null }, outs[1]);
+
+    for (const epub of outs) {
+      const report = `${epub}.json`;
+      // EPUBCheck exits non-zero when it finds errors; the JSON report says which.
+      const run = await execFileAsync(process.env.EPUBCHECK_JAVA || 'java', ['-Xmx256m', '-jar', jar, epub, '--json', report])
+        .then(() => null, (err: { stderr?: string; message: string }) => err);
+      const reportText = await fs.readFile(report, 'utf8').catch(() => {
+        throw new Error(`EPUBCheck wrote no report: ${run?.stderr || run?.message || 'unknown error'}`);
+      });
+      const json = JSON.parse(reportText) as { messages: { severity: string; ID: string; message: string }[] };
+      const problems = json.messages.filter((m) => m.severity === 'FATAL' || m.severity === 'ERROR');
+      expect(problems.map((m) => `${m.ID} ${m.message}`)).toEqual([]);
+      const warnings = json.messages.filter((m) => m.severity === 'WARNING');
+      expect(warnings.map((m) => `${m.ID} ${m.message}`)).toEqual([]);
+    }
+  }, 120_000);
+});
