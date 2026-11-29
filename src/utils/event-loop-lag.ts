@@ -1,21 +1,32 @@
 /**
- * Cooperative-scheduling helpers for long CPU work that shares a process
- * with other jobs (the EPUB converter runs in the same worker as PDF
- * remediation, and must never starve its event loop or the ECS health
- * check).
+ * Cooperative-scheduling and event-loop-lag helpers for long CPU work that
+ * shares a process with other jobs (the EPUB converter runs in the same
+ * worker as PDF remediation, and must never starve its event loop or the
+ * ECS health check).
  *
  *   - yieldToEventLoop(): lets queued I/O and timers run before continuing.
  *   - createYielder(n): yields every n calls -- for loops over many small
  *     items, where yielding on every item would be slow.
- *   - measureEventLoopLag(stage, fn): runs fn and reports the worst event-
- *     loop delay seen while it ran, so every stage's cost to its neighbours
- *     is logged and testable.
+ *   - startEventLoopLagMonitor(): starts measuring; stop() resolves to the
+ *     worst event-loop delay since the start, in ms.
+ *   - measureEventLoopLag(stage, fn): runs fn under a monitor and logs its
+ *     duration and worst event-loop delay.
+ *
+ * Lag is node:perf_hooks monitorEventLoopDelay's max, in whole ms -- the
+ * same measure RemediationCycleEvent.maxEventLoopLagMs records -- so the
+ * converter's numbers and the remediation rounds' numbers compare directly.
+ * Two edges of that histogram are handled here: it samples nothing until
+ * about one resolution interval after enable() (a block in that window is
+ * missed), and a block at the very end is only recorded once its late
+ * sample fires.
  */
 
-import { performance } from 'perf_hooks';
+import { monitorEventLoopDelay } from 'perf_hooks';
 import { logger } from '../lib/logger';
 
 const LAG_RESOLUTION_MS = 10;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Resolves on the next turn of the event loop, after pending I/O callbacks. */
 export function yieldToEventLoop(): Promise<void> {
@@ -31,6 +42,33 @@ export function createYielder(every: number): () => Promise<void> {
   };
 }
 
+export interface EventLoopLagMonitor {
+  /** Stops the monitor; resolves to the worst event-loop delay since it started, in ms. */
+  stop(): Promise<number>;
+}
+
+/**
+ * Starts an event-loop delay monitor. Resolves once it is sampling (one
+ * resolution interval after enabling), so work started after the await is
+ * fully covered.
+ */
+export async function startEventLoopLagMonitor(): Promise<EventLoopLagMonitor> {
+  const histogram = monitorEventLoopDelay({ resolution: LAG_RESOLUTION_MS });
+  histogram.enable();
+  // Not reset() afterwards: resetting drops the sample in flight, so the
+  // next block is missed. The warm-up only records idle delays (~resolution).
+  await sleep(2 * LAG_RESOLUTION_MS);
+  return {
+    async stop() {
+      // Let the sample after a block at the tail fire before reading.
+      await sleep(2 * LAG_RESOLUTION_MS);
+      histogram.disable();
+      const ms = Math.round(histogram.max / 1e6);
+      return Number.isFinite(ms) ? ms : 0;
+    },
+  };
+}
+
 export interface StageTiming<T> {
   result: T;
   durationMs: number;
@@ -38,29 +76,19 @@ export interface StageTiming<T> {
   maxEventLoopLagMs: number;
 }
 
-/**
- * Runs `fn`, measuring wall time and the worst event-loop delay while it
- * ran (a 10 ms interval timer's lateness), and logs both under `stage`.
- */
+/** Runs `fn`, measuring wall time and the worst event-loop delay while it ran, and logs both under `stage`. */
 export async function measureEventLoopLag<T>(stage: string, fn: () => Promise<T>): Promise<StageTiming<T>> {
-  // A ticking interval: each tick's lateness is how long the loop was blocked.
-  let maxLag = 0;
-  let expected = performance.now() + LAG_RESOLUTION_MS;
-  const ticker = setInterval(() => {
-    const now = performance.now();
-    maxLag = Math.max(maxLag, now - expected);
-    expected = now + LAG_RESOLUTION_MS;
-  }, LAG_RESOLUTION_MS);
+  const monitor = await startEventLoopLagMonitor();
   const started = Date.now();
+  let result: T;
   try {
-    const result = await fn();
-    // Let the ticker fire once more so a block at the stage's tail counts.
-    await new Promise((resolve) => setTimeout(resolve, 2 * LAG_RESOLUTION_MS));
-    const durationMs = Date.now() - started;
-    const maxEventLoopLagMs = Math.round(maxLag);
-    logger.info(`[EventLoopLag] ${stage}: ${durationMs} ms, max event-loop lag ${maxEventLoopLagMs} ms`);
-    return { result, durationMs, maxEventLoopLagMs };
-  } finally {
-    clearInterval(ticker);
+    result = await fn();
+  } catch (err) {
+    await monitor.stop();
+    throw err;
   }
+  const durationMs = Date.now() - started;
+  const maxEventLoopLagMs = await monitor.stop();
+  logger.info(`[EventLoopLag] ${stage}: ${durationMs} ms, max event-loop lag ${maxEventLoopLagMs} ms`);
+  return { result, durationMs, maxEventLoopLagMs };
 }
