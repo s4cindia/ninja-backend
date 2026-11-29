@@ -10,7 +10,7 @@
  * MCID reference to vector-drawn or marked-content-only glyphs).
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { PDFDocument, PDFName, PDFRef, PDFString } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRef, PDFString } from 'pdf-lib';
 import { PDFContentStream } from 'pdf-lib/cjs/core';
 import { pdfFigureStructTreeValidator } from '../../../../src/services/pdf/validators/pdf-figure-structtree.validator';
 import { imageExtractorService } from '../../../../src/services/pdf/image-extractor.service';
@@ -95,6 +95,26 @@ describe('PdfFigureStructTreeValidator', () => {
 
     expect(result.issues).toHaveLength(0);
     expect(result.metadata.figuresWithAlternate).toBe(1);
+  });
+
+  it('flags a custom tag that /RoleMap maps to /Figure, and not the same tag when it is unmapped', async () => {
+    const retag = async (roleMap: Record<string, string> | null) => {
+      const { doc, parsedPdf } = await buildTaggedDoc([{ mcid: 5 }]);
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+      const docEl = doc.context.lookup((root.get(PDFName.of('K')) as PDFArray).get(0) as PDFRef) as PDFDict;
+      const fig = doc.context.lookup((docEl.get(PDFName.of('K')) as PDFArray).get(0) as PDFRef) as PDFDict;
+      fig.set(PDFName.of('S'), PDFName.of('Graphic'));
+      if (roleMap) root.set(PDFName.of('RoleMap'), doc.context.obj({ Graphic: PDFName.of(roleMap.Graphic) }));
+      return pdfFigureStructTreeValidator.validate(parsedPdf);
+    };
+
+    const mapped = await retag({ Graphic: 'Figure' });
+    expect(mapped.issues.map((i) => i.code)).toEqual(['MATTERHORN-13-001']);
+    expect(mapped.metadata.totalFigures).toBe(1);
+
+    const unmapped = await retag(null);
+    expect(unmapped.issues).toHaveLength(0);
+    expect(unmapped.metadata.totalFigures).toBe(0);
   });
 
   it('falls back to a positional element id when the Figure has no MCID', async () => {
