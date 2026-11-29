@@ -68,6 +68,7 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   CONTRAST_CODES: new Set(),
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'already tagged',
+  isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
 }));
 
 const { structResult } = vi.hoisted(() => ({
@@ -231,7 +232,11 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
     const { res, next } = await run('alt-text-strip-prefix', 'stripped alt text');
 
     expect(next).not.toHaveBeenCalled();
-    expect(pdfModifierService.setAltText).toHaveBeenCalledWith(expect.anything(), 'issue-1', 'stripped alt text');
+    // allowReplaceExisting: true -- strip-prefix surgically trims the SAME
+    // existing text, never a wholesale replacement with different content.
+    expect(pdfModifierService.setAltText).toHaveBeenCalledWith(
+      expect.anything(), 'issue-1', 'stripped alt text', { allowReplaceExisting: true }
+    );
     expect(res.json).toHaveBeenCalled();
   });
 

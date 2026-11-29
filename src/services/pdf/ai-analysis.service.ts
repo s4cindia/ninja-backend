@@ -24,7 +24,7 @@ import { aiConfig } from '../../config/ai.config';
 import { pdfConfig } from '../../config/pdf.config';
 import { fileStorageService } from '../storage/file-storage.service';
 import { PDFDict, type PDFDocument } from 'pdf-lib';
-import { pdfModifierService } from './pdf-modifier.service';
+import { pdfModifierService, isGenericOrPlaceholderAlt } from './pdf-modifier.service';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -202,6 +202,23 @@ const DIAGRAM_OR_CHART_TYPES = new Set(['diagram', ...CHART_TYPES]);
  */
 export const NOT_APPLICABLE_STATUS = 'not-applicable';
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
+
+/**
+ * Matches setAltText/setLinkAltText's own "declining to overwrite
+ * automatically" decline text (pdf-modifier.service.ts) -- the shared
+ * marker both the bulk apply loop (applyApprovedSuggestions, below) and
+ * the single-suggestion apply endpoint (pdf-ai-analysis.controller.ts) use
+ * to tell "existing real alt/description, correctly left alone" apart from
+ * an actual failure. Review request, 2026-11-29: must resolve to terminal
+ * NOT_APPLICABLE_STATUS like ALREADY_TAGGED_REASON above, not 'failed' --
+ * neither the circuit breaker's consecutive-failure counter nor
+ * recordApplyFailure's MAX_APPLY_ATTEMPTS cap should ever see this, and the
+ * row must not stay 'approved' either (Auto Mode's convergence check counts
+ * pending/approved rows as outstanding work, so it would stall otherwise).
+ */
+const DECLINED_EXISTING_ALT_REASON_MARKER = 'declining to overwrite automatically';
+export const isDeclinedExistingOverwrite = (reason: string | undefined): boolean =>
+  reason?.includes(DECLINED_EXISTING_ALT_REASON_MARKER) ?? false;
 
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
@@ -3958,6 +3975,22 @@ class AiAnalysisService {
       issue.context?.match(/alt text[:\s]+"?([^"]+)"?/i)?.[1] ??
       '';
 
+    // Real incident, 2026-11-29: this always asked Gemini to "improve"
+    // whatever alt text already existed, and the schema FORCES a non-empty
+    // improvedAltText back every time (required, min(1)) -- there is no way
+    // for the model to say "the existing text is already fine, leave it."
+    // Auto-applying that forced rewrite under Full Auto Mode silently
+    // replaced genuine, often publisher-authored alt text -- confirmed via
+    // measure.py's source_alt_lost: ~100 of T3's (Whiting_186772) 311
+    // existing alt texts lost this way. Only auto-apply when the EXISTING
+    // text is itself empty or a bare generic placeholder (isGenericOrPlaceholderAlt,
+    // pdf-modifier.service.ts -- the same check setAltText itself now
+    // enforces as a backstop); anything else still gets the AI's
+    // suggestion, but only as guidance for an operator to review and apply
+    // by hand, regardless of the tenant's configured altTextMode.
+    const existingIsGenericOrEmpty = isGenericOrPlaceholderAlt(existingAlt);
+    const effectiveMode: 'apply-to-pdf' | 'guidance-only' = existingIsGenericOrEmpty ? mode : 'guidance-only';
+
     const prompt =
       `You are an accessibility expert. The current alt text for this image is: "${existingAlt}". ` +
       'Evaluate it and write improved alt text (max 125 chars) if needed.';
@@ -3980,13 +4013,15 @@ class AiAnalysisService {
         suggestionType: 'alt-text-improvement',
         value: data.improvedAltText,
         guidance:
-          mode === 'guidance-only'
-            ? `This PDF is untagged — alt text must be updated in your authoring tool. Suggested replacement: "${data.improvedAltText}"`
+          effectiveMode === 'guidance-only'
+            ? (existingIsGenericOrEmpty
+                ? `This PDF is untagged — alt text must be updated in your authoring tool. Suggested replacement: "${data.improvedAltText}"`
+                : `Existing alt text ("${existingAlt}") was not replaced automatically -- review and apply manually if this is a real improvement: "${data.improvedAltText}"`)
             : undefined,
         confidence: data.confidence,
         rationale: data.rationale,
         model: 'gemini-flash',
-        applyMode: mode,
+        applyMode: effectiveMode,
         usage,
       };
     } catch (err) {
@@ -5969,6 +6004,12 @@ class AiAnalysisService {
       : new Set<string>();
     const alreadyTaggedSkippedByType: Record<string, number> = {};
     const alreadyTaggedIssueIds = new Set<string>();
+    // Real existing alt/link-description setAltText or setLinkAltText
+    // declined to overwrite (isDeclinedExistingOverwrite, above) -- same
+    // no-op shape as alreadyTaggedSkippedByType: not applied, not failed,
+    // not counted by the circuit breaker or the retry cap.
+    const declinedExistingContentByType: Record<string, number> = {};
+    const declinedExistingContentIssueIds = new Set<string>();
 
     // table-artifact-fix, table-from-layout-fix, table-header-fix, and
     // table-header-fix-column issues all resolve their target /Table struct
@@ -6813,7 +6854,18 @@ class AiAnalysisService {
             // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
             : await pdfModifierService.setAltText(doc, elementId, '');
         } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
-          modification = await pdfModifierService.setAltText(doc, elementId, value!);
+          // allowReplaceExisting only for the two types where a non-empty
+          // existing /Alt is expected and safe to overwrite: improvement
+          // (analyzeAltTextImprovement already gated this to apply-to-pdf
+          // only when the existing text was itself generic/empty -- see its
+          // own doc comment) and strip-prefix (surgically trims the SAME
+          // existing text, never a wholesale replacement with different
+          // content). alt-text/alt-text-glyph/alt-text-formula-transcript
+          // only ever fire for a Figure the validator found MISSING alt, so
+          // existing should already be empty -- setAltText's own guard is
+          // the real backstop either way.
+          const allowReplaceExisting = suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-strip-prefix';
+          modification = await pdfModifierService.setAltText(doc, elementId, value!, { allowReplaceExisting });
         } else if (suggestionType === 'table-summary') {
           modification = await pdfModifierService.setTableSummary(doc, elementId, value!);
         } else if (suggestionType === 'link-text') {
@@ -6845,6 +6897,21 @@ class AiAnalysisService {
             // comparison (resolveSuggestionStatus above) or an explicit
             // human reject does.
             data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
+          });
+        } else if (isDeclinedExistingOverwrite(modification.error)) {
+          // setAltText/setLinkAltText correctly declined: a real, non-generic
+          // alt/link-description already exists and the guard refused to
+          // silently replace it. Neither applied nor failed, same no-op shape
+          // as the alreadyTaggedImageIds pre-pass above -- not counted by the
+          // circuit breaker or the retry cap, and NOT left 'approved' (which
+          // Auto Mode's convergence check would otherwise count as
+          // outstanding work, stalling the job on something it will never
+          // auto-resolve).
+          declinedExistingContentByType[suggestionType] = (declinedExistingContentByType[suggestionType] ?? 0) + 1;
+          declinedExistingContentIssueIds.add(issueId);
+          await prisma.aiAnalysis.update({
+            where: { jobId_issueId: { jobId, issueId } },
+            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date() },
           });
         } else {
           failed++;
@@ -6972,6 +7039,7 @@ class AiAnalysisService {
     const suggestionTypeBreakdown: Record<string, { applied: number; failed: number }> = {};
     for (const analysis of approved) {
       if (alreadyTaggedIssueIds.has(analysis.issueId)) continue; // a no-op skip is neither
+      if (declinedExistingContentIssueIds.has(analysis.issueId)) continue; // same -- correctly declined, not applied or failed
       const entry = suggestionTypeBreakdown[analysis.suggestionType] ?? { applied: 0, failed: 0 };
       if (failedIssueIds.has(analysis.issueId)) entry.failed += 1;
       else entry.applied += 1;
@@ -6984,6 +7052,9 @@ class AiAnalysisService {
     logger.warn(`[AiAnalysis] applyApprovedSuggestions: staleSkipped=${JSON.stringify(staleSkippedByType)}`);
     if (Object.keys(alreadyTaggedSkippedByType).length > 0) {
       logger.info(`[AiAnalysis] applyApprovedSuggestions: alreadyTaggedSkipped=${JSON.stringify(alreadyTaggedSkippedByType)}`);
+    }
+    if (Object.keys(declinedExistingContentByType).length > 0) {
+      logger.info(`[AiAnalysis] applyApprovedSuggestions: declinedExistingContent=${JSON.stringify(declinedExistingContentByType)}`);
     }
 
     // See RemediationCycleEvent.concurrentSuggestionTypes' own doc comment:

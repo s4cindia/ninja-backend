@@ -254,6 +254,88 @@ describe('setLinkAltText', () => {
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/no \/Annots|No Link annotation/);
   });
+
+  // Real incident, 2026-11-29 (alt-text overwrite, T2/T3): the positional
+  // match branch above is also the apply path for LINK-NOT-DESCRIPTIVE/
+  // LINK-URL-AS-TEXT/LINK-GENERIC-TEXT -- "quality" issues about the link's
+  // *visible* text, which can land on a Link whose /Contents accessible
+  // description already exists and is real (unlike the bbox-less fallback,
+  // which only ever matches a Link already confirmed to have none via
+  // findLinksMissingContents). Must decline rather than overwrite, same as
+  // setAltText's never-replace rule for Figures.
+  it('declines to overwrite an existing, non-empty /Contents on the matched Link annotation', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const linkRef = doc.context.register(
+      doc.context.obj({
+        Subtype: PDFName.of('Link'),
+        Rect: doc.context.obj([100, 400, 300, 420]),
+        Contents: PDFHexString.fromText('Read our full privacy policy'),
+      })
+    );
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([linkRef]));
+
+    const issue = baseIssue({
+      code: 'LINK-GENERIC-TEXT',
+      pageNumber: 1,
+      boundingBox: { x: 100, y: 180, width: 200, height: 20, pageWidth: 400, pageHeight: 600 },
+    });
+
+    const result = await pdfModifierService.setLinkAltText(doc, issue, 'AI-guessed replacement text');
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/already has an accessible description/i);
+    expect(((doc.context.lookup(linkRef) as PDFDict).get(PDFName.of('Contents')) as PDFHexString).decodeText()).toBe(
+      'Read our full privacy policy'
+    );
+  });
+
+  // A Link can lack /Contents on the annotation yet still have a real,
+  // independently-authored /Alt on its enclosing struct element -- the two
+  // are separate PDF/UA accessible-name sources. trySetLinkStructAlt must
+  // not overwrite that either, even when /Contents itself is free to set.
+  it("declines to overwrite an existing, non-empty /Alt on the Link's enclosing struct element, while still setting /Contents", async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const linkRef = doc.context.register(
+      doc.context.obj({
+        Subtype: PDFName.of('Link'),
+        Rect: doc.context.obj([100, 400, 300, 420]),
+        StructParent: 5,
+      })
+    );
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([linkRef]));
+
+    const linkStructElemRef = doc.context.register(
+      doc.context.obj({
+        Type: PDFName.of('StructElem'),
+        S: PDFName.of('Link'),
+        Alt: PDFHexString.fromText('Publisher-authored link description'),
+      })
+    );
+    const structTreeRootRef = doc.context.register(
+      doc.context.obj({
+        Type: PDFName.of('StructTreeRoot'),
+        ParentTree: doc.context.obj({ Nums: [5, linkStructElemRef] }),
+      })
+    );
+    doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+
+    const issue = baseIssue({
+      code: 'LINK-GENERIC-TEXT',
+      pageNumber: 1,
+      boundingBox: { x: 100, y: 180, width: 200, height: 20, pageWidth: 400, pageHeight: 600 },
+    });
+
+    const result = await pdfModifierService.setLinkAltText(doc, issue, 'AI-guessed replacement text');
+    expect(result.success).toBe(true);
+    expect(((doc.context.lookup(linkRef) as PDFDict).get(PDFName.of('Contents')) as PDFHexString).decodeText()).toBe(
+      'AI-guessed replacement text'
+    );
+    const structElemDict = doc.context.lookup(linkStructElemRef) as PDFDict;
+    expect((structElemDict.get(PDFName.of('Alt')) as PDFHexString).decodeText()).toBe('Publisher-authored link description');
+  });
 });
 
 describe('findLinksMissingContents', () => {

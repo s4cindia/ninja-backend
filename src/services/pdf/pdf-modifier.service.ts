@@ -72,6 +72,40 @@ export function isFilenameLike(title: string): boolean {
   return false;
 }
 
+// Exact/whole-phrase match (with an optional trailing period) against bare
+// generic placeholder words -- same list and matching discipline as
+// pdf-alttext.validator.ts's own GENERIC_ALT_TEXT (duplicated rather than
+// imported: that field is a private class member, and this check needs to
+// stay a cheap, pure string function callable from setAltText below with no
+// class instantiation). A genuinely descriptive phrase that happens to
+// CONTAIN one of these words ("a graphic showing quarterly revenue") is
+// never caught by this -- only alt text that amounts to essentially
+// nothing but the bare term.
+const GENERIC_ALT_TEXT_WORDS = ['image', 'figure', 'photo', 'picture'];
+const IMAGE_FILENAME_PATTERN = /\.(jpe?g|png|gif|bmp|webp|svg|tiff?|heic|raw)$/i;
+
+/**
+ * Returns true when existing alt text is safe to overwrite automatically
+ * without operator review -- empty/whitespace-only, a bare generic
+ * placeholder word, or a leaked image/UUID filename (isFilenameLike covers
+ * document-filename-like strings; IMAGE_FILENAME_PATTERN covers the far
+ * more common case of an IMAGE filename leaking into alt text, e.g.
+ * "DSC_0042.jpg"). Anything else is treated as real, possibly
+ * publisher-authored content setAltText must not silently replace -- see
+ * its own doc comment for the incident (T2/T3: ~100 of T3's 311 existing
+ * alt texts were being overwritten by AI "improvements," confirmed via
+ * measure.py's source_alt_lost).
+ */
+export function isGenericOrPlaceholderAlt(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  const normalized = trimmed.toLowerCase().replace(/[.!]+$/, '');
+  if (GENERIC_ALT_TEXT_WORDS.includes(normalized)) return true;
+  if (IMAGE_FILENAME_PATTERN.test(trimmed)) return true;
+  if (isFilenameLike(trimmed)) return true;
+  return false;
+}
+
 /**
  * Apply key-value patches to an XMP XML string by direct string insertion
  * into the rdf:Description element. Used only on MINIMAL_XMP_TEMPLATE (known-clean).
@@ -921,12 +955,27 @@ export class PdfModifierService {
    * Set alt text on a Figure element in the PDF structure tree.
    * Matches by imageId format "img_p{page}_{index}_{name}" from imageExtractorService.
    *
-   * @returns ModificationResult — success: false if PDF has no structure tree
+   * Real incident, 2026-11-29: T3 (Whiting_186772, 408pp) lost ~100 of its
+   * 311 existing (publisher-authored) alt texts -- confirmed via
+   * measure.py's source_alt_lost, which independently diffs the source PDF
+   * against the output. Root cause: analyzeAltTextImprovement always asks
+   * an AI model to "improve" whatever alt text already exists and always
+   * gets SOME replacement back, auto-applied under Full Auto Mode with no
+   * check for whether the existing text was already fine. `allowReplaceExisting`
+   * defaults to false here as the backstop: every call site must explicitly
+   * opt in, and only when it has independently confirmed (via the
+   * suggestion's own issue code, not re-derived here) that this exact
+   * overwrite is safe -- never "whatever this call happens to be."
+   *
+   * @returns ModificationResult — success: false if PDF has no structure
+   * tree, or if existing alt text is non-empty/non-generic and the caller
+   * didn't pass allowReplaceExisting
    */
   async setAltText(
     doc: PDFDocument,
     imageId: string,
-    altText: string
+    altText: string,
+    options: { allowReplaceExisting?: boolean } = {}
   ): Promise<ModificationResult> {
     try {
       const structTreeRoot = this.getStructTreeRoot(doc);
@@ -983,6 +1032,13 @@ export class PdfModifierService {
         }
         const altEntry = target.get(PDFName.of('Alt'));
         const before = altEntry instanceof PDFString ? altEntry.decodeText() : (altEntry instanceof PDFHexString ? altEntry.decodeText() : 'None');
+        if (before !== 'None' && !options.allowReplaceExisting && !isGenericOrPlaceholderAlt(before)) {
+          return {
+            success: false,
+            description: 'Existing alt text preserved',
+            error: `Figure (${imageId}) already has non-empty alt text ("${before}") -- declining to overwrite automatically; needs operator review`,
+          };
+        }
         target.set(PDFName.of('Alt'), PDFString.of(escapePdfString(altText)));
         logger.info(`[PdfModifier] Set alt text on Figure (${imageId})`);
         return {
@@ -1069,7 +1125,19 @@ export class PdfModifierService {
       }
 
       const altEntry = target.get(PDFName.of('Alt'));
-      const before = altEntry instanceof PDFString ? altEntry.decodeText() : 'None';
+      // Checks PDFHexString too, not just PDFString -- a hex-encoded existing
+      // /Alt (a real, valid encoding pdf-lib's own writers use elsewhere in
+      // this file, e.g. setTableSummary) previously read as 'None' here,
+      // which would have made the guard below think a real existing value
+      // was absent and let it through unchecked.
+      const before = altEntry instanceof PDFString ? altEntry.decodeText() : (altEntry instanceof PDFHexString ? altEntry.decodeText() : 'None');
+      if (before !== 'None' && !options.allowReplaceExisting && !isGenericOrPlaceholderAlt(before)) {
+        return {
+          success: false,
+          description: 'Existing alt text preserved',
+          error: `Figure (page ${targetPage}, index ${targetIndex}) already has non-empty alt text ("${before}") -- declining to overwrite automatically; needs operator review`,
+        };
+      }
       target.set(PDFName.of('Alt'), PDFString.of(escapePdfString(altText)));
 
       logger.info(`[PdfModifier] Set alt text on Figure (page ${targetPage}, index ${targetIndex})`);
@@ -1563,6 +1631,22 @@ export class PdfModifierService {
         contentsEntry instanceof PDFString || contentsEntry instanceof PDFHexString
           ? contentsEntry.decodeText()
           : 'None';
+      // Unlike the bbox-less fallback above (which only ever matches a Link
+      // already confirmed to have no /Contents at all, via
+      // findLinksMissingContents), this positional-match branch is also the
+      // apply path for LINK-NOT-DESCRIPTIVE/LINK-URL-AS-TEXT/LINK-GENERIC-TEXT
+      // (ai-analysis.service.ts's LINK_CODES) -- "quality" issues about the
+      // link's *visible* text that carry a real bounding box and can land on
+      // a Link whose /Contents accessible description already exists and is
+      // real. Same never-replace rule as setAltText: decline rather than
+      // silently overwrite.
+      if (before !== 'None' && before.trim().length > 0) {
+        return {
+          success: false,
+          description: 'Existing link description preserved',
+          error: `Link annotation on page ${targetPage} already has an accessible description ("${before}") -- declining to overwrite automatically; needs operator review`,
+        };
+      }
       best.set(PDFName.of('Contents'), PDFHexString.fromText(altText));
       this.trySetLinkStructAlt(doc, best, altText);
 
@@ -1592,8 +1676,12 @@ export class PdfModifierService {
    * already leave untouched. PDF/UA readers can source a Link's
    * accessible name from either /Contents or the struct element's /Alt;
    * setting both is strictly additive. Silently no-ops when the
-   * annotation has no /StructParent, or the key doesn't resolve to a real
-   * struct element -- /Contents alone already satisfies MATTERHORN-28-004.
+   * annotation has no /StructParent, the key doesn't resolve to a real
+   * struct element (/Contents alone already satisfies MATTERHORN-28-004),
+   * or the struct element already carries its own non-empty /Alt -- same
+   * never-replace rule as setAltText, checked here (not in each caller) so
+   * both of setLinkAltText's call sites get it uniformly: a Link can lack
+   * /Contents yet still have a real, independently-authored struct /Alt.
    */
   private trySetLinkStructAlt(doc: PDFDocument, linkAnnot: PDFDict, altText: string): void {
     const structParentRaw = linkAnnot.get(PDFName.of('StructParent'));
@@ -1601,6 +1689,10 @@ export class PdfModifierService {
     if (!(structParent instanceof PDFNumber)) return;
     const structElem = this.resolveStructElementByAnnotationStructParent(doc, structParent.asNumber());
     if (!structElem) return;
+    const existingAlt = structElem.get(PDFName.of('Alt'));
+    const existingAltText =
+      existingAlt instanceof PDFString || existingAlt instanceof PDFHexString ? existingAlt.decodeText().trim() : '';
+    if (existingAltText.length > 0) return;
     structElem.set(PDFName.of('Alt'), PDFHexString.fromText(altText));
   }
 
