@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON } from '../services/pdf/ai-analysis.service';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
@@ -506,6 +506,11 @@ export class PdfAiAnalysisController {
 
       // Apply modification based on suggestionType
       let modification;
+      // QC Theme E, item 7: set when ensureFigureForImages skipped this image
+      // because it is already inside tagged content -- a no-op, answered
+      // below: the row goes terminal not-applicable, with no PDF save and no failure.
+      let alreadyTagged = false;
+      const ALREADY_TAGGED_NOOP: { success: boolean; skipped: true; description: string; error?: string } = { success: true, skipped: true, description: ALREADY_TAGGED_REASON };
       const { suggestionType } = analysis;
       // Allow caller to override the stored value (e.g. user-edited alt text)
       const value = (req.body as { value?: string }).value ?? analysis.value;
@@ -767,7 +772,7 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'alt-text-decorative') {
         // Same prerequisite as the value-based alt-text branch below -- see
         // that branch's own comment.
-        await aiAnalysisService.ensureFigureForImages(doc, pdfBuffer, fileName, [elementId]);
+        alreadyTagged = (await aiAnalysisService.ensureFigureForImages(doc, pdfBuffer, fileName, [elementId])).has(elementId);
         // Try the real PDF/UA-correct retag first (Artifact, not a Figure
         // with an empty /Alt -- PAC treats empty the same as missing) --
         // only ever succeeds for buildFigureFromImage's own created shape
@@ -776,8 +781,10 @@ export class PdfAiAnalysisController {
         // mutation, so falling through to the old empty-/Alt behavior on
         // ANY failure (not just the shape decline) is safe -- see its own
         // doc comment.
-        const retag = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, issueId, elementId);
-        if (retag.success) {
+        const retag = alreadyTagged ? null : pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, issueId, elementId);
+        if (!retag) {
+          modification = ALREADY_TAGGED_NOOP;
+        } else if (retag.success) {
           modification = { success: true, description: retag.after };
         } else {
           // Hardcoded '' rather than the stored value — '' is falsy and
@@ -796,8 +803,8 @@ export class PdfAiAnalysisController {
           // to build for; see ensureFigureForImages's own doc comment for
           // why this is shared with applyApprovedSuggestions's own bulk
           // path rather than duplicated).
-          await aiAnalysisService.ensureFigureForImages(doc, pdfBuffer, fileName, [elementId]);
-          modification = await pdfModifierService.setAltText(doc, elementId, value);
+          alreadyTagged = (await aiAnalysisService.ensureFigureForImages(doc, pdfBuffer, fileName, [elementId])).has(elementId);
+          modification = alreadyTagged ? ALREADY_TAGGED_NOOP : await pdfModifierService.setAltText(doc, elementId, value);
         } else if (suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
           // Unlike alt-text/alt-text-improvement, each of these only ever
           // exists for a Figure that already has alt text (glyph/formula:
@@ -830,6 +837,18 @@ export class PdfAiAnalysisController {
         } else {
           throw AppError.badRequest(`suggestionType "${suggestionType}" cannot be applied to PDF`);
         }
+      }
+
+      if (alreadyTagged) {
+        // Nothing to apply: terminal not-applicable with the reason, same as
+        // applyApprovedSuggestions' bulk path. No PDF save, no failure.
+        logger.info(`[ApplySuggestion] ${suggestionType} for ${issueId} not applicable: image already inside tagged content`);
+        const notApplicable = await prisma.aiAnalysis.update({
+          where: { jobId_issueId: { jobId, issueId } },
+          data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ALREADY_TAGGED_REASON, updatedAt: new Date() },
+        });
+        res.json({ success: true, data: { ...notApplicable, modification } });
+        return;
       }
 
       if (!modification.success) {

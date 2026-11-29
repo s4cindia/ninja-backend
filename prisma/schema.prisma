@@ -2398,6 +2398,9 @@ model AiAnalysis {
   /// analysis cost on a guaranteed repeat failure -- confirmed live on
   /// Math_Olszewski_PDF.pdf (2026-10-20): the same ~190 suggestion IDs failed
   /// with the identical error message in all 3 rounds.
+  /// 'not-applicable' (NOT_APPLICABLE_STATUS) is also terminal: nothing to apply
+  /// (e.g. the image is already inside tagged content); the reason is in
+  /// lastErrorReason. Not counted as outstanding work by Auto Mode.
   status               String   @default("pending")
   /// Incremented each time applyApprovedSuggestions fails to apply this row;
   /// reset to 0 whenever resolveSuggestionStatus detects the underlying

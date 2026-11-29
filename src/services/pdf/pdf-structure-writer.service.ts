@@ -73,7 +73,10 @@ import {
   type CellCoverageResult,
 } from './table-content-tagger';
 import type { TableCell, TableInfo } from './structure-analyzer.service';
-import { locateXObjectInvocation, findNearestMcidCandidatesForPosition } from './figure-content-tagger';
+import {
+  locateXObjectInvocation, findNearestMcidCandidatesForPosition,
+  xObjectInvocationStacks, markedContentStackAt, innermostMcid, type OpenMarkedContent,
+} from './figure-content-tagger';
 import { locateTextRun, locateEnclosingTextObject, computeCtmAt, findPrecedingColor, type TextRunMatch } from './contrast-content-stream';
 import { MIN_APPLY_CONFIDENCE, resolveSourceColor } from './pdf-contrast-writer.service';
 import { verifyStillNoDetectableInk } from './color-contrast-verification';
@@ -101,6 +104,13 @@ import {
 export interface FixResult {
   issueId: string;
   success: boolean;
+  /**
+   * True for a deliberate no-op (always with success: true): nothing was
+   * wrong to fix, so nothing changed. Callers must count it as neither an
+   * applied fix nor a failure -- e.g. buildFigureFromImage for an image that
+   * is already inside tagged content.
+   */
+  skipped?: boolean;
   before: string;
   after: string;
   error?: string;
@@ -3190,6 +3200,7 @@ export class PdfStructureWriterService {
         anchorMode: 'after' | 'before';
       };
       const validEntries: ValidEntry[] = [];
+      let doStacks: Map<number, OpenMarkedContent[]> | null = null;
       for (const img of pageImages) {
         // The `index` slot is the occurrence ordinal (0-based) of THIS
         // specific invocation among every same-named XObject invocation on
@@ -3209,6 +3220,23 @@ export class PdfStructureWriterService {
         const range = locateXObjectInvocation(pageContent, xObjectName, occurrence);
         if (!range) {
           results.push({ issueId: img.imageId, success: false, before: 'unknown', after: 'unknown', error: `No "/${xObjectName} Do" invocation found at occurrence ${occurrence} on page ${pageNumber}` });
+          continue;
+        }
+        // An image whose Do already sits inside a sequence carrying an MCID
+        // (typically an existing Figure's) is already tagged, whatever the
+        // caller's Figure lookup concluded -- wrapping it would nest a second
+        // Figure MCID inside the first (QC Theme E, item 7). Reported as a
+        // no-op skip (success, skipped), not a failure, and the page is left
+        // untouched. The page's Do stacks come from one scan, built on first
+        // use; the per-offset rescan is only a fallback for a range the
+        // tokenizer didn't see as a real Do (e.g. the text sat in a string).
+        doStacks ??= xObjectInvocationStacks(pageContent);
+        const enclosing = innermostMcid(doStacks.get(range.start) ?? markedContentStackAt(pageContent, range.start));
+        if (enclosing) {
+          results.push({
+            issueId: img.imageId, success: true, skipped: true, before: 'already tagged',
+            after: `unchanged: "/${xObjectName} Do" on page ${pageNumber} is already inside tagged content (/${enclosing.tag} MCID ${enclosing.mcid}) -- no second Figure MCID nested inside it`,
+          });
           continue;
         }
         // Try every nearby-text MCID candidate, nearest first, not just the

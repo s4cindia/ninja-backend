@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt } from '../../../../src/services/pdf/ai-analysis.service';
+import { resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS } from '../../../../src/services/pdf/ai-analysis.service';
 
 const FP = 'MATTERHORN-13-001:img_p150_0_Im0';
 
@@ -111,6 +111,23 @@ describe('resolveSuggestionStatus', () => {
     const suggestion = { suggestionType: 'alt-text', value: 'A green pear' };
 
     expect(resolveSuggestionStatus(existing, suggestion, FP, 'apply-to-pdf').status).toBe('pending');
+  });
+
+  // QC Theme E, item 7: an already-tagged image's suggestion goes terminal
+  // 'not-applicable'. The next analysis pass must not hand it back to
+  // 'pending', or Auto Mode would count it as outstanding work again.
+  it('preserves "not-applicable" across a re-analysis while the finding is unchanged', () => {
+    const existing = { status: NOT_APPLICABLE_STATUS, suggestionType: 'alt-text', value: 'A red apple', issueFingerprint: FP };
+    const suggestion = { suggestionType: 'alt-text', value: 'A red apple' };
+
+    expect(resolveSuggestionStatus(existing, suggestion, FP, 'apply-to-pdf').status).toBe('not-applicable');
+  });
+
+  it('resets "not-applicable" to the default status when the finding genuinely changed', () => {
+    const existing = { status: NOT_APPLICABLE_STATUS, suggestionType: 'alt-text', value: 'A red apple', issueFingerprint: FP };
+    const suggestion = { suggestionType: 'alt-text', value: 'A red apple' };
+
+    expect(resolveSuggestionStatus(existing, suggestion, 'MATTERHORN-13-001:img_p151_0_Im0', 'apply-to-pdf').status).toBe('pending');
   });
 
   // QC brief Theme B (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):

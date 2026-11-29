@@ -2622,3 +2622,78 @@ describe('autoRemediationLoopService.maybeAutoResume (via reconcileAllOrphanedRu
     expect(startSpy).toHaveBeenCalledWith(new ComparisonTrialAutoRemediationDriver('trial-1'));
   });
 });
+
+// QC Theme E, item 7 (#927): an alt-text suggestion for an image that is
+// already inside tagged content is skipped by applyApprovedSuggestions and
+// left terminal 'not-applicable'. Auto Mode must treat a job whose only
+// remaining rows are like that exactly as a job with nothing left. The
+// actionable-work count runs against an in-memory row store that honours
+// the loop's real `where` (status in pending/approved, applyMode,
+// suggestionType not ALWAYS_MANUAL, appliedButUnresolved not true), so the
+// test exercises the actual query rather than a canned number.
+describe('autoRemediationLoopService.startAutoLoop -- not-applicable rows (QC Theme E item 7)', () => {
+  type Row = { status: string; applyMode: string; suggestionType: string; appliedButUnresolved?: boolean };
+
+  const matches = (row: Row, where: Record<string, any>): boolean =>
+    Object.entries(where).every(([k, cond]) => {
+      if (k === 'jobId') return true;
+      const v = (row as any)[k];
+      if (cond && typeof cond === 'object' && 'in' in cond) return cond.in.includes(v);
+      if (cond && typeof cond === 'object' && 'not' in cond) return v !== cond.not;
+      return v === cond;
+    });
+
+  const runWith = async (rows: Row[], overrides: Record<string, unknown> = {}) => {
+    vi.resetAllMocks();
+    vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ autoEscalateOnStallDefault: false } as any);
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoColorContrastMode: 'apply-to-pdf', ...overrides }) as any);
+    mockLockAcquired(7);
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', tenantId: 'tenant-1', output: {}, autoEscalateOnStall: null } as any);
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValue({ analyzed: rows.length, skipped: 0 } as any);
+    vi.mocked(prisma.aiAnalysis.count).mockImplementation((async (args: { where: Record<string, any> }) =>
+      rows.filter(r => matches(r, args.where)).length) as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 0 } as any);
+    vi.mocked(aiAnalysisService.applyApprovedSuggestions).mockResolvedValue({ applied: 0, failed: 0, errors: [] } as any);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    const stopCall = vi.mocked(prisma.comparisonTrial.update).mock.calls
+      .map(([arg]) => arg as any)
+      .find(arg => arg.data?.autoStatus === 'stopped');
+    return {
+      stopReason: stopCall?.data.autoStopReason,
+      analyzeCalls: vi.mocked(aiAnalysisService.analyzeJob).mock.calls.length,
+      applyCalls: vi.mocked(aiAnalysisService.applyApprovedSuggestions).mock.calls.length,
+      reauditCalls: vi.mocked(pdfReauditService.reauditAndCompare).mock.calls.length,
+      trialUpdates: vi.mocked(prisma.comparisonTrial.update).mock.calls.length,
+    };
+  };
+
+  const notApplicable = (suggestionType: string): Row => ({ status: 'not-applicable', applyMode: 'apply-to-pdf', suggestionType });
+
+  it('a job whose only remaining rows are not-applicable stops exactly like a job with nothing left (converged, round 1, nothing applied)', async () => {
+    const empty = await runWith([]);
+    const onlySkipped = await runWith([notApplicable('alt-text'), notApplicable('alt-text-improvement'), notApplicable('alt-text')]);
+
+    expect(empty).toEqual({ stopReason: 'converged', analyzeCalls: 1, applyCalls: 0, reauditCalls: 0, trialUpdates: 2 });
+    expect(onlySkipped).toEqual(empty);
+  });
+
+  it('not-applicable rows next to applied/failed/rejected ones still leave nothing outstanding', async () => {
+    const result = await runWith([
+      notApplicable('alt-text'),
+      { status: 'applied', applyMode: 'apply-to-pdf', suggestionType: 'alt-text' },
+      { status: 'failed', applyMode: 'apply-to-pdf', suggestionType: 'heading-fix' },
+      { status: 'rejected', applyMode: 'apply-to-pdf', suggestionType: 'alt-text' },
+    ]);
+    expect(result.stopReason).toBe('converged');
+    expect(result.applyCalls).toBe(0);
+  });
+
+  it('control: the same row left "approved" WOULD count as outstanding work -- which is why it is made terminal', async () => {
+    const result = await runWith([{ status: 'approved', applyMode: 'apply-to-pdf', suggestionType: 'alt-text' }], { autoMaxRounds: 1 });
+    expect(result.applyCalls).toBe(1);
+    expect(result.stopReason).not.toBe('converged');
+  });
+});
+

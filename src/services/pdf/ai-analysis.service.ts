@@ -191,6 +191,17 @@ const MANUAL_IF_COMPLEX_IMAGE_TYPES = new Set(['diagram', ...CHART_TYPES]);
 // particular instance ends up routed to manual review.
 const DIAGRAM_OR_CHART_TYPES = new Set(['diagram', ...CHART_TYPES]);
 
+/**
+ * Terminal AiAnalysis status for a suggestion that has nothing to apply
+ * (QC Theme E, item 7): the image is already inside tagged content, so no
+ * Figure is built and no alt text written. Neither applied nor failed, and
+ * excluded from Auto Mode's outstanding-work count (which only counts
+ * pending/approved rows), so a job whose remaining rows are all
+ * not-applicable converges like a job with nothing left.
+ */
+export const NOT_APPLICABLE_STATUS = 'not-applicable';
+export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
+
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
 const ALT_TEXT_MISSING_CODES = new Set(['MATTERHORN-13-001', 'MATTERHORN-13-002', 'ALT-TEXT-MISSING']);
@@ -808,7 +819,9 @@ export function resolveSuggestionStatus(
       : { status: defaultStatus, appliedButUnresolved: false, findingUnchanged: false, reviewCompleted: false };
   }
 
-  if (!existing || (existing.status !== 'applied' && existing.status !== 'failed')) {
+  // NOT_APPLICABLE_STATUS is terminal the same way 'failed' is: kept while
+  // the finding is unchanged, reset when it genuinely changes.
+  if (!existing || (existing.status !== 'applied' && existing.status !== 'failed' && existing.status !== NOT_APPLICABLE_STATUS)) {
     return { status: defaultStatus, appliedButUnresolved: false, findingUnchanged: false, reviewCompleted: false };
   }
 
@@ -5694,15 +5707,20 @@ class AiAnalysisService {
    * setAltText's own existing "No Figure element" error reports it
    * naturally per-suggestion afterward, the same bail-rather-than-guess
    * behavior as every other writer in these apply paths.
+   *
+   * Returns the imageIds buildFigureFromImage skipped as a no-op because the
+   * image is already inside tagged content (QC Theme E, item 7): callers
+   * treat their alt-text suggestions as skipped, neither applied nor failed.
    */
   async ensureFigureForImages(
     doc: PDFDocument,
     pdfBuffer: Buffer,
     fileName: string,
     imageIds: string[]
-  ): Promise<void> {
+  ): Promise<Set<string>> {
+    const alreadyTagged = new Set<string>();
     const missing = imageIds.filter(id => !pdfModifierService.resolveFigureForImage(doc, id));
-    if (missing.length === 0) return;
+    if (missing.length === 0) return alreadyTagged;
 
     let parsedForImages: ParsedPDF | null = null;
     try {
@@ -5741,6 +5759,10 @@ class AiAnalysisService {
 
       if (images.length > 0) {
         const results = await pdfStructureWriterService.buildFigureFromImage(doc, parsedForImages, images);
+        for (const r of results) if (r.skipped) alreadyTagged.add(r.issueId);
+        if (alreadyTagged.size > 0) {
+          logger.info(`[AiAnalysis] buildFigureFromImage: ${alreadyTagged.size}/${results.length} image(s) already inside tagged content -- skipped, no Figure built`);
+        }
         const failures = results.filter(r => !r.success);
         if (failures.length > 0) {
           logger.warn(`[AiAnalysis] buildFigureFromImage: ${failures.length}/${results.length} image(s) could not get a Figure built -- setAltText will fail honestly for these`);
@@ -5760,6 +5782,7 @@ class AiAnalysisService {
         await pdfParserService.close(parsedForImages).catch(() => {});
       }
     }
+    return alreadyTagged;
   }
 
   /**
@@ -5930,9 +5953,14 @@ class AiAnalysisService {
     const altTextImageIds = approved
       .filter(a => ALT_TEXT_FIGURE_TYPES.has(a.suggestionType))
       .map(a => elementById.get(a.issueId) ?? a.issueId);
-    if (altTextImageIds.length > 0) {
-      await this.ensureFigureForImages(doc, pdfBuffer, fileName, altTextImageIds);
-    }
+    // Images already inside tagged content (QC Theme E, item 7): their
+    // alt-text suggestions are skipped below as no-ops -- not applied, not
+    // failed, not counted by the circuit breaker or the retry cap.
+    const alreadyTaggedImageIds = altTextImageIds.length > 0
+      ? await this.ensureFigureForImages(doc, pdfBuffer, fileName, altTextImageIds)
+      : new Set<string>();
+    const alreadyTaggedSkippedByType: Record<string, number> = {};
+    const alreadyTaggedIssueIds = new Set<string>();
 
     // table-artifact-fix, table-from-layout-fix, table-header-fix, and
     // table-header-fix-column issues all resolve their target /Table struct
@@ -6319,6 +6347,28 @@ class AiAnalysisService {
     // pass below, unchanged either way.
     const applyOneSuggestion = async (analysis: (typeof approved)[number]): Promise<void> => {
       const { suggestionType, value, issueId, issueFingerprint } = analysis;
+
+      // Checked before the circuit breaker: a no-op is never a failure, even
+      // after the breaker has tripped for this type. Matched on both the id
+      // the Figure pre-pass used and the element id the branch below would
+      // use (they differ only for a fingerprint-resolved issue). The row
+      // becomes terminal NOT_APPLICABLE_STATUS with the reason: left
+      // 'approved' it would still count as outstanding work in Auto Mode's
+      // convergence check (pending+approved apply-to-pdf rows), so the loop
+      // would stall instead of converging.
+      if (alreadyTaggedImageIds.size > 0 && ALT_TEXT_FIGURE_TYPES.has(suggestionType)) {
+        const element = resolveIssue(issueId, issueFingerprint).element ?? elementById.get(issueId) ?? issueId;
+        if (alreadyTaggedImageIds.has(element) || alreadyTaggedImageIds.has(elementById.get(issueId) ?? issueId)) {
+          alreadyTaggedSkippedByType[suggestionType] = (alreadyTaggedSkippedByType[suggestionType] ?? 0) + 1;
+          alreadyTaggedIssueIds.add(issueId);
+          await prisma.aiAnalysis.update({
+            where: { jobId_issueId: { jobId, issueId } },
+            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ALREADY_TAGGED_REASON, updatedAt: new Date() },
+          });
+          broadcastApplyProgress();
+          return;
+        }
+      }
 
       if (circuitBrokenTypes.has(suggestionType)) {
         failed++;
@@ -6890,6 +6940,7 @@ class AiAnalysisService {
     const failedIssueIds = new Set(errors.map((e) => e.issueId));
     const suggestionTypeBreakdown: Record<string, { applied: number; failed: number }> = {};
     for (const analysis of approved) {
+      if (alreadyTaggedIssueIds.has(analysis.issueId)) continue; // a no-op skip is neither
       const entry = suggestionTypeBreakdown[analysis.suggestionType] ?? { applied: 0, failed: 0 };
       if (failedIssueIds.has(analysis.issueId)) entry.failed += 1;
       else entry.applied += 1;
@@ -6897,6 +6948,9 @@ class AiAnalysisService {
     }
     if (Object.keys(staleSkippedByType).length > 0) {
       logger.warn(`[AiAnalysis] applyApprovedSuggestions: staleSkipped=${JSON.stringify(staleSkippedByType)}`);
+    }
+    if (Object.keys(alreadyTaggedSkippedByType).length > 0) {
+      logger.info(`[AiAnalysis] applyApprovedSuggestions: alreadyTaggedSkipped=${JSON.stringify(alreadyTaggedSkippedByType)}`);
     }
 
     // Capped so a round with thousands of failures doesn't blow up the
