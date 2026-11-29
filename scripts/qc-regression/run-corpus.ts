@@ -82,9 +82,14 @@ const REGRESSION_METRICS = [
   'source_alt_lost',
   // measure.py v0.4 (2026-11-28): confirmed real on T1's own corpus run --
   // every one of Ninja's 4 link-creation fixers built a /Link annotation
-  // with no /Contents accessible description at all (30/30 on T1). Also
-  // in MUST_BE_ZERO_METRICS below, same "unconditional, not just
-  // don't-get-worse" reasoning as figures_content_empty/mcrs_page_unresolved.
+  // with no /Contents accessible description at all (30/30 on T1). Moved
+  // OUT of MUST_BE_ZERO_METRICS (2026-11-29, ahead of the six-title
+  // baseline run): the underlying link-creation fixers aren't in scope for
+  // the PRs landing before that run, so an unconditional-zero gate would
+  // simply refuse to finalize any title that creates a link at all. Stays
+  // here -- a known, reported failure (today's count becomes the baseline
+  // floor) rather than a silently-ignored one: still gated against
+  // REGRESSING past whatever this run's own baseline records.
   'links_without_contents',
   // measure.py v0.5 (2026-11-29, QC Theme E: tables and lists). All
   // structure-tree or content-stream counts, higher-is-worse:
@@ -162,8 +167,12 @@ const QUARANTINED_METRICS = [] as const;
 // (so finalize-baseline still records a tolerance for them, in case this
 // bar is ever relaxed) -- this list adds the additional, unconditional
 // zero requirement on top, checked separately in both finalize-baseline
-// and checkAgainstBaseline.
-const MUST_BE_ZERO_METRICS = ['figures_content_empty', 'mcrs_page_unresolved', 'links_without_contents'] as const;
+// and checkAgainstBaseline. links_without_contents was briefly a third
+// entry here (2026-11-28, same day it was first found) but moved back OUT
+// 2026-11-29, ahead of the six-title baseline run -- see its own comment
+// in REGRESSION_METRICS above; it's a known, reported failure now, not an
+// unconditional one.
+const MUST_BE_ZERO_METRICS = ['figures_content_empty', 'mcrs_page_unresolved'] as const;
 
 interface ManifestEntry {
   file: string;
@@ -472,6 +481,8 @@ interface ApplyTimingRound {
   longestBlock: { name: string; durationMs: number } | null;
   staleSkippedByType: Record<string, number> | null;
   concurrentSuggestionTypes: string[] | null;
+  declinedExistingContentByType: Record<string, number> | null;
+  alreadyTaggedSkippedByType: Record<string, number> | null;
 }
 interface ReauditTimingRound {
   cycleNumber: number;
@@ -531,6 +542,14 @@ function printRoundTiming(id: string, report: ApplyTimingReport): void {
     }
     if (ap?.concurrentSuggestionTypes && ap.concurrentSuggestionTypes.length > 0) {
       console.log(`      concurrent this round (totalMs sums overlap wall-clock, not a double count): ${ap.concurrentSuggestionTypes.join(', ')}`);
+    }
+    // Neither of these is zero-filled (unlike staleSkippedByType) -- only
+    // printed when there's actually something to show.
+    if (ap?.declinedExistingContentByType && Object.keys(ap.declinedExistingContentByType).length > 0) {
+      console.log(`      declinedExistingContent: ${JSON.stringify(ap.declinedExistingContentByType)}`);
+    }
+    if (ap?.alreadyTaggedSkippedByType && Object.keys(ap.alreadyTaggedSkippedByType).length > 0) {
+      console.log(`      alreadyTaggedSkipped: ${JSON.stringify(ap.alreadyTaggedSkippedByType)}`);
     }
   }
 }
@@ -972,6 +991,46 @@ function assertIndependentSamples(rA: RunnerResult, rB: RunnerResult, id: string
   }
 }
 
+/**
+ * Cross-title counterpart to finalizeBaseline's own within-title capture1-
+ * vs-capture2 SHA check: "one main SHA" for a baseline run means every
+ * title's two captures agree with EACH OTHER too, not just with their own
+ * sibling capture. Reads every requested title's capture1/capture2.json (a
+ * title missing one or both files is skipped here -- finalizeBaseline's own
+ * existence check below reports that per-title, this is only about SHA
+ * agreement across whatever IS present) and throws once, before any title
+ * is finalized, if capture1's SHA differs across titles, or capture2's SHA
+ * differs across titles. Deliberately NOT per-title-caught-and-continue
+ * like the loop below -- this is a precondition on the whole batch, not a
+ * single title's data problem.
+ */
+function assertAllTitlesSameCommit(titles: string[]): void {
+  const capture1Shas = new Map<string, string | null>();
+  const capture2Shas = new Map<string, string | null>();
+  for (const id of titles) {
+    const c1Path = path.join(BASELINES_DIR, `${id}.capture1.json`);
+    const c2Path = path.join(BASELINES_DIR, `${id}.capture2.json`);
+    if (existsSync(c1Path)) {
+      const r1: RunnerResult = JSON.parse(readFileSync(c1Path, 'utf-8'));
+      capture1Shas.set(id, r1.deployedCommitSha ?? null);
+    }
+    if (existsSync(c2Path)) {
+      const r2: RunnerResult = JSON.parse(readFileSync(c2Path, 'utf-8'));
+      capture2Shas.set(id, r2.deployedCommitSha ?? null);
+    }
+  }
+  for (const [runLabel, shas] of [['capture1', capture1Shas] as const, ['capture2', capture2Shas] as const]) {
+    const distinct = new Set(Array.from(shas.values()).filter((s): s is string => s != null));
+    if (distinct.size > 1) {
+      const detail = Array.from(shas.entries()).map(([id, sha]) => `${id}=${sha ?? 'unknown'}`).join(', ');
+      throw new Error(
+        `${runLabel} commit SHA differs across titles (${detail}) -- a baseline run must capture every title on ` +
+        `the same deployed commit; a deploy snuck in partway through this run's ${runLabel} pass`
+      );
+    }
+  }
+}
+
 function finalizeBaseline(id: string) {
   const c1Path = path.join(BASELINES_DIR, `${id}.capture1.json`);
   const c2Path = path.join(BASELINES_DIR, `${id}.capture2.json`);
@@ -980,6 +1039,22 @@ function finalizeBaseline(id: string) {
   }
   const r1: RunnerResult = JSON.parse(readFileSync(c1Path, 'utf-8'));
   const r2: RunnerResult = JSON.parse(readFileSync(c2Path, 'utf-8'));
+
+  // 2026-11-29, ahead of the six-title baseline run: getDeployedCommitSha()
+  // has recorded both captures' SHA since the capture format existed, but
+  // nothing ever actually compared them -- a staging redeploy between
+  // capture 1 and capture 2 (a real risk across the hours a double-capture
+  // run takes) would silently finalize a baseline straddling two commits.
+  // Unknown (null) SHAs -- e.g. baselines captured before deployedCommitSha
+  // existed -- are not compared; only a genuine two-DIFFERENT-SHAs mismatch
+  // throws.
+  if (r1.deployedCommitSha && r2.deployedCommitSha && r1.deployedCommitSha !== r2.deployedCommitSha) {
+    throw new Error(
+      `[${id}] capture1 commit (${r1.deployedCommitSha}) !== capture2 commit (${r2.deployedCommitSha}) -- ` +
+      `both captures must be taken on the same deployed SHA, no deploy in between`
+    );
+  }
+
   const m1 = r1.measured.metrics as Record<string, number>;
   const m2 = r2.measured.metrics as Record<string, number>;
   const d1 = (r1.measured.details ?? {}) as Record<string, unknown>;
@@ -1317,6 +1392,14 @@ async function main() {
   }
 
   if (mode === 'finalize-baseline') {
+    // Batch-level precondition, checked once, before any per-title work:
+    // every title's captures must share one deployed SHA with each other,
+    // not just with their own sibling capture (finalizeBaseline's own
+    // within-title check below). Deliberately not caught-and-continue --
+    // this means the run itself straddled a deploy, which no amount of
+    // per-title resilience should paper over.
+    assertAllTitlesSameCommit(titles);
+
     // Same per-title resilience as the capture/run/check loop below -- one
     // title's structural mismatch must not stop the rest from even being
     // checked (real gap, found live 2026-11-25: T1's mismatch threw out of

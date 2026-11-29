@@ -76,6 +76,15 @@ export interface LogCycleEventInput {
    * only ever populated on 'apply_fixes'. See the Prisma field's own doc
    * comment. */
   concurrentSuggestionTypes?: string[];
+  /** Per-suggestion-type count of a setAltText/setLinkAltText decline
+   * (a real existing alt/link description the never-replace-existing-
+   * content guard correctly refused to overwrite) -- only ever populated
+   * on 'apply_fixes'. See the Prisma field's own doc comment. */
+  declinedExistingContentByType?: Record<string, number>;
+  /** Per-suggestion-type count of the QC Theme E item 7 no-op skip (image
+   * already inside tagged content) -- only ever populated on
+   * 'apply_fixes'. See the Prisma field's own doc comment. */
+  alreadyTaggedSkippedByType?: Record<string, number>;
 }
 
 class RemediationCycleHistoryService {

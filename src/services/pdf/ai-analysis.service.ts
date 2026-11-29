@@ -7107,6 +7107,8 @@ class AiAnalysisService {
         longestBlock: longestBlock ?? undefined,
         staleSkippedByType,
         concurrentSuggestionTypes,
+        declinedExistingContentByType,
+        alreadyTaggedSkippedByType,
       });
       return { applied, failed, errors };
     }
@@ -7149,6 +7151,8 @@ class AiAnalysisService {
       longestBlock: longestBlock ?? undefined,
       staleSkippedByType,
       concurrentSuggestionTypes,
+      declinedExistingContentByType,
+      alreadyTaggedSkippedByType,
     });
 
     return { applied, failed, errors, modifiedBuffer, fileName };

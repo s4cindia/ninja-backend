@@ -192,6 +192,8 @@ router.get('/reports/apply-timing/:jobId', authenticate, async (req: Request, re
         longestBlock: e.longestBlock,
         staleSkippedByType: e.staleSkippedByType,
         concurrentSuggestionTypes: e.concurrentSuggestionTypes,
+        declinedExistingContentByType: e.declinedExistingContentByType,
+        alreadyTaggedSkippedByType: e.alreadyTaggedSkippedByType,
       }));
     const reauditRounds = events
       .filter((e) => e.action === 'reaudit')
