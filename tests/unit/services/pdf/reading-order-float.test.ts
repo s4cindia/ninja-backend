@@ -133,7 +133,7 @@ describe('findFloatInterruptions', () => {
     expect(findFloatInterruptions(doc)).toHaveLength(0);
   });
 
-  it('declines (anchor === null) when the misplaced range is nested inside a single flow child rather than between two', async () => {
+  it('anchors after the host run when the misplaced range was carved out of the own content of a single flow child (F-24)', async () => {
     const doc = await PDFDocument.create();
     const page1 = doc.addPage([400, 600]);
     const page2 = doc.addPage([400, 600]);
@@ -168,7 +168,12 @@ describe('findFloatInterruptions', () => {
     const results = findFloatInterruptions(doc);
     expect(results).toHaveLength(1);
     expect(results[0].misplacedRef.objectNumber).toBe(tableWrapperRef.objectNumber);
-    expect(results[0].anchor).toBeNull();
+    // Previously declined (MANUAL). The table's content sits inside `wide`'s own
+    // run (MCIDs 0 and 2 surround it), so it now goes right after that run.
+    expect(results[0].anchor).not.toBeNull();
+    expect(results[0].anchor!.mode).toBe('after-interrupted-host');
+    expect(results[0].anchor!.afterRef.objectNumber).toBe(wide.objectNumber);
+    expect(results[0].anchor!.spliceParent.objectNumber).toBe(flowRef.objectNumber);
   });
 
   it('finds an anchor one level deeper when the misplaced range is nested inside a single /LI of an /L list (the real, common Karsaklian shape)', async () => {
