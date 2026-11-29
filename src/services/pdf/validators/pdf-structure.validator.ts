@@ -19,6 +19,7 @@ import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/c
 import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
 import { findPdfXClaims, PDFX_CLAIM_CODE } from '../pdfx-claim';
+import { findNestedListsInItems, LIST_NESTED_L_IN_LI_CODE } from '../list-structure-legality';
 
 // validateUntaggedContent's own recurring-decorative-curve refinement (see
 // that method's doc comment for the full reasoning): a curve-containing
@@ -310,6 +311,27 @@ class PDFStructureValidator {
       }
     } catch (err) {
       logger.debug(`[PDFStructureValidator] Could not check for a PDF/X claim: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // A nested /L directly in an /LI instead of inside its /LBody (QC
+    // Theme E item 5); see list-structure-legality.ts.
+    try {
+      const nested = findNestedListsInItems(parsedPdf.pdfLibDoc);
+      if (nested.length > 0) {
+        const pages = [...new Set(nested.map((n) => n.pageNumber).filter((p): p is number => p !== undefined))].sort((a, b) => a - b);
+        issues.push(this.createIssue({
+          source: 'pdf-structure',
+          severity: 'moderate',
+          code: LIST_NESTED_L_IN_LI_CODE,
+          message: `${nested.length} list item(s) hold a nested list directly instead of inside their list body (LBody)`,
+          location: pages.length > 0 ? `Pages ${pages.join(', ')}` : 'Structure tree',
+          suggestion: 'Move each nested list (L) inside its list item\'s LBody; a list item may contain only Lbl and LBody.',
+          category: 'structure',
+          pageNumber: pages[0] ?? 1,
+        }));
+      }
+    } catch (err) {
+      logger.debug(`[PDFStructureValidator] Could not check list-item children: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // Validate heading hierarchy (Matterhorn 14-003, WCAG 2.4.6)

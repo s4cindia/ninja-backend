@@ -1662,3 +1662,44 @@ function createMockStructure(options: {
     },
   };
 }
+
+describe('PDFStructureValidator: nested list directly in a list item (LIST-NESTED-L-IN-LI)', () => {
+  /** Document > L > LI [LBody(0), nested]; `nestedInBody` puts the nested L inside the LBody instead. */
+  async function listDoc(nestedInBody: boolean): Promise<ParsedPDF['pdfLibDoc']> {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    const page2 = doc.addPage([612, 792]);
+    const reg = (o: Record<string, unknown>) => doc.context.register(doc.context.obj(o as never));
+    const innerLi = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('LI'), K: [reg({ S: PDFName.of('LBody'), K: 1 })] });
+    const nested = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('L'), K: [innerLi] });
+    const body = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('LBody'), K: nestedInBody ? [0, nested] : 0 });
+    const li = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('LI'), Pg: page2.ref, K: nestedInBody ? [body] : [body, nested] });
+    const list = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('L'), K: [li] });
+    doc.catalog.set(PDFName.of('StructTreeRoot'), reg({ Type: PDFName.of('StructTreeRoot'), K: [list] }));
+    return doc;
+  }
+
+  async function validate(pdfLibDoc: ParsedPDF['pdfLibDoc']) {
+    const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc };
+    vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+    vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+    vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(createMockStructure({
+      isTaggedPDF: true, hasProperHeadingHierarchy: true, hasDocumentLanguage: true, hasLogicalReadingOrder: true,
+    }));
+    return pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+  }
+
+  it('raises one document-wide issue with the count and the list item pages', async () => {
+    const result = await validate(await listDoc(false));
+    const issues = result.issues.filter(i => i.code === 'LIST-NESTED-L-IN-LI');
+    expect(issues).toHaveLength(1);
+    expect(issues[0].message).toContain('1 list item(s)');
+    expect(issues[0].location).toBe('Pages 2');
+    expect(issues[0].pageNumber).toBe(2);
+  });
+
+  it('raises nothing when the nested list is inside the LBody', async () => {
+    const result = await validate(await listDoc(true));
+    expect(result.issues.some(i => i.code === 'LIST-NESTED-L-IN-LI')).toBe(false);
+  });
+});
