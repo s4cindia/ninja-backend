@@ -239,13 +239,15 @@ describe('admin/reports.routes', () => {
       expect(mockListForJob).not.toHaveBeenCalled();
     });
 
-    it('splits apply_fixes and reaudit events into their own shaped arrays, ignoring other actions', async () => {
+    it('splits apply_fixes, reaudit, and ai_analysis events into their own shaped arrays', async () => {
       mockListForJob.mockResolvedValue([
         {
           action: 'ai_analysis',
           cycleNumber: 1,
           startedAt: new Date('2026-11-27T00:00:00Z'),
           completedAt: new Date('2026-11-27T00:00:05Z'),
+          costUsd: 0.05,
+          maxEventLoopLagMs: 120,
         },
         {
           action: 'reaudit',
@@ -258,6 +260,8 @@ describe('admin/reports.routes', () => {
           saveMs: null,
           parseMs: 1234,
           timingByValidatorLaneMs: { 'Structure & Tags': 500, 'Alt Text': 300 },
+          maxEventLoopLagMs: 450,
+          longestBlock: { name: 'Structure & Tags', durationMs: 500 },
         },
         {
           action: 'apply_fixes',
@@ -268,6 +272,10 @@ describe('admin/reports.routes', () => {
           failedCount: 0,
           timingBySuggestionTypeMs: { ALT_TEXT: { count: 5, totalMs: 1200 } },
           saveMs: 300,
+          maxEventLoopLagMs: 80,
+          longestBlock: { name: 'ALT_TEXT', durationMs: 900 },
+          staleSkippedByType: { 'duplicate-figure-tiles-fix': 0, 'header-footer-varying-artifact-fix': 0, 'bookmark-title-regenerate': 0 },
+          concurrentSuggestionTypes: [],
         },
       ]);
       const res = await request(buildApp()).get('/admin/reports/apply-timing/job-1');
@@ -280,12 +288,24 @@ describe('admin/reports.routes', () => {
         appliedCount: 5,
         saveMs: 300,
         timingBySuggestionTypeMs: { ALT_TEXT: { count: 5, totalMs: 1200 } },
+        maxEventLoopLagMs: 80,
+        longestBlock: { name: 'ALT_TEXT', durationMs: 900 },
+        staleSkippedByType: { 'duplicate-figure-tiles-fix': 0, 'header-footer-varying-artifact-fix': 0, 'bookmark-title-regenerate': 0 },
+        concurrentSuggestionTypes: [],
       });
       expect(res.body.data.reauditRounds).toHaveLength(1);
       expect(res.body.data.reauditRounds[0]).toMatchObject({
         cycleNumber: 1,
         parseMs: 1234,
         timingByValidatorLaneMs: { 'Structure & Tags': 500, 'Alt Text': 300 },
+        maxEventLoopLagMs: 450,
+        longestBlock: { name: 'Structure & Tags', durationMs: 500 },
+      });
+      expect(res.body.data.aiAnalysisRounds).toHaveLength(1);
+      expect(res.body.data.aiAnalysisRounds[0]).toMatchObject({
+        cycleNumber: 1,
+        costUsd: 0.05,
+        maxEventLoopLagMs: 120,
       });
     });
   });

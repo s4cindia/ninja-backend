@@ -209,6 +209,12 @@ interface RunnerResult {
   // peak, so this script tracks the max client-side. null when the title
   // never produced a single heartbeat sample (e.g. zero rounds).
   peakRssBytes?: number | null;
+  // Per-round max event-loop lag/longest-block/staleSkipped/cost, straight
+  // from GET /admin/reports/apply-timing/:jobId -- see
+  // printRoundTiming's own doc comment. Persisted here (not just printed)
+  // so a saved run/capture JSON carries its own diagnostic detail without
+  // needing to re-query the job later.
+  roundTiming?: ApplyTimingReport;
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +451,91 @@ async function runAxes4Pac(jobId: string): Promise<unknown> {
 }
 
 // ---------------------------------------------------------------------------
+// Round-level timing/lag report (GET /admin/reports/apply-timing/:jobId --
+// see src/routes/admin/reports.routes.ts). Fetched and printed for every
+// run, not opt-in: this is exactly the data a T2-class ECS health-check
+// kill needs to diagnose, and it's a single cheap GET against data the
+// job's own run already produced -- no reason to make a reader go dig for
+// it separately. Requires the caller to be ADMIN (same QC_AUTH_TOKEN as
+// every other call here).
+// ---------------------------------------------------------------------------
+
+interface ApplyTimingRound {
+  cycleNumber: number;
+  startedAt: string;
+  completedAt: string;
+  appliedCount: number | null;
+  failedCount: number | null;
+  timingBySuggestionTypeMs: Record<string, { count: number; totalMs: number }> | null;
+  saveMs: number | null;
+  maxEventLoopLagMs: number | null;
+  longestBlock: { name: string; durationMs: number } | null;
+  staleSkippedByType: Record<string, number> | null;
+  concurrentSuggestionTypes: string[] | null;
+}
+interface ReauditTimingRound {
+  cycleNumber: number;
+  startedAt: string;
+  completedAt: string;
+  parseMs: number | null;
+  timingByValidatorLaneMs: Record<string, number> | null;
+  maxEventLoopLagMs: number | null;
+  longestBlock: { name: string; durationMs: number } | null;
+}
+interface AiAnalysisTimingRound {
+  cycleNumber: number;
+  startedAt: string;
+  completedAt: string;
+  costUsd: number | null;
+  maxEventLoopLagMs: number | null;
+}
+interface ApplyTimingReport {
+  jobId: string;
+  rounds: ApplyTimingRound[];
+  reauditRounds: ReauditTimingRound[];
+  aiAnalysisRounds: AiAnalysisTimingRound[];
+}
+
+async function fetchRoundTiming(jobId: string): Promise<ApplyTimingReport> {
+  const res = await api('GET', `/admin/reports/apply-timing/${jobId}`);
+  return res.data;
+}
+
+/** Prints one line per round (ai_analysis/apply_fixes/reaudit, aligned
+ * positionally by index -- runRound always calls them in that order, and
+ * apply_fixes/reaudit are simply absent for a round that found nothing
+ * actionable/applied nothing, same assumption a human reading the raw
+ * timestamps would make). Max event-loop lag and the longest single block
+ * are the two numbers that decide whether a slow round is "expensive but
+ * fine" or "the next ECS health-check kill" -- see RemediationCycleEvent.
+ * maxEventLoopLagMs/longestBlock's own doc comments. */
+function printRoundTiming(id: string, report: ApplyTimingReport): void {
+  const n = Math.max(report.aiAnalysisRounds.length, report.rounds.length, report.reauditRounds.length);
+  console.log(`  [${id}] round timing (ai_analysis / apply_fixes / reaudit max event-loop lag, longest block):`);
+  for (let i = 0; i < n; i++) {
+    const a = report.aiAnalysisRounds[i];
+    const ap = report.rounds[i];
+    const ra = report.reauditRounds[i];
+    const costStr = a?.costUsd != null ? `$${a.costUsd.toFixed(2)}` : '$?';
+    const aiLag = a?.maxEventLoopLagMs != null ? `${a.maxEventLoopLagMs}ms` : '-';
+    const applyLag = ap?.maxEventLoopLagMs != null ? `${ap.maxEventLoopLagMs}ms` : '-';
+    const applyBlock = ap?.longestBlock ? ` (longest: ${ap.longestBlock.name} ${ap.longestBlock.durationMs}ms)` : '';
+    const reauditLag = ra?.maxEventLoopLagMs != null ? `${ra.maxEventLoopLagMs}ms` : '-';
+    const reauditBlock = ra?.longestBlock ? ` (longest: ${ra.longestBlock.name} ${ra.longestBlock.durationMs}ms)` : '';
+    console.log(
+      `    round ${i + 1}: cost=${costStr} ai_analysis=${aiLag} apply_fixes=${applyLag}${applyBlock} reaudit=${reauditLag}${reauditBlock}`
+    );
+    const stale = ap?.staleSkippedByType;
+    if (stale && Object.values(stale).some((v) => v > 0)) {
+      console.log(`      staleSkipped: ${JSON.stringify(stale)}`);
+    }
+    if (ap?.concurrentSuggestionTypes && ap.concurrentSuggestionTypes.length > 0) {
+      console.log(`      concurrent this round (totalMs sums overlap wall-clock, not a double count): ${ap.concurrentSuggestionTypes.join(', ')}`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Deployed commit SHA (unauthenticated, not under /api/v1)
 // ---------------------------------------------------------------------------
 
@@ -542,9 +633,21 @@ async function runOne(id: string, entry: ManifestEntry, outDir: string, withAxes
     console.log(`  [${id}] altTextGuardRejections: ${altTextGuardRejections}`);
   }
 
+  let roundTiming: ApplyTimingReport | undefined;
+  try {
+    roundTiming = await fetchRoundTiming(jobId);
+    printRoundTiming(id, roundTiming);
+  } catch (err) {
+    // Non-fatal, same discipline as the observability fetch above -- a
+    // diagnostic-report failure must never fail an otherwise-successful
+    // capture.
+    console.error(`  [${id}] failed to fetch round timing (non-fatal): ${err instanceof Error ? err.message : err}`);
+  }
+
   return {
     id, axis: entry.axis, jobId, wallSeconds, aiCostUsd, rounds, stopReason, measured,
     zoneDetectionCache, altTextGuardRejections, peakRssBytes, ...(axes4 ? { axes4 } : {}),
+    ...(roundTiming ? { roundTiming } : {}),
   };
 }
 

@@ -9,6 +9,7 @@
  */
 
 import pLimit from 'p-limit';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createHash } from 'crypto';
 import { z } from 'zod';
 import { SchemaType, Schema } from '@google/generative-ai';
@@ -5837,6 +5838,13 @@ class AiAnalysisService {
     options: { includePending?: boolean } = {}
   ): Promise<ApplyApprovedSuggestionsResult> {
     const cycleStartedAt = new Date();
+    // Scoped to exactly this call's own work (enabled here, read+disabled
+    // right before each of this method's logEvent calls below) --
+    // independent of the separate continuous job.output.memoryHeartbeat
+    // sampler, which only ever retains its latest tick, never a per-call
+    // peak. See RemediationCycleEvent.maxEventLoopLagMs's own doc comment.
+    const applyEventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
+    applyEventLoopDelay.enable();
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) throw AppError.notFound('Job not found');
 
@@ -6242,6 +6250,13 @@ class AiAnalysisService {
     // discipline as suggestionTypeBreakdown's own doc comment.
     const timingBySuggestionTypeMs: Record<string, { count: number; totalMs: number }> = {};
     const SLOW_APPLY_LOG_THRESHOLD_MS = 5000;
+    // The single slowest individual applyOneSuggestion call this round --
+    // see RemediationCycleEvent.longestBlock's own doc comment. Deliberately
+    // NOT derived from timingBySuggestionTypeMs's per-type totals: a type
+    // applied under real concurrency (color-contrast-fix, below) can have a
+    // large totalMs that no single call actually took, so only a direct
+    // per-call max answers "which individual fixer call caused the lag."
+    let longestBlock: { name: string; durationMs: number } | null = null;
     const timedApply = async (analysis: (typeof approved)[number]): Promise<void> => {
       const t0 = Date.now();
       await applyOneSuggestion(analysis);
@@ -6250,6 +6265,9 @@ class AiAnalysisService {
       entry.count += 1;
       entry.totalMs += dt;
       timingBySuggestionTypeMs[analysis.suggestionType] = entry;
+      if (!longestBlock || dt > longestBlock.durationMs) {
+        longestBlock = { name: analysis.suggestionType, durationMs: dt };
+      }
 
       // Logged immediately (not aggregated until round-end like
       // timingBySuggestionTypeMs above) so a single slow call is visible
@@ -6295,7 +6313,20 @@ class AiAnalysisService {
     // Every one of this file's own "Stale batch result: ..." error strings
     // (fixDuplicateFigureTiles/fixHeaderFooterVaryingTaggedAsContent in
     // pdf-structure-writer.service.ts) is a deliberate, matched prefix.
-    const staleSkippedByType: Record<string, number> = {};
+    // Pre-seeded with every batch-eligible suggestionType at 0, not built up
+    // from nothing -- a prior version of the log line below only fired when
+    // this was non-empty, which is indistinguishable in CloudWatch from the
+    // line never having run at all on an all-zero round (confirmed: a
+    // 2026-11-29 T2 run with zero stale-skips left no trace to search for).
+    // See RemediationCycleEvent.staleSkippedByType's own doc comment.
+    const BATCH_ELIGIBLE_SUGGESTION_TYPES = [
+      'duplicate-figure-tiles-fix',
+      'header-footer-varying-artifact-fix',
+      'bookmark-title-regenerate',
+    ] as const;
+    const staleSkippedByType: Record<string, number> = Object.fromEntries(
+      BATCH_ELIGIBLE_SUGGESTION_TYPES.map((t) => [t, 0])
+    );
     // .includes, not .startsWith: header-footer-varying-artifact-fix joins
     // multiple per-page decline reasons with '; ', so a stale marker isn't
     // necessarily the first fragment.
@@ -6946,12 +6977,21 @@ class AiAnalysisService {
       else entry.applied += 1;
       suggestionTypeBreakdown[analysis.suggestionType] = entry;
     }
-    if (Object.keys(staleSkippedByType).length > 0) {
-      logger.warn(`[AiAnalysis] applyApprovedSuggestions: staleSkipped=${JSON.stringify(staleSkippedByType)}`);
-    }
+    // Unconditional now -- logged every round regardless of whether
+    // anything actually went stale, so an all-zero round still leaves a
+    // CloudWatch line to find (see staleSkippedByType's own doc comment for
+    // why the old gated version was indistinguishable from never running).
+    logger.warn(`[AiAnalysis] applyApprovedSuggestions: staleSkipped=${JSON.stringify(staleSkippedByType)}`);
     if (Object.keys(alreadyTaggedSkippedByType).length > 0) {
       logger.info(`[AiAnalysis] applyApprovedSuggestions: alreadyTaggedSkipped=${JSON.stringify(alreadyTaggedSkippedByType)}`);
     }
+
+    // See RemediationCycleEvent.concurrentSuggestionTypes' own doc comment:
+    // color-contrast-fix is the one type applied under real Promise.all/
+    // pLimit concurrency (the colorContrastSuggestions partition above), so
+    // its timingBySuggestionTypeMs totalMs can legitimately exceed this
+    // round's own wall-clock span.
+    const concurrentSuggestionTypes = colorContrastSuggestions.length > 0 ? ['color-contrast-fix'] : [];
 
     // Capped so a round with thousands of failures doesn't blow up the
     // history row -- the count is preserved even when the list is cut.
@@ -6962,6 +7002,8 @@ class AiAnalysisService {
         : undefined;
 
     if (applied === 0) {
+      applyEventLoopDelay.disable();
+      const maxEventLoopLagMs = Math.round(applyEventLoopDelay.max / 1e6);
       await remediationCycleHistoryService.logEvent({
         jobId,
         cycleNumber,
@@ -6975,6 +7017,10 @@ class AiAnalysisService {
         timingBySuggestionTypeMs,
         triggeredBy,
         startedAt: cycleStartedAt,
+        maxEventLoopLagMs: Number.isFinite(maxEventLoopLagMs) ? maxEventLoopLagMs : undefined,
+        longestBlock: longestBlock ?? undefined,
+        staleSkippedByType,
+        concurrentSuggestionTypes,
       });
       return { applied, failed, errors };
     }
@@ -6997,6 +7043,8 @@ class AiAnalysisService {
       data: { output: { ...currentOutput, remediatedFileUrl: savedPath, postRemediationStatus: 'pending' } as Prisma.InputJsonObject },
     });
 
+    applyEventLoopDelay.disable();
+    const maxEventLoopLagMs = Math.round(applyEventLoopDelay.max / 1e6);
     await remediationCycleHistoryService.logEvent({
       jobId,
       cycleNumber,
@@ -7011,6 +7059,10 @@ class AiAnalysisService {
       saveMs,
       triggeredBy,
       startedAt: cycleStartedAt,
+      maxEventLoopLagMs: Number.isFinite(maxEventLoopLagMs) ? maxEventLoopLagMs : undefined,
+      longestBlock: longestBlock ?? undefined,
+      staleSkippedByType,
+      concurrentSuggestionTypes,
     });
 
     return { applied, failed, errors, modifiedBuffer, fileName };

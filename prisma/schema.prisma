@@ -3155,6 +3155,54 @@ model RemediationCycleEvent {
   /// Text", "Color Contrast") for this round's own re-audit -- same
   /// incident as parseMs. Only ever populated on 'reaudit'.
   timingByValidatorLaneMs Json?
+  /// Peak event-loop delay (ms, node:perf_hooks monitorEventLoopDelay),
+  /// measured with a histogram scoped to exactly this stage's own work --
+  /// enabled right before and disabled right after the one call this event
+  /// represents (analyzeJob / applyApprovedSuggestions / reaudit­AndCompare),
+  /// independent of the separate continuous job.output.memoryHeartbeat
+  /// sampler. Follow-up to timingBySuggestionTypeMs/parseMs above: those
+  /// infer blocking from aggregate work time, which the apply_fixes
+  /// concurrent color-contrast pass (see concurrentSuggestionTypes) can
+  /// make misleading -- this is the direct measurement instead. Populated
+  /// on all three actions.
+  maxEventLoopLagMs       Int?
+  /// The single slowest unit of work inside this event, as { name,
+  /// durationMs } -- for apply_fixes, the slowest individual
+  /// applyOneSuggestion call (name = suggestionType); for reaudit, the
+  /// slowest validator lane (name = lane label, from
+  /// timingByValidatorLaneMs). Answers "which fixer/validator caused the
+  /// lag" directly, rather than requiring a reader to eyeball
+  /// timingBySuggestionTypeMs/timingByValidatorLaneMs for the max.  Not
+  /// populated on 'ai_analysis' (no comparable per-item breakdown there
+  /// yet). Null when the event has nothing to attribute to (e.g. an
+  /// apply_fixes round with zero suggestions attempted).
+  longestBlock            Json?
+  /// Per-suggestion-type count of a batched round-level precompute (see
+  /// pdf-structure-writer.service.ts's "Stale batch result" fixers) going
+  /// stale because an earlier suggestion in the SAME round already changed
+  /// the exact target -- benign, not a real failure (excluded from
+  /// recordApplyFailure/the circuit breaker), but worth seeing even when
+  /// every count is zero. Always includes every batch-eligible
+  /// suggestionType (duplicate-figure-tiles-fix, header-footer-varying-
+  /// artifact-fix, bookmark-title-regenerate) with a 0 where nothing went
+  /// stale, rather than omitting the field -- a prior version only logged
+  /// this (and only when non-empty), which is why a CloudWatch search for
+  /// it on a genuinely all-zero round found nothing. Only ever populated
+  /// on 'apply_fixes'.
+  staleSkippedByType      Json?
+  /// Suggestion types this apply_fixes round applied under real
+  /// Promise.all/pLimit concurrency (currently only ever
+  /// ["color-contrast-fix"], or omitted/empty when none ran that round) --
+  /// see applyApprovedSuggestions' own "Phase 2 (apply-loop parallelism)"
+  /// comment. For a listed type, its timingBySuggestionTypeMs totalMs is a
+  /// sum of durations that overlap in wall-clock time (several pages'
+  /// fixes ran at once), so it can legitimately exceed the round's own
+  /// startedAt-to-completedAt span -- that is NOT a double-count bug (no
+  /// suggestion is retried synchronously within a round; retries only
+  /// happen across rounds via failedAttempts/MAX_APPLY_ATTEMPTS), just real
+  /// concurrent work. This field exists so a reader doesn't have to
+  /// rediscover that the hard way. Only ever populated on 'apply_fixes'.
+  concurrentSuggestionTypes Json?
 
   @@index([jobId, cycleNumber])
 }
