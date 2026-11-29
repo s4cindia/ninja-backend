@@ -161,6 +161,35 @@ describe('PdfTableHeaderScopeValidator', () => {
     expect(result.issues.map(i => i.element)).toEqual(['table_p1_0', 'table_p1_1']);
   });
 
+  it('checks custom tags that /RoleMap maps to /Table, /TBody, /TR, /TH and /TD, and ignores them when unmapped', async () => {
+    const run = async (mapped: boolean) => {
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([612, 792]);
+      const el = (tag: string, extra: Record<string, unknown>) =>
+        doc.context.register(doc.context.obj({ S: PDFName.of(tag), ...extra } as never));
+      const headerRow = el('Row', { K: [el('Head', { Pg: page.ref }), el('Head', { Pg: page.ref })] });
+      const dataRow = el('Row', { K: [el('Data', { Pg: page.ref }), el('Data', { Pg: page.ref })] });
+      const body = el('Body', { K: [headerRow, dataRow] });
+      const table = el('Tbl', { Pg: page.ref, K: [body] });
+      const root = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [el('Document', { K: [table] })] });
+      if (mapped) {
+        root.set(PDFName.of('RoleMap'), doc.context.obj({
+          Tbl: PDFName.of('Table'), Body: PDFName.of('TBody'), Row: PDFName.of('TR'), Head: PDFName.of('TH'), Data: PDFName.of('TD'),
+        }));
+      }
+      doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(root));
+      return pdfTableHeaderScopeValidator.validate({ pdfLibDoc: doc } as unknown as ParsedPDF);
+    };
+
+    const withMap = await run(true);
+    expect(withMap.issues.map((i) => i.code)).toEqual(['TABLE-HEADER-MISSING-SCOPE']);
+    expect(withMap.metadata).toEqual({ totalTables: 1, tablesWithMissingScope: 1, totalThCells: 2, thCellsMissingScope: 2 });
+
+    const withoutMap = await run(false);
+    expect(withoutMap.issues).toHaveLength(0);
+    expect(withoutMap.metadata.totalTables).toBe(0);
+  });
+
   it('returns no issues when the document has no structure tree at all', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([612, 792]);
