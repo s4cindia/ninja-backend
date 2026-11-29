@@ -3203,6 +3203,22 @@ model RemediationCycleEvent {
   /// concurrent work. This field exists so a reader doesn't have to
   /// rediscover that the hard way. Only ever populated on 'apply_fixes'.
   concurrentSuggestionTypes Json?
+  /// Per-suggestion-type count of a setAltText/setLinkAltText decline for
+  /// this apply_fixes event -- a real, non-generic existing alt/link
+  /// description the never-replace-existing-content guard correctly
+  /// refused to overwrite (isDeclinedExistingOverwrite). Neither applied
+  /// nor failed, not counted by the circuit breaker or the retry cap; the
+  /// row itself goes terminal 'not-applicable', not 'approved'. Unlike
+  /// staleSkippedByType, NOT zero-filled for every possible type -- only
+  /// ever has keys for types that actually had a decline this round. Only
+  /// ever populated on 'apply_fixes'.
+  declinedExistingContentByType Json?
+  /// Per-suggestion-type count of the QC Theme E item 7 no-op skip (the
+  /// image is already inside tagged content, so no second Figure is built
+  /// and no alt text written) for this apply_fixes event. Same no-op shape
+  /// as declinedExistingContentByType -- neither applied nor failed, not
+  /// zero-filled. Only ever populated on 'apply_fixes'.
+  alreadyTaggedSkippedByType Json?
 
   @@index([jobId, cycleNumber])
 }

@@ -524,6 +524,12 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
         expect(arg.data).toEqual({ status: 'not-applicable', lastErrorReason: expect.stringContaining('already inside tagged content'), updatedAt: expect.any(Date) });
       }
       expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('alreadyTaggedSkipped={"alt-text-decorative":5,"alt-text":20}'));
+      // Persisted into the cycle history too (RemediationCycleEvent.
+      // alreadyTaggedSkippedByType), not just logged -- the baseline run's
+      // own report reads this back via /admin/reports/apply-timing.
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ alreadyTaggedSkippedByType: { 'alt-text-decorative': 5, 'alt-text': 20 } })
+      );
     });
 
     // Review request, 2026-11-29 (alt-text/link-description overwrite
@@ -596,6 +602,12 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
         expect(arg.data.status).toBeUndefined();
       }
       expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('declinedExistingContent={"alt-text-improvement":25}'));
+      // Persisted into the cycle history too (RemediationCycleEvent.
+      // declinedExistingContentByType), not just logged -- the baseline
+      // run's own report reads this back via /admin/reports/apply-timing.
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ declinedExistingContentByType: { 'alt-text-improvement': 25 } })
+      );
     });
   });
 

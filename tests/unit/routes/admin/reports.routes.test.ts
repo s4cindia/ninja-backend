@@ -276,6 +276,8 @@ describe('admin/reports.routes', () => {
           longestBlock: { name: 'ALT_TEXT', durationMs: 900 },
           staleSkippedByType: { 'duplicate-figure-tiles-fix': 0, 'header-footer-varying-artifact-fix': 0, 'bookmark-title-regenerate': 0 },
           concurrentSuggestionTypes: [],
+          declinedExistingContentByType: { 'alt-text-improvement': 3 },
+          alreadyTaggedSkippedByType: { 'alt-text': 2 },
         },
       ]);
       const res = await request(buildApp()).get('/admin/reports/apply-timing/job-1');
@@ -292,6 +294,8 @@ describe('admin/reports.routes', () => {
         longestBlock: { name: 'ALT_TEXT', durationMs: 900 },
         staleSkippedByType: { 'duplicate-figure-tiles-fix': 0, 'header-footer-varying-artifact-fix': 0, 'bookmark-title-regenerate': 0 },
         concurrentSuggestionTypes: [],
+        declinedExistingContentByType: { 'alt-text-improvement': 3 },
+        alreadyTaggedSkippedByType: { 'alt-text': 2 },
       });
       expect(res.body.data.reauditRounds).toHaveLength(1);
       expect(res.body.data.reauditRounds[0]).toMatchObject({
