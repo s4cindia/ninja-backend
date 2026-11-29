@@ -804,7 +804,20 @@ export class PdfAiAnalysisController {
           // why this is shared with applyApprovedSuggestions's own bulk
           // path rather than duplicated).
           alreadyTagged = (await aiAnalysisService.ensureFigureForImages(doc, pdfBuffer, fileName, [elementId])).has(elementId);
-          modification = alreadyTagged ? ALREADY_TAGGED_NOOP : await pdfModifierService.setAltText(doc, elementId, value);
+          // alt-text-improvement only: an operator explicitly clicking
+          // "Apply" on this one suggestion has already reviewed it (unlike
+          // the Auto Mode batch path, which only ever reaches apply-to-pdf
+          // for this type when the existing alt was itself generic/empty --
+          // see analyzeAltTextImprovement's own doc comment) -- their
+          // explicit action is the review setAltText's own guard exists to
+          // require, so it's passed here, never for plain 'alt-text' (which
+          // should have no existing alt at all; the guard is the real
+          // backstop either way).
+          modification = alreadyTagged
+            ? ALREADY_TAGGED_NOOP
+            : await pdfModifierService.setAltText(doc, elementId, value, {
+                allowReplaceExisting: suggestionType === 'alt-text-improvement',
+              });
         } else if (suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
           // Unlike alt-text/alt-text-improvement, each of these only ever
           // exists for a Figure that already has alt text (glyph/formula:
@@ -813,7 +826,12 @@ export class PdfAiAnalysisController {
           // text) -- the element is guaranteed to exist already, so skip
           // ensureFigureForImages's own (otherwise pointless) full
           // document re-parse + image-extraction pass entirely.
-          modification = await pdfModifierService.setAltText(doc, elementId, value);
+          // strip-prefix: allowed to overwrite -- it surgically trims the
+          // SAME existing text, never a wholesale replacement with
+          // different content.
+          modification = await pdfModifierService.setAltText(doc, elementId, value, {
+            allowReplaceExisting: suggestionType === 'alt-text-strip-prefix',
+          });
         } else if (suggestionType === 'table-summary') {
           modification = await pdfModifierService.setTableSummary(doc, elementId, value);
         } else if (suggestionType === 'table-struct-summary-fix') {

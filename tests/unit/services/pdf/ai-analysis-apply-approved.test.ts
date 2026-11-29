@@ -1324,7 +1324,9 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     );
     expect(pdfParserService.close).toHaveBeenCalledWith(parsedPdf);
     // buildFigureFromImage ran BEFORE setAltText, and setAltText still went ahead.
-    expect(pdfModifierService.setAltText).toHaveBeenCalledWith({}, 'issue-1', 'A red apple');
+    // allowReplaceExisting: false -- plain 'alt-text' only ever fires for a
+    // Figure the validator found missing alt, so no override is needed.
+    expect(pdfModifierService.setAltText).toHaveBeenCalledWith({}, 'issue-1', 'A red apple', { allowReplaceExisting: false });
     expect(result.applied).toBe(1);
     expect(result.failed).toBe(0);
   });

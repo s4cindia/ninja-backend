@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFString, PDFDict, PDFArray, PDFRef, PDFNumber, StandardFonts, decodePDFRawStream, PDFRawStream } from 'pdf-lib';
-import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
+import { pdfModifierService, isGenericOrPlaceholderAlt } from '../../../../src/services/pdf/pdf-modifier.service';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import type { OrderableZone } from '../../../../src/services/zone-extractor/seam-c/reading-order';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
@@ -756,5 +756,197 @@ describe('setAltText — MCID-exact figure targeting', () => {
     };
     expect(actualOf(tableDicts[0])).toBe('None');
     expect(actualOf(tableDicts[1])).toBe('the sum from five to six');
+  });
+
+  /**
+   * Real incident, 2026-11-29: T3 (Whiting_186772, 408pp) lost ~100 of its
+   * 311 existing (publisher-authored) alt texts -- confirmed via
+   * measure.py's source_alt_lost. Root cause: analyzeAltTextImprovement
+   * always asked an AI model to "improve" existing alt and always got a
+   * replacement back, auto-applied with no check for whether the existing
+   * text was already fine. setAltText is the shared backstop every apply
+   * path (ai-analysis.service.ts, pdf-ai-analysis.controller.ts) now goes
+   * through -- these cover it directly, independent of that generation-side
+   * fix, since "whatever the suggestion path" means this guard can't rely
+   * on any one caller getting it right.
+   */
+  // 2026-11-29: deliberately narrow, per explicit review direction -- only
+  // empty/whitespace, the four bare words a real figure description would
+  // never consist of on its own (image/figure/photo/picture), and
+  // filename-like strings count as "safe to auto-overwrite". Anything else,
+  // including other generic-sounding words (e.g. "graphic", "icon", "logo"),
+  // is treated as real alt and is never replaced -- a false "this is real"
+  // (declining to overwrite junk) only costs an unnecessary manual review;
+  // a false "this is generic" (auto-replacing real content) loses the
+  // publisher's actual words, which is the whole incident this fix exists
+  // to close.
+  describe('isGenericOrPlaceholderAlt (narrow placeholder list)', () => {
+    it('treats empty and whitespace-only text as generic', () => {
+      expect(isGenericOrPlaceholderAlt('')).toBe(true);
+      expect(isGenericOrPlaceholderAlt('   ')).toBe(true);
+      expect(isGenericOrPlaceholderAlt('\n\t')).toBe(true);
+    });
+
+    it('treats the four bare generic words as generic, case-insensitively and with an optional trailing period', () => {
+      for (const word of ['image', 'figure', 'photo', 'picture']) {
+        expect(isGenericOrPlaceholderAlt(word)).toBe(true);
+        expect(isGenericOrPlaceholderAlt(word.toUpperCase())).toBe(true);
+        expect(isGenericOrPlaceholderAlt(`${word}.`)).toBe(true);
+        expect(isGenericOrPlaceholderAlt(`  ${word}  `)).toBe(true);
+      }
+    });
+
+    it('treats image-filename-like and document-filename-like strings as generic', () => {
+      expect(isGenericOrPlaceholderAlt('DSC_0042.jpg')).toBe(true);
+      expect(isGenericOrPlaceholderAlt('chart-export.png')).toBe(true);
+      expect(isGenericOrPlaceholderAlt('a1b2c3d4-e5f6-7890-abcd-ef1234567890.docx')).toBe(true);
+    });
+
+    it('does NOT treat other generic-sounding words as generic -- narrower than a loose denylist on purpose', () => {
+      for (const word of ['graphic', 'icon', 'logo', 'img', 'diagram', 'chart']) {
+        expect(isGenericOrPlaceholderAlt(word)).toBe(false);
+      }
+    });
+
+    it('does NOT treat real, descriptive alt text as generic, even when it contains a generic word', () => {
+      expect(isGenericOrPlaceholderAlt('Figure 5.2: quarterly revenue by region')).toBe(false);
+      expect(isGenericOrPlaceholderAlt('A publisher-written description of the chart')).toBe(false);
+      expect(isGenericOrPlaceholderAlt('Image of a red apple on a wooden table')).toBe(false);
+    });
+  });
+
+  describe('existing-alt-text guard (never silently replace real existing alt)', () => {
+    it('declines to overwrite existing non-generic alt text by default, on the struct-tree-native (figure_p_mc) path', async () => {
+      const src = await PDFDocument.create();
+      const page = src.addPage([400, 600]);
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      page.drawText('X', { x: 100, y: 450, size: 14, font });
+      const doc = await PDFDocument.load(await src.save());
+
+      buildStructTreeFromZones(doc, [{ pageNumber: 1, bbox: { x: 80, y: 120, w: 240, h: 60 }, zoneType: 'figure' }]);
+
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot'))) as PDFDict;
+      let figureDict: PDFDict | undefined;
+      let mcid: number | undefined;
+      const findFigure = (node: unknown): void => {
+        if (!(node instanceof PDFDict)) return;
+        if (node.get(PDFName.of('S'))?.toString() === '/Figure') {
+          figureDict = node;
+          const k = node.get(PDFName.of('K'));
+          if (k instanceof PDFNumber) mcid = k.asNumber();
+        }
+        const k = node.get(PDFName.of('K'));
+        const kids = k instanceof PDFArray ? k.asArray() : [k];
+        for (const kid of kids) if (kid instanceof PDFRef) findFigure(doc.context.lookup(kid));
+      };
+      findFigure(root);
+      expect(figureDict).toBeDefined();
+      figureDict!.set(PDFName.of('Alt'), PDFString.of('A publisher-written description of the chart'));
+
+      const res = await pdfModifierService.setAltText(doc, `figure_p1_mc${mcid}`, 'AI improved caption');
+      expect(res.success).toBe(false);
+      expect(res.error).toContain('declining to overwrite');
+
+      const alt = figureDict!.get(PDFName.of('Alt'));
+      expect(alt instanceof PDFString && alt.decodeText()).toBe('A publisher-written description of the chart');
+    });
+
+    it('allows the overwrite when allowReplaceExisting is passed', async () => {
+      const src = await PDFDocument.create();
+      const page = src.addPage([400, 600]);
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      page.drawText('X', { x: 100, y: 450, size: 14, font });
+      const doc = await PDFDocument.load(await src.save());
+
+      buildStructTreeFromZones(doc, [{ pageNumber: 1, bbox: { x: 80, y: 120, w: 240, h: 60 }, zoneType: 'figure' }]);
+
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot'))) as PDFDict;
+      let figureDict: PDFDict | undefined;
+      let mcid: number | undefined;
+      const findFigure = (node: unknown): void => {
+        if (!(node instanceof PDFDict)) return;
+        if (node.get(PDFName.of('S'))?.toString() === '/Figure') {
+          figureDict = node;
+          const k = node.get(PDFName.of('K'));
+          if (k instanceof PDFNumber) mcid = k.asNumber();
+        }
+        const k = node.get(PDFName.of('K'));
+        const kids = k instanceof PDFArray ? k.asArray() : [k];
+        for (const kid of kids) if (kid instanceof PDFRef) findFigure(doc.context.lookup(kid));
+      };
+      findFigure(root);
+      figureDict!.set(PDFName.of('Alt'), PDFString.of('An earlier draft description'));
+
+      const res = await pdfModifierService.setAltText(doc, `figure_p1_mc${mcid}`, 'A better description', { allowReplaceExisting: true });
+      expect(res.success).toBe(true);
+
+      const alt = figureDict!.get(PDFName.of('Alt'));
+      expect(alt instanceof PDFString && alt.decodeText()).toBe('A better description');
+    });
+
+    it('still allows overwriting a bare generic placeholder (e.g. "Image") without allowReplaceExisting', async () => {
+      const src = await PDFDocument.create();
+      const page = src.addPage([400, 600]);
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      page.drawText('X', { x: 100, y: 450, size: 14, font });
+      const doc = await PDFDocument.load(await src.save());
+
+      buildStructTreeFromZones(doc, [{ pageNumber: 1, bbox: { x: 80, y: 120, w: 240, h: 60 }, zoneType: 'figure' }]);
+
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot'))) as PDFDict;
+      let figureDict: PDFDict | undefined;
+      let mcid: number | undefined;
+      const findFigure = (node: unknown): void => {
+        if (!(node instanceof PDFDict)) return;
+        if (node.get(PDFName.of('S'))?.toString() === '/Figure') {
+          figureDict = node;
+          const k = node.get(PDFName.of('K'));
+          if (k instanceof PDFNumber) mcid = k.asNumber();
+        }
+        const k = node.get(PDFName.of('K'));
+        const kids = k instanceof PDFArray ? k.asArray() : [k];
+        for (const kid of kids) if (kid instanceof PDFRef) findFigure(doc.context.lookup(kid));
+      };
+      findFigure(root);
+      figureDict!.set(PDFName.of('Alt'), PDFString.of('Image'));
+
+      const res = await pdfModifierService.setAltText(doc, `figure_p1_mc${mcid}`, 'A real description');
+      expect(res.success).toBe(true);
+
+      const alt = figureDict!.get(PDFName.of('Alt'));
+      expect(alt instanceof PDFString && alt.decodeText()).toBe('A real description');
+    });
+
+    it('declines to overwrite existing non-generic alt text on the img_p (image-based) path too', async () => {
+      const src = await PDFDocument.create();
+      const srcPage = src.addPage([400, 600]);
+      const img = await src.embedPng(PNG);
+      srcPage.drawImage(img, { x: 100, y: 400, width: 200, height: 100 });
+      const doc = await PDFDocument.load(await src.save());
+
+      const zones: OrderableZone[] = [{ pageNumber: 1, bbox: { x: 80, y: 120, w: 240, h: 120 }, zoneType: 'figure' }];
+      buildStructTreeFromZones(doc, zones);
+      const xobj = decodeContent(doc).match(/\/([\w.#+-]+)\s+Do\b/)?.[1];
+      expect(xobj).toBeTruthy();
+
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot'))) as PDFDict;
+      let figureDict: PDFDict | undefined;
+      const findFigure = (node: unknown): void => {
+        if (!(node instanceof PDFDict)) return;
+        if (node.get(PDFName.of('S'))?.toString() === '/Figure') figureDict = node;
+        const k = node.get(PDFName.of('K'));
+        const kids = k instanceof PDFArray ? k.asArray() : [k];
+        for (const kid of kids) if (kid instanceof PDFRef) findFigure(doc.context.lookup(kid));
+      };
+      findFigure(root);
+      figureDict!.set(PDFName.of('Alt'), PDFString.of('A publisher photo caption'));
+
+      const res = await pdfModifierService.setAltText(doc, `img_p1_0_${xobj}`, 'AI improved caption');
+      expect(res.success).toBe(false);
+      expect(res.error).toContain('declining to overwrite');
+
+      const alt = figureDict!.get(PDFName.of('Alt'));
+      expect(alt instanceof PDFString && alt.decodeText()).toBe('A publisher photo caption');
+    });
   });
 });

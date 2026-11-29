@@ -24,7 +24,7 @@ import { aiConfig } from '../../config/ai.config';
 import { pdfConfig } from '../../config/pdf.config';
 import { fileStorageService } from '../storage/file-storage.service';
 import { PDFDict, type PDFDocument } from 'pdf-lib';
-import { pdfModifierService } from './pdf-modifier.service';
+import { pdfModifierService, isGenericOrPlaceholderAlt } from './pdf-modifier.service';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -3958,6 +3958,22 @@ class AiAnalysisService {
       issue.context?.match(/alt text[:\s]+"?([^"]+)"?/i)?.[1] ??
       '';
 
+    // Real incident, 2026-11-29: this always asked Gemini to "improve"
+    // whatever alt text already existed, and the schema FORCES a non-empty
+    // improvedAltText back every time (required, min(1)) -- there is no way
+    // for the model to say "the existing text is already fine, leave it."
+    // Auto-applying that forced rewrite under Full Auto Mode silently
+    // replaced genuine, often publisher-authored alt text -- confirmed via
+    // measure.py's source_alt_lost: ~100 of T3's (Whiting_186772) 311
+    // existing alt texts lost this way. Only auto-apply when the EXISTING
+    // text is itself empty or a bare generic placeholder (isGenericOrPlaceholderAlt,
+    // pdf-modifier.service.ts -- the same check setAltText itself now
+    // enforces as a backstop); anything else still gets the AI's
+    // suggestion, but only as guidance for an operator to review and apply
+    // by hand, regardless of the tenant's configured altTextMode.
+    const existingIsGenericOrEmpty = isGenericOrPlaceholderAlt(existingAlt);
+    const effectiveMode: 'apply-to-pdf' | 'guidance-only' = existingIsGenericOrEmpty ? mode : 'guidance-only';
+
     const prompt =
       `You are an accessibility expert. The current alt text for this image is: "${existingAlt}". ` +
       'Evaluate it and write improved alt text (max 125 chars) if needed.';
@@ -3980,13 +3996,15 @@ class AiAnalysisService {
         suggestionType: 'alt-text-improvement',
         value: data.improvedAltText,
         guidance:
-          mode === 'guidance-only'
-            ? `This PDF is untagged — alt text must be updated in your authoring tool. Suggested replacement: "${data.improvedAltText}"`
+          effectiveMode === 'guidance-only'
+            ? (existingIsGenericOrEmpty
+                ? `This PDF is untagged — alt text must be updated in your authoring tool. Suggested replacement: "${data.improvedAltText}"`
+                : `Existing alt text ("${existingAlt}") was not replaced automatically -- review and apply manually if this is a real improvement: "${data.improvedAltText}"`)
             : undefined,
         confidence: data.confidence,
         rationale: data.rationale,
         model: 'gemini-flash',
-        applyMode: mode,
+        applyMode: effectiveMode,
         usage,
       };
     } catch (err) {
@@ -6813,7 +6831,18 @@ class AiAnalysisService {
             // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
             : await pdfModifierService.setAltText(doc, elementId, '');
         } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
-          modification = await pdfModifierService.setAltText(doc, elementId, value!);
+          // allowReplaceExisting only for the two types where a non-empty
+          // existing /Alt is expected and safe to overwrite: improvement
+          // (analyzeAltTextImprovement already gated this to apply-to-pdf
+          // only when the existing text was itself generic/empty -- see its
+          // own doc comment) and strip-prefix (surgically trims the SAME
+          // existing text, never a wholesale replacement with different
+          // content). alt-text/alt-text-glyph/alt-text-formula-transcript
+          // only ever fire for a Figure the validator found MISSING alt, so
+          // existing should already be empty -- setAltText's own guard is
+          // the real backstop either way.
+          const allowReplaceExisting = suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-strip-prefix';
+          modification = await pdfModifierService.setAltText(doc, elementId, value!, { allowReplaceExisting });
         } else if (suggestionType === 'table-summary') {
           modification = await pdfModifierService.setTableSummary(doc, elementId, value!);
         } else if (suggestionType === 'link-text') {
