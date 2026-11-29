@@ -80,8 +80,8 @@ const PDF_DELIMITERS = new Set(['(', ')', '<', '>', '[', ']', '{', '}', '/', '%'
 const PDF_WHITESPACE = new Set([' ', '\t', '\r', '\n', '\f', '\0']);
 
 /**
- * The marked-content sequences open at byte `offset` of a page's content
- * stream, outermost first (QC Theme E, item 7).
+ * Single-pass marked-content scanner behind markedContentStackAt and
+ * xObjectInvocationStacks (QC Theme E, item 7).
  *
  * A real tokenizer, not an operator regex: it recognizes all three ways a
  * sequence opens -- `/Tag BMC`, `/Tag <<...>> BDC` and `/Tag /Name BDC` (a
@@ -96,11 +96,21 @@ const PDF_WHITESPACE = new Set([' ', '\t', '\r', '\n', '\f', '\0']);
  *
  * An MCID is read only from an inline property dictionary; a named property
  * list is reported with `mcid: null`.
+ *
+ * Scans up to `end` and returns the stack open there. `onDo` is called for
+ * every `/Name Do` reached, with the offset of the `/Name` operand (the same
+ * offset locateXObjectInvocation reports as `start`) and a snapshot of the
+ * stack at that point.
  */
-export function markedContentStackAt(content: string, offset: number): OpenMarkedContent[] {
+function scanMarkedContent(
+  content: string,
+  end: number,
+  onDo?: (nameOffset: number, stack: OpenMarkedContent[]) => void,
+): OpenMarkedContent[] {
   const stack: OpenMarkedContent[] = [];
   const operands: string[] = [];
-  const end = Math.min(offset, content.length);
+  let lastOperandStart = -1;
+  const limit = Math.min(end, content.length);
   let i = 0;
 
   const skipLiteralString = (): void => {
@@ -124,34 +134,38 @@ export function markedContentStackAt(content: string, offset: number): OpenMarke
     }
     return content.slice(start, i);
   };
+  const pushOperand = (value: string, start: number): void => {
+    operands.push(value);
+    lastOperandStart = start;
+  };
 
-  while (i < end) {
+  while (i < limit) {
     const ch = content[i];
     if (PDF_WHITESPACE.has(ch)) { i++; continue; }
+    const start = i;
     if (ch === '%') {
       while (i < content.length && content[i] !== '\n' && content[i] !== '\r') i++;
       continue;
     }
-    if (ch === '(') { skipLiteralString(); operands.push('()'); continue; }
-    if (ch === '<' && content[i + 1] === '<') { operands.push(readDict()); continue; }
+    if (ch === '(') { skipLiteralString(); pushOperand('()', start); continue; }
+    if (ch === '<' && content[i + 1] === '<') { pushOperand(readDict(), start); continue; }
     if (ch === '<') {
       const close = content.indexOf('>', i);
       i = close < 0 ? content.length : close + 1;
-      operands.push('<>');
+      pushOperand('<>', start);
       continue;
     }
     if (ch === '[' || ch === ']' || ch === '{' || ch === '}' || ch === '>' || ch === ')') {
-      operands.push(ch);
+      pushOperand(ch, start);
       i++;
       continue;
     }
     // A name or a bare token (number, boolean or operator).
-    const start = i;
     i++;
     while (i < content.length && !PDF_WHITESPACE.has(content[i]) && !PDF_DELIMITERS.has(content[i])) i++;
     const token = content.slice(start, i);
     if (token.startsWith('/') || /^[+-]?(\d+\.?\d*|\.\d+)$/.test(token) || token === 'true' || token === 'false' || token === 'null') {
-      operands.push(token);
+      pushOperand(token, start);
       continue;
     }
     if (token === 'BMC') {
@@ -162,6 +176,10 @@ export function markedContentStackAt(content: string, offset: number): OpenMarke
       stack.push({ tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: mcid ? Number(mcid[1]) : null });
     } else if (token === 'EMC') {
       stack.pop();
+    } else if (token === 'Do') {
+      if (onDo && operands.length > 0 && operands[operands.length - 1].startsWith('/')) {
+        onDo(lastOperandStart, stack.slice());
+      }
     } else if (token === 'ID') {
       // Inline image data runs to the first EI that stands alone as a token.
       const ei = /\sEI(?=[\s]|$)/g;
@@ -175,22 +193,48 @@ export function markedContentStackAt(content: string, offset: number): OpenMarke
 }
 
 /**
- * The innermost open marked-content sequence at `offset` that carries an
- * MCID, or null. A non-null result means content there is already tagged:
- * wrapping it in a new MCID would nest one MCID inside another, which PDF/UA
- * forbids and which leaves two Figures for one picture.
+ * The marked-content sequences open at byte `offset` of a page's content
+ * stream, outermost first. One scan from the start of the stream -- for many
+ * lookups on one page use xObjectInvocationStacks instead.
+ */
+export function markedContentStackAt(content: string, offset: number): OpenMarkedContent[] {
+  return scanMarkedContent(content, offset);
+}
+
+/**
+ * The marked-content stack at every `/Name Do` on the page, from ONE pass
+ * over the content stream, keyed by the offset of the `/Name` operand (equal
+ * to locateXObjectInvocation's `start` for the same invocation). Lets a
+ * caller check many images on one page in O(content) total instead of
+ * rescanning from byte 0 per image.
+ */
+export function xObjectInvocationStacks(content: string): Map<number, OpenMarkedContent[]> {
+  const out = new Map<number, OpenMarkedContent[]>();
+  scanMarkedContent(content, content.length, (offset, stack) => out.set(offset, stack));
+  return out;
+}
+
+/**
+ * The innermost sequence in `stack` that carries an MCID, or null. A
+ * non-null result means content there is already tagged: wrapping it in a
+ * new MCID would nest one MCID inside another, which PDF/UA forbids and
+ * which leaves two Figures for one picture.
  *
  * Artifact sequences (no MCID) are deliberately not reported: Seam-C marks
  * every image in an untagged source as an artifact, and buildFigureFromImage
  * is how those images get a Figure today.
  */
-export function enclosingMcidAt(content: string, offset: number): { tag: string; mcid: number } | null {
-  const stack = markedContentStackAt(content, offset);
+export function innermostMcid(stack: readonly OpenMarkedContent[]): { tag: string; mcid: number } | null {
   for (let k = stack.length - 1; k >= 0; k--) {
     const mcid = stack[k].mcid;
     if (mcid !== null) return { tag: stack[k].tag, mcid };
   }
   return null;
+}
+
+/** innermostMcid of the stack open at `offset` (one scan; see markedContentStackAt). */
+export function enclosingMcidAt(content: string, offset: number): { tag: string; mcid: number } | null {
+  return innermostMcid(markedContentStackAt(content, offset));
 }
 
 interface McidPositionCandidate {

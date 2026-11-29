@@ -14,7 +14,9 @@ import { PDFDocument } from 'pdf-lib';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { enclosingMcidAt, markedContentStackAt } from '../../../../src/services/pdf/figure-content-tagger';
+import {
+  enclosingMcidAt, markedContentStackAt, xObjectInvocationStacks, innermostMcid, locateXObjectInvocation,
+} from '../../../../src/services/pdf/figure-content-tagger';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
@@ -73,6 +75,25 @@ describe('markedContentStackAt / enclosingMcidAt', () => {
     const c = '/Sect <</MCID 1>> BDC /Figure <</MCID 2>> BDC /Im0 Do EMC EMC';
     expect(enclosingMcidAt(c, at(c, '/Im0 Do'))).toEqual({ tag: 'Figure', mcid: 2 });
   });
+
+  it('xObjectInvocationStacks records the stack at every Do in one pass, keyed like locateXObjectInvocation', () => {
+    const c = [
+      '/Figure <</MCID 7 >>BDC /PlacedGraphic /MC0 BDC q /Im0 Do Q EMC EMC',
+      'BT (not a /Im0 Do in a string) Tj ET',
+      'q /Im0 Do Q',
+      '/Artifact BMC q /Im1 Do Q EMC',
+    ].join('\n');
+    const stacks = xObjectInvocationStacks(c);
+    expect(stacks.size).toBe(3);
+    const first = locateXObjectInvocation(c, 'Im0', 0)!;
+    expect(innermostMcid(stacks.get(first.start)!)).toEqual({ tag: 'Figure', mcid: 7 });
+    expect(stacks.get(first.start)).toEqual(markedContentStackAt(c, first.start));
+    // locateXObjectInvocation's regex also matches the text inside the string
+    // (occurrence 1); the tokenizer doesn't, so there is no entry for it.
+    expect(stacks.has(locateXObjectInvocation(c, 'Im0', 1)!.start)).toBe(false);
+    expect(stacks.get(locateXObjectInvocation(c, 'Im0', 2)!.start)).toEqual([]);
+    expect(stacks.get(locateXObjectInvocation(c, 'Im1', 0)!.start)).toEqual([{ tag: 'Artifact', mcid: null }]);
+  });
 });
 
 /** Tagged paragraph plus one image whose Do is re-wrapped in `wrap(doLine)`. */
@@ -128,8 +149,11 @@ describe('buildFigureFromImage nested-MCID guard', () => {
       (d) => `/Figure <</MCID 90 >>BDC \n/PlacedGraphic /MC0 BDC \n${d}\nEMC \nEMC \n`,
     );
     expect(results).toHaveLength(1);
-    expect(results[0].success).toBe(false);
-    expect(results[0].error).toMatch(/already inside tagged content \(\/Figure MCID 90\)/);
+    // A no-op skip, not a failure.
+    expect(results[0].success).toBe(true);
+    expect(results[0].skipped).toBe(true);
+    expect(results[0].error).toBeUndefined();
+    expect(results[0].after).toMatch(/already inside tagged content \(\/Figure MCID 90\)/);
     expect(after).toBe(before);
     expect(nestedMcidSpans(after)).toBe(0);
   }, 30_000);
@@ -137,6 +161,7 @@ describe('buildFigureFromImage nested-MCID guard', () => {
   it('still builds a Figure for an untagged image (control)', async () => {
     const { results, after } = await run((d) => d);
     expect(results[0].success).toBe(true);
+    expect(results[0].skipped).toBeUndefined();
     expect(after).toMatch(/\/Figure\s*<<[^>]*\/MCID/);
     expect(nestedMcidSpans(after)).toBe(0);
   }, 30_000);
@@ -147,4 +172,33 @@ describe('buildFigureFromImage nested-MCID guard', () => {
     expect(after).toMatch(/\/Figure\s*<<[^>]*\/MCID/);
     expect(nestedMcidSpans(after)).toBe(0);
   }, 30_000);
+
+  it('checks ~200 already-tagged images on one large page in one scan, quickly', async () => {
+    const N = 200;
+    // ~0.5 MB of ordinary text between the images, so a per-image rescan
+    // from byte 0 would be ~200 full passes over it.
+    const filler = Array.from({ length: 40 }, (_, k) => `BT /F1 9 Tf 10 ${k} Td (filler EMC BDC text ${k}) Tj ET`).join('\n');
+    const { doc, parsedPdf, xObjectName, tmpPath } = await buildDoc((d) =>
+      Array.from({ length: N }, (_, k) => `/Figure <</MCID ${100 + k} >>BDC /PlacedGraphic /MC0 BDC q 1 0 0 1 ${k} 0 cm ${d} Q EMC EMC\n${filler}`).join('\n'),
+    );
+    try {
+      const before = decodePageContent(doc, 1)!;
+      expect(before.length).toBeGreaterThan(400_000);
+      const images = Array.from({ length: N }, (_, k) => ({
+        imageId: `img_p1_${k}_${xObjectName}`, pageNumber: 1, position: { x: k, y: 100, width: 10, height: 10 },
+      }));
+      const t0 = Date.now();
+      const results = await pdfStructureWriterService.buildFigureFromImage(doc, parsedPdf, images);
+      const elapsed = Date.now() - t0;
+      expect(results).toHaveLength(N);
+      expect(results.every(r => r.success && r.skipped)).toBe(true);
+      expect(results.map(r => /MCID (\d+)/.exec(r.after)![1])).toEqual(Array.from({ length: N }, (_, k) => String(100 + k)));
+      expect(decodePageContent(doc, 1)).toBe(before);
+      // One scan: ~30 ms locally. The old per-image rescan took ~2.1 s on this content.
+      expect(elapsed).toBeLessThan(1000);
+    } finally {
+      await pdfParserService.close(parsedPdf);
+      fs.unlinkSync(tmpPath);
+    }
+  }, 60_000);
 });

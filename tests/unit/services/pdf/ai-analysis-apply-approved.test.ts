@@ -430,6 +430,64 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(39);
       expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
     });
+
+    it('an image already inside tagged content is a no-op skip: not applied, not failed, not counted by the breaker or the retry cap (QC Theme E item 7)', async () => {
+      // 15 real failures, then 25 already-tagged images, then 4 more real
+      // failures: 19 consecutive real failures in total. Counting the 25
+      // skips as failures would trip the breaker (and mark them failed).
+      const fail = (i: number, page: number) => ({
+        issueId: `fail-${i}`, suggestionType: 'alt-text', value: 'x', failedAttempts: 0,
+        issueFingerprint: `ALT-TEXT-QUALITY:img_p${page}_0_Im1`,
+      });
+      const rows = [
+        ...Array.from({ length: 15 }, (_, i) => fail(i, i + 1)),
+        ...Array.from({ length: 25 }, (_, i) => ({
+          issueId: `tagged-${i}`, suggestionType: i % 5 === 0 ? 'alt-text-decorative' : 'alt-text', value: 'y', failedAttempts: 0,
+          issueFingerprint: `ALT-TEXT-QUALITY:img_p${i + 16}_0_Im1`,
+        })),
+        ...Array.from({ length: 4 }, (_, i) => fail(15 + i, i + 41)),
+      ];
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue(rows as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockImplementation(
+        (_doc: any, id: string) => (id.startsWith('tagged-') ? null : ({} as any)),
+      );
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: false, error: 'declined' } as any);
+
+      const { pdfParserService: parser } = await import('../../../../src/services/pdf/pdf-parser.service');
+      const { imageExtractorService } = await import('../../../../src/services/pdf/image-extractor.service');
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(parser.parseBuffer).mockResolvedValue({ fake: 'parsed' } as any);
+      vi.mocked(parser.close).mockResolvedValue(undefined as any);
+      const taggedIds = rows.filter(r => r.issueId.startsWith('tagged-')).map(r => r.issueId);
+      vi.mocked(imageExtractorService.extractImages).mockResolvedValue({
+        pages: [{ pageNumber: 1, totalImages: 25, images: taggedIds.map((id, k) => ({ id, pageNumber: 1, index: k, position: { x: 0, y: 0, width: 1, height: 1 } })) }],
+      } as any);
+      vi.mocked(pdfStructureWriterService.buildFigureFromImage).mockResolvedValue(
+        taggedIds.map(id => ({ issueId: id, success: true, skipped: true, before: 'already tagged', after: 'unchanged' })),
+      );
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      // Only the 19 real ones were attempted; no skip reached setAltText or
+      // the decorative retag.
+      expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(19);
+      for (const call of vi.mocked(pdfModifierService.setAltText).mock.calls) {
+        expect(String(call[1]).startsWith('tagged-')).toBe(false);
+      }
+      expect(pdfStructureWriterService.retagDecorativeFigureAsArtifact).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
+      expect(result.applied).toBe(0);
+      expect(result.failed).toBe(19);
+      expect(result.errors.some(e => e.issueId.startsWith('tagged-'))).toBe(false);
+      // No DB write for a skipped row: no recordApplyFailure (failedAttempts
+      // / 'failed' status), no 'applied' status.
+      for (const call of vi.mocked(prisma.aiAnalysis.update).mock.calls) {
+        expect(call[0].where.jobId_issueId.issueId.startsWith('tagged-')).toBe(false);
+      }
+      expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('alreadyTaggedSkipped={"alt-text-decorative":5,"alt-text":20}'));
+    });
   });
 
   describe('slow-apply logging (>5s, immediate)', () => {
