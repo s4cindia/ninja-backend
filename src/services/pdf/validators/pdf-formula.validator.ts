@@ -19,6 +19,7 @@ import { PDFName, PDFDict, PDFArray, PDFNumber, PDFRef, PDFString, PDFHexString 
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';
 import { logger } from '../../../lib/logger';
+import { documentRoleResolver, elementRole } from '../structure-role';
 
 export interface FormulaValidationResult {
   issues: AuditIssue[];
@@ -49,6 +50,7 @@ class PdfFormulaValidator {
     if (!root) {
       return { issues, metadata: { totalFormulas: 0, formulasWithAlternate: 0, formulasMissingAlternate: 0 } };
     }
+    const resolveRole = documentRoleResolver(doc.context, root);
 
     // page ref → {pageNumber, width, height} (device-space heights match the /A /BBox convention)
     const pageByRef = new Map<string, PageInfo>();
@@ -89,7 +91,8 @@ class PdfFormulaValidator {
       const ownPageInfo = ownPgRef instanceof PDFRef ? pageByRef.get(ownPgRef.toString()) : undefined;
       const resolvedPage = ownPageInfo ?? inheritedPage;
 
-      if (node.get(PDFName.of('S'))?.toString() === '/Formula') {
+      // Resolved through /RoleMap: a custom tag mapped to /Formula is a Formula.
+      if (elementRole(node, resolveRole) === 'Formula') {
         totalFormulas++;
         if (this.hasAlternate(node)) {
           withAlternate++;

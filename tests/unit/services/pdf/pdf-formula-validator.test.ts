@@ -72,6 +72,37 @@ describe('pdfFormulaValidator', () => {
     expect(res.issues).toHaveLength(0);
   });
 
+  it('checks a custom tag that /RoleMap maps to /Formula, and ignores the same tag when unmapped', async () => {
+    const retag = async (mapToFormula: boolean) => {
+      const doc = await taggedWithFormula();
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+      const stack: unknown[] = [root.get(PDFName.of('K'))];
+      while (stack.length) {
+        const n = stack.pop();
+        const d = n instanceof PDFRef ? doc.context.lookup(n) : n;
+        if (d instanceof PDFArray) { stack.push(...d.asArray()); continue; }
+        if (!(d instanceof PDFDict)) continue;
+        if (d.get(PDFName.of('S'))?.toString() === '/Formula') d.set(PDFName.of('S'), PDFName.of('Eq'));
+        stack.push(d.get(PDFName.of('K')));
+      }
+      const rmRaw = root.get(PDFName.of('RoleMap'));
+      const rm = (rmRaw instanceof PDFRef ? doc.context.lookup(rmRaw) : rmRaw) as PDFDict | undefined;
+      if (mapToFormula) {
+        if (rm) rm.set(PDFName.of('Eq'), PDFName.of('Formula'));
+        else root.set(PDFName.of('RoleMap'), doc.context.obj({ Eq: PDFName.of('Formula') }));
+      }
+      return pdfFormulaValidator.validate(asParsed(doc));
+    };
+
+    const mapped = await retag(true);
+    expect(mapped.metadata.totalFormulas).toBe(1);
+    expect(mapped.issues.map((i) => i.code)).toEqual(['FORMULA-MISSING-ACTUALTEXT']);
+
+    const unmapped = await retag(false);
+    expect(unmapped.metadata.totalFormulas).toBe(0);
+    expect(unmapped.issues).toHaveLength(0);
+  });
+
   it('is a no-op on a PDF with no structure tree', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);
