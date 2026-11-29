@@ -56,6 +56,9 @@ vi.mock('../../../src/services/pdf/auto-mode-budget-estimate.service', () => ({
 vi.mock('../../../src/services/pdf/ai-remediation-tenant-config.service', () => ({
   getEffectiveAiRemediationConfig: vi.fn(),
 }));
+vi.mock('../../../src/services/epub-from-pdf/epub-generation.service', () => ({
+  requestEpubGenerationSafely: vi.fn().mockResolvedValue(undefined),
+}));
 
 import prisma from '../../../src/lib/prisma';
 import { pdfAutoModeController } from '../../../src/controllers/pdf-auto-mode.controller';
@@ -63,6 +66,7 @@ import { autoRemediationLoopService, ComparisonTrialAutoRemediationDriver } from
 import { getEffectiveAiRemediationConfig } from '../../../src/services/pdf/ai-remediation-tenant-config.service';
 import { areQueuesAvailable, getAutoRemediationQueue } from '../../../src/queues';
 import { estimateBudgetForJob } from '../../../src/services/pdf/auto-mode-budget-estimate.service';
+import { requestEpubGenerationSafely } from '../../../src/services/epub-from-pdf/epub-generation.service';
 
 const mockQueueAdd = vi.fn();
 
@@ -891,6 +895,40 @@ describe('PdfAutoModeController', () => {
           epubIsbn: '9780306406157',
         },
       });
+      // Switched on: an already-certified job starts its EPUB build (Q3).
+      expect(requestEpubGenerationSafely).toHaveBeenCalledWith('job-1', 'flag-enabled', 'user-1');
+    });
+
+    it('does not request a build when the flag ends up off, or when only the ISBN changes', async () => {
+      vi.mocked(prisma.job.update).mockResolvedValueOnce({ produceAccessibleEpub: false, epubIsbn: null } as any);
+      await pdfAutoModeController.updateJobEpubSettings(
+        makeReq({ job: pdfJob as any, body: { produceAccessibleEpub: false } as any }),
+        makeRes(),
+        next,
+      );
+
+      vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValueOnce({ epubFromPdfDefault: true } as any);
+      vi.mocked(prisma.job.update).mockResolvedValueOnce({ produceAccessibleEpub: null, epubIsbn: '9781861972712' } as any);
+      await pdfAutoModeController.updateJobEpubSettings(
+        makeReq({ job: pdfJob as any, body: { epubIsbn: '9781861972712' } as any }),
+        makeRes(),
+        next,
+      );
+
+      expect(requestEpubGenerationSafely).not.toHaveBeenCalled();
+    });
+
+    it('requests a build when reset to a tenant default that is on', async () => {
+      vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValueOnce({ epubFromPdfDefault: true } as any);
+      vi.mocked(prisma.job.update).mockResolvedValue({ produceAccessibleEpub: null, epubIsbn: null } as any);
+
+      await pdfAutoModeController.updateJobEpubSettings(
+        makeReq({ job: pdfJob as any, body: { produceAccessibleEpub: null } as any }),
+        makeRes(),
+        next,
+      );
+
+      expect(requestEpubGenerationSafely).toHaveBeenCalledWith('job-1', 'flag-enabled', 'user-1');
     });
 
     it('leaves omitted fields untouched and can reset the flag to the tenant default', async () => {

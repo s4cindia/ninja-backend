@@ -11,6 +11,7 @@ import { AppError } from '../utils/app-error';
 import { certifyJob, getCertificationState, revokeCertification } from '../services/certification/certification.service';
 import { getCurrentRemediatedFileHash } from '../services/certification/remediated-file-hash';
 import { canTakeTeamLeaderAction } from '../utils/authorization';
+import { requestEpubGenerationSafely } from '../services/epub-from-pdf/epub-generation.service';
 import type { CertifyJobBody, RevokeCertificationBody } from '../schemas/certification.schemas';
 
 function sendError(res: Response, err: unknown, fallbackMessage: string, logLabel: string): Response {
@@ -40,6 +41,9 @@ export class CertificationController {
         pacPdfUaErrors: body.pacPdfUaErrors,
         pacWaivers: body.pacWaivers,
       });
+      // Certifying starts the EPUB build when one was requested (B4). Not
+      // awaited, and never fails the certification.
+      void requestEpubGenerationSafely(req.params.jobId, 'certification', req.user!.id);
       return res.status(201).json({ success: true, data: cert });
     } catch (err) {
       return sendError(res, err, 'Failed to certify', 'certify');
