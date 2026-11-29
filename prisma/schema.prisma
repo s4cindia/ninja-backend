@@ -246,6 +246,21 @@ model Job {
   // identifier meanwhile and cannot be delivered until this is set.
   epubIsbn String?
 
+  // Team Leader release of the EPUB (EPUB-from-certified-PDF, B5; Q2):
+  // sign-off before delivery, by the job owner's Team Leader or an ADMIN,
+  // never the user who certified the PDF. Bound to what was released: the
+  // certification it was given against and the EPUB ISBN at the time, so a
+  // revoked/replaced certification (PDF changed) or a changed ISBN makes it
+  // invalid until released again. Required unless the tenant turns
+  // aiRemediation.epubTlReleaseRequired off.
+  epubReleasedById           String?
+  epubReleasedAt             DateTime?
+  epubReleaseCertificationId String?
+  epubReleasedIsbn           String?
+  // The release checklist as confirmed: { aceReportReviewed, epubSpotChecked,
+  // accessibilityMetadataChecked } (all true), plus optional notes.
+  epubReleaseChecklist       Json?
+
   // Cached sha256 of the remediated PDF (EPUB-from-certified-PDF, B3b), so
   // certification checks don't re-hash a multi-hundred-MB file on every
   // read. Valid only for the storage object it names: remediatedSha256Ref
