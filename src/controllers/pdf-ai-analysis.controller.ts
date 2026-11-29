@@ -26,6 +26,7 @@ import type { TableInfo } from '../services/pdf/structure-analyzer.service';
 import { TABLE_LIKELY_FORMULA_CODE } from '../services/pdf/validators/pdf-table.validator';
 import { applyTableStructHeaders, applyTableStructSummary } from '../services/pdf/table-struct-check';
 import { stripPdfXClaims } from '../services/pdf/pdfx-claim';
+import { repairNestedListsInItems } from '../services/pdf/list-structure-legality';
 
 /**
  * Guidance-only suggestion types an operator may still apply through
@@ -738,6 +739,9 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'pdfx-claim-strip-fix') {
         const r = stripPdfXClaims(doc);
         modification = { success: r.success, description: r.removed.length ? `Removed ${r.removed.join(', ')}` : 'No PDF/X claim present', error: r.error };
+      } else if (suggestionType === 'list-nested-l-fix') {
+        const r = repairNestedListsInItems(doc);
+        modification = { success: r.success, description: r.description, error: r.error };
       } else if (suggestionType === 'display-doc-title-fix') {
         modification = await pdfModifierService.setDisplayDocTitle(doc, true);
       } else if (suggestionType === 'font-tounicode-synthesis-fix') {
