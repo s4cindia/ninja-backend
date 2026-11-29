@@ -1,13 +1,20 @@
 /**
  * B5 Team Leader release: who may release (owner's Team Leader or ADMIN,
  * never the certifier), what it needs (requested, certified, ISBN, a built
- * and checked EPUB, the checklist), and when a recorded release stops
- * holding (certification no longer active, ISBN changed).
+ * and checked EPUB, the checklist), when a recorded release stops
+ * holding (certification no longer active, ISBN changed), and the
+ * JobEpubReleaseEvent history written with every release and withdrawal.
  * Synthetic data only; ISBNs are synthetic checksum-valid ones.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('../../../../src/lib/prisma', () => ({ default: { job: { findUnique: vi.fn(), update: vi.fn() } } }));
+vi.mock('../../../../src/lib/prisma', () => ({
+  default: {
+    job: { findUnique: vi.fn(), update: vi.fn() },
+    jobEpubReleaseEvent: { create: vi.fn(), findMany: vi.fn() },
+    $transaction: vi.fn((ops: Promise<unknown>[]) => Promise.all(ops)),
+  },
+}));
 vi.mock('../../../../src/utils/team-roster', () => ({ isTeamLeaderOfExecutive: vi.fn() }));
 vi.mock('../../../../src/services/pdf/ai-remediation-tenant-config.service', () => ({
   getEffectiveAiRemediationConfig: vi.fn(),
@@ -30,10 +37,12 @@ import {
 const ISBN = '9780306406157';
 const OTHER_ISBN = '9781861972712';
 const LEADER = { id: 'leader-1' };
-const CHECKLIST = { aceReportReviewed: true, epubSpotChecked: true, accessibilityMetadataChecked: true };
+const CHECKLIST = { aceReportReviewed: true, epubSpotChecked: true, accessibilityMetadataChecked: true, isbnIsEpubEdition: true };
 
 const findJob = vi.mocked(prisma.job.findUnique);
 const updateJob = vi.mocked(prisma.job.update);
+const createEvent = vi.mocked(prisma.jobEpubReleaseEvent.create);
+const findEvents = vi.mocked(prisma.jobEpubReleaseEvent.findMany);
 
 function job(over: Record<string, unknown> = {}) {
   return {
@@ -63,6 +72,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(isTeamLeaderOfExecutive).mockImplementation(async (leader, exec) => leader === 'leader-1' && exec === 'exec-1');
   updateJob.mockResolvedValue({} as never);
+  createEvent.mockResolvedValue({} as never);
+  findEvents.mockResolvedValue([] as never);
 });
 afterEach(() => setEpubBuildStatusProvider(null));
 
@@ -85,6 +96,21 @@ describe('releaseEpub', () => {
         epubReleaseChecklist: { ...CHECKLIST, notes: 'Spot-checked ch. 1-3' },
       }),
     });
+    // ...and the same release, in the history, in one transaction.
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(createEvent).toHaveBeenCalledWith({
+      data: {
+        jobId: 'job-1', type: 'released', userId: 'leader-1', at: expect.any(Date),
+        certificationId: 'cert-1', isbn: ISBN, checklist: { ...CHECKLIST, notes: 'Spot-checked ch. 1-3' },
+      },
+    });
+  });
+
+  it('requires the ISBN item of the checklist', async () => {
+    given();
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: { ...CHECKLIST, isbnIsEpubEdition: false } })))
+      .toEqual(['CHECKLIST_INCOMPLETE']);
+    expect(createEvent).not.toHaveBeenCalled();
   });
 
   it('lets an ADMIN release', async () => {
@@ -97,6 +123,7 @@ describe('releaseEpub', () => {
     given({ certifiedById: 'admin-1' });
     expect(await codes(releaseEpub('job-1', { id: 'admin-1', role: 'ADMIN' }, { checklist: CHECKLIST }))).toEqual(['SAME_AS_CERTIFIER']);
     expect(updateJob).not.toHaveBeenCalled();
+    expect(createEvent).not.toHaveBeenCalled();
   });
 
   it("refuses the job owner and another team's leader (not the owner's Team Leader)", async () => {
@@ -178,6 +205,20 @@ describe('getEpubReleaseState', () => {
     expect(state.blockers.map((b) => b.code)).toEqual(['EPUB_NOT_BUILT']);
   });
 
+  it('returns the release history, newest first', async () => {
+    given({ jobOver: released });
+    const events = [
+      { type: 'released', userId: 'leader-1', at: new Date('2026-11-29T10:00:00Z'), certificationId: 'cert-1', isbn: ISBN, checklist: CHECKLIST, reason: null },
+      { type: 'withdrawn', userId: 'leader-1', at: new Date('2026-11-29T09:00:00Z'), certificationId: 'cert-0', isbn: OTHER_ISBN, checklist: null, reason: 'Wrong ISBN' },
+    ];
+    findEvents.mockResolvedValue(events as never);
+
+    const state = await getEpubReleaseState('job-1', LEADER);
+
+    expect(findEvents).toHaveBeenCalledWith(expect.objectContaining({ where: { jobId: 'job-1' }, orderBy: { at: 'desc' } }));
+    expect(state.history).toEqual(events);
+  });
+
   it('lets the viewer release once everything holds', async () => {
     given();
     await expect(getEpubReleaseState('job-1', LEADER)).resolves.toMatchObject({ viewerCanRelease: true, blockers: [] });
@@ -191,10 +232,19 @@ describe('withdrawEpubRelease', () => {
     expect(updateJob.mock.calls[0][0].data).toMatchObject({
       epubReleasedById: null, epubReleasedAt: null, epubReleaseCertificationId: null, epubReleasedIsbn: null,
     });
+    // The reason is kept, with what was withdrawn.
+    expect(createEvent).toHaveBeenCalledWith({
+      data: {
+        jobId: 'job-1', type: 'withdrawn', userId: 'leader-1',
+        certificationId: 'cert-1', isbn: ISBN, reason: 'Wrong cover image',
+      },
+    });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
   });
 
   it('is a 404 when nothing was released', async () => {
     given();
     await expect(withdrawEpubRelease('job-1', LEADER, 'Nothing here')).rejects.toMatchObject({ code: 'NOT_RELEASED', statusCode: 404 });
+    expect(createEvent).not.toHaveBeenCalled();
   });
 });

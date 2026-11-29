@@ -15,6 +15,7 @@ export const releaseEpubSchema = {
       aceReportReviewed: z.literal(true, { message: 'Confirm the Ace report was reviewed' }),
       epubSpotChecked: z.literal(true, { message: 'Confirm the EPUB was spot-checked in a reading system' }),
       accessibilityMetadataChecked: z.literal(true, { message: 'Confirm the accessibility summary and metadata were checked' }),
+      isbnIsEpubEdition: z.literal(true, { message: "Confirm the ISBN is the EPUB edition's own ISBN, not the print or PDF one" }),
     }).strict(),
     notes: z.string().max(2000).optional(),
   }).strict(),

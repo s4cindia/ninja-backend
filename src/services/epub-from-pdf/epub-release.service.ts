@@ -18,6 +18,10 @@
  *     (EpubBuildStatusProvider; Phase 1 -- until then always unmet);
  *   - the confirmed release checklist.
  *
+ * Job.epubReleased* hold the current release; every release and withdrawal
+ * is also written to JobEpubReleaseEvent in the same transaction, and GET
+ * returns that history.
+ *
  * A release stays valid only while the certification it was given against
  * is still the active one (a changed PDF revokes that -- "source changed")
  * and the ISBN is unchanged. Otherwise it reads as invalid and the EPUB must
@@ -43,12 +47,15 @@ export interface EpubReleaseChecklist {
   epubSpotChecked: boolean;
   /** The accessibility summary and metadata were checked. */
   accessibilityMetadataChecked: boolean;
+  /** The ISBN is the EPUB edition's own, not the print or PDF one. */
+  isbnIsEpubEdition: boolean;
 }
 
 export const RELEASE_CHECKLIST_LABELS: Record<keyof EpubReleaseChecklist, string> = {
   aceReportReviewed: 'the Ace report was reviewed',
   epubSpotChecked: 'the EPUB was spot-checked in a reading system',
   accessibilityMetadataChecked: 'the accessibility summary and metadata were checked',
+  isbnIsEpubEdition: "the ISBN is the EPUB edition's own ISBN, not the print or PDF one",
 };
 
 export interface EpubReleaseProblem { code: string; message: string }
@@ -131,6 +138,16 @@ async function releaseProblems(
   return problems;
 }
 
+export interface EpubReleaseEvent {
+  type: 'released' | 'withdrawn';
+  userId: string;
+  at: Date;
+  certificationId: string | null;
+  isbn: string | null;
+  checklist: Prisma.JsonValue;
+  reason: string | null;
+}
+
 export interface EpubReleaseState {
   /** Tenant setting: release needed before delivery. */
   required: boolean;
@@ -150,13 +167,20 @@ export interface EpubReleaseState {
   viewerCanRelease: boolean;
   /** What stops this viewer from releasing (empty when viewerCanRelease or already released). */
   blockers: EpubReleaseProblem[];
+  /** Every release and withdrawal, newest first. */
+  history: EpubReleaseEvent[];
 }
 
 export async function getEpubReleaseState(jobId: string, viewer: EpubReleaseActor): Promise<EpubReleaseState> {
   const job = await loadJob(jobId);
-  const [config, certification] = await Promise.all([
+  const [config, certification, events] = await Promise.all([
     getEffectiveAiRemediationConfig(job.tenantId),
     getCertificationState(jobId),
+    prisma.jobEpubReleaseEvent.findMany({
+      where: { jobId },
+      orderBy: { at: 'desc' },
+      select: { type: true, userId: true, at: true, certificationId: true, isbn: true, checklist: true, reason: true },
+    }),
   ]);
   const active = certification.active;
   const invalidReason = releaseInvalidReason(job, active?.id ?? null);
@@ -180,6 +204,7 @@ export async function getEpubReleaseState(jobId: string, viewer: EpubReleaseActo
     invalidReason,
     viewerCanRelease: !released && blockers.length === 0,
     blockers,
+    history: events.map((e) => ({ ...e, type: e.type as EpubReleaseEvent['type'] })),
   };
 }
 
@@ -215,38 +240,57 @@ export async function releaseEpub(jobId: string, actor: EpubReleaseActor, input:
     );
   }
 
-  await prisma.job.update({
-    where: { id: jobId },
-    data: {
-      epubReleasedById: actor.id,
-      epubReleasedAt: new Date(),
-      epubReleaseCertificationId: active!.id,
-      epubReleasedIsbn: job.epubIsbn,
-      epubReleaseChecklist: {
-        aceReportReviewed: true,
-        epubSpotChecked: true,
-        accessibilityMetadataChecked: true,
-        notes: input.notes?.trim() || null,
+  const at = new Date();
+  const checklist = {
+    aceReportReviewed: true,
+    epubSpotChecked: true,
+    accessibilityMetadataChecked: true,
+    isbnIsEpubEdition: true,
+    notes: input.notes?.trim() || null,
+  };
+  await prisma.$transaction([
+    prisma.job.update({
+      where: { id: jobId },
+      data: {
+        epubReleasedById: actor.id,
+        epubReleasedAt: at,
+        epubReleaseCertificationId: active!.id,
+        epubReleasedIsbn: job.epubIsbn,
+        epubReleaseChecklist: checklist,
       },
-    },
-  });
+    }),
+    prisma.jobEpubReleaseEvent.create({
+      data: {
+        jobId, type: 'released', userId: actor.id, at,
+        certificationId: active!.id, isbn: job.epubIsbn, checklist,
+      },
+    }),
+  ]);
   logger.info(`[EpubRelease] Job ${jobId}: EPUB released by ${actor.id} (certification ${active!.id})`);
   return getEpubReleaseState(jobId, actor);
 }
 
-/** Clears the recorded release (valid or not). 404 when there is none. */
+/** Clears the recorded release (valid or not) and records why. 404 when there is none. */
 export async function withdrawEpubRelease(jobId: string, actor: EpubReleaseActor, reason: string): Promise<void> {
   const job = await loadJob(jobId);
   if (!job.epubReleasedAt) throw AppError.notFound('This EPUB has not been released', 'NOT_RELEASED');
-  await prisma.job.update({
-    where: { id: jobId },
-    data: {
-      epubReleasedById: null,
-      epubReleasedAt: null,
-      epubReleaseCertificationId: null,
-      epubReleasedIsbn: null,
-      epubReleaseChecklist: Prisma.DbNull,
-    },
-  });
+  await prisma.$transaction([
+    prisma.job.update({
+      where: { id: jobId },
+      data: {
+        epubReleasedById: null,
+        epubReleasedAt: null,
+        epubReleaseCertificationId: null,
+        epubReleasedIsbn: null,
+        epubReleaseChecklist: Prisma.DbNull,
+      },
+    }),
+    prisma.jobEpubReleaseEvent.create({
+      data: {
+        jobId, type: 'withdrawn', userId: actor.id,
+        certificationId: job.epubReleaseCertificationId, isbn: job.epubReleasedIsbn, reason: reason.trim(),
+      },
+    }),
+  ]);
   logger.info(`[EpubRelease] Job ${jobId}: release withdrawn by ${actor.id}: ${reason.trim()}`);
 }

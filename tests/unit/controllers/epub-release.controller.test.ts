@@ -15,8 +15,9 @@ vi.mock('../../../src/services/epub-from-pdf/epub-release.service', () => ({
 
 import { getEpubReleaseState, releaseEpub, withdrawEpubRelease } from '../../../src/services/epub-from-pdf/epub-release.service';
 import { epubReleaseController } from '../../../src/controllers/epub-release.controller';
+import { releaseEpubSchema } from '../../../src/schemas/epub-release.schemas';
 
-const CHECKLIST = { aceReportReviewed: true, epubSpotChecked: true, accessibilityMetadataChecked: true };
+const CHECKLIST = { aceReportReviewed: true, epubSpotChecked: true, accessibilityMetadataChecked: true, isbnIsEpubEdition: true };
 
 function req(body: unknown = {}): AuthenticatedRequest {
   return { params: { jobId: 'job-1' }, user: { id: 'leader-1', role: 'USER', tenantId: 'tenant-1' }, body } as unknown as AuthenticatedRequest;
@@ -30,6 +31,15 @@ function res() {
 }
 
 beforeEach(() => vi.clearAllMocks());
+
+describe('releaseEpubSchema', () => {
+  it('needs all four checklist items, including the EPUB-edition ISBN one', () => {
+    expect(releaseEpubSchema.body.safeParse({ checklist: CHECKLIST }).success).toBe(true);
+    const threeItems = { aceReportReviewed: true, epubSpotChecked: true, accessibilityMetadataChecked: true };
+    expect(releaseEpubSchema.body.safeParse({ checklist: threeItems }).success).toBe(false);
+    expect(releaseEpubSchema.body.safeParse({ checklist: { ...CHECKLIST, isbnIsEpubEdition: false } }).success).toBe(false);
+  });
+});
 
 describe('EpubReleaseController', () => {
   it('GET passes the viewer and returns the state', async () => {

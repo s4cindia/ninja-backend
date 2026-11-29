@@ -258,7 +258,9 @@ model Job {
   epubReleaseCertificationId String?
   epubReleasedIsbn           String?
   // The release checklist as confirmed: { aceReportReviewed, epubSpotChecked,
-  // accessibilityMetadataChecked } (all true), plus optional notes.
+  // accessibilityMetadataChecked, isbnIsEpubEdition } (all true), plus
+  // optional notes. These five fields are the CURRENT release only; every
+  // release and withdrawal is also kept in JobEpubReleaseEvent.
   epubReleaseChecklist       Json?
 
   // Cached sha256 of the remediated PDF (EPUB-from-certified-PDF, B3b), so
@@ -302,6 +304,7 @@ model Job {
   jobExternalPacReport   JobExternalPacReport?
   jobExternalAcrobatReport JobExternalAcrobatReport?
   jobCertifications        JobCertification[]
+  epubReleaseEvents        JobEpubReleaseEvent[]
 
   @@index([tenantId])
   @@index([status])
@@ -2972,6 +2975,28 @@ model JobExternalAcrobatReport {
 /// confirm is an upsert, so a row's id survives a replacement and can't
 /// detect one). Any change to either revokes it. Records who certified;
 /// stays valid if teams change later (only new actions check the team).
+// Every EPUB release and withdrawal on a PDF job (EPUB-from-certified-PDF,
+// B5), oldest first by `at`. Job.epubReleased* hold the current release;
+// this is the audit trail. Never updated or deleted except with the job.
+model JobEpubReleaseEvent {
+  id              String   @id @default(cuid())
+  jobId           String
+  job             Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  // 'released' | 'withdrawn'
+  type            String
+  userId          String
+  at              DateTime @default(now())
+  // What was released (or, for a withdrawal, the release withdrawn).
+  certificationId String?
+  isbn            String?
+  // The confirmed checklist (+ notes); releases only.
+  checklist       Json?
+  // Why it was withdrawn; withdrawals only.
+  reason          String?
+
+  @@index([jobId, at])
+}
+
 model JobCertification {
   id                      String    @id @default(cuid())
   jobId                   String
