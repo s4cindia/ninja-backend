@@ -53,6 +53,8 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
     ensureFigureForImages: vi.fn().mockResolvedValue(new Set()),
   },
   CONTRAST_CODES: new Set(),
+  NOT_APPLICABLE_STATUS: 'not-applicable',
+  ALREADY_TAGGED_REASON: 'Not applicable: the image is already inside tagged content',
 }));
 
 vi.mock('../../../src/services/pdf/table-struct-check', () => ({
@@ -258,8 +260,9 @@ describe('PdfAiAnalysisController.applySuggestion -- image already inside tagged
   });
 
   for (const suggestionType of ['alt-text', 'alt-text-decorative']) {
-    it(`answers a ${suggestionType} apply as a no-op skip: no write, no status change, no failure recorded`, async () => {
+    it(`answers a ${suggestionType} apply as not-applicable: terminal status with the reason, no PDF write, no failure recorded`, async () => {
       vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(row(suggestionType) as any);
+      vi.mocked(prisma.aiAnalysis.update).mockImplementation((async (args: any) => ({ ...row(suggestionType), ...args.data })) as any);
       const res = makeRes();
 
       await pdfAiAnalysisController.applySuggestion(makeReq(), res, next);
@@ -267,12 +270,16 @@ describe('PdfAiAnalysisController.applySuggestion -- image already inside tagged
       expect(next).not.toHaveBeenCalled();
       expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
         success: true,
-        data: expect.objectContaining({ status: 'approved', modification: expect.objectContaining({ success: true, skipped: true }) }),
+        data: expect.objectContaining({ status: 'not-applicable', modification: expect.objectContaining({ success: true, skipped: true }) }),
       }));
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledTimes(1);
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+        data: { status: 'not-applicable', lastErrorReason: expect.stringContaining('already inside tagged content'), updatedAt: expect.any(Date) },
+      });
       expect(pdfModifierService.setAltText).not.toHaveBeenCalled();
       expect(pdfStructureWriterService.retagDecorativeFigureAsArtifact).not.toHaveBeenCalled();
       expect(pdfModifierService.savePDF).not.toHaveBeenCalled();
-      expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
       expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
     });
   }

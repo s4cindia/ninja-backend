@@ -191,6 +191,17 @@ const MANUAL_IF_COMPLEX_IMAGE_TYPES = new Set(['diagram', ...CHART_TYPES]);
 // particular instance ends up routed to manual review.
 const DIAGRAM_OR_CHART_TYPES = new Set(['diagram', ...CHART_TYPES]);
 
+/**
+ * Terminal AiAnalysis status for a suggestion that has nothing to apply
+ * (QC Theme E, item 7): the image is already inside tagged content, so no
+ * Figure is built and no alt text written. Neither applied nor failed, and
+ * excluded from Auto Mode's outstanding-work count (which only counts
+ * pending/approved rows), so a job whose remaining rows are all
+ * not-applicable converges like a job with nothing left.
+ */
+export const NOT_APPLICABLE_STATUS = 'not-applicable';
+export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
+
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
 const ALT_TEXT_MISSING_CODES = new Set(['MATTERHORN-13-001', 'MATTERHORN-13-002', 'ALT-TEXT-MISSING']);
@@ -808,7 +819,9 @@ export function resolveSuggestionStatus(
       : { status: defaultStatus, appliedButUnresolved: false, findingUnchanged: false, reviewCompleted: false };
   }
 
-  if (!existing || (existing.status !== 'applied' && existing.status !== 'failed')) {
+  // NOT_APPLICABLE_STATUS is terminal the same way 'failed' is: kept while
+  // the finding is unchanged, reset when it genuinely changes.
+  if (!existing || (existing.status !== 'applied' && existing.status !== 'failed' && existing.status !== NOT_APPLICABLE_STATUS)) {
     return { status: defaultStatus, appliedButUnresolved: false, findingUnchanged: false, reviewCompleted: false };
   }
 
@@ -6338,13 +6351,20 @@ class AiAnalysisService {
       // Checked before the circuit breaker: a no-op is never a failure, even
       // after the breaker has tripped for this type. Matched on both the id
       // the Figure pre-pass used and the element id the branch below would
-      // use (they differ only for a fingerprint-resolved issue). Left
-      // untouched in the DB.
+      // use (they differ only for a fingerprint-resolved issue). The row
+      // becomes terminal NOT_APPLICABLE_STATUS with the reason: left
+      // 'approved' it would still count as outstanding work in Auto Mode's
+      // convergence check (pending+approved apply-to-pdf rows), so the loop
+      // would stall instead of converging.
       if (alreadyTaggedImageIds.size > 0 && ALT_TEXT_FIGURE_TYPES.has(suggestionType)) {
         const element = resolveIssue(issueId, issueFingerprint).element ?? elementById.get(issueId) ?? issueId;
         if (alreadyTaggedImageIds.has(element) || alreadyTaggedImageIds.has(elementById.get(issueId) ?? issueId)) {
           alreadyTaggedSkippedByType[suggestionType] = (alreadyTaggedSkippedByType[suggestionType] ?? 0) + 1;
           alreadyTaggedIssueIds.add(issueId);
+          await prisma.aiAnalysis.update({
+            where: { jobId_issueId: { jobId, issueId } },
+            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ALREADY_TAGGED_REASON, updatedAt: new Date() },
+          });
           broadcastApplyProgress();
           return;
         }

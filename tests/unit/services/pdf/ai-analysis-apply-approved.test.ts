@@ -481,10 +481,14 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       expect(result.applied).toBe(0);
       expect(result.failed).toBe(19);
       expect(result.errors.some(e => e.issueId.startsWith('tagged-'))).toBe(false);
-      // No DB write for a skipped row: no recordApplyFailure (failedAttempts
-      // / 'failed' status), no 'applied' status.
-      for (const call of vi.mocked(prisma.aiAnalysis.update).mock.calls) {
-        expect(call[0].where.jobId_issueId.issueId.startsWith('tagged-')).toBe(false);
+      // Exactly one DB write per skipped row: terminal 'not-applicable' with
+      // the reason -- no recordApplyFailure (failedAttempts / 'failed'), no
+      // 'applied'.
+      const taggedUpdates = vi.mocked(prisma.aiAnalysis.update).mock.calls
+        .filter(call => call[0].where.jobId_issueId.issueId.startsWith('tagged-'));
+      expect(taggedUpdates).toHaveLength(25);
+      for (const [arg] of taggedUpdates) {
+        expect(arg.data).toEqual({ status: 'not-applicable', lastErrorReason: expect.stringContaining('already inside tagged content'), updatedAt: expect.any(Date) });
       }
       expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('alreadyTaggedSkipped={"alt-text-decorative":5,"alt-text":20}'));
     });

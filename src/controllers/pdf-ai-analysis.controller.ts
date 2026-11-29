@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON } from '../services/pdf/ai-analysis.service';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
@@ -508,9 +508,9 @@ export class PdfAiAnalysisController {
       let modification;
       // QC Theme E, item 7: set when ensureFigureForImages skipped this image
       // because it is already inside tagged content -- a no-op, answered
-      // below without saving, changing status or recording a failure.
+      // below: the row goes terminal not-applicable, with no PDF save and no failure.
       let alreadyTagged = false;
-      const ALREADY_TAGGED_NOOP: { success: boolean; skipped: true; description: string; error?: string } = { success: true, skipped: true, description: 'Image is already inside tagged content -- nothing to apply' };
+      const ALREADY_TAGGED_NOOP: { success: boolean; skipped: true; description: string; error?: string } = { success: true, skipped: true, description: ALREADY_TAGGED_REASON };
       const { suggestionType } = analysis;
       // Allow caller to override the stored value (e.g. user-edited alt text)
       const value = (req.body as { value?: string }).value ?? analysis.value;
@@ -840,8 +840,14 @@ export class PdfAiAnalysisController {
       }
 
       if (alreadyTagged) {
-        logger.info(`[ApplySuggestion] ${suggestionType} for ${issueId} skipped: image already inside tagged content`);
-        res.json({ success: true, data: { ...analysis, modification } });
+        // Nothing to apply: terminal not-applicable with the reason, same as
+        // applyApprovedSuggestions' bulk path. No PDF save, no failure.
+        logger.info(`[ApplySuggestion] ${suggestionType} for ${issueId} not applicable: image already inside tagged content`);
+        const notApplicable = await prisma.aiAnalysis.update({
+          where: { jobId_issueId: { jobId, issueId } },
+          data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ALREADY_TAGGED_REASON, updatedAt: new Date() },
+        });
+        res.json({ success: true, data: { ...notApplicable, modification } });
         return;
       }
 
