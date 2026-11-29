@@ -52,6 +52,25 @@ function mcidOf(doc: PDFDocument, ref: PDFRef): number | undefined {
     : undefined;
 }
 
+/** A struct element's own /K as a list: MCID numbers as numbers, child refs as 'ref'. */
+function kEntriesOf(doc: PDFDocument, ref: PDFRef): Array<number | 'ref'> {
+  const k = doc.context.lookup(ref, PDFDict).get(PDFName.of('K'));
+  const entries = k instanceof PDFArray ? k.asArray() : k !== undefined ? [k] : [];
+  return entries.map((e) => (e instanceof PDFRef ? 'ref' : (e as unknown as { asNumber: () => number }).asNumber()));
+}
+
+/** Depth-first MCID order under a struct element (its reading order). */
+function mcidOrder(doc: PDFDocument, ref: PDFRef): number[] {
+  const out: number[] = [];
+  const k = doc.context.lookup(ref, PDFDict).get(PDFName.of('K'));
+  const entries = k instanceof PDFArray ? k.asArray() : k !== undefined ? [k] : [];
+  for (const e of entries) {
+    if (e instanceof PDFRef) out.push(...mcidOrder(doc, e));
+    else out.push((e as unknown as { asNumber: () => number }).asNumber());
+  }
+  return out;
+}
+
 /** Leaf struct element: /S = tag, /K = a bare MCID integer (no MCR dict, no children). */
 function buildLeaf(doc: PDFDocument, tag: string, mcid: number): PDFRef {
   return doc.context.register(doc.context.obj({ S: PDFName.of(tag), K: mcid }));
@@ -249,13 +268,16 @@ describe('PdfStructureWriterService.fixIndexStructure', () => {
     expect(topLevelLis).toHaveLength(2);
 
     const [liA, liC] = topLevelLis;
-    // LI A (item1): [LBody(item1), nested L -> LI(item2)]
+    // LI A: exactly [LBody(item1)] -- an /LI holds only /Lbl and /LBody, so
+    // the nested /L goes INSIDE item1's body, after its own MCID content.
     const liAKids = kidsOf(doc, liA);
-    expect(liAKids).toHaveLength(2);
+    expect(liAKids).toHaveLength(1);
     expect(tagOf(doc, liAKids[0])).toBe('LBody');
     expect(liAKids[0].objectNumber).toBe(item1.objectNumber);
-    const nestedLA = liAKids[1];
+    expect(kEntriesOf(doc, item1)).toEqual([0, 'ref']);
+    const nestedLA = kidsOf(doc, item1)[0];
     expect(tagOf(doc, nestedLA)).toBe('L');
+    expect(parentOf(doc, nestedLA)?.objectNumber).toBe(item1.objectNumber);
     const nestedLAKids = kidsOf(doc, nestedLA);
     expect(nestedLAKids).toHaveLength(1);
     expect(tagOf(doc, nestedLAKids[0])).toBe('LI');
@@ -264,12 +286,13 @@ describe('PdfStructureWriterService.fixIndexStructure', () => {
     expect(liBKids[0].objectNumber).toBe(item2.objectNumber);
     expect(tagOf(doc, liBKids[0])).toBe('LBody');
 
-    // LI C (item3): [LBody(item3), nested L -> [LI(item4), LI(item5)]]
+    // LI C: exactly [LBody(item3)], whose body holds [MCID 2, nested L -> [LI(item4), LI(item5)]].
     const liCKids = kidsOf(doc, liC);
-    expect(liCKids).toHaveLength(2);
+    expect(liCKids).toHaveLength(1);
     expect(liCKids[0].objectNumber).toBe(item3.objectNumber);
     expect(tagOf(doc, liCKids[0])).toBe('LBody');
-    const nestedLC = liCKids[1];
+    expect(kEntriesOf(doc, item3)).toEqual([2, 'ref']);
+    const nestedLC = kidsOf(doc, item3)[0];
     expect(tagOf(doc, nestedLC)).toBe('L');
     const nestedLCKids = kidsOf(doc, nestedLC);
     expect(nestedLCKids).toHaveLength(2); // LI(item4), LI(item5) -- siblings reuse the SAME nested L
@@ -279,8 +302,15 @@ describe('PdfStructureWriterService.fixIndexStructure', () => {
     const liEKids = kidsOf(doc, nestedLCKids[1]);
     expect(liEKids[0].objectNumber).toBe(item5.objectNumber);
 
-    // Every original leaf's own MCID is untouched.
-    expect([item1, item2, item3, item4, item5].map((r) => mcidOf(doc, r))).toEqual([0, 1, 2, 3, 4]);
+    // No /LI anywhere in the new subtree has a child other than /Lbl or /LBody.
+    for (const li of [liA, liC, ...nestedLAKids, ...nestedLCKids]) {
+      for (const kid of kidsOf(doc, li)) expect(['Lbl', 'LBody']).toContain(tagOf(doc, kid));
+    }
+
+    // Every original leaf keeps its own MCID, and the tree's MCID reading
+    // order is still 0..4 (entry text, then its sub-entries).
+    expect([item2, item4, item5].map((r) => mcidOf(doc, r))).toEqual([1, 3, 4]);
+    expect(mcidOrder(doc, indexRef)).toEqual([0, 1, 2, 3, 4]);
   });
 
   it('declines a run starting with IDX2 and no preceding IDX1 -- ambiguous, not guessed', async () => {
@@ -479,5 +509,35 @@ describe('PdfStructureWriterService.fixIndexStructure', () => {
       expect(dict.get(PDFName.of('K'))).toBeUndefined();
       expect(dict.get(PDFName.of('P'))).toBeUndefined();
     }
+  });
+
+  it('rollback also restores the /K of a body that received a nested /L (array and bare-MCID shapes)', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    // a: bare-MCID /K (appendToKids would promote it to an array);
+    // c: array /K (appendToKids would push into that same array in place).
+    const a = buildLeaf(doc, 'IDX1', 0);
+    const b = buildLeaf(doc, 'IDX2', 1);
+    const c = doc.context.register(doc.context.obj({ S: PDFName.of('IDX1'), K: doc.context.obj([2, 3]) }));
+    const d = buildLeaf(doc, 'IDX2', 4);
+    const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([a, b, c, d]) }));
+    for (const kid of [a, b, c, d]) doc.context.lookup(kid, PDFDict).set(PDFName.of('P'), sectRef);
+    const structTreeRootRef = doc.context.register(
+      doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: doc.context.obj([sectRef]) })
+    );
+    doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const reachableSpy = vi.spyOn(pdfStructureWriterService as any, 'isReachableFromRoot').mockReturnValue(false);
+    const result = pdfStructureWriterService.fixIndexStructure(doc, indexIssue());
+    reachableSpy.mockRestore();
+
+    expect(result.success).toBe(false);
+    expect(kEntriesOf(doc, a)).toEqual([0]);
+    expect(doc.context.lookup(a, PDFDict).get(PDFName.of('K'))).not.toBeInstanceOf(PDFArray);
+    expect(kEntriesOf(doc, c)).toEqual([2, 3]);
+    expect([a, b, c, d].map((r) => tagOf(doc, r))).toEqual(['IDX1', 'IDX2', 'IDX1', 'IDX2']);
+    expect(mcidOrder(doc, sectRef)).toEqual([0, 1, 2, 3, 4]);
   });
 });

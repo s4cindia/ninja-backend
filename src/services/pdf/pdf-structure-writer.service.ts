@@ -1456,10 +1456,13 @@ export class PdfStructureWriterService {
    *     stack (pop until an ancestor with a strictly lower level is found),
    *     adapted to build real /L/LI/LBody structure elements instead of
    *     /Outlines dict entries. A nested /L is created LAZILY, the first
-   *     time a level actually needs one under a given parent /LI, and
+   *     time a level actually needs one under a given parent entry, and
    *     reused for every later sibling at that same level under that same
-   *     parent -- exactly the standard Tagged-PDF nested-list shape (an
-   *     outer /LI holds both its own /LBody and a nested /L alongside it).
+   *     parent. It goes INSIDE the parent entry's /LBody, after the body's
+   *     own content: an /LI may hold only /Lbl and /LBody (ISO 32000-1
+   *     14.8.4.3.3; Acrobat's "List items" rule), so an /L directly in the
+   *     /LI is illegal (QC Theme E item 5, measure.py li_illegal_children).
+   *     Reading order is unchanged: the entry's own text, then its sub-entries.
    *   - Each item's own struct element dict is renamed /S -> /LBody
    *     (renameElement -- this file's own MCID-safe guarantee: only /S
    *     changes) and reparented (reparentElement) to be the new /LI's SOLE
@@ -1683,6 +1686,10 @@ export class PdfStructureWriterService {
 
     const createdRefs: PDFRef[] = [];
     const mutatedItems: IndexRunItem[] = [];
+    // Each /LBody that receives a nested /L, with a snapshot of its /K
+    // taken before the append (appendToKids pushes into an existing array
+    // in place, so the original array object can't serve as the backup).
+    const bodyKSnapshots: Array<{ dict: PDFDict; k: PDFObject[] | PDFObject | undefined }> = [];
 
     try {
       const indexDict = doc.context.obj({
@@ -1699,10 +1706,11 @@ export class PdfStructureWriterService {
 
       // Stack entry per open nesting level: `lRef` is the /L new /LI
       // siblings at THIS level get appended into (null until the first
-      // child at the NEXT level forces one into existence under `liRef`);
-      // level 0 is the root sentinel, whose /L is always topLRef.
-      type StackEntry = { level: number; liRef: PDFRef | null; lRef: PDFRef | null };
-      const stack: StackEntry[] = [{ level: 0, liRef: null, lRef: topLRef }];
+      // child at the NEXT level forces one into existence inside `body`,
+      // that entry's own /LBody); level 0 is the root sentinel, whose /L
+      // is always topLRef.
+      type StackEntry = { level: number; body: IndexRunItem | null; lRef: PDFRef | null };
+      const stack: StackEntry[] = [{ level: 0, body: null, lRef: topLRef }];
 
       for (const item of items) {
         while (stack.length > 1 && stack[stack.length - 1].level >= item.level) stack.pop();
@@ -1711,7 +1719,10 @@ export class PdfStructureWriterService {
 
         let lRef = parentEntry.lRef;
         if (lRef === null) {
-          lRef = this.createElement(doc, 'L', parentEntry.liRef as PDFRef, pageRef);
+          const body = parentEntry.body as IndexRunItem;
+          const k = body.dict.get(PDFName.of('K'));
+          bodyKSnapshots.push({ dict: body.dict, k: k instanceof PDFArray ? k.asArray().slice() : k });
+          lRef = this.createElement(doc, 'L', body.ref, pageRef);
           createdRefs.push(lRef);
           parentEntry.lRef = lRef;
         }
@@ -1723,7 +1734,7 @@ export class PdfStructureWriterService {
         this.reparentElement(doc, item.ref, liRef);
         mutatedItems.push(item);
 
-        stack.push({ level: item.level, liRef, lRef: null });
+        stack.push({ level: item.level, body: item, lRef: null });
       }
 
       // Authoritative rewrite of the ORIGINAL parent's own /K -- see this
@@ -1756,6 +1767,12 @@ export class PdfStructureWriterService {
       if (originalParentK !== undefined) parentDict.set(PDFName.of('K'), originalParentK);
       else parentDict.delete(PDFName.of('K'));
       for (const ref of createdRefs) this.deleteElement(doc, ref);
+      // After deleteElement (which edits each nested /L's parent body): put
+      // every body's /K back exactly as it was before the nested /L was added.
+      for (const { dict, k } of bodyKSnapshots) {
+        if (k === undefined) dict.delete(PDFName.of('K'));
+        else dict.set(PDFName.of('K'), Array.isArray(k) ? doc.context.obj(k) : k);
+      }
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
   }
