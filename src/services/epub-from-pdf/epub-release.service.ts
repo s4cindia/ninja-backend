@@ -36,6 +36,7 @@ import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { AppError } from '../../utils/app-error';
 import { isTeamLeaderOfExecutive } from '../../utils/team-roster';
+import { authorizeJobAccess } from '../../utils/authorization';
 import { getEffectiveAiRemediationConfig } from '../pdf/ai-remediation-tenant-config.service';
 import { getCertificationState } from '../certification/certification.service';
 import { isValidIsbn13, resolveProduceAccessibleEpub } from './epub-settings';
@@ -60,7 +61,21 @@ export const RELEASE_CHECKLIST_LABELS: Record<keyof EpubReleaseChecklist, string
 
 export interface EpubReleaseProblem { code: string; message: string }
 
-export interface EpubReleaseActor { id: string; role?: string }
+export interface EpubReleaseActor { id: string; role?: string; tenantId?: string }
+
+/**
+ * The rule the withdraw route enforces (authorizeJobForTeamLeaderAction):
+ * the owner, an ADMIN in the job's tenant, or the owner's Team Leader.
+ * Never throws.
+ */
+async function mayTakeTeamLeaderAction(jobId: string, actor: EpubReleaseActor): Promise<boolean> {
+  try {
+    await authorizeJobAccess(jobId, actor.id, { role: actor.role, tenantId: actor.tenantId, allowTeamLeaderAction: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Whether the EPUB built from a certification exists and passed its checks (Phase 1). */
 export interface EpubBuildStatusProvider {
@@ -167,6 +182,12 @@ export interface EpubReleaseState {
   viewerCanRelease: boolean;
   /** What stops this viewer from releasing (empty when viewerCanRelease or already released). */
   blockers: EpubReleaseProblem[];
+  /**
+   * A release is recorded (valid or not) and this viewer may withdraw it:
+   * the owner, an ADMIN or the owner's Team Leader, as the withdraw route
+   * enforces.
+   */
+  viewerCanWithdraw: boolean;
   /** Every release and withdrawal, newest first. */
   history: EpubReleaseEvent[];
 }
@@ -204,6 +225,7 @@ export async function getEpubReleaseState(jobId: string, viewer: EpubReleaseActo
     invalidReason,
     viewerCanRelease: !released && blockers.length === 0,
     blockers,
+    viewerCanWithdraw: !!job.epubReleasedAt && await mayTakeTeamLeaderAction(jobId, viewer),
     history: events.map((e) => ({ ...e, type: e.type as EpubReleaseEvent['type'] })),
   };
 }

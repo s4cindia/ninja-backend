@@ -25,7 +25,7 @@ function sendError(res: Response, err: unknown, fallbackMessage: string, logLabe
   });
 }
 
-const actorOf = (req: AuthenticatedRequest) => ({ id: req.user!.id, role: req.user!.role });
+const actorOf = (req: AuthenticatedRequest) => ({ id: req.user!.id, role: req.user!.role, tenantId: req.user!.tenantId });
 
 export class EpubReleaseController {
   /** GET /api/v1/pdf/:jobId/epub-release -- state, and what stops this viewer releasing. */

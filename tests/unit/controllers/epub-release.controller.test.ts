@@ -46,7 +46,7 @@ describe('EpubReleaseController', () => {
     vi.mocked(getEpubReleaseState).mockResolvedValue({ released: false } as never);
     const r = res();
     await epubReleaseController.getState(req(), r);
-    expect(getEpubReleaseState).toHaveBeenCalledWith('job-1', { id: 'leader-1', role: 'USER' });
+    expect(getEpubReleaseState).toHaveBeenCalledWith('job-1', { id: 'leader-1', role: 'USER', tenantId: 'tenant-1' });
     expect(r.status).toHaveBeenCalledWith(200);
   });
 
@@ -54,7 +54,7 @@ describe('EpubReleaseController', () => {
     vi.mocked(releaseEpub).mockResolvedValue({ released: true } as never);
     const r = res();
     await epubReleaseController.release(req({ checklist: CHECKLIST, notes: 'ok' }), r);
-    expect(releaseEpub).toHaveBeenCalledWith('job-1', { id: 'leader-1', role: 'USER' }, { checklist: CHECKLIST, notes: 'ok' });
+    expect(releaseEpub).toHaveBeenCalledWith('job-1', { id: 'leader-1', role: 'USER', tenantId: 'tenant-1' }, { checklist: CHECKLIST, notes: 'ok' });
     expect(r.status).toHaveBeenCalledWith(201);
   });
 
@@ -71,7 +71,7 @@ describe('EpubReleaseController', () => {
     vi.mocked(withdrawEpubRelease).mockResolvedValue();
     const r = res();
     await epubReleaseController.withdraw(req({ reason: 'Wrong cover image' }), r);
-    expect(withdrawEpubRelease).toHaveBeenCalledWith('job-1', { id: 'leader-1', role: 'USER' }, 'Wrong cover image');
+    expect(withdrawEpubRelease).toHaveBeenCalledWith('job-1', { id: 'leader-1', role: 'USER', tenantId: 'tenant-1' }, 'Wrong cover image');
     expect(r.status).toHaveBeenCalledWith(200);
   });
 });
