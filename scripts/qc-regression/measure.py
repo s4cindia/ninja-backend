@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 
 import pikepdf
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 STANDARD_TYPES = {
     "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC", "TOCI",
@@ -58,6 +58,11 @@ FILENAME_RE = re.compile(r"\.(?:png|jpe?g|gif|tiff?|bmp|eps|ai|psd)\b", re.I)
 MARGIN_BAND = 0.10          # top/bottom fraction of the page treated as header/footer
 RUNNING_HEAD_MIN_PAGES = 4  # a margin string repeated on this many pages is a running head
 FLOAT_SHARE = 0.05          # top-level block smaller than this share of the tree is a float
+# top_level_floats is meaningless on a flat main flow (every block is "small"):
+# skipped when the flow has more than this many top-level blocks and none of
+# them is a grouping element.
+FLAT_TREE_MIN_BLOCKS = 50
+GROUPING_ROLES = {"Part", "Art", "Sect", "Div"}
 TABLE_LABEL_IN_RE = re.compile(rb"\bTable\s+\d+(?:\.\d+)?\b")
 TABLE_LABEL_START_RE = re.compile(rb"\s*Table\s+\d+(?:\.\d+)?\b")
 PAGE_NUM_RE = re.compile(rb"^\s*(?:\d{1,4}|[ivxlcdm]{1,7})\s*$", re.I)
@@ -710,10 +715,20 @@ def measure(path, source_doc=None):
     while len(tops) == 1 and tops[0]["children"]:
         tops = tops[0]["children"]
     total = sum(t["size"] for t in tops) or 1
-    floats = [t for t in tops if t["size"] < FLOAT_SHARE * total]
     m["top_level_blocks"] = len(tops)
-    m["top_level_floats"] = len(floats)
-    det["top_level_floats"] = [{"role": t["raw"], "page": d.first_page(t), "elements": t["size"]} for t in floats]
+    if len(tops) > FLAT_TREE_MIN_BLOCKS and not any(t["role"] in GROUPING_ROLES for t in tops):
+        # Flat tree (e.g. an untagged source tagged block by block): the
+        # share heuristic would call nearly every block a float. Reported as
+        # skipped -- null, not a number -- so it can't gate anything.
+        m["top_level_floats"] = None
+        det["top_level_floats"] = {"skipped": "flat tree",
+                                   "top_level_blocks": len(tops),
+                                   "reason": f"more than {FLAT_TREE_MIN_BLOCKS} top-level blocks and none is "
+                                             f"{'/'.join(sorted(GROUPING_ROLES))}"}
+    else:
+        floats = [t for t in tops if t["size"] < FLOAT_SHARE * total]
+        m["top_level_floats"] = len(floats)
+        det["top_level_floats"] = [{"role": t["raw"], "page": d.first_page(t), "elements": t["size"]} for t in floats]
     seq = []
     for e in els:
         for p, _ in e["mcrs"]:
@@ -790,7 +805,8 @@ def main():
         result["output"] = {"sha256": sha256(a.output), "pages": om["pages"]}
         result["metrics"] = om
         if a.source:
-            result["delta"] = {k: om[k] - sm[k] for k in DELTA_KEYS if k in om and k in sm}
+            result["delta"] = {k: om[k] - sm[k] for k in DELTA_KEYS
+                               if om.get(k) is not None and sm.get(k) is not None}
         if not a.metrics_only:
             result["details"] = odet
     except (pikepdf.PdfError, OSError) as ex:

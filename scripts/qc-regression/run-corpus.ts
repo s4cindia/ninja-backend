@@ -555,6 +555,10 @@ async function runOne(id: string, entry: ManifestEntry, outDir: string, withAxes
 interface Baseline {
   structural: Record<string, number>;
   tolerant: Record<string, { value: number; tolerance: number }>;
+  // Metrics measure.py reported as skipped (null) on this title -- e.g.
+  // top_level_floats on a flat tree (measure.py 0.5.1). Not gated; recorded
+  // so the baseline says why the metric is absent from `tolerant`.
+  skipped?: Record<string, string>;
   // Quarantined (2026-11-25): excluded from the exact-match gate entirely --
   // see QUARANTINED_METRICS above for why. Both runs' raw values are kept
   // so the instability is visible in the baseline file itself, not hidden.
@@ -571,6 +575,15 @@ interface Baseline {
   // re-baseline refuses outright if EITHER count exceeds what this one
   // recorded, checked independently (they're unrelated root causes).
   altCrossRunDivergence?: { count: number; missingOneRunCount: number; shortPairsCount: number };
+}
+
+/**
+ * True when measure.py reported `k` as skipped: present with a null value
+ * (measure.py 0.5.1+, e.g. top_level_floats on a flat tree). An absent key
+ * is not "skipped" -- older measure.py versions just didn't have it.
+ */
+function isSkippedMetric(metrics: Record<string, number | null | undefined>, k: string): boolean {
+  return k in metrics && metrics[k] === null;
 }
 
 function isQuarantined(k: string): boolean {
@@ -904,7 +917,12 @@ function finalizeBaseline(id: string) {
   }
 
   const tolerant: Record<string, { value: number; tolerance: number }> = {};
+  const skipped: Record<string, string> = {};
   for (const k of [...REGRESSION_METRICS, ...NOISE_TOLERANT_METRICS]) {
+    if (isSkippedMetric(m1, k) || isSkippedMetric(m2, k)) {
+      skipped[k] = `reported as skipped by measure.py (run1=${m1[k] ?? 'absent'}, run2=${m2[k] ?? 'absent'}) -- not gated`;
+      continue;
+    }
     const v1 = m1[k] ?? 0;
     const v2 = m2[k] ?? 0;
     tolerant[k] = { value: v1, tolerance: Math.abs(v1 - v2) };
@@ -966,6 +984,7 @@ function finalizeBaseline(id: string) {
   const baseline: Baseline = {
     structural: s1,
     tolerant,
+    ...(Object.keys(skipped).length > 0 && { skipped }),
     quarantined,
     capture1CommitSha: r1.deployedCommitSha ?? null,
     capture2CommitSha: r2.deployedCommitSha ?? null,
@@ -1048,8 +1067,8 @@ function compareCaptures(id: string, nA: string, nB: string): string[] {
   }
 
   const toleranceDiffs = [...REGRESSION_METRICS, ...NOISE_TOLERANT_METRICS].flatMap((k) => {
-    const vA = mA[k] ?? 0;
-    const vB = mB[k] ?? 0;
+    const vA = isSkippedMetric(mA, k) ? 'skipped' : (mA[k] ?? 0);
+    const vB = isSkippedMetric(mB, k) ? 'skipped' : (mB[k] ?? 0);
     return vA !== vB ? [`    ${k}: capture${nA}=${vA} capture${nB}=${vB}`] : [];
   });
   if (toleranceDiffs.length > 0) {
@@ -1115,6 +1134,13 @@ function checkAgainstBaseline(id: string, metrics: Record<string, number>): { ok
     }
   }
   for (const [k, { value: expected, tolerance }] of Object.entries(baseline.tolerant)) {
+    if (isSkippedMetric(metrics, k)) {
+      // Measured on the baseline, unmeasurable now (e.g. the tree went
+      // flat): a change in the tree's shape worth a look, not a pass.
+      ok = false;
+      lines.push(`  FAIL ${k}: baseline ${expected}, now reported as skipped by measure.py`);
+      continue;
+    }
     const actual = metrics[k] ?? 0;
     const diff = actual - expected;
     // NOISE_TOLERANT_METRICS (e.g. alt_median_chars) has no "higher is
@@ -1129,6 +1155,9 @@ function checkAgainstBaseline(id: string, metrics: Record<string, number>): { ok
     } else if (diff !== 0) {
       lines.push(`  ok (within tolerance) ${k}: baseline ${expected} (±${tolerance}), got ${actual}`);
     }
+  }
+  for (const k of Object.keys(baseline.skipped ?? {})) {
+    lines.push(`  (skipped, not checked: ${k} -- ${isSkippedMetric(metrics, k) ? 'still skipped' : `now measured as ${metrics[k]}`})`);
   }
   if (baseline.quarantined && Object.keys(baseline.quarantined).length > 0) {
     lines.push(`  (quarantined, not checked: ${Object.keys(baseline.quarantined).join(', ')} -- known unstable, see Theme C investigation)`);

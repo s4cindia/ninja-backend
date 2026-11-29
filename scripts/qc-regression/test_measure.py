@@ -122,5 +122,47 @@ class PdfxClaimAbsentTest(unittest.TestCase):
         self.assertEqual(m["artifact_inside_tagged"], 0)
 
 
+def build_tree_pdf(path, top_roles):
+    """A Document whose main flow is one element per entry of top_roles; a
+    grouping role gets three P children so it is a real section."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pg = pdf.pages[0].obj
+
+    def el(s, kids):
+        return pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name("/" + s), Pg=pg, K=Array(kids)))
+
+    tops = [el(r, [el("P", []) for _ in range(3)] if r in measure.GROUPING_ROLES else []) for r in top_roles]
+    doc = el("Document", tops)
+    pdf.Root.StructTreeRoot = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot, K=Array([doc])))
+    pdf.save(path)
+
+
+class TopLevelFloatsFlatTreeTest(unittest.TestCase):
+    def measure_roles(self, roles):
+        # measure() keeps the file open; Windows can't delete it until GC.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = os.path.join(tmp, "tree.pdf")
+            build_tree_pdf(path, roles)
+            m, det, _ = measure.measure(path)
+        return m, det
+
+    def test_flat_tree_is_skipped_not_counted(self):
+        n = measure.FLAT_TREE_MIN_BLOCKS + 10
+        m, det = self.measure_roles(["P"] * n)
+        self.assertEqual(m["top_level_blocks"], n)
+        self.assertIsNone(m["top_level_floats"])
+        self.assertEqual(det["top_level_floats"]["skipped"], "flat tree")
+
+    def test_grouped_tree_of_the_same_size_is_counted(self):
+        n = measure.FLAT_TREE_MIN_BLOCKS + 10
+        m, _ = self.measure_roles(["Sect"] * 20 + ["P"] * (n - 20))
+        self.assertIsInstance(m["top_level_floats"], int)
+
+    def test_small_flat_tree_is_counted(self):
+        m, _ = self.measure_roles(["P"] * 10)
+        self.assertIsInstance(m["top_level_floats"], int)
+
+
 if __name__ == "__main__":
     unittest.main()

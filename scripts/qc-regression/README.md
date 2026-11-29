@@ -126,6 +126,23 @@ re-finalize baselines after this version lands (and expect the old
 structural `th_without_scope` value to change). Synthetic-PDF unit tests:
 `python scripts/qc-regression/test_measure.py -v`.
 
+### v0.5.1 -- `top_level_floats` is skipped on flat trees
+
+`top_level_floats` counts main-flow blocks smaller than 5% of the tree. On a
+flat main flow -- more than 50 top-level blocks (`FLAT_TREE_MIN_BLOCKS`) and
+none of them `Part`/`Art`/`Sect`/`Div` (RoleMap-resolved), the shape Ninja
+builds for an untagged source -- nearly every block is "small", so the number
+means nothing (T4: 587 of 591). There measure.py reports
+`top_level_floats: null`, puts the reason in `details.top_level_floats`
+(`{"skipped": "flat tree", ...}`) and leaves it out of `delta`.
+`reading_order_backward_jumps` remains the reading-order signal on those
+titles.
+
+`run-corpus.ts` never gates a skipped metric: `finalize-baseline` records it
+under the baseline's `skipped` instead of `tolerant`, and `check` lists it as
+not checked. A metric the baseline measured that comes back skipped fails
+`check` (the tree changed shape).
+
 ## `alt_cross_run_divergent` / `alt_missing_one_run` -- catching ungrounded fabrication
 
 Real bug, 2026-11-26: `draftComplexImageBaseline` (`ai-analysis.service.ts`)
