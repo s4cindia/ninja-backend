@@ -66,6 +66,8 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
     recordApplyFailure: vi.fn().mockResolvedValue(undefined),
   },
   CONTRAST_CODES: new Set(),
+  NOT_APPLICABLE_STATUS: 'not-applicable',
+  ALREADY_TAGGED_REASON: 'already tagged',
 }));
 
 const { structResult } = vi.hoisted(() => ({
