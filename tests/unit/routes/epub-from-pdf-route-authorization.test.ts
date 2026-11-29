@@ -10,6 +10,7 @@ import type { Router } from 'express';
 vi.mock('../../../src/controllers/pac-report.controller', () => ({ pacReportController: {} }));
 vi.mock('../../../src/controllers/acrobat-report.controller', () => ({ acrobatReportController: {} }));
 vi.mock('../../../src/controllers/certification.controller', () => ({ certificationController: {} }));
+vi.mock('../../../src/controllers/epub-generation.controller', () => ({ epubGenerationController: {} }));
 vi.mock('../../../src/controllers/pdf-auto-mode.controller', () => ({
   pdfAutoModeController: new Proxy({}, { get: () => () => undefined }),
 }));
@@ -23,6 +24,7 @@ import pacReportRoutes from '../../../src/routes/pac-report.routes';
 import acrobatReportRoutes from '../../../src/routes/acrobat-report.routes';
 import pdfAutoModeRoutes from '../../../src/routes/pdf-auto-mode.routes';
 import certificationRoutes from '../../../src/routes/certification.routes';
+import epubGenerationRoutes from '../../../src/routes/epub-generation.routes';
 
 interface Layer { route?: { path: string; methods: Record<string, boolean>; stack: { handle: unknown }[] } }
 
@@ -48,6 +50,7 @@ describe('EPUB-from-PDF route authorization', () => {
     [pdfAutoModeRoutes, 'patch', '/:jobId/settings/epub'],
     [certificationRoutes, 'post', '/:jobId/certification'],
     [certificationRoutes, 'post', '/:jobId/certification/revoke'],
+    [epubGenerationRoutes, 'post', '/:jobId/epub-generation'],
   ] as const)('%#: %s %s accepts the owner\'s Team Leader', (router, method, path) => {
     expect(authFor(router as unknown as Router, method, path)).toBe(authorizeJobForTeamLeaderAction);
   });
@@ -64,6 +67,7 @@ describe('EPUB-from-PDF route authorization', () => {
     [acrobatReportRoutes, 'get', '/:jobId/acrobat-report'],
     [pdfAutoModeRoutes, 'get', '/:jobId/settings'],
     [certificationRoutes, 'get', '/:jobId/certification'],
+    [epubGenerationRoutes, 'get', '/:jobId/epub-generation'],
   ] as const)('%#: %s %s is a team-review read', (router, method, path) => {
     expect(authFor(router as unknown as Router, method, path)).toBe(authorizeJobForReview);
   });

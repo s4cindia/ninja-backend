@@ -46,6 +46,7 @@ import { estimateBudgetForJob } from '../services/pdf/auto-mode-budget-estimate.
 import { remediationCycleLockService, STALE_LOCK_MS } from '../services/pdf/remediation-cycle-lock.service';
 import type { StartAutoModeBody, UpdateJobSettingsBody, UpdateJobEpubSettingsBody } from '../schemas/pdf-auto-mode.schemas';
 import { resolveProduceAccessibleEpub, parseEpubIsbnField } from '../services/epub-from-pdf/epub-settings';
+import { requestEpubGenerationSafely } from '../services/epub-from-pdf/epub-generation.service';
 
 /**
  * Real incident (Whiting_186772, 2026-11-20): a round died mid-reaudit with
@@ -509,8 +510,9 @@ export class PdfAutoModeController {
    * too -- that's why it isn't part of PATCH /settings above (owner/ADMIN
    * only). Omitted fields are left untouched. PDF jobs only.
    *
-   * Phase 1 will act on a change here (start the linked EPUB job when the
-   * PDF is already certified; cancel it when switched off before delivery).
+   * Switching the flag on for an already-certified job starts the EPUB
+   * build (Q3; B4 gate, converter from Phase 1). Cancelling a build when it
+   * is switched off before delivery comes with the EPUB job (Phase 1).
    */
   async updateJobEpubSettings(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
@@ -533,13 +535,19 @@ export class PdfAutoModeController {
         getEffectiveAiRemediationConfig(req.job!.tenantId),
       ]);
 
+      const effective = resolveProduceAccessibleEpub(job.produceAccessibleEpub, aiRemediationConfig.epubFromPdfDefault);
+      if (body.produceAccessibleEpub !== undefined && effective) {
+        // Not awaited, and never fails the settings change.
+        void requestEpubGenerationSafely(req.job!.id, 'flag-enabled', req.user.id);
+      }
+
       res.json({
         success: true,
         data: {
           produceAccessibleEpub: {
             override: job.produceAccessibleEpub,
             tenantDefault: aiRemediationConfig.epubFromPdfDefault,
-            effective: resolveProduceAccessibleEpub(job.produceAccessibleEpub, aiRemediationConfig.epubFromPdfDefault),
+            effective,
           },
           epubIsbn: job.epubIsbn,
         },
