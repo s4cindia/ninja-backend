@@ -30,6 +30,11 @@
           {
             "type": "command",
             "command": "bash $CLAUDE_PROJECT_DIR/.claude/hooks/branch-protection.sh"
+          },
+          {
+            "type": "command",
+            "command": "bash $CLAUDE_PROJECT_DIR/.claude/hooks/pre-commit-quality-gate.sh",
+            "timeout": 300
           }
         ]
       },
