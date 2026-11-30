@@ -91,6 +91,14 @@ export interface DeviceBoundingBox {
 
 type Token = ReturnType<typeof tokenize>[number];
 
+/** A page content stream's tokens, parsed once and passed back in via `options.tokens`. */
+export type ContentTokens = readonly Token[];
+
+/** Parses `content` once, for a caller that will locate boxes in it several times. */
+export function tokenizeContent(content: string): ContentTokens {
+  return tokenize(content);
+}
+
 const num = (t: Token | undefined): number => (t && t.t === 'n' ? parseFloat(t.v) : 0);
 
 /** A resolved Form XObject's own geometry, as needed to transform its /BBox into device space. */
@@ -137,13 +145,18 @@ export interface FormXObjectInfo {
 export function locateMcidBoundingBoxes(
   content: string,
   targetMcids: ReadonlySet<number>,
-  options?: { allowSinglePointBoxes?: boolean; resolveFormXObject?: (name: string) => FormXObjectInfo | null },
+  options?: {
+    allowSinglePointBoxes?: boolean;
+    resolveFormXObject?: (name: string) => FormXObjectInfo | null;
+    /** tokenizeContent(content), when the caller already has it -- must be for this same `content`. */
+    tokens?: ContentTokens;
+  },
 ): Map<number, DeviceBoundingBox> {
   const results = new Map<number, DeviceBoundingBox>();
   if (targetMcids.size === 0) return results;
   const allowSinglePointBoxes = options?.allowSinglePointBoxes ?? false;
   const resolveFormXObject = options?.resolveFormXObject;
-  const tokens = tokenize(content);
+  const tokens = options?.tokens ?? tokenize(content);
 
   type Ctm = { a: number; b: number; c: number; d: number; e: number; f: number };
   let ctm: Ctm = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
