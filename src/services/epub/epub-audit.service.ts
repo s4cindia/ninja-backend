@@ -132,6 +132,13 @@ interface EpubAuditResult {
    * be released, until a re-audit where Ace ran.
    */
   aceRun: AceRunSummary;
+  /**
+   * False when the score leaves out checks that didn't run (today: Ace).
+   * Consumers must not show an incomplete score as a plain score.
+   */
+  scoreComplete: boolean;
+  /** Why the score is incomplete, e.g. "Ace not run (timeout)"; absent when complete. */
+  scoreIncompleteReason?: string;
   combinedIssues: AccessibilityIssue[];
   summary: {
     critical: number;
@@ -495,6 +502,8 @@ class EpubAuditService {
         epubCheckResult,
         aceResult,
         aceRun: summariseAceRun(aceRun),
+        scoreComplete: aceRun.status === 'ran',
+        ...(aceRun.status === 'not-run' && { scoreIncompleteReason: `Ace not run (${aceRun.reason})` }),
         combinedIssues: deduplicatedIssues,
         summary: {
           critical: deduplicatedIssues.filter(i => i.severity === 'critical').length,

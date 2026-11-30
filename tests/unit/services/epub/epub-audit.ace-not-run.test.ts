@@ -23,7 +23,7 @@ const ACE_RESULT = {
   outlines: { toc: [], headings: [] },
 };
 
-type Audit = Awaited<ReturnType<typeof epubAuditService.runAudit>> & { aceRun: Record<string, unknown> };
+type Audit = Awaited<ReturnType<typeof epubAuditService.runAudit>>;
 
 async function audit(): Promise<Audit> {
   return (await epubAuditService.runAudit(Buffer.from('PK synthetic'), 'job-1', 'synthetic.epub')) as Audit;
@@ -43,6 +43,8 @@ describe('runAudit: the Ace outcome', () => {
     expect(result.aceRun).toEqual({ status: 'ran', durationMs: 1200 });
     expect(result.aceResult).toEqual(ACE_RESULT);
     expect(result.isAccessible).toBe(true);
+    expect(result.scoreComplete).toBe(true);
+    expect(result).not.toHaveProperty('scoreIncompleteReason');
   });
 
   it('records "not run" with its reason, and the same clean book is never accessible', async () => {
@@ -55,5 +57,9 @@ describe('runAudit: the Ace outcome', () => {
     });
     expect(result.aceResult).toBeNull();
     expect(result.isAccessible).toBe(false);
+    // The score is still computed, but marked incomplete, with the reason.
+    expect(typeof result.score).toBe('number');
+    expect(result.scoreComplete).toBe(false);
+    expect(result.scoreIncompleteReason).toBe('Ace not run (service-error)');
   });
 });
