@@ -19,6 +19,10 @@
  *   npx tsx scripts/qc-regression/run-corpus.ts run              --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts capture --run 1  --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts capture --run 2  --titles T1,T2
+ *   npx tsx scripts/qc-regression/run-corpus.ts capture --run 1  --titles T6 --job-id <existingJobId>
+ *     -- attach to a job this script already created (upload + initial
+ *        audit + upload-time AI analysis already complete) instead of
+ *        uploading fresh; single title only, capture only
  *   npx tsx scripts/qc-regression/run-corpus.ts finalize-baseline --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts check             --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts compare           --titles T1,T2 [--from 1 --to 2]
@@ -190,6 +194,13 @@ interface RunnerResult {
   measured: Record<string, unknown>; // measure.py's own top-level JSON, unmodified
   axes4?: unknown; // only present when --axes4 was passed for this run
   deployedCommitSha?: string | null; // via /health, fetched once per capture invocation
+  // Set when this capture attached to an already-analysed job via --job-id
+  // (see attachToExistingJob) instead of uploading a fresh file -- e.g. a
+  // locally-killed run-corpus process left the job's own upload+analysis
+  // already paid for and complete on staging. jobId above is always that
+  // same id in this case; this field just records that it was a reuse, not
+  // a fresh upload, so a saved capture's provenance is traceable.
+  reusedJobId?: string | null;
   // Seam C's zone-detection cache outcome for this job (hit/miss/lookup_failed/
   // store_failed/skipped_mismatch/skipped_no_tenant -- see SeamCTagResult),
   // null when the title didn't go through Seam C tagging at all. Added
@@ -381,6 +392,49 @@ async function uploadAndStartJob(id: string, filePath: string): Promise<string> 
     if (aiAnalysisProgress?.completedAt) break;
     await sleep(5000);
   }
+  return jobId;
+}
+
+// Attaches to a job this script already created and fully analysed in an
+// EARLIER, since-interrupted invocation (2026-11-30, T6: the local process
+// was killed by a memory-pressure reaper right after upload, but the
+// server-side job kept running to completion independently -- upload +
+// initial audit + upload-time AI analysis all finished and were simply
+// never used). Re-uploading from scratch would redo and re-bill that
+// analysis pass for no reason. Requires the SAME two preconditions
+// uploadAndStartJob's own waits establish before calling /auto-mode/start --
+// initial audit COMPLETED and aiAnalysisProgress.completedAt set -- plus an
+// explicit check that nothing has touched the job since: a reused job must
+// have zero Auto Mode rounds and zero apply_fixes rounds, or a capture here
+// would silently layer a second run on top of whatever already happened.
+async function attachToExistingJob(id: string, jobId: string): Promise<string> {
+  const job = await api('GET', `/jobs/${jobId}`);
+  const status = job.data?.status;
+  if (status !== 'COMPLETED') {
+    throw new Error(`[${id}] cannot reuse job ${jobId}: initial audit status is ${status}, expected COMPLETED`);
+  }
+  const aiAnalysisProgress = job.data?.input?.aiAnalysisProgress as { completedAt?: string } | undefined;
+  if (!aiAnalysisProgress?.completedAt) {
+    throw new Error(`[${id}] cannot reuse job ${jobId}: upload-time AI analysis has not completed (aiAnalysisProgress.completedAt is unset)`);
+  }
+
+  const autoStatus = await api('GET', `/pdf/${jobId}/auto-mode/status`);
+  if (autoStatus.data.autoRoundsCompleted > 0 || autoStatus.data.autoCostSpentUsd > 0) {
+    throw new Error(
+      `[${id}] cannot reuse job ${jobId}: Auto Mode already has ${autoStatus.data.autoRoundsCompleted} round(s) ` +
+      `and $${autoStatus.data.autoCostSpentUsd} spent -- this is not a fresh, untouched job`
+    );
+  }
+
+  const timing = await fetchRoundTiming(jobId);
+  if (timing.rounds.length > 0 || timing.reauditRounds.length > 0) {
+    throw new Error(
+      `[${id}] cannot reuse job ${jobId}: apply-timing report already has ${timing.rounds.length} apply_fixes ` +
+      `round(s) and ${timing.reauditRounds.length} reaudit round(s) -- this is not a fresh, untouched job`
+    );
+  }
+
+  console.log(`[${id}] reusing job ${jobId} (initial audit + upload-time AI analysis already complete, 0 rounds run) -- skipping upload`);
   return jobId;
 }
 
@@ -617,14 +671,19 @@ function runMeasure(sourcePath: string, outputPath: string, jsonPath: string) {
 // Core: run one title end to end
 // ---------------------------------------------------------------------------
 
-async function runOne(id: string, entry: ManifestEntry, outDir: string, withAxes4 = false): Promise<RunnerResult> {
+async function runOne(id: string, entry: ManifestEntry, outDir: string, withAxes4 = false, existingJobId?: string): Promise<RunnerResult> {
   const sourcePath = path.join(QC_CORPUS_DIR, entry.file);
   if (!existsSync(sourcePath)) {
     throw new Error(`[${id}] source file not found in QC_CORPUS_DIR (see manifest.json)`);
   }
 
-  console.log(`[${id}] (${entry.axis}) uploading and starting audit...`);
-  const jobId = await uploadAndStartJob(id, sourcePath);
+  let jobId: string;
+  if (existingJobId) {
+    jobId = await attachToExistingJob(id, existingJobId);
+  } else {
+    console.log(`[${id}] (${entry.axis}) uploading and starting audit...`);
+    jobId = await uploadAndStartJob(id, sourcePath);
+  }
 
   console.log(`[${id}] starting Full Auto Mode (job ${jobId})...`);
   const { wallSeconds, aiCostUsd, rounds, stopReason, lastError, peakRssBytes: loopPeakRssBytes } = await runFullAutoMode(id, jobId);
@@ -697,6 +756,7 @@ async function runOne(id: string, entry: ManifestEntry, outDir: string, withAxes
     id, axis: entry.axis, jobId, wallSeconds, aiCostUsd, rounds, stopReason, measured,
     zoneDetectionCache, altTextGuardRejections, peakRssBytes, ...(axes4 ? { axes4 } : {}),
     ...(roundTiming ? { roundTiming } : {}),
+    ...(existingJobId ? { reusedJobId: existingJobId } : {}),
   };
 }
 
@@ -1489,6 +1549,20 @@ async function main() {
     }
   }
 
+  // --job-id: attach to a job this script already created in an earlier,
+  // since-interrupted invocation instead of uploading fresh (see
+  // attachToExistingJob's own doc comment). Only meaningful for exactly one
+  // title at a time -- one existing job id can't stand in for a batch.
+  const existingJobId = opts['job-id'];
+  if (existingJobId && titles.length !== 1) {
+    console.error('--job-id only applies to a single title -- pass exactly one --titles id');
+    process.exit(2);
+  }
+  if (existingJobId && mode !== 'capture') {
+    console.error('--job-id is only supported with "capture"');
+    process.exit(2);
+  }
+
   const results: RunnerResult[] = [];
   const failures: Array<{ id: string; error: string }> = [];
   for (const id of titles) {
@@ -1503,7 +1577,8 @@ async function main() {
         id,
         manifest[id],
         mode === 'capture' ? path.join(RUNS_DIR, `${timestamp}-capture${opts.run}`) : outDir,
-        withAxes4
+        withAxes4,
+        existingJobId
       );
       result.deployedCommitSha = deployedCommitSha;
       results.push(result);
