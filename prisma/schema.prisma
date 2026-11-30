@@ -262,6 +262,9 @@ model Job {
   // optional notes. These five fields are the CURRENT release only; every
   // release and withdrawal is also kept in JobEpubReleaseEvent.
   epubReleaseChecklist       Json?
+  // 5b-3: the EPUB file delivered at release (claim stamped into its OPF) and its sha256.
+  epubReleasedFileId         String?
+  epubReleasedSha256         String?
 
   // Cached sha256 of the remediated PDF (EPUB-from-certified-PDF, B3b), so
   // certification checks don't re-hash a multi-hundred-MB file on every
@@ -3031,6 +3034,9 @@ model JobEpubReleaseEvent {
   checklist       Json?
   // Why it was withdrawn; withdrawals only.
   reason          String?
+  // 5b-3: the stamped EPUB file released, and its sha256; releases only.
+  releasedFileId  String?
+  releasedSha256  String?
 
   @@index([jobId, at])
 }

@@ -23,12 +23,27 @@ vi.mock('../../../../src/services/pdf/ai-remediation-tenant-config.service', () 
 vi.mock('../../../../src/services/certification/certification.service', () => ({
   getCertificationState: vi.fn(),
 }));
+// 5b-3: the claim stamp, EPUBCheck on the stamped file, and storing it.
+vi.mock('../../../../src/services/epub-from-pdf/epub-accessibility-stamp', async (orig) => {
+  const actual = await orig<typeof import('../../../../src/services/epub-from-pdf/epub-accessibility-stamp')>();
+  return { ...actual, stampAccessibilityClaim: vi.fn(async () => Buffer.from('PK stamped epub')) };
+});
+vi.mock('../../../../src/services/epub/epub-audit.service', () => ({
+  epubAuditService: { checkEpubFile: vi.fn() },
+}));
+vi.mock('../../../../src/services/epub-from-pdf/epub-build.service', () => ({
+  storeEpubFile: vi.fn(async () => ({ id: 'released-file-1' })),
+}));
 
 import prisma from '../../../../src/lib/prisma';
 import { isTeamLeaderOfExecutive } from '../../../../src/utils/team-roster';
 import { canTakeTeamLeaderAction } from '../../../../src/utils/authorization';
 import { getEffectiveAiRemediationConfig } from '../../../../src/services/pdf/ai-remediation-tenant-config.service';
 import { getCertificationState } from '../../../../src/services/certification/certification.service';
+import { stampAccessibilityClaim, EpubStampError } from '../../../../src/services/epub-from-pdf/epub-accessibility-stamp';
+import { epubAuditService } from '../../../../src/services/epub/epub-audit.service';
+import { storeEpubFile } from '../../../../src/services/epub-from-pdf/epub-build.service';
+import { createHash } from 'crypto';
 import {
   getEpubReleaseState,
   releaseEpub,
@@ -56,18 +71,30 @@ function job(over: Record<string, unknown> = {}) {
   };
 }
 
+const AUDITED_EPUB = { bytes: Buffer.from('PK audited epub'), fileName: 'Book.epub', epubJobId: 'epub-job-1', sourceFileId: 'file-1' };
+const STAMPED_SHA = createHash('sha256').update(Buffer.from('PK stamped epub')).digest('hex');
+
 function given({
   jobOver = {} as Record<string, unknown>,
   certifiedById = 'exec-1' as string | null,
-  built = { checksPassed: true } as { checksPassed: boolean } | null,
+  built = { checksPassed: true } as { checksPassed: boolean; problem?: { code: string; message: string } } | null,
   releaseRequired = true,
+  organisation = 'Example Certifiers Ltd' as string | null,
+  credential = null as string | null,
+  releasable = { epub: AUDITED_EPUB } as Record<string, unknown>,
 } = {}) {
   findJob.mockResolvedValue(job(jobOver) as never);
-  vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ epubFromPdfDefault: false, epubTlReleaseRequired: releaseRequired } as never);
+  vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({
+    epubFromPdfDefault: false, epubTlReleaseRequired: releaseRequired,
+    epubCertifyingOrganisation: organisation, epubCertifierCredential: credential,
+  } as never);
   vi.mocked(getCertificationState).mockResolvedValue({
     active: certifiedById ? { id: 'cert-1', certifiedById } : null, history: [],
   } as never);
-  setEpubBuildStatusProvider({ getBuildStatus: vi.fn().mockResolvedValue(built) });
+  setEpubBuildStatusProvider({
+    getBuildStatus: vi.fn().mockResolvedValue(built),
+    loadReleasableEpub: vi.fn().mockResolvedValue(releasable),
+  } as never);
 }
 
 beforeEach(() => {
@@ -76,6 +103,7 @@ beforeEach(() => {
   updateJob.mockResolvedValue({} as never);
   createEvent.mockResolvedValue({} as never);
   findEvents.mockResolvedValue([] as never);
+  vi.mocked(epubAuditService.checkEpubFile).mockResolvedValue({ isValid: true, epubVersion: '3.3', errors: [], warnings: [], fatalErrors: [] } as never);
 });
 afterEach(() => setEpubBuildStatusProvider(null));
 
@@ -96,6 +124,8 @@ describe('releaseEpub', () => {
         epubReleaseCertificationId: 'cert-1',
         epubReleasedIsbn: ISBN,
         epubReleaseChecklist: { ...CHECKLIST, notes: 'Spot-checked ch. 1-3' },
+        epubReleasedFileId: 'released-file-1',
+        epubReleasedSha256: STAMPED_SHA,
       }),
     });
     // ...and the same release, in the history, in one transaction.
@@ -104,8 +134,64 @@ describe('releaseEpub', () => {
       data: {
         jobId: 'job-1', type: 'released', userId: 'leader-1', at: expect.any(Date),
         certificationId: 'cert-1', isbn: ISBN, checklist: { ...CHECKLIST, notes: 'Spot-checked ch. 1-3' },
+        releasedFileId: 'released-file-1', releasedSha256: STAMPED_SHA,
       },
     });
+  });
+
+  it('stamps the audited EPUB with the claim and certifying organisation, re-checks it and stores it (5b-3)', async () => {
+    given({ credential: 'Cert #42' });
+    await releaseEpub('job-1', LEADER, { checklist: CHECKLIST });
+
+    expect(stampAccessibilityClaim).toHaveBeenCalledWith(AUDITED_EPUB.bytes, {
+      conformsTo: 'EPUB Accessibility 1.1 - WCAG 2.2 Level AA',
+      certifiedBy: 'Example Certifiers Ltd',
+      certifierCredential: 'Cert #42',
+      modified: expect.any(Date),
+    });
+    expect(epubAuditService.checkEpubFile).toHaveBeenCalledWith(expect.stringMatching(/released\.epub$/));
+    expect(storeEpubFile).toHaveBeenCalledWith('tenant-1', 'Book.epub', Buffer.from('PK stamped epub'), {
+      sourcePdfJobId: 'job-1', epubJobId: 'epub-job-1', sourceFileId: 'file-1', releasedById: 'leader-1',
+    });
+  });
+
+  it('is blocked until an admin sets the certifying organisation', async () => {
+    given({ organisation: null });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['CERTIFYING_ORGANISATION_MISSING']);
+    given({ organisation: '   ' });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['CERTIFYING_ORGANISATION_MISSING']);
+    expect(stampAccessibilityClaim).not.toHaveBeenCalled();
+  });
+
+  it('is blocked when the EPUB changed since its audit, and stamps nothing', async () => {
+    given({ releasable: { problem: { code: 'EPUB_CHANGED_SINCE_AUDIT', message: 'EPUB changed since audit; re-audit it before release.' } } });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['EPUB_CHANGED_SINCE_AUDIT']);
+    expect(stampAccessibilityClaim).not.toHaveBeenCalled();
+    expect(updateJob).not.toHaveBeenCalled();
+  });
+
+  it('is blocked, and records nothing, when EPUBCheck finds errors in the stamped EPUB', async () => {
+    given();
+    vi.mocked(epubAuditService.checkEpubFile).mockResolvedValue({
+      isValid: false, epubVersion: '3.3', warnings: [], fatalErrors: [],
+      errors: [{ severity: 'error', message: 'RSC-005: Error while parsing file' }],
+    } as never);
+    const error = await releaseEpub('job-1', LEADER, { checklist: CHECKLIST }).catch((e) => e);
+    expect(error.details.problems).toEqual([{ code: 'RELEASED_EPUB_INVALID', message: expect.stringContaining('RSC-005') }]);
+    expect(storeEpubFile).not.toHaveBeenCalled();
+    expect(updateJob).not.toHaveBeenCalled();
+  });
+
+  it('is blocked when the claim cannot be written', async () => {
+    given();
+    vi.mocked(stampAccessibilityClaim).mockRejectedValueOnce(new EpubStampError('OPF_NOT_FOUND', 'The EPUB has no package document.'));
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['EPUB_STAMP_FAILED']);
+  });
+
+  it('cannot release without a provider that loads the audited EPUB', async () => {
+    given();
+    setEpubBuildStatusProvider({ getBuildStatus: vi.fn().mockResolvedValue({ checksPassed: true }) });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['EPUB_NOT_BUILT']);
   });
 
   it('requires the ISBN item of the checklist', async () => {
@@ -159,9 +245,11 @@ describe('releaseEpub', () => {
   it('asks the build-status seam about the active certification', async () => {
     given();
     const getBuildStatus = vi.fn().mockResolvedValue({ checksPassed: true });
-    setEpubBuildStatusProvider({ getBuildStatus });
+    const loadReleasableEpub = vi.fn().mockResolvedValue({ epub: AUDITED_EPUB });
+    setEpubBuildStatusProvider({ getBuildStatus, loadReleasableEpub });
     await releaseEpub('job-1', LEADER, { checklist: CHECKLIST });
     expect(getBuildStatus).toHaveBeenCalledWith('job-1', 'cert-1');
+    expect(loadReleasableEpub).toHaveBeenCalledWith('job-1', 'cert-1');
   });
 
   it('refuses a second release while one still holds, but replaces one that no longer does', async () => {
@@ -183,12 +271,19 @@ describe('releaseEpub', () => {
 describe('getEpubReleaseState', () => {
   const released = { epubReleasedById: 'leader-1', epubReleasedAt: new Date('2026-11-29T10:00:00Z'), epubReleaseCertificationId: 'cert-1', epubReleasedIsbn: ISBN };
 
-  it('reports a holding release, and the tenant setting', async () => {
-    given({ jobOver: released, releaseRequired: false });
+  it('reports a holding release, with the released file and its hash, and the tenant setting', async () => {
+    given({ jobOver: { ...released, epubReleasedFileId: 'released-file-1', epubReleasedSha256: STAMPED_SHA }, releaseRequired: false });
     await expect(getEpubReleaseState('job-1', LEADER)).resolves.toMatchObject({
       required: false, released: true, invalidReason: null, viewerCanRelease: false, blockers: [],
-      release: { releasedById: 'leader-1', certificationId: 'cert-1', isbn: ISBN },
+      release: { releasedById: 'leader-1', certificationId: 'cert-1', isbn: ISBN, fileId: 'released-file-1', sha256: STAMPED_SHA },
     });
+  });
+
+  it('lists the missing certifying organisation among the blockers', async () => {
+    given({ organisation: null });
+    const state = await getEpubReleaseState('job-1', LEADER);
+    expect(state.blockers.map((b) => b.code)).toContain('CERTIFYING_ORGANISATION_MISSING');
+    expect(state.viewerCanRelease).toBe(false);
   });
 
   it('marks a release invalid once its certification is no longer active (the PDF changed)', async () => {
@@ -261,6 +356,7 @@ describe('withdrawEpubRelease', () => {
     await withdrawEpubRelease('job-1', LEADER, 'Wrong cover image');
     expect(updateJob.mock.calls[0][0].data).toMatchObject({
       epubReleasedById: null, epubReleasedAt: null, epubReleaseCertificationId: null, epubReleasedIsbn: null,
+      epubReleasedFileId: null, epubReleasedSha256: null,
     });
     // The reason is kept, with what was withdrawn.
     expect(createEvent).toHaveBeenCalledWith({

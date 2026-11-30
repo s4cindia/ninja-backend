@@ -99,6 +99,10 @@ const aiRemediationConfigUpdateSchema = z.object({
   // before delivery.
   epubFromPdfDefault: z.boolean().optional(),
   epubTlReleaseRequired: z.boolean().optional(),
+  // "Certifying organisation" (a11y:certifiedBy) and optional credential,
+  // stamped into a released EPUB. Required for release; blank clears it.
+  epubCertifyingOrganisation: z.string().trim().max(200).nullable().optional().transform((v) => (v === '' ? null : v)),
+  epubCertifierCredential: z.string().trim().max(200).nullable().optional().transform((v) => (v === '' ? null : v)),
 }).strict();
 
 const workflowConfigUpdateSchema = z.object({

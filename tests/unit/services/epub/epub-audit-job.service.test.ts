@@ -3,6 +3,7 @@
  * service keeps the old in-process steps and their order.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createHash } from 'crypto';
 
 const calls: string[] = [];
 const queue = vi.hoisted(() => ({ add: vi.fn(), available: true }));
@@ -60,7 +61,11 @@ describe('runEpubAuditForJob', () => {
     expect(fileStorageService.saveFile).toHaveBeenCalledWith('job-1', 'synthetic.epub', Buffer.from('epub-s3'));
     expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub');
     // JSON round trip, as before: undefined dropped, dates as strings.
-    expect(output).toEqual({ score: 80, combinedIssues: [{ code: 'X' }], when: '2026-11-30T00:00:00.000Z' });
+    // Plus the sha256 of the exact bytes audited (5b-3: release refuses a file changed since).
+    expect(output).toEqual({
+      score: 80, combinedIssues: [{ code: 'X' }], when: '2026-11-30T00:00:00.000Z',
+      auditedFileSha256: createHash('sha256').update('epub-s3').digest('hex'),
+    });
     expect(prisma.job.update).toHaveBeenCalledWith({ where: { id: 'job-1' }, data: { output } });
     expect(remediationService.createRemediationPlan).toHaveBeenCalledWith('job-1');
   });
@@ -183,7 +188,7 @@ describe('runEpubAuditForJob: progress while a long audit runs', () => {
       await vi.advanceTimersByTimeAsync(2 * EPUB_AUDIT_HEARTBEAT_MS);
       finish({ score: 80 });
 
-      await expect(running).resolves.toEqual({ score: 80 });
+      await expect(running).resolves.toMatchObject({ score: 80 });
       expect(onHeartbeat).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
