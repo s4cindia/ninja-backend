@@ -43,17 +43,34 @@ import { collectImageRefs, extractFigureImages } from './figure-images';
 import { EpubWriterError, writeEpub } from './epub-writer';
 import { readTaggedPdfTreeInThread, TreeReaderThreadError } from './tree-reader-thread';
 import { isValidIsbn13 } from './epub-settings';
+import { epubFromPdfConfig } from '../../config/epub-from-pdf.config';
 import type { EpubConverter, EpubGenerationRequest } from './epub-generation.service';
 
 export type EpubBuildStage = 'reading' | 'model' | 'images' | 'writing' | 'storing' | 'handing-off';
 export type EpubBuildStatus = 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';
 const ACTIVE: EpubBuildStatus[] = ['QUEUED', 'RUNNING'];
+
 /**
- * A build still QUEUED or RUNNING this long after it was requested was lost
- * (the worker process died mid-build; a redelivered queue job skips any row
- * that isn't QUEUED). It's marked FAILED when the next build is requested.
+ * Whether an active build was lost, so the next request may replace it:
+ * - RUNNING longer than epubFromPdfConfig.buildAbandonAfterMinutes (the
+ *   worker died mid-build, e.g. a deploy; a redelivered queue job skips any
+ *   row that isn't QUEUED, so it would otherwise stay RUNNING for ever);
+ * - QUEUED with its queue job gone or finished. A queued build that is
+ *   just waiting behind other books (concurrency 1) is never abandoned
+ *   for its age alone. Without Redis (in-process) the age rule applies.
  */
-export const ABANDONED_AFTER_MS = 2 * 60 * 60 * 1000;
+export async function isAbandoned(build: { id: string; status: string; createdAt: Date; startedAt: Date | null }): Promise<boolean> {
+  const limitMs = epubFromPdfConfig.buildAbandonAfterMinutes * 60 * 1000;
+  const age = (since: Date) => Date.now() - since.getTime();
+  if (build.status === 'RUNNING') return age(build.startedAt ?? build.createdAt) > limitMs;
+  if (!areQueuesAvailable()) return age(build.createdAt) > limitMs;
+  const queued = await getEpubBuildQueue().getJob(queueJobId(build.id));
+  if (!queued) return true;
+  const state = await queued.getState();
+  return state === 'completed' || state === 'failed' || state === 'unknown';
+}
+
+const queueJobId = (buildId: string) => `epub-build-${buildId}`;
 
 /** A failure with a stable code, recorded on the build row. */
 export class EpubBuildError extends Error {
@@ -84,14 +101,16 @@ export async function startEpubBuild(request: EpubGenerationRequest): Promise<{ 
       where: { pdfJobId: request.pdfJobId, status: { in: ACTIVE } },
       orderBy: { createdAt: 'desc' },
     });
-    if (active && Date.now() - active.createdAt.getTime() < ABANDONED_AFTER_MS) return { build: active, created: false };
+    if (active && !(await isAbandoned(active))) return { build: active, created: false };
     if (active) {
       await tx.epubBuild.update({
         where: { id: active.id },
         data: {
           status: 'FAILED',
           errorCode: 'ABANDONED',
-          errorMessage: `Still ${active.status} after ${ABANDONED_AFTER_MS / 60000} minutes; the worker running it was probably lost.`,
+          errorMessage: active.status === 'RUNNING'
+            ? `Still RUNNING after ${epubFromPdfConfig.buildAbandonAfterMinutes} minutes; the worker running it was probably stopped (e.g. a deploy).`
+            : 'Still QUEUED, but its queue job is gone.',
           finishedAt: new Date(),
         },
       });
@@ -124,7 +143,7 @@ export async function startEpubBuild(request: EpubGenerationRequest): Promise<{ 
 
   if (areQueuesAvailable()) {
     try {
-      await getEpubBuildQueue().add('epub-build', { buildId: build.id }, { jobId: `epub-build-${build.id}`, attempts: 1 });
+      await getEpubBuildQueue().add('epub-build', { buildId: build.id }, { jobId: queueJobId(build.id), attempts: 1 });
     } catch (error) {
       await finish(build.id, 'FAILED', { errorCode: 'ENQUEUE_FAILED', errorMessage: messageOf(error) });
       throw error;

@@ -11,6 +11,12 @@
  * (extracted opaque rasters, and renders whose PNG would be large). It is
  * recorded on every JPEG asset and in the image stage's stats, so a build's
  * output says what it was made with.
+ *
+ * buildAbandonAfterMinutes (EPUB_BUILD_ABANDON_MINUTES, default 30, 10-240):
+ * a build RUNNING longer than this is taken as lost (until graceful drain
+ * exists, a deploy kills the worker mid-build) and is marked ABANDONED when
+ * the next build for that PDF job is requested. Keep it above the longest
+ * real build plus a margin.
  */
 
 /** Parses a number env var within [min, max], failing fast on a malformed or out-of-range value. */
@@ -27,4 +33,5 @@ export function boundedNumberEnv(name: string, fallback: number, min: number, ma
 export const epubFromPdfConfig = {
   figureRenderScale: boundedNumberEnv('EPUB_FIGURE_RENDER_SCALE', 2, 1, 4),
   figureJpegQuality: 85,
+  buildAbandonAfterMinutes: boundedNumberEnv('EPUB_BUILD_ABANDON_MINUTES', 30, 10, 240),
 } as const;

@@ -62,6 +62,7 @@ const h = vi.hoisted(() => {
     downloadFile: vi.fn(),
     uploads: [] as { key: string; buffer: Buffer }[],
     queueAdd: vi.fn(async () => ({})),
+    queueGetJob: vi.fn(),
     queuesAvailable: vi.fn(() => true),
     enqueueEpubAudit: vi.fn(async () => {}),
   };
@@ -82,13 +83,16 @@ vi.mock('../../../../src/services/s3.service', () => ({
 }));
 vi.mock('../../../../src/queues', () => ({
   areQueuesAvailable: h.queuesAvailable,
-  getEpubBuildQueue: () => ({ add: h.queueAdd }),
+  getEpubBuildQueue: () => ({ add: h.queueAdd, getJob: h.queueGetJob }),
 }));
 vi.mock('../../../../src/services/epub/epub-audit-job.service', () => ({ enqueueEpubAudit: h.enqueueEpubAudit }));
 
 import {
-  startEpubBuild, runEpubBuild, epubBuildConverter, placeholderUuidFor, epubFileNameFor, epubIsbnDigits, ABANDONED_AFTER_MS,
+  startEpubBuild, runEpubBuild, epubBuildConverter, placeholderUuidFor, epubFileNameFor, epubIsbnDigits,
 } from '../../../../src/services/epub-from-pdf/epub-build.service';
+import { epubFromPdfConfig } from '../../../../src/config/epub-from-pdf.config';
+
+const minutesAgo = (m: number) => new Date(Date.now() - m * 60 * 1000);
 
 // ─── Fixtures ────────────────────────────────────────────────────────────
 
@@ -134,6 +138,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   h.queuesAvailable.mockReturnValue(true);
   h.enqueueEpubAudit.mockResolvedValue(undefined);
+  h.queueGetJob.mockResolvedValue({ getState: async () => 'waiting' });
 });
 
 // ─── Requesting ──────────────────────────────────────────────────────────
@@ -161,16 +166,48 @@ describe('startEpubBuild', () => {
     expect(h.db.epubBuild.size).toBe(1);
   });
 
-  it('marks a build active for longer than the limit ABANDONED and starts a new one', async () => {
+  it('uses a 30-minute abandon limit by default', () => {
+    expect(epubFromPdfConfig.buildAbandonAfterMinutes).toBe(30);
+  });
+
+  it('marks a build RUNNING past the limit ABANDONED and starts a new one (a deploy killed it)', async () => {
     seed(await bookPdf({ lang: 'en' }));
     const first = await startEpubBuild(request);
-    Object.assign(h.db.epubBuild.get(first.buildId)!, { status: 'RUNNING', createdAt: new Date(Date.now() - ABANDONED_AFTER_MS - 1000) });
+    Object.assign(h.db.epubBuild.get(first.buildId)!, { status: 'RUNNING', startedAt: minutesAgo(epubFromPdfConfig.buildAbandonAfterMinutes + 1) });
 
     const second = await startEpubBuild(request);
 
     expect(second.created).toBe(true);
     expect(second.buildId).not.toBe(first.buildId);
     expect(h.db.epubBuild.get(first.buildId)).toMatchObject({ status: 'FAILED', errorCode: 'ABANDONED' });
+    expect(h.db.epubBuild.get(first.buildId)!.errorMessage).toMatch(/RUNNING after 30 minutes/);
+  });
+
+  it('keeps a build RUNNING within the limit', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    Object.assign(h.db.epubBuild.get(first.buildId)!, { status: 'RUNNING', startedAt: minutesAgo(epubFromPdfConfig.buildAbandonAfterMinutes - 1) });
+
+    expect(await startEpubBuild(request)).toEqual({ buildId: first.buildId, created: false });
+  });
+
+  it('never abandons a QUEUED build that is still waiting in the queue, however old', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    h.db.epubBuild.get(first.buildId)!.createdAt = minutesAgo(600);
+
+    expect(await startEpubBuild(request)).toEqual({ buildId: first.buildId, created: false });
+    expect(h.queueGetJob).toHaveBeenCalledWith(`epub-build-${first.buildId}`);
+  });
+
+  it('abandons a QUEUED build whose queue job is gone', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    h.queueGetJob.mockResolvedValueOnce(undefined);
+
+    const second = await startEpubBuild(request);
+    expect(second.created).toBe(true);
+    expect(h.db.epubBuild.get(first.buildId)).toMatchObject({ status: 'FAILED', errorCode: 'ABANDONED', errorMessage: 'Still QUEUED, but its queue job is gone.' });
   });
 
   it('marks the build FAILED when it cannot be queued', async () => {
