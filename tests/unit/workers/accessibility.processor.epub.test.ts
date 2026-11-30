@@ -20,7 +20,7 @@ vi.mock('../../../src/services/epub/epub-audit-job.service', () => ({
 }));
 
 import { processAccessibilityJob } from '../../../src/workers/processors/accessibility.processor';
-import { JOB_TYPES, type JobData, type JobResult } from '../../../src/queues';
+import { JOB_TYPES, ACCESSIBILITY_LOCK_DURATION_MS, type JobData, type JobResult } from '../../../src/queues';
 import { loadEpubAuditFile, runEpubAuditForJob } from '../../../src/services/epub/epub-audit-job.service';
 
 function job(data: Partial<JobData>, id = 'job-epub-1'): Job<JobData, JobResult> {
@@ -29,6 +29,7 @@ function job(data: Partial<JobData>, id = 'job-epub-1'): Job<JobData, JobResult>
     name: 'epub-audit',
     data: { type: JOB_TYPES.EPUB_ACCESSIBILITY, tenantId: 't-1', userId: 'u-1', ...data } as JobData,
     updateProgress: vi.fn(async () => undefined),
+    extendLock: vi.fn(async () => 1),
   } as unknown as Job<JobData, JobResult>;
 }
 
@@ -39,13 +40,38 @@ describe('processAccessibilityJob: EPUB', () => {
     const result = await processAccessibilityJob(job({ fileId: 'file-9', options: { dbJobId: 'db-job-9', fileName: 'synthetic.epub' } }));
 
     expect(loadEpubAuditFile).toHaveBeenCalledWith('file-9');
-    expect(runEpubAuditForJob).toHaveBeenCalledWith('db-job-9', expect.objectContaining({ id: 'file-9' }));
+    expect(runEpubAuditForJob).toHaveBeenCalledWith('db-job-9', expect.objectContaining({ id: 'file-9' }), { onHeartbeat: expect.any(Function) });
     expect(result).toEqual({ success: true, data: { score: 72, combinedIssues: [{ code: 'EPUB-001' }] } });
   });
 
   it('uses the BullMQ job id when no dbJobId is given', async () => {
     await processAccessibilityJob(job({ fileId: 'file-9' }, 'job-epub-2'));
-    expect(runEpubAuditForJob).toHaveBeenCalledWith('job-epub-2', expect.anything());
+    expect(runEpubAuditForJob).toHaveBeenCalledWith('job-epub-2', expect.anything(), expect.anything());
+  });
+
+  it('renews its own lock with its token, for the full lock duration, on every audit heartbeat', async () => {
+    vi.mocked(runEpubAuditForJob).mockImplementationOnce(async (_id, _file, options) => {
+      for (let i = 0; i < 3; i++) await options?.onHeartbeat?.();
+      return { score: 90 };
+    });
+    const j = job({ fileId: 'file-9' });
+
+    await processAccessibilityJob(j, 'lock-token-1');
+
+    expect(j.extendLock).toHaveBeenCalledTimes(3);
+    expect(j.extendLock).toHaveBeenCalledWith('lock-token-1', ACCESSIBILITY_LOCK_DURATION_MS);
+    expect(j.updateProgress).toHaveBeenCalledWith(expect.objectContaining({ stage: 'auditing', elapsedSeconds: expect.any(Number) }));
+  });
+
+  it('still reports progress when run without a lock token', async () => {
+    vi.mocked(runEpubAuditForJob).mockImplementationOnce(async (_id, _file, options) => {
+      await options?.onHeartbeat?.();
+      return { score: 90 };
+    });
+    const j = job({ fileId: 'file-9' });
+    await processAccessibilityJob(j);
+    expect(j.extendLock).not.toHaveBeenCalled();
+    expect(j.updateProgress).toHaveBeenCalledWith(expect.objectContaining({ stage: 'auditing' }));
   });
 
   it('fails instead of reporting a made-up result when there is no file', async () => {

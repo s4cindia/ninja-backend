@@ -1,6 +1,6 @@
 import { Job, Worker } from 'bullmq';
 import { createWorker } from './base.worker';
-import { QUEUE_NAMES, QUEUE_PREFIX, BatchJobData, BatchJobResult, BatchProcessingJobData, BatchProcessingJobResult, AutoRemediationJobData, AutoRemediationJobResult, PdfBatchItemJobData, PdfBatchItemJobResult, EpubBuildJobData, EpubBuildJobResult, JobData, JobResult, getBullMQConnection, getCitationQueue, getAccessibilityQueue, getAutoRemediationQueue, JOB_TYPES, areQueuesAvailable } from '../queues';
+import { QUEUE_NAMES, QUEUE_PREFIX, BatchJobData, BatchJobResult, BatchProcessingJobData, BatchProcessingJobResult, AutoRemediationJobData, AutoRemediationJobResult, PdfBatchItemJobData, PdfBatchItemJobResult, ACCESSIBILITY_LOCK_DURATION_MS, EpubBuildJobData, EpubBuildJobResult, JobData, JobResult, getBullMQConnection, getCitationQueue, getAccessibilityQueue, getAutoRemediationQueue, JOB_TYPES, areQueuesAvailable } from '../queues';
 import { autoRemediationLoopService } from '../services/pdf/auto-remediation-loop.service';
 import { concurrencyBudgetService } from '../services/pdf-batch/concurrency-budget.service';
 import { pdfBatchOrchestratorService } from '../services/pdf-batch/pdf-batch-orchestrator.service';
@@ -410,7 +410,7 @@ export function startBackgroundWorkers(): void {
     queueName: QUEUE_NAMES.ACCESSIBILITY,
     processor: processAccessibilityJob,
     concurrency: 5,
-    lockDuration: 10 * 60 * 1000, // 10 min — PDF audits can be slow for large files
+    lockDuration: ACCESSIBILITY_LOCK_DURATION_MS, // 10 min — PDF audits can be slow for large files; EPUB audits also renew it while waiting for Ace
     stalledInterval: 5000, // 5 s — quickly reclaim orphaned active jobs from old server instances
   });
   if (accessibilityWorker) backgroundWorkers.push(accessibilityWorker);

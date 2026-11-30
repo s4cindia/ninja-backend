@@ -44,7 +44,7 @@ import { epubAuditService } from '../../../../src/services/epub/epub-audit.servi
 import { remediationService } from '../../../../src/services/epub/remediation.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import {
-  loadEpubAuditFile, runEpubAuditForJob, runEpubAuditInProcess, enqueueEpubAudit, type EpubAuditFile,
+  loadEpubAuditFile, runEpubAuditForJob, runEpubAuditInProcess, enqueueEpubAudit, EPUB_AUDIT_HEARTBEAT_MS, type EpubAuditFile,
 } from '../../../../src/services/epub/epub-audit-job.service';
 
 const S3_FILE: EpubAuditFile = { id: 'file-1', originalName: 'synthetic.epub', storageType: 'S3', storagePath: 'uploads/synthetic.epub', path: null };
@@ -135,5 +135,58 @@ describe('enqueueEpubAudit', () => {
   it('passes a queue failure to the caller', async () => {
     queue.add.mockRejectedValueOnce(new Error('Redis down'));
     await expect(enqueueEpubAudit(job, S3_FILE)).rejects.toThrow('Redis down');
+  });
+});
+
+describe('runEpubAuditForJob: progress while a long audit runs', () => {
+  beforeEach(() => { calls.length = 0; vi.clearAllMocks(); });
+
+  it('touches the job and calls onHeartbeat every 30 s through an 11-minute EPUBCheck + Ace wait, then stops', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: unknown) => void;
+      vi.mocked(epubAuditService.runAudit).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+      const beats: number[] = [];
+      const onHeartbeat = vi.fn(async () => { beats.push(Date.now()); });
+      const started = Date.now();
+
+      const running = runEpubAuditForJob('job-1', S3_FILE, { onHeartbeat });
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+      finish({ score: 80 });
+      await running;
+
+      expect(EPUB_AUDIT_HEARTBEAT_MS).toBeLessThanOrEqual(60_000);
+      expect(onHeartbeat).toHaveBeenCalledTimes(22);
+      // Never more than one interval without a beat (so never a minute without progress,
+      // and the 10-minute lock is renewed long before it could lapse).
+      const gaps = beats.map((t, i) => t - (i === 0 ? started : beats[i - 1]));
+      expect(Math.max(...gaps)).toBe(EPUB_AUDIT_HEARTBEAT_MS);
+      const touches = vi.mocked(prisma.job.update).mock.calls.filter(([args]) => 'updatedAt' in (args as { data: object }).data);
+      expect(touches).toHaveLength(22);
+      expect(touches[0][0]).toEqual({ where: { id: 'job-1' }, data: { updatedAt: expect.any(Date) } });
+
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      expect(onHeartbeat).toHaveBeenCalledTimes(22);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the audit when a heartbeat fails', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: unknown) => void;
+      vi.mocked(epubAuditService.runAudit).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+      const onHeartbeat = vi.fn(async () => { throw new Error('lock lost'); });
+
+      const running = runEpubAuditForJob('job-1', S3_FILE, { onHeartbeat });
+      await vi.advanceTimersByTimeAsync(2 * EPUB_AUDIT_HEARTBEAT_MS);
+      finish({ score: 80 });
+
+      await expect(running).resolves.toEqual({ score: 80 });
+      expect(onHeartbeat).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

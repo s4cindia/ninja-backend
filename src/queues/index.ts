@@ -28,6 +28,12 @@ export const QUEUE_NAMES = {
 
 export type QueueName = typeof QUEUE_NAMES[keyof typeof QUEUE_NAMES];
 
+/**
+ * The accessibility worker's BullMQ lock duration. Long EPUB audits also
+ * renew it explicitly while they wait (accessibility.processor.ts).
+ */
+export const ACCESSIBILITY_LOCK_DURATION_MS = 10 * 60 * 1000;
+
 export const JOB_TYPES = {
   PDF_ACCESSIBILITY: 'PDF_ACCESSIBILITY',
   EPUB_ACCESSIBILITY: 'EPUB_ACCESSIBILITY',

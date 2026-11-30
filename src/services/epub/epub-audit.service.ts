@@ -8,7 +8,7 @@ import { logger } from '../../lib/logger';
 import prisma from '../../lib/prisma';
 import config from '../../config/index';
 import { epubJSAuditor } from './epub-js-auditor.service';
-import { callAceMicroservice } from './ace-client.service';
+import { runAce as runAceMicroservice, type AceRun } from './ace-client.service';
 import { detectPublisherProfile } from './profiles/profile-detector.service';
 import { NO_PROFILE, type PublisherProfile } from './profiles/types';
 import { runPrhUkValidators } from './profiles/prh-uk';
@@ -99,6 +99,23 @@ interface ScoreBreakdown {
   maxScore: number;
 }
 
+/** What the audit output records about the Ace run (no result body; that's aceResult). */
+export type AceRunSummary =
+  | { status: 'ran'; durationMs: number }
+  | { status: 'not-run'; reason: string; message: string; durationMs: number; httpStatus?: number; serviceReason?: string };
+
+export function summariseAceRun(run: AceRun): AceRunSummary {
+  if (run.status === 'ran') return { status: 'ran', durationMs: run.durationMs };
+  return {
+    status: 'not-run',
+    reason: run.reason,
+    message: run.message,
+    durationMs: run.durationMs,
+    ...(run.httpStatus !== undefined && { httpStatus: run.httpStatus }),
+    ...(run.serviceReason !== undefined && { serviceReason: run.serviceReason }),
+  };
+}
+
 interface EpubAuditResult {
   jobId: string;
   fileName: string;
@@ -109,6 +126,12 @@ interface EpubAuditResult {
   scoreBreakdown: ScoreBreakdown;
   epubCheckResult: EpubCheckResult;
   aceResult: AceResult | null;
+  /**
+   * Whether Ace ran. 'not-run' (with its reason) is never a pass: the
+   * result is not accessible, and an EPUB built from a certified PDF can't
+   * be released, until a re-audit where Ace ran.
+   */
+  aceRun: AceRunSummary;
   combinedIssues: AccessibilityIssue[];
   summary: {
     critical: number;
@@ -214,15 +237,13 @@ class EpubAuditService {
 
       const epubCheckResult = await this.runEpubCheck(epubPath);
 
-      // Call ACE microservice if configured
-      let aceResult: AceResult | null = null;
-      try {
-        aceResult = await callAceMicroservice(buffer, fileName);
-        if (aceResult) {
-          logger.info(`ACE audit complete: score=${aceResult.score}, violations=${aceResult.violations.length}`);
-        }
-      } catch (aceError) {
-        logger.warn(`ACE microservice call failed: ${aceError instanceof Error ? aceError.message : 'Unknown error'}`);
+      // Ace (microservice). A failure is recorded as "not run", never as no issues.
+      const aceRun = await runAceMicroservice(buffer, fileName);
+      const aceResult: AceResult | null = aceRun.status === 'ran' ? aceRun.result : null;
+      if (aceResult) {
+        logger.info(`ACE audit complete: score=${aceResult.score}, violations=${aceResult.violations.length}`);
+      } else if (aceRun.status === 'not-run') {
+        logger.warn(`ACE not run for job ${jobId} (${aceRun.reason}): ${aceRun.message}`);
       }
 
       const combinedIssues = this.combineResults(epubCheckResult, aceResult);
@@ -467,11 +488,13 @@ class EpubAuditService {
         fileName,
         epubVersion: epubCheckResult.epubVersion,
         isValid: epubCheckResult.isValid,
-        isAccessible: scoreBreakdown.score >= 70 && deduplicatedIssues.filter(i => i.severity === 'critical').length === 0,
+        // Never accessible when Ace didn't run: its checks are part of the verdict.
+        isAccessible: aceRun.status === 'ran' && scoreBreakdown.score >= 70 && deduplicatedIssues.filter(i => i.severity === 'critical').length === 0,
         score: scoreBreakdown.score,
         scoreBreakdown,
         epubCheckResult,
         aceResult,
+        aceRun: summariseAceRun(aceRun),
         combinedIssues: deduplicatedIssues,
         summary: {
           critical: deduplicatedIssues.filter(i => i.severity === 'critical').length,

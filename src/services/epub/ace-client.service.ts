@@ -1,6 +1,7 @@
 import FormData from 'form-data';
 import { logger } from '../../lib/logger';
 import { config } from '../../config';
+import { boundedNumberEnv } from '../../config/epub-from-pdf.config';
 
 interface AceViolation {
   rule: string;
@@ -11,7 +12,7 @@ interface AceViolation {
   html?: string;
 }
 
-interface AceResult {
+export interface AceResult {
   score: number;
   violations: AceViolation[];
   metadata: {
@@ -64,90 +65,162 @@ interface AceMicroserviceResponse {
   error?: string;
 }
 
-export async function callAceMicroservice(epubBuffer: Buffer, fileName: string): Promise<AceResult | null> {
-  const aceServiceUrl = config.aceServiceUrl;
+/**
+ * Client limit for one Ace call (ACE_CLIENT_TIMEOUT_MINUTES, default 11,
+ * 1-15). Default: the Ace microservice's own 10-minute limit plus a margin,
+ * so the service reports its own timeout (with Ace's stderr) first. Kept
+ * well under the 20-minute stale-job watchdog in workers/index.ts.
+ */
+export const ACE_CLIENT_TIMEOUT_MS = boundedNumberEnv('ACE_CLIENT_TIMEOUT_MINUTES', 11, 1, 15) * 60 * 1000;
 
-  if (!aceServiceUrl) {
-    logger.info('[ACE Client] ACE_SERVICE_URL not configured, skipping');
-    return null;
-  }
+/** Why Ace produced no result. Never a pass: callers record it and release is blocked. */
+export type AceNotRunReason =
+  | 'not-configured'   // no ACE_SERVICE_URL
+  | 'timeout'          // our client limit fired; the request was aborted
+  | 'unreachable'      // connection failed
+  | 'service-error'    // the service answered non-2xx or success:false (e.g. Ace's own timeout)
+  | 'invalid-response'; // the body wasn't the expected JSON
 
-  logger.info(`[ACE Client] Starting audit for ${fileName}`);
-
-  try {
-    const formData = new FormData();
-    formData.append('epub', epubBuffer, {
-      filename: fileName,
-      contentType: 'application/epub+zip',
-    });
-
-    const timeoutMs = 120000; // 2 minutes
-
-    const result = await new Promise<AceMicroserviceResponse>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error('ACE microservice request timed out'));
-      }, timeoutMs);
-
-      formData.submit(`${aceServiceUrl}/audit`, (err, res) => {
-        if (err) {
-          clearTimeout(timeout);
-          reject(err);
-          return;
-        }
-        if (res.statusCode && (res.statusCode < 200 || res.statusCode >= 300)) {
-          clearTimeout(timeout);
-          reject(new Error(`ACE microservice returned status ${res.statusCode}`));
-          return;
-        }
-        let data = '';
-        res.on('data', (chunk: Buffer | string) => data += chunk);
-        res.on('end', () => {
-          clearTimeout(timeout);
-          try {
-            resolve(JSON.parse(data));
-          } catch (e) {
-            reject(e);
-          }
-        });
-        res.on('error', (e) => {
-          clearTimeout(timeout);
-          reject(e);
-        });
-      });
-    });
-
-    if (!result.success || !result.data) {
-      logger.warn(`[ACE Client] Audit failed: ${result.error || 'Unknown error'}`);
-      return null;
-    }
-
-    const aceResult: AceResult = {
-      score: result.data.score,
-      violations: (result.data.violations || []).map((v) => ({
-        rule: v.ruleId,
-        impact: validateImpact(v.impact),
-        description: v.description,
-        wcag: v.wcagCriteria,
-        location: v.location,
-        html: v.html,
-      })),
-      metadata: {
-        conformsTo: result.data.metadata?.conformsTo || [],
-        accessMode: result.data.metadata?.accessMode || [],
-        accessibilityFeature: result.data.metadata?.accessibilityFeature || [],
-        accessibilityHazard: result.data.metadata?.accessibilityHazard || [],
-        accessibilitySummary: result.data.metadata?.accessibilitySummary,
-      },
-      outlines: {
-        toc: result.data.outlines?.toc || [],
-        headings: result.data.outlines?.headings || [],
-      },
+export type AceRun =
+  | { status: 'ran'; result: AceResult; durationMs: number }
+  | {
+      status: 'not-run';
+      reason: AceNotRunReason;
+      message: string;
+      durationMs: number;
+      httpStatus?: number;
+      /** The microservice's own failure reason (timeout, exit, no-report...), when it gave one. */
+      serviceReason?: string;
     };
 
-    logger.info(`[ACE Client] Audit completed for ${fileName} - Score: ${aceResult.score}`);
-    return aceResult;
-  } catch (error) {
-    logger.warn(`[ACE Client] Failed to call ACE microservice: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    return null;
+class AceCallError extends Error {
+  constructor(readonly reason: AceNotRunReason, message: string, readonly httpStatus?: number, readonly serviceReason?: string) {
+    super(message);
   }
+}
+
+function postEpub(url: string, epubBuffer: Buffer, fileName: string, timeoutMs: number): Promise<{ status: number; body: string }> {
+  const formData = new FormData();
+  formData.append('epub', epubBuffer, { filename: fileName, contentType: 'application/epub+zip' });
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let request: ReturnType<FormData['submit']> | undefined;
+    const fail = (error: AceCallError) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      fail(new AceCallError('timeout', `ACE microservice did not answer within ${Math.round(timeoutMs / 1000)} s`));
+      request?.destroy();
+    }, timeoutMs);
+
+    request = formData.submit(url, (err, res) => {
+      if (err) {
+        fail(new AceCallError('unreachable', err.message));
+        return;
+      }
+      let body = '';
+      res.on('data', (chunk: Buffer | string) => { body += chunk; });
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ status: res.statusCode ?? 0, body });
+      });
+      res.on('error', (e) => fail(new AceCallError('unreachable', e.message)));
+    });
+  });
+}
+
+function toAceResult(data: NonNullable<AceMicroserviceResponse['data']>): AceResult {
+  return {
+    score: data.score,
+    violations: (data.violations || []).map((v) => ({
+      rule: v.ruleId,
+      impact: validateImpact(v.impact),
+      description: v.description,
+      wcag: v.wcagCriteria,
+      location: v.location,
+      html: v.html,
+    })),
+    metadata: {
+      conformsTo: data.metadata?.conformsTo || [],
+      accessMode: data.metadata?.accessMode || [],
+      accessibilityFeature: data.metadata?.accessibilityFeature || [],
+      accessibilityHazard: data.metadata?.accessibilityHazard || [],
+      accessibilitySummary: data.metadata?.accessibilitySummary,
+    },
+    outlines: {
+      toc: data.outlines?.toc || [],
+      headings: data.outlines?.headings || [],
+    },
+  };
+}
+
+/**
+ * Runs Ace on an EPUB through the microservice and says whether it ran.
+ * Every failure is a `not-run` with its reason -- never a result with no
+ * violations.
+ */
+export async function runAce(
+  epubBuffer: Buffer,
+  fileName: string,
+  options: { timeoutMs?: number } = {},
+): Promise<AceRun> {
+  const started = Date.now();
+  const aceServiceUrl = config.aceServiceUrl;
+  if (!aceServiceUrl) {
+    logger.warn('[ACE Client] ACE_SERVICE_URL not configured: Ace not run');
+    return { status: 'not-run', reason: 'not-configured', message: 'ACE_SERVICE_URL is not configured', durationMs: 0 };
+  }
+
+  const timeoutMs = options.timeoutMs ?? ACE_CLIENT_TIMEOUT_MS;
+  logger.info(`[ACE Client] Starting audit for ${fileName} (limit ${Math.round(timeoutMs / 1000)} s)`);
+  try {
+    const { status, body } = await postEpub(`${aceServiceUrl}/audit`, epubBuffer, fileName, timeoutMs);
+    let parsed: AceMicroserviceResponse | undefined;
+    try {
+      parsed = JSON.parse(body) as AceMicroserviceResponse;
+    } catch {
+      parsed = undefined;
+    }
+    if (status < 200 || status >= 300) {
+      const err = (parsed as { error?: { message?: string; reason?: string } } | undefined)?.error;
+      throw new AceCallError(
+        'service-error',
+        `ACE microservice returned status ${status}${err?.message ? `: ${err.message}` : ''}`,
+        status,
+        typeof err?.reason === 'string' ? err.reason : undefined,
+      );
+    }
+    if (!parsed) throw new AceCallError('invalid-response', 'ACE microservice returned a body that is not JSON', status);
+    if (!parsed.success || !parsed.data) {
+      throw new AceCallError('service-error', `ACE microservice reported a failure: ${parsed.error || 'unknown error'}`, status);
+    }
+    const result = toAceResult(parsed.data);
+    logger.info(`[ACE Client] Audit completed for ${fileName} - Score: ${result.score}`);
+    return { status: 'ran', result, durationMs: Date.now() - started };
+  } catch (error) {
+    const callError = error instanceof AceCallError
+      ? error
+      : new AceCallError('invalid-response', error instanceof Error ? error.message : String(error));
+    logger.warn(`[ACE Client] Ace not run for ${fileName} (${callError.reason}): ${callError.message}`);
+    return {
+      status: 'not-run',
+      reason: callError.reason,
+      message: callError.message,
+      durationMs: Date.now() - started,
+      ...(callError.httpStatus !== undefined && { httpStatus: callError.httpStatus }),
+      ...(callError.serviceReason !== undefined && { serviceReason: callError.serviceReason }),
+    };
+  }
+}
+
+/** Older callers: the result, or null when Ace didn't run (see runAce for why). */
+export async function callAceMicroservice(epubBuffer: Buffer, fileName: string): Promise<AceResult | null> {
+  const run = await runAce(epubBuffer, fileName);
+  return run.status === 'ran' ? run.result : null;
 }

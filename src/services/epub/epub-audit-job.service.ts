@@ -29,6 +29,10 @@ import { fileStorageService } from '../storage/file-storage.service';
 import { epubAuditService } from './epub-audit.service';
 import { remediationService } from './remediation.service';
 import { areQueuesAvailable, getAccessibilityQueue, JOB_TYPES } from '../../queues';
+import { withHeartbeat } from '../../utils/heartbeat';
+
+/** How often a running EPUB audit reports progress (well under once a minute). */
+export const EPUB_AUDIT_HEARTBEAT_MS = 30_000;
 
 /** The File fields the audit needs. */
 export interface EpubAuditFile {
@@ -64,11 +68,26 @@ async function readFileBuffer(file: EpubAuditFile): Promise<Buffer> {
  * Runs the audit for `jobId` and writes its output to the job (status is
  * left to the caller). Returns the output as written.
  */
-export async function runEpubAuditForJob(jobId: string, file: EpubAuditFile): Promise<Record<string, unknown>> {
+export async function runEpubAuditForJob(
+  jobId: string,
+  file: EpubAuditFile,
+  options: { onHeartbeat?: () => Promise<void> } = {},
+): Promise<Record<string, unknown>> {
   const fileBuffer = await readFileBuffer(file);
   await fileStorageService.saveFile(jobId, file.originalName, fileBuffer);
 
-  const result = await epubAuditService.runAudit(fileBuffer, jobId, file.originalName);
+  // EPUBCheck + Ace on a large book can take many minutes. Report progress
+  // throughout, so neither the stale-job watchdog (no update for 20 min)
+  // nor BullMQ's stalled-job check (via onHeartbeat) takes it for dead.
+  const result = await withHeartbeat(
+    () => epubAuditService.runAudit(fileBuffer, jobId, file.originalName),
+    async () => {
+      await prisma.job.update({ where: { id: jobId }, data: { updatedAt: new Date() } });
+      await options.onHeartbeat?.();
+    },
+    EPUB_AUDIT_HEARTBEAT_MS,
+    `EPUB audit ${jobId}`,
+  );
   const output = JSON.parse(JSON.stringify(result)) as Record<string, unknown>;
 
   await prisma.job.update({
