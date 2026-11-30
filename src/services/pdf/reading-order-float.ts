@@ -84,7 +84,7 @@
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
 import { decodePageContent } from './pdf-content-stream-io';
-import { locateMcidBoundingBoxes } from './mcid-bounding-box';
+import { locateMcidBoundingBoxes, tokenizeContent, type ContentTokens } from './mcid-bounding-box';
 
 export interface FloatInterruption {
   /** The misplaced struct element (currently a direct child of parentRef). */
@@ -99,6 +99,13 @@ export interface FloatInterruption {
   maxMcid: number;
   minPage: number;
   maxPage: number;
+  /**
+   * Where the float's own content starts, as [page, MCID], ignoring a
+   * leading running head (the same range placement uses, see
+   * anchoringRange). Orders floats by content position when a round
+   * applies several of them from one scan (reading-order-float-batch.ts).
+   */
+  first: readonly [number, number];
   /**
    * An unambiguous position to insert misplacedRef immediately after, or
    * null when none exists at any depth tried (see findAnchorRecursive's own
@@ -181,6 +188,20 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     const content = decodePageContent(doc, pageNumber);
     pageContentCache.set(pageNumber, content);
     return content;
+  }
+
+  // Each page's content stream is also parsed once per scan, not once per
+  // MCID probed: isFurniture can probe many MCIDs on one page, and
+  // re-tokenizing the whole page for each probe was most of the scan's
+  // time (about 4 s on T6). Discarded with the rest of this call's state.
+  const pageTokensCache = new Map<number, ContentTokens>();
+  function getPageTokens(pageNumber: number, content: string): ContentTokens {
+    let tokens = pageTokensCache.get(pageNumber);
+    if (!tokens) {
+      tokens = tokenizeContent(content);
+      pageTokensCache.set(pageNumber, tokens);
+    }
+    return tokens;
   }
 
   function computeRange(ref: PDFRef, dict: PDFDict, inheritedPage: number | null): SubtreeRange | null {
@@ -293,7 +314,10 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     let result = false;
     const content = getPageContent(page);
     if (content) {
-      const box = locateMcidBoundingBoxes(content, new Set([mcid]), { allowSinglePointBoxes: true }).get(mcid);
+      const box = locateMcidBoundingBoxes(content, new Set([mcid]), {
+        allowSinglePointBoxes: true,
+        tokens: getPageTokens(page, content),
+      }).get(mcid);
       if (box) {
         const media = doc.getPage(page - 1).getMediaBox();
         const top = media.y + media.height;
@@ -535,7 +559,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     const boxes = locateMcidBoundingBoxes(
       content,
       new Set([before.range.maxMcid, after.range.minMcid, target.minMcid, target.maxMcid]),
-      { allowSinglePointBoxes: true },
+      { allowSinglePointBoxes: true, tokens: getPageTokens(page, content) },
     );
     const beforeBox = boxes.get(before.range.maxMcid);
     const afterBox = boxes.get(after.range.minMcid);
@@ -688,7 +712,8 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           // better, nested position (a host with both own MCIDs and child
           // paragraphs can bracket the float between two of its children --
           // review finding on #924), which is reported as usual.
-          const anchor = findAnchorRecursive(container.ref, children[i].dict, anchoringRange(children[j].dict, target.range), 0);
+          const placementRange = anchoringRange(children[j].dict, target.range);
+          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0);
           if (!anchor && isSettledAfterHost(i, j)) {
             claimed.add(j);
             continue;
@@ -704,6 +729,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
             maxMcid: target.range.maxMcid,
             minPage: target.range.minPage,
             maxPage: target.range.maxPage,
+            first: placementRange.first,
             anchor,
           });
           claimed.add(j);

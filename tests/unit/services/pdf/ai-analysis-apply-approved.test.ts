@@ -1634,7 +1634,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       // two that saw zero stale-skips this round), not just the one that
       // actually went stale -- see staleSkippedByType's own doc comment.
       expect(logger.warn).toHaveBeenCalledWith(
-        expect.stringContaining('staleSkipped={"duplicate-figure-tiles-fix":1,"header-footer-varying-artifact-fix":0,"bookmark-title-regenerate":0}')
+        expect.stringContaining('staleSkipped={"duplicate-figure-tiles-fix":1,"header-footer-varying-artifact-fix":0,"bookmark-title-regenerate":0,"reading-order-float-fix":0}')
       );
       expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
     });
