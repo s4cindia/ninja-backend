@@ -111,58 +111,31 @@ export async function runEpubAuditInProcess(jobId: string, file: EpubAuditFile):
 }
 
 /**
-
  * Hands the audit to the worker process (accessibility queue), the way PDF
-
  * audits go; without Redis (local development) it runs in this process.
-
  * One attempt, as before: the old in-process path never retried, and a
-
  * retry after an Ace timeout would only multiply the wait.
-
  */
-
 export async function enqueueEpubAudit(
-
   job: { id: string; tenantId: string; userId: string },
-
   file: EpubAuditFile,
-
 ): Promise<void> {
-
   if (areQueuesAvailable()) {
-
     await getAccessibilityQueue().add(
-
       'epub-audit',
-
       {
-
         type: JOB_TYPES.EPUB_ACCESSIBILITY,
-
         tenantId: job.tenantId,
-
         userId: job.userId,
-
         fileId: file.id,
-
         options: { dbJobId: job.id, fileName: file.originalName },
-
       },
-
       { jobId: job.id, attempts: 1 },
-
     );
-
     logger.info(`[EPUB] Job ${job.id} (from fileId ${file.id}) enqueued for audit in the worker`);
-
   } else {
-
     logger.warn(`[EPUB] Redis not available -- auditing job ${job.id} in-process`);
-
     await runEpubAuditInProcess(job.id, file);
-
   }
-
 }
 
