@@ -40,6 +40,7 @@ import {
 import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
+import { floatInsertionAnchor, staleFloatReason, type FloatInterruptionBatch } from './reading-order-float-batch';
 import { declaredPdfUaPart, retargetFootnotesToNote } from './footnote-note-target';
 import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
 import { normalizeForComparison } from './validators/pdf-header-footer-content.validator';
@@ -3624,16 +3625,23 @@ export class PdfStructureWriterService {
    * position in the /K tree had moved. Confirmed independently via a
    * direct tree walk of the real remediated file: 49 of 49 mismatches,
    * all on objects this fix had moved.
+   *
+   * With `batch` (an apply round's one scan, see
+   * reading-order-float-batch.ts) the scan isn't repeated: the recorded
+   * move is re-validated against the current tree and declined as a
+   * "Stale batch result" when it no longer holds, and the float goes after
+   * any earlier-content floats the batch already placed at that anchor.
    */
-  fixReadingOrderFloatInterruption(doc: PDFDocument, issue: AuditIssue): FixResult {
+  fixReadingOrderFloatInterruption(doc: PDFDocument, issue: AuditIssue, batch?: FloatInterruptionBatch): FixResult {
     const match = issue.element ? /^float-interruption_r(\d+)$/.exec(issue.element) : null;
     if (!match) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Unrecognized element id "${issue.element}"` };
     }
     const objectNumber = parseInt(match[1], 10);
 
-    const interruptions = findFloatInterruptions(doc);
-    const target = interruptions.find(f => f.misplacedRef.objectNumber === objectNumber);
+    const target = batch
+      ? batch.byObjectNumber.get(objectNumber)
+      : findFloatInterruptions(doc).find(f => f.misplacedRef.objectNumber === objectNumber);
     if (!target) {
       return {
         issueId: issue.id, success: false, before: 'unknown', after: 'unknown',
@@ -3647,6 +3655,14 @@ export class PdfStructureWriterService {
       };
     }
 
+    if (batch) {
+      const stale = staleFloatReason(doc, target);
+      if (stale) {
+        return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Stale batch result: ${stale} -- left for next round` };
+      }
+    }
+    const afterRef = batch ? floatInsertionAnchor(doc, target, batch) : target.anchor.afterRef;
+
     const spliceParent = target.anchor.spliceParent;
     const spliceParentDict = doc.context.lookup(spliceParent);
     const spliceParentTag = spliceParentDict instanceof PDFDict
@@ -3655,11 +3671,12 @@ export class PdfStructureWriterService {
 
     try {
       this.removeFromKids(doc, target.parentRef, target.misplacedRef);
-      this.insertIntoKidsAfter(doc, spliceParent, target.anchor.afterRef, target.misplacedRef);
+      this.insertIntoKidsAfter(doc, spliceParent, afterRef, target.misplacedRef);
       const misplacedDict = doc.context.lookup(target.misplacedRef);
       if (misplacedDict instanceof PDFDict) {
         misplacedDict.set(PDFName.of('P'), spliceParent);
       }
+      batch?.placed.set(objectNumber, target.first);
     } catch (err) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
     }

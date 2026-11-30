@@ -28,6 +28,7 @@ import { pdfModifierService, isGenericOrPlaceholderAlt } from './pdf-modifier.se
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
+import { createFloatInterruptionBatch, orderFloatSuggestionsByContent } from './reading-order-float-batch';
 import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
 import {
   collectHeadingStyleData,
@@ -6179,6 +6180,13 @@ class AiAnalysisService {
       headerFooterVaryingCandidates = await findVaryingHeaderFooterCandidates(doc);
     }
 
+    // reading-order-float-fix: one float scan per round, floats applied in
+    // content order -- see reading-order-float-batch.ts.
+    const floatBatch = approved.some(a => a.suggestionType === 'reading-order-float-fix')
+      ? createFloatInterruptionBatch(doc)
+      : undefined;
+    if (floatBatch) orderFloatSuggestionsByContent(approved, floatBatch);
+
     // bookmark-title-regenerate: same batching, but the writer itself is
     // ALREADY whole-document (fixes every qualifying generic bookmark on
     // its first call) -- the fix here is purely "call it once for the
@@ -6376,6 +6384,7 @@ class AiAnalysisService {
       'duplicate-figure-tiles-fix',
       'header-footer-varying-artifact-fix',
       'bookmark-title-regenerate',
+      'reading-order-float-fix',
     ] as const;
     const staleSkippedByType: Record<string, number> = Object.fromEntries(
       BATCH_ELIGIBLE_SUGGESTION_TYPES.map((t) => [t, 0])
@@ -6593,7 +6602,7 @@ class AiAnalysisService {
           // Struct-tree-only (no content-stream bytes touched, no MCID
           // renumbering, no /ParentTree change needed) -- see
           // fixReadingOrderFloatInterruption's own doc comment.
-          const result = pdfStructureWriterService.fixReadingOrderFloatInterruption(doc, originalIssue);
+          const result = pdfStructureWriterService.fixReadingOrderFloatInterruption(doc, originalIssue, floatBatch);
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'structure-parent-mismatch-fix') {
           // Struct-tree-only, single /P write -- see

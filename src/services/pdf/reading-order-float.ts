@@ -100,6 +100,13 @@ export interface FloatInterruption {
   minPage: number;
   maxPage: number;
   /**
+   * Where the float's own content starts, as [page, MCID], ignoring a
+   * leading running head (the same range placement uses, see
+   * anchoringRange). Orders floats by content position when a round
+   * applies several of them from one scan (reading-order-float-batch.ts).
+   */
+  first: readonly [number, number];
+  /**
    * An unambiguous position to insert misplacedRef immediately after, or
    * null when none exists at any depth tried (see findAnchorRecursive's own
    * doc comment). `spliceParent` is whichever element's own /K the fix
@@ -688,7 +695,8 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           // better, nested position (a host with both own MCIDs and child
           // paragraphs can bracket the float between two of its children --
           // review finding on #924), which is reported as usual.
-          const anchor = findAnchorRecursive(container.ref, children[i].dict, anchoringRange(children[j].dict, target.range), 0);
+          const placementRange = anchoringRange(children[j].dict, target.range);
+          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0);
           if (!anchor && isSettledAfterHost(i, j)) {
             claimed.add(j);
             continue;
@@ -704,6 +712,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
             maxMcid: target.range.maxMcid,
             minPage: target.range.minPage,
             maxPage: target.range.maxPage,
+            first: placementRange.first,
             anchor,
           });
           claimed.add(j);
