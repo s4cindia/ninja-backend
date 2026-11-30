@@ -334,7 +334,14 @@ async function uploadAndStartJob(id: string, filePath: string): Promise<string> 
   }
 
   await api('POST', `/uploads/${presign.data.fileId}/confirm`);
-  const audit = await api('POST', '/pdf/audit-file', { fileId: presign.data.fileId });
+  // fullAutoMode: false -- see the second wait loop below for why. Without
+  // this, Job.fullAutoMode resolves to null, which inherits this tenant's
+  // own aiRemediation.fullAutoModeDefault (true) -- the backend would then
+  // auto-start its OWN Auto Mode loop the moment the upload-time AI
+  // analysis below finishes (accessibility.processor.ts), on top of the
+  // explicit /auto-mode/start this script already calls -- exactly the
+  // double-trigger this fix removes, not just delays.
+  const audit = await api('POST', '/pdf/audit-file', { fileId: presign.data.fileId, fullAutoMode: false });
   const jobId = audit.data.jobId;
   console.log(`[${id}] job ${jobId} created, waiting for initial audit...`);
 
@@ -349,6 +356,29 @@ async function uploadAndStartJob(id: string, filePath: string): Promise<string> 
     const s = jobStatus.data.status;
     if (s === 'COMPLETED') break;
     if (s === 'FAILED') throw new Error(`[${id}] job ${jobId} initial audit failed: ${jobStatus.data.error}`);
+    await sleep(5000);
+  }
+
+  // Real bug, found live (2026-11-30, T6): job.status COMPLETED means the
+  // initial AUDIT finished -- but that same worker job then runs a SEPARATE
+  // upload-time AI analysis pass afterward (accessibility.processor.ts),
+  // which can take tens of minutes on a large title. This script used to
+  // call /auto-mode/start right after the audit alone, so its own explicit
+  // loop ran concurrently with that still-in-flight upload-time pass for as
+  // long as 33 minutes (confirmed on T6). fullAutoMode: false above already
+  // makes the backend's own second trigger permanently impossible for jobs
+  // this script creates; this wait additionally avoids starting the
+  // explicit loop before the upload-time pass's own AiAnalysis rows exist,
+  // so the first real round doesn't waste a pass re-analyzing the same
+  // issues concurrently. job.input.aiAnalysisProgress.completedAt (set by
+  // that same worker callback, see accessibility.processor.ts) is the one
+  // signal for "that pass is actually done" -- getAuditResult's own
+  // response never surfaces it, so this reads the full job record instead.
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    const job = await api('GET', `/jobs/${jobId}`);
+    const aiAnalysisProgress = job.data?.input?.aiAnalysisProgress as { completedAt?: string } | undefined;
+    if (aiAnalysisProgress?.completedAt) break;
     await sleep(5000);
   }
   return jobId;
