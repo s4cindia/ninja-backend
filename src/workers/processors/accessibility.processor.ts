@@ -18,7 +18,7 @@ import { pdfConfig } from '../../config/pdf.config';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { notificationService } from '../../services/notification/notification.service';
-import { loadEpubAuditFile, runEpubAuditForJob } from '../../services/epub/epub-audit-job.service';
+import { loadEpubAuditFile, runEpubAuditForJob, runEpubReauditForJob, REAUDIT_AUDIT_TYPE } from '../../services/epub/epub-audit-job.service';
 
 // ─── Language utilities (Step 8) ─────────────────────────────────────────────
 
@@ -558,21 +558,30 @@ async function processEpubAccessibility(
   job: Job<JobData, JobResult>,
   token?: string,
 ): Promise<JobResult> {
-  const dbJobId = ((job.data.options as { dbJobId?: string } | undefined)?.dbJobId) || job.id || job.name;
-  if (!job.data.fileId) throw new Error(`EPUB audit job ${dbJobId} has no fileId`);
+  const options = (job.data.options ?? {}) as { dbJobId?: string; auditType?: string };
+  const dbJobId = options.dbJobId || job.id || job.name;
 
-  const file = await loadEpubAuditFile(job.data.fileId);
-  await job.updateProgress(20);
   // While EPUBCheck and Ace run (up to ~11 min for Ace alone), renew this
   // job's lock explicitly on every heartbeat, so a stalled-job check never
   // hands it to another worker, and keep its BullMQ progress moving.
   const startedAt = Date.now();
-  const output = await runEpubAuditForJob(dbJobId, file, {
-    onHeartbeat: async () => {
-      if (token) await job.extendLock(token, ACCESSIBILITY_LOCK_DURATION_MS);
-      await job.updateProgress({ stage: 'auditing', elapsedSeconds: Math.round((Date.now() - startedAt) / 1000) });
-    },
-  });
+  const onHeartbeat = async () => {
+    if (token) await job.extendLock(token, ACCESSIBILITY_LOCK_DURATION_MS);
+    await job.updateProgress({ stage: 'auditing', elapsedSeconds: Math.round((Date.now() - startedAt) / 1000) });
+  };
+
+  // A re-audit of a remediated EPUB (5a-2): the upload is in the job's own storage.
+  if (options.auditType === REAUDIT_AUDIT_TYPE) {
+    await job.updateProgress(20);
+    const output = await runEpubReauditForJob(dbJobId, { onHeartbeat });
+    await job.updateProgress(100);
+    return { success: true, data: output };
+  }
+
+  if (!job.data.fileId) throw new Error(`EPUB audit job ${dbJobId} has no fileId`);
+  const file = await loadEpubAuditFile(job.data.fileId);
+  await job.updateProgress(20);
+  const output = await runEpubAuditForJob(dbJobId, file, { onHeartbeat });
   await job.updateProgress(100);
 
   return { success: true, data: output };

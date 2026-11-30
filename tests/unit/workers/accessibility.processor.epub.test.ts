@@ -17,11 +17,13 @@ vi.mock('../../../src/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn
 vi.mock('../../../src/services/epub/epub-audit-job.service', () => ({
   loadEpubAuditFile: vi.fn(async (id: string) => ({ id, originalName: 'synthetic.epub', storageType: 'S3', storagePath: 'k', path: null })),
   runEpubAuditForJob: vi.fn(async () => ({ score: 72, combinedIssues: [{ code: 'EPUB-001' }] })),
+  runEpubReauditForJob: vi.fn(async () => ({ score: 90, reaudit: { resolved: 3 } })),
+  REAUDIT_AUDIT_TYPE: 'reaudit',
 }));
 
 import { processAccessibilityJob } from '../../../src/workers/processors/accessibility.processor';
 import { JOB_TYPES, ACCESSIBILITY_LOCK_DURATION_MS, type JobData, type JobResult } from '../../../src/queues';
-import { loadEpubAuditFile, runEpubAuditForJob } from '../../../src/services/epub/epub-audit-job.service';
+import { loadEpubAuditFile, runEpubAuditForJob, runEpubReauditForJob } from '../../../src/services/epub/epub-audit-job.service';
 
 function job(data: Partial<JobData>, id = 'job-epub-1'): Job<JobData, JobResult> {
   return {
@@ -72,6 +74,21 @@ describe('processAccessibilityJob: EPUB', () => {
     await processAccessibilityJob(j);
     expect(j.extendLock).not.toHaveBeenCalled();
     expect(j.updateProgress).toHaveBeenCalledWith(expect.objectContaining({ stage: 'auditing' }));
+  });
+
+  it('runs a re-audit (5a-2) from its own job, with the same lock renewal, and needs no fileId', async () => {
+    vi.mocked(runEpubReauditForJob).mockImplementationOnce(async (_id, options) => {
+      await options?.onHeartbeat?.();
+      return { score: 90, reaudit: { resolved: 3 } };
+    });
+    const j = job({ options: { dbJobId: 'reaudit-1', auditType: 'reaudit', sourceJobId: 'src-1', fileName: 'b.epub' } });
+
+    const result = await processAccessibilityJob(j, 'lock-token-2');
+
+    expect(runEpubReauditForJob).toHaveBeenCalledWith('reaudit-1', { onHeartbeat: expect.any(Function) });
+    expect(runEpubAuditForJob).not.toHaveBeenCalled();
+    expect(j.extendLock).toHaveBeenCalledWith('lock-token-2', ACCESSIBILITY_LOCK_DURATION_MS);
+    expect(result).toEqual({ success: true, data: { score: 90, reaudit: { resolved: 3 } } });
   });
 
   it('fails instead of reporting a made-up result when there is no file', async () => {

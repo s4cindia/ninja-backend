@@ -21,7 +21,9 @@
  */
 
 import fs from 'fs';
+import path from 'path';
 import { createHash } from 'crypto';
+import { nanoid } from 'nanoid';
 import { FileStatus, Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
@@ -34,6 +36,14 @@ import { withHeartbeat } from '../../utils/heartbeat';
 
 /** How often a running EPUB audit reports progress (well under once a minute). */
 export const EPUB_AUDIT_HEARTBEAT_MS = 30_000;
+
+/** One heartbeat: touch the job row (the watchdog's "progress"), then the caller's own beat (lock renewal). */
+function auditBeat(jobId: string, onHeartbeat?: () => Promise<void>): () => Promise<void> {
+  return async () => {
+    await prisma.job.update({ where: { id: jobId }, data: { updatedAt: new Date() } });
+    await onHeartbeat?.();
+  };
+}
 
 /** The File fields the audit needs. */
 export interface EpubAuditFile {
@@ -83,10 +93,7 @@ export async function runEpubAuditForJob(
   // nor BullMQ's stalled-job check (via onHeartbeat) takes it for dead.
   const result = await withHeartbeat(
     () => epubAuditService.runAudit(fileBuffer, jobId, file.originalName),
-    async () => {
-      await prisma.job.update({ where: { id: jobId }, data: { updatedAt: new Date() } });
-      await options.onHeartbeat?.();
-    },
+    auditBeat(jobId, options.onHeartbeat),
     EPUB_AUDIT_HEARTBEAT_MS,
     `EPUB audit ${jobId}`,
   );
@@ -162,3 +169,156 @@ export async function enqueueEpubAudit(
   }
 }
 
+// ─── Re-audit (5a-2) ─────────────────────────────────────────────────────
+//
+// A re-audit checks a remediated EPUB against the job's remediation plan.
+// It used to run inside the web request (raced against 25 s); like the
+// audit (5a), it now runs on the worker's accessibility queue as its own
+// EPUB_ACCESSIBILITY job, with the same heartbeat and lock renewal.
+
+/** Marks an accessibility-queue job as a re-audit (job.data.options.auditType). */
+export const REAUDIT_AUDIT_TYPE = 'reaudit';
+
+interface ReauditInput {
+  sourceJobId: string;
+  fileName: string;
+  auditType: typeof REAUDIT_AUDIT_TYPE;
+}
+
+function reauditInput(input: unknown): ReauditInput | null {
+  const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  return i.auditType === REAUDIT_AUDIT_TYPE && typeof i.sourceJobId === 'string' && typeof i.fileName === 'string'
+    ? { sourceJobId: i.sourceJobId, fileName: i.fileName, auditType: REAUDIT_AUDIT_TYPE }
+    : null;
+}
+
+/**
+ * Creates the re-audit job (QUEUED) for `sourceJobId`, keeps the uploaded
+ * EPUB in that job's storage, and queues it (in this process without Redis).
+ */
+export async function startEpubReaudit(
+  sourceJobId: string,
+  upload: { buffer: Buffer; originalname: string },
+): Promise<{ reauditJobId: string }> {
+  const source = await prisma.job.findUnique({ where: { id: sourceJobId }, select: { tenantId: true, userId: true } });
+  if (!source) throw new Error('Original job not found');
+
+  const fileName = path.basename(upload.originalname || '') || 'remediated.epub';
+  const reauditJobId = nanoid();
+  const input: ReauditInput = { sourceJobId, fileName, auditType: REAUDIT_AUDIT_TYPE };
+  await prisma.job.create({
+    data: {
+      id: reauditJobId,
+      tenantId: source.tenantId,
+      userId: source.userId,
+      type: 'EPUB_ACCESSIBILITY',
+      status: 'QUEUED',
+      input: input as unknown as Prisma.InputJsonValue,
+      updatedAt: new Date(),
+    },
+  });
+
+  try {
+    await fileStorageService.saveFile(reauditJobId, fileName, upload.buffer);
+    if (areQueuesAvailable()) {
+      await getAccessibilityQueue().add(
+        'epub-reaudit',
+        {
+          type: JOB_TYPES.EPUB_ACCESSIBILITY,
+          tenantId: source.tenantId,
+          userId: source.userId,
+          options: { dbJobId: reauditJobId, auditType: REAUDIT_AUDIT_TYPE, sourceJobId, fileName },
+        },
+        { jobId: reauditJobId, attempts: 1 },
+      );
+      logger.info(`[Re-audit] Job ${reauditJobId} (for ${sourceJobId}) queued for the worker`);
+    } else {
+      logger.warn(`[Re-audit] Redis not available -- re-auditing ${reauditJobId} in-process`);
+      void runEpubReauditInProcess(reauditJobId);
+    }
+  } catch (error) {
+    await prisma.job.update({
+      where: { id: reauditJobId },
+      data: { status: 'FAILED', error: error instanceof Error ? error.message : 'Unknown error', completedAt: new Date() },
+    }).catch(() => {});
+    throw error;
+  }
+  return { reauditJobId };
+}
+
+/**
+ * Runs the re-audit for its job, with the audit heartbeat, and writes the
+ * output: the new audit's own output plus `reaudit`, the comparison with
+ * the plan. Status is left to the caller (the base worker, or the
+ * in-process runner).
+ */
+export async function runEpubReauditForJob(
+  reauditJobId: string,
+  options: { onHeartbeat?: () => Promise<void> } = {},
+): Promise<Record<string, unknown>> {
+  const job = await prisma.job.findUnique({ where: { id: reauditJobId }, select: { input: true } });
+  const input = reauditInput(job?.input);
+  if (!input) throw new Error(`Job ${reauditJobId} is not an EPUB re-audit`);
+  const buffer = await fileStorageService.getFile(reauditJobId, input.fileName);
+  if (!buffer) throw new Error(`The uploaded EPUB for re-audit ${reauditJobId} is missing from storage`);
+
+  const comparison = await withHeartbeat(
+    () => remediationService.reauditEpub(input.sourceJobId, { buffer, originalname: input.fileName }, { reauditJobId }),
+    auditBeat(reauditJobId, options.onHeartbeat),
+    EPUB_AUDIT_HEARTBEAT_MS,
+    `EPUB re-audit ${reauditJobId}`,
+  );
+
+  // runAudit stored the new audit's output; add the comparison to it.
+  const stored = await prisma.job.findUnique({ where: { id: reauditJobId }, select: { output: true } });
+  const auditOutput = (stored?.output && typeof stored.output === 'object' ? stored.output : {}) as Record<string, unknown>;
+  const output: Record<string, unknown> = {
+    ...auditOutput,
+    auditedFileSha256: createHash('sha256').update(buffer).digest('hex'),
+    reaudit: JSON.parse(JSON.stringify(comparison)),
+  };
+  await prisma.job.update({ where: { id: reauditJobId }, data: { output: output as Prisma.InputJsonValue } });
+  return output;
+}
+
+/** The whole re-audit in this process (no Redis): PROCESSING, then COMPLETED or FAILED. */
+export async function runEpubReauditInProcess(reauditJobId: string): Promise<void> {
+  try {
+    await prisma.job.update({ where: { id: reauditJobId }, data: { status: 'PROCESSING', startedAt: new Date() } });
+    const output = await runEpubReauditForJob(reauditJobId);
+    await prisma.job.update({
+      where: { id: reauditJobId },
+      data: { status: 'COMPLETED', output: output as Prisma.InputJsonValue, completedAt: new Date() },
+    });
+  } catch (error) {
+    logger.error(`[Re-audit] Job ${reauditJobId} failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    await prisma.job.update({
+      where: { id: reauditJobId },
+      data: { status: 'FAILED', error: error instanceof Error ? error.message : 'Unknown error', completedAt: new Date() },
+    }).catch(() => {});
+  }
+}
+
+export type EpubReauditState =
+  | { status: 'QUEUED' | 'PROCESSING' }
+  | { status: 'COMPLETED'; result: Record<string, unknown> }
+  | { status: 'FAILED'; error: string };
+
+/**
+ * Where a re-audit of `sourceJobId` stands, or null when `reauditJobId`
+ * isn't one. COMPLETED only once the comparison is written: runAudit marks
+ * the job COMPLETED with the bare audit before the comparison exists.
+ */
+export async function getEpubReauditState(sourceJobId: string, reauditJobId: string): Promise<EpubReauditState | null> {
+  const job = await prisma.job.findUnique({
+    where: { id: reauditJobId },
+    select: { status: true, input: true, output: true, error: true },
+  });
+  if (!job || reauditInput(job.input)?.sourceJobId !== sourceJobId) return null;
+  if (job.status === 'FAILED' || job.status === 'CANCELLED') return { status: 'FAILED', error: job.error || 'Re-audit failed' };
+  const result = (job.output as { reaudit?: unknown } | null)?.reaudit;
+  if (job.status === 'COMPLETED' && result && typeof result === 'object') {
+    return { status: 'COMPLETED', result: result as Record<string, unknown> };
+  }
+  return { status: job.status === 'QUEUED' ? 'QUEUED' : 'PROCESSING' };
+}
