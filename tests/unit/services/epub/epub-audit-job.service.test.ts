@@ -5,6 +5,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const calls: string[] = [];
+const queue = vi.hoisted(() => ({ add: vi.fn(), available: true }));
+
+vi.mock('../../../../src/queues', async (orig) => {
+  const actual = await orig<typeof import('../../../../src/queues')>();
+  return { ...actual, areQueuesAvailable: () => queue.available, getAccessibilityQueue: () => ({ add: queue.add }) };
+});
 
 vi.mock('../../../../src/lib/prisma', () => ({
   default: {
@@ -38,7 +44,7 @@ import { epubAuditService } from '../../../../src/services/epub/epub-audit.servi
 import { remediationService } from '../../../../src/services/epub/remediation.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import {
-  loadEpubAuditFile, runEpubAuditForJob, runEpubAuditInProcess, type EpubAuditFile,
+  loadEpubAuditFile, runEpubAuditForJob, runEpubAuditInProcess, enqueueEpubAudit, type EpubAuditFile,
 } from '../../../../src/services/epub/epub-audit-job.service';
 
 const S3_FILE: EpubAuditFile = { id: 'file-1', originalName: 'synthetic.epub', storageType: 'S3', storagePath: 'uploads/synthetic.epub', path: null };
@@ -102,5 +108,32 @@ describe('loadEpubAuditFile', () => {
     vi.mocked(prisma.file.findUnique).mockResolvedValueOnce(S3_FILE as never).mockResolvedValueOnce(null);
     await expect(loadEpubAuditFile('file-1')).resolves.toEqual(S3_FILE);
     await expect(loadEpubAuditFile('missing')).rejects.toThrow('File missing not found');
+  });
+});
+
+describe('enqueueEpubAudit', () => {
+  beforeEach(() => { calls.length = 0; vi.clearAllMocks(); queue.available = true; });
+  const job = { id: 'job-1', tenantId: 't-1', userId: 'u-1' };
+
+  it('queues the audit on the accessibility queue, once, under the job id', async () => {
+    await enqueueEpubAudit(job, S3_FILE);
+    expect(queue.add).toHaveBeenCalledWith(
+      'epub-audit',
+      { type: 'EPUB_ACCESSIBILITY', tenantId: 't-1', userId: 'u-1', fileId: 'file-1', options: { dbJobId: 'job-1', fileName: 'synthetic.epub' } },
+      { jobId: 'job-1', attempts: 1 },
+    );
+    expect(epubAuditService.runAudit).not.toHaveBeenCalled();
+  });
+
+  it('runs the audit in this process when Redis is not available', async () => {
+    queue.available = false;
+    await enqueueEpubAudit(job, S3_FILE);
+    expect(queue.add).not.toHaveBeenCalled();
+    expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub');
+  });
+
+  it('passes a queue failure to the caller', async () => {
+    queue.add.mockRejectedValueOnce(new Error('Redis down'));
+    await expect(enqueueEpubAudit(job, S3_FILE)).rejects.toThrow('Redis down');
   });
 });

@@ -1,0 +1,380 @@
+/**
+ * EPUB-from-certified-PDF, Phase 1 (5b-1): building the EPUB.
+ *
+ * requestEpubGeneration (epub-generation.service.ts) decides WHETHER to
+ * build; this module is the converter it hands the request to:
+ *
+ *   startEpubBuild   records an EpubBuild row (QUEUED) and queues it on
+ *                    the epub-build queue (in-process without Redis).
+ *   runEpubBuild     the worker job, one stage at a time, each timed with
+ *                    its worst event-loop lag:
+ *     reading      certified PDF bytes re-hashed against the certification,
+ *                  then the tag tree read in a worker thread
+ *     model        Book Model
+ *     images       figure images
+ *     writing      the EPUB file
+ *     storing      the EPUB stored as a File (UPLOADED)
+ *     handing-off  an EPUB_ACCESSIBILITY job for that file, linked to the
+ *                  PDF job, queued for audit through 5a's path
+ *
+ * A build stops at the first stage that throws or reports an error-severity
+ * issue; the row records the stage, the code and every issue so far.
+ * Builds never retry by themselves: a retry is a new request (and a new row).
+ */
+
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { createHash } from 'crypto';
+import { nanoid } from 'nanoid';
+import { Prisma } from '@prisma/client';
+import prisma from '../../lib/prisma';
+import { logger } from '../../lib/logger';
+import { areQueuesAvailable, getEpubBuildQueue } from '../../queues';
+import { measureEventLoopLag } from '../../utils/event-loop-lag';
+import { s3Service } from '../s3.service';
+import { fileStorageService } from '../storage/file-storage.service';
+import { getCertificationState } from '../certification/certification.service';
+import { sha256Hex } from '../certification/remediated-file-hash';
+import { enqueueEpubAudit } from '../epub/epub-audit-job.service';
+import type { ConversionIssue } from './book-model';
+import { BookModelError, buildBookModel } from './pdf-to-book-model';
+import { collectImageRefs, extractFigureImages } from './figure-images';
+import { EpubWriterError, writeEpub } from './epub-writer';
+import { readTaggedPdfTreeInThread, TreeReaderThreadError } from './tree-reader-thread';
+import { isValidIsbn13 } from './epub-settings';
+import type { EpubConverter, EpubGenerationRequest } from './epub-generation.service';
+
+export type EpubBuildStage = 'reading' | 'model' | 'images' | 'writing' | 'storing' | 'handing-off';
+export type EpubBuildStatus = 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+const ACTIVE: EpubBuildStatus[] = ['QUEUED', 'RUNNING'];
+/**
+ * A build still QUEUED or RUNNING this long after it was requested was lost
+ * (the worker process died mid-build; a redelivered queue job skips any row
+ * that isn't QUEUED). It's marked FAILED when the next build is requested.
+ */
+export const ABANDONED_AFTER_MS = 2 * 60 * 60 * 1000;
+
+/** A failure with a stable code, recorded on the build row. */
+export class EpubBuildError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = 'EpubBuildError';
+  }
+}
+
+export interface EpubBuildStageStats {
+  stage: EpubBuildStage;
+  durationMs: number;
+  maxEventLoopLagMs: number;
+}
+
+// ─── Requesting a build ──────────────────────────────────────────────────
+
+/**
+ * Records and queues a build. If one is already queued or running for the
+ * same PDF job, that one is returned instead (a second click, or the
+ * certify and flag triggers firing together, never starts two builds).
+ */
+export async function startEpubBuild(request: EpubGenerationRequest): Promise<{ buildId: string; created: boolean }> {
+  const { build, created } = await prisma.$transaction(async (tx) => {
+    // Serialises concurrent requests for the same PDF job.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`epub-build:${request.pdfJobId}`}))`;
+    const active = await tx.epubBuild.findFirst({
+      where: { pdfJobId: request.pdfJobId, status: { in: ACTIVE } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (active && Date.now() - active.createdAt.getTime() < ABANDONED_AFTER_MS) return { build: active, created: false };
+    if (active) {
+      await tx.epubBuild.update({
+        where: { id: active.id },
+        data: {
+          status: 'FAILED',
+          errorCode: 'ABANDONED',
+          errorMessage: `Still ${active.status} after ${ABANDONED_AFTER_MS / 60000} minutes; the worker running it was probably lost.`,
+          finishedAt: new Date(),
+        },
+      });
+      logger.warn(`[EpubBuild] Job ${request.pdfJobId}: build ${active.id} abandoned (${active.status} since ${active.createdAt.toISOString()})`);
+    }
+
+    const pdfJob = await tx.job.findUnique({ where: { id: request.pdfJobId }, select: { tenantId: true } });
+    const certification = await tx.jobCertification.findUnique({
+      where: { id: request.certificationId },
+      select: { pdfSha256: true },
+    });
+    if (!pdfJob || !certification) throw new EpubBuildError('NOT_FOUND', 'The PDF job or its certification no longer exists.');
+    const row = await tx.epubBuild.create({
+      data: {
+        tenantId: pdfJob.tenantId,
+        pdfJobId: request.pdfJobId,
+        certificationId: request.certificationId,
+        pdfSha256: certification.pdfSha256,
+        trigger: request.trigger,
+        requestedById: request.requestedById,
+      },
+    });
+    return { build: row, created: true };
+  });
+
+  if (!created) {
+    logger.info(`[EpubBuild] Job ${request.pdfJobId}: build ${build.id} is already ${build.status}; not starting another`);
+    return { buildId: build.id, created: false };
+  }
+
+  if (areQueuesAvailable()) {
+    try {
+      await getEpubBuildQueue().add('epub-build', { buildId: build.id }, { jobId: `epub-build-${build.id}`, attempts: 1 });
+    } catch (error) {
+      await finish(build.id, 'FAILED', { errorCode: 'ENQUEUE_FAILED', errorMessage: messageOf(error) });
+      throw error;
+    }
+    logger.info(`[EpubBuild] Job ${request.pdfJobId}: build ${build.id} queued (${request.trigger})`);
+  } else {
+    logger.warn(`[EpubBuild] Redis not available -- running build ${build.id} in-process`);
+    void runEpubBuild(build.id).catch((error) =>
+      logger.error(`[EpubBuild] In-process build ${build.id} failed unexpectedly`, error as Error),
+    );
+  }
+  return { buildId: build.id, created: true };
+}
+
+/** The converter requestEpubGeneration hands open-gate requests to. */
+export const epubBuildConverter: EpubConverter = {
+  isAvailable: () => true,
+  start: async (request) => {
+    await startEpubBuild(request);
+  },
+};
+
+// ─── Running a build ─────────────────────────────────────────────────────
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function codeOf(error: unknown): string {
+  if (error instanceof EpubBuildError || error instanceof BookModelError || error instanceof EpubWriterError) return error.code;
+  if (error instanceof TreeReaderThreadError) return error.code ?? 'PDF_READ_FAILED';
+  return 'UNEXPECTED';
+}
+
+async function finish(
+  buildId: string,
+  status: 'SUCCEEDED' | 'FAILED',
+  data: Omit<Prisma.EpubBuildUpdateInput, 'status' | 'finishedAt'>,
+): Promise<void> {
+  await prisma.epubBuild.update({ where: { id: buildId }, data: { ...data, status, finishedAt: new Date() } });
+}
+
+/** A UUID derived from the PDF job id, so every rebuild of one job keeps the same placeholder identifier. */
+export function placeholderUuidFor(pdfJobId: string): string {
+  const h = createHash('sha256').update(`epub-placeholder:${pdfJobId}`).digest('hex');
+  const variant = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** The job's EPUB ISBN as 13 digits, or null when unset or invalid (the placeholder identifier is used). */
+export function epubIsbnDigits(isbn: string | null): string | null {
+  if (!isbn) return null;
+  const digits = isbn.replace(/\D/g, '');
+  return isValidIsbn13(digits) ? digits : null;
+}
+
+export function epubFileNameFor(pdfFileName: unknown): string {
+  const base = typeof pdfFileName === 'string' && pdfFileName.trim() ? path.basename(pdfFileName.trim()) : 'document.pdf';
+  return `${base.replace(/\.pdf$/i, '')}.epub`;
+}
+
+function stageErrors(issues: ConversionIssue[]): ConversionIssue[] {
+  return issues.filter((i) => i.severity === 'error');
+}
+
+/**
+ * Runs one build to SUCCEEDED or FAILED. Never throws for a build failure
+ * (that is recorded on the row); a build that isn't QUEUED is left alone,
+ * so a duplicate queue delivery can't run it twice.
+ */
+export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
+  const claimed = await prisma.epubBuild.updateMany({
+    where: { id: buildId, status: 'QUEUED' },
+    data: { status: 'RUNNING', startedAt: new Date() },
+  });
+  if (claimed.count === 0) {
+    logger.warn(`[EpubBuild] Build ${buildId} is not QUEUED; skipping`);
+    const row = await prisma.epubBuild.findUnique({ where: { id: buildId }, select: { status: true } });
+    return (row?.status as EpubBuildStatus | undefined) ?? 'FAILED';
+  }
+  const build = await prisma.epubBuild.findUniqueOrThrow({ where: { id: buildId } });
+
+  const issues: ConversionIssue[] = [];
+  const stages: EpubBuildStageStats[] = [];
+  const extra: Record<string, unknown> = {};
+  const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'epub-build-'));
+  let stage: EpubBuildStage = 'reading';
+
+  const runStage = async <T>(name: EpubBuildStage, fn: () => Promise<T>): Promise<T> => {
+    stage = name;
+    await prisma.epubBuild.update({ where: { id: buildId }, data: { stage: name } });
+    const timing = await measureEventLoopLag(`epub-build ${buildId} ${name}`, fn);
+    stages.push({ stage: name, durationMs: timing.durationMs, maxEventLoopLagMs: timing.maxEventLoopLagMs });
+    return timing.result;
+  };
+  const addIssues = (more: ConversionIssue[], failCode: string) => {
+    issues.push(...more);
+    const errors = stageErrors(more);
+    if (errors.length > 0) {
+      throw new EpubBuildError(failCode, errors.map((e) => `${e.code}: ${e.message}`).join(' | '));
+    }
+  };
+  const stats = () => ({ stages, ...extra }) as unknown as Prisma.InputJsonValue;
+
+  try {
+    const pdfJob = await prisma.job.findUniqueOrThrow({
+      where: { id: build.pdfJobId },
+      select: { id: true, tenantId: true, userId: true, productId: true, assignedById: true, assignedAt: true, input: true, output: true, epubIsbn: true },
+    });
+
+    // ── reading ──
+    const { pdfBytes, tree } = await runStage('reading', async () => {
+      // Re-validates (and revokes if stale) on read, so a PDF or evidence
+      // change since the request stops the build here.
+      const { active } = await getCertificationState(build.pdfJobId);
+      if (!active || active.id !== build.certificationId) {
+        throw new EpubBuildError('CERTIFICATION_NOT_ACTIVE', 'The certification this build was requested for is no longer active. Re-certify the PDF and build again.');
+      }
+      const bytes = await fileStorageService.downloadFile(active.remediatedFileRef);
+      if (sha256Hex(bytes) !== build.pdfSha256) {
+        throw new EpubBuildError('PDF_CHANGED', 'The remediated PDF no longer matches the certified file. Re-certify it and build again.');
+      }
+      const pdf = new Uint8Array(bytes);
+      return { pdfBytes: pdf, tree: await readTaggedPdfTreeInThread(pdf) };
+    });
+    extra.pageCount = tree.pageCount;
+
+    // ── model ──
+    const model = await runStage('model', () => buildBookModel(tree));
+    extra.model = model.report.stats;
+    addIssues(model.report.issues, 'CONVERSION_ERRORS');
+
+    // ── images ──
+    const images = await runStage('images', () => extractFigureImages(pdfBytes, collectImageRefs(model), workDir));
+    extra.images = images.stats;
+    addIssues(images.issues, 'IMAGE_ERRORS');
+
+    // ── writing ──
+    const epubPath = path.join(workDir, 'book.epub');
+    const written = await runStage('writing', () =>
+      writeEpub(model, images.assets, {
+        isbn: epubIsbnDigits(pdfJob.epubIsbn),
+        placeholderUuid: placeholderUuidFor(pdfJob.id),
+      }, epubPath),
+    );
+    extra.epub = {
+      bytes: written.bytes,
+      identifier: written.identifier,
+      placeholderIdentifier: written.placeholderIdentifier,
+      navEntries: written.navEntries,
+      files: written.files.length,
+    };
+    addIssues(written.issues, 'WRITE_ERRORS');
+
+    // ── storing ──
+    const input = (pdfJob.input && typeof pdfJob.input === 'object' ? pdfJob.input : {}) as Record<string, unknown>;
+    const fileName = epubFileNameFor(input.fileName);
+    const file = await runStage('storing', async () => {
+      const buffer = await fs.promises.readFile(epubPath);
+      let location: { storageType: 'S3' | 'LOCAL'; key: string };
+      if (s3Service.isConfigured()) {
+        location = { storageType: 'S3', key: await s3Service.uploadBuffer(pdfJob.tenantId, fileName, buffer, 'application/epub+zip') };
+      } else {
+        const dir = path.join(process.cwd(), 'uploads', 'epub-builds', pdfJob.tenantId);
+        await fs.promises.mkdir(dir, { recursive: true });
+        const local = path.join(dir, `${buildId}.epub`);
+        await fs.promises.writeFile(local, buffer);
+        location = { storageType: 'LOCAL', key: local };
+      }
+      return prisma.file.create({
+        data: {
+          id: nanoid(),
+          tenantId: pdfJob.tenantId,
+          filename: fileName,
+          originalName: fileName,
+          mimeType: 'application/epub+zip',
+          size: buffer.length,
+          path: location.key,
+          storageType: location.storageType,
+          storagePath: location.storageType === 'S3' ? location.key : null,
+          status: 'UPLOADED',
+          metadata: { sourcePdfJobId: pdfJob.id, epubBuildId: buildId },
+          updatedAt: new Date(),
+        },
+      });
+    });
+
+    // ── handing-off ──
+    const epubJob = await runStage('handing-off', async () => {
+      const job = await prisma.job.create({
+        data: {
+          id: nanoid(),
+          tenantId: pdfJob.tenantId,
+          userId: pdfJob.userId,
+          productId: pdfJob.productId,
+          assignedById: pdfJob.assignedById,
+          assignedAt: pdfJob.assignedAt,
+          type: 'EPUB_ACCESSIBILITY',
+          status: 'QUEUED',
+          input: {
+            fileId: file.id,
+            fileName: file.originalName,
+            mimeType: file.mimeType,
+            size: file.size,
+            storageType: file.storageType,
+            storagePath: file.storagePath,
+            sourcePdfJobId: pdfJob.id,
+            sourceCertificationId: build.certificationId,
+            sourceEpubBuildId: buildId,
+          },
+          updatedAt: new Date(),
+        },
+      });
+      const output = (pdfJob.output && typeof pdfJob.output === 'object' ? pdfJob.output : {}) as Record<string, unknown>;
+      await prisma.job.update({
+        where: { id: pdfJob.id },
+        data: { output: { ...output, derivedEpubJobId: job.id } as Prisma.InputJsonValue },
+      });
+      await prisma.file.update({ where: { id: file.id }, data: { status: 'PROCESSING', latestJobId: job.id } });
+      try {
+        await enqueueEpubAudit(job, file);
+      } catch (error) {
+        await prisma.job.update({ where: { id: job.id }, data: { status: 'FAILED', error: messageOf(error), completedAt: new Date() } }).catch(() => {});
+        await prisma.file.update({ where: { id: file.id }, data: { status: 'ERROR' } }).catch(() => {});
+        throw new EpubBuildError('AUDIT_ENQUEUE_FAILED', `The EPUB was built, but its audit could not be started: ${messageOf(error)}`);
+      }
+      return job;
+    });
+
+    await finish(buildId, 'SUCCEEDED', {
+      issues: issues as unknown as Prisma.InputJsonValue,
+      stats: stats(),
+      epubFileId: file.id,
+      epubSha256: written.sha256,
+      epubJobId: epubJob.id,
+    });
+    logger.info(`[EpubBuild] Build ${buildId} for job ${build.pdfJobId} SUCCEEDED: EPUB job ${epubJob.id}`);
+    return 'SUCCEEDED';
+  } catch (error) {
+    const code = codeOf(error);
+    logger.error(`[EpubBuild] Build ${buildId} for job ${build.pdfJobId} FAILED at ${stage}: ${code}: ${messageOf(error)}`);
+    await finish(buildId, 'FAILED', {
+      stage,
+      errorCode: code,
+      errorMessage: messageOf(error).slice(0, 4000),
+      issues: issues as unknown as Prisma.InputJsonValue,
+      stats: stats(),
+    }).catch((e) => logger.error(`[EpubBuild] Could not record the failure of build ${buildId}`, e as Error));
+    return 'FAILED';
+  } finally {
+    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
