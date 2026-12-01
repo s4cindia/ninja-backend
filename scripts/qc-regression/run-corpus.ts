@@ -787,6 +787,41 @@ interface Baseline {
   // re-baseline refuses outright if EITHER count exceeds what this one
   // recorded, checked independently (they're unrelated root causes).
   altCrossRunDivergence?: { count: number; missingOneRunCount: number; shortPairsCount: number };
+  // 2026-12-02, user decision after the six-title baseline run surfaced
+  // real (not noise) run1-vs-run2 differences on previously "must match
+  // exactly" structural keys -- T4 (zone detection), T6 (alt-text
+  // language selection + heading decisions), T2 (formula transcription +
+  // heading decisions). Refusing to finalize over these would block every
+  // title that touches AI-derived structure at all. A key here instead of
+  // in `structural` means it genuinely differed between the two captures;
+  // `value` is capture1's own number (same convention as `tolerant`),
+  // tolerance = max(1, 2 * |capture1 - capture2|) -- generous enough to
+  // absorb the SAME magnitude of drift already observed, not a guess --
+  // and `cause` records WHY, via knownNondeterminismCause, so a future
+  // reader isn't left re-deriving it from a bare number.
+  knownNondeterministic?: Record<string, { value: number; capture2Value: number; tolerance: number; cause: string }>;
+}
+
+// Per-(title, metric) attribution for a structural metric that's known to
+// differ run-to-run for a REASON already root-caused elsewhere, rather than
+// unexplained nondeterminism. Heading-level keys (h1-h6) get the SAME cause
+// regardless of title -- confirmed on both T2 and T6 this run, the same
+// underlying AI-style-check-vs-rule heading decision, not two unrelated
+// bugs. Everything else is attributed per-title from this run's own
+// findings; a title/metric combination with no specific finding yet still
+// gets tolerated (per the user's decision), just labeled as unexplained
+// rather than claiming a cause that wasn't actually confirmed.
+const HEADING_METRIC_KEYS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+const KNOWN_NONDETERMINISM_CAUSE_BY_TITLE: Record<string, string> = {
+  T2: 'formula-transcription variance -- AI-derived math/formula alt text and figure resolution on a math-heavy title',
+  T4: 'zone-detection nondeterminism -- GPU inference variance in figure/zone detection (see YOLO zone-detection nondeterminism investigation)',
+  T6: 'alt-text language selection -- the same figure gets German alt text in one run and English in the other',
+};
+function knownNondeterminismCause(id: string, key: string): string {
+  if (HEADING_METRIC_KEYS.has(key)) {
+    return 'heading-level decision nondeterminism -- AI style-check vs. rule decision disagrees run to run (confirmed on T2 and T6)';
+  }
+  return KNOWN_NONDETERMINISM_CAUSE_BY_TITLE[id] ?? 'unexplained structural nondeterminism -- not yet root-caused, tolerated per 2026-12-02 decision rather than blocking finalization';
 }
 
 /**
@@ -1152,25 +1187,52 @@ function finalizeBaseline(id: string) {
 
   const { structural: s1 } = splitStructuralVsTolerant(m1);
   const { structural: s2 } = splitStructuralVsTolerant(m2);
-  const mismatches: string[] = [];
+  // 2026-12-02: a structural key that differs is no longer an automatic
+  // refusal -- see knownNondeterminismCause's own doc comment. Identical
+  // keys stay in `structural` (exact-match, as before); keys that differ
+  // move to `knownNondeterministic` with a per-(title,metric) cause and a
+  // tolerance generous enough to absorb the SAME drift already observed.
+  const structural: Record<string, number> = {};
+  const knownNondeterministic: Record<string, { value: number; capture2Value: number; tolerance: number; cause: string }> = {};
   for (const k of Object.keys(s1)) {
-    if (s1[k] !== s2[k]) mismatches.push(`${k}: ${s1[k]} vs ${s2[k]}`);
+    if (s1[k] === s2[k]) {
+      structural[k] = s1[k];
+    } else {
+      const diff = Math.abs(s1[k] - s2[k]);
+      knownNondeterministic[k] = {
+        value: s1[k],
+        capture2Value: s2[k],
+        tolerance: Math.max(1, 2 * diff),
+        cause: knownNondeterminismCause(id, k),
+      };
+    }
+  }
+  if (Object.keys(knownNondeterministic).length > 0) {
+    console.log(`[${id}] structural metric(s) differed between the two captures -- tolerating as known nondeterministic, not refusing:`);
+    for (const [k, v] of Object.entries(knownNondeterministic)) {
+      console.log(`  ${k}: ${v.value} vs ${v.capture2Value} (tolerance ±${v.tolerance}) -- ${v.cause}`);
+    }
   }
 
+  // Page-IDENTITY mismatches are a different, stronger signal than a plain
+  // count difference (same count, different pages is still real
+  // nondeterminism) -- left as an unconditional refusal, untouched by the
+  // 2026-12-02 decision above, which was about metric VALUES differing,
+  // not about this check.
+  const pageMismatches: string[] = [];
   for (const k of DETAIL_PAGE_KEYS) {
     const p1 = pageSetFromDetail(d1[k]);
     const p2 = pageSetFromDetail(d2[k]);
     if (!setsEqual(p1, p2)) {
-      mismatches.push(
+      pageMismatches.push(
         `${k} pages: [${[...p1].sort((a, b) => a - b).join(',')}] vs [${[...p2].sort((a, b) => a - b).join(',')}] -- counts may match, but the pages involved differ`
       );
     }
   }
-
-  if (mismatches.length > 0) {
-    console.error(`[${id}] STRUCTURAL METRICS DID NOT MATCH between the two captures -- this means nondeterminism in the pipeline or the runner, not noise. Investigate before baselining:`);
-    for (const m of mismatches) console.error(`  ${m}`);
-    throw new Error(`[${id}] refusing to finalize a baseline on nondeterministic structural metrics`);
+  if (pageMismatches.length > 0) {
+    console.error(`[${id}] PAGE-IDENTITY MISMATCH between the two captures -- same count, different pages, not tolerated by the 2026-12-02 decision:`);
+    for (const m of pageMismatches) console.error(`  ${m}`);
+    throw new Error(`[${id}] refusing to finalize a baseline on nondeterministic page identity`);
   }
 
   const mustBeZeroViolations = MUST_BE_ZERO_METRICS.flatMap((k) => {
@@ -1250,10 +1312,11 @@ function finalizeBaseline(id: string) {
   }
 
   const baseline: Baseline = {
-    structural: s1,
+    structural,
     tolerant,
     ...(Object.keys(skipped).length > 0 && { skipped }),
     quarantined,
+    ...(Object.keys(knownNondeterministic).length > 0 && { knownNondeterministic }),
     capture1CommitSha: r1.deployedCommitSha ?? null,
     capture2CommitSha: r2.deployedCommitSha ?? null,
     altCrossRunDivergence: {
@@ -1422,6 +1485,21 @@ function checkAgainstBaseline(id: string, metrics: Record<string, number>): { ok
       lines.push(`  FAIL ${k}: baseline ${expected} (±${tolerance}), got ${actual} (${diff >= 0 ? '+' : ''}${diff})`);
     } else if (diff !== 0) {
       lines.push(`  ok (within tolerance) ${k}: baseline ${expected} (±${tolerance}), got ${actual}`);
+    }
+  }
+  // 2026-12-02: symmetric, same reasoning as NOISE_TOLERANT_METRICS above --
+  // these are arbitrary structural counts (figures, headings, struct
+  // elements...) with no inherent "higher is worse" direction, just a
+  // known-nondeterministic one, so a swing either way beyond the recorded
+  // tolerance is the thing worth a look.
+  for (const [k, { value: expected, tolerance, cause }] of Object.entries(baseline.knownNondeterministic ?? {})) {
+    const actual = metrics[k] ?? 0;
+    const diff = Math.abs(actual - expected);
+    if (diff > tolerance) {
+      ok = false;
+      lines.push(`  FAIL ${k} (known nondeterministic -- ${cause}): baseline ${expected} (±${tolerance}), got ${actual}`);
+    } else if (diff !== 0) {
+      lines.push(`  ok (within known-nondeterministic tolerance) ${k}: baseline ${expected} (±${tolerance}), got ${actual}`);
     }
   }
   for (const k of Object.keys(baseline.skipped ?? {})) {
