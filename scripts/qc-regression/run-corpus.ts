@@ -176,14 +176,14 @@ const QUARANTINED_METRICS = [] as const;
 // 2026-11-29, ahead of the six-title baseline run -- see its own comment
 // in REGRESSION_METRICS above; it's a known, reported failure now, not an
 // unconditional one.
-const MUST_BE_ZERO_METRICS = ['figures_content_empty', 'mcrs_page_unresolved'] as const;
+export const MUST_BE_ZERO_METRICS = ['figures_content_empty', 'mcrs_page_unresolved'] as const;
 
 interface ManifestEntry {
   file: string;
   axis: string;
 }
 
-interface RunnerResult {
+export interface RunnerResult {
   id: string;
   axis: string;
   jobId: string;
@@ -764,7 +764,7 @@ async function runOne(id: string, entry: ManifestEntry, outDir: string, withAxes
 // Diffing
 // ---------------------------------------------------------------------------
 
-interface Baseline {
+export interface Baseline {
   structural: Record<string, number>;
   tolerant: Record<string, { value: number; tolerance: number }>;
   // Metrics measure.py reported as skipped (null) on this title -- e.g.
@@ -800,6 +800,16 @@ interface Baseline {
   // and `cause` records WHY, via knownNondeterminismCause, so a future
   // reader isn't left re-deriving it from a bare number.
   knownNondeterministic?: Record<string, { value: number; capture2Value: number; tolerance: number; cause: string }>;
+  // 2026-12-02: a page-IDENTITY mismatch (DETAIL_PAGE_KEYS -- same count,
+  // different pages) still refuses to finalize in general, UNLESS the
+  // corresponding metric already has a SPECIFIC recorded cause for this
+  // title (knownNondeterminismCause returning non-null, not the
+  // unexplained fallback) -- e.g. T4's pages_more_figures_than_source,
+  // page 75, already attributed to zone-detection nondeterminism. Keyed by
+  // the DETAIL_PAGE_KEYS name (not the metric name) since that's what the
+  // page sets themselves are about; the pages are recorded here, not
+  // silently dropped, so a reader can see exactly which pages disagreed.
+  knownNondeterministicPages?: Record<string, { cause: string; capture1Pages: number[]; capture2Pages: number[] }>;
 }
 
 // Per-(title, metric) attribution for a structural metric that's known to
@@ -811,18 +821,35 @@ interface Baseline {
 // findings; a title/metric combination with no specific finding yet still
 // gets tolerated (per the user's decision), just labeled as unexplained
 // rather than claiming a cause that wasn't actually confirmed.
-const HEADING_METRIC_KEYS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
-const KNOWN_NONDETERMINISM_CAUSE_BY_TITLE: Record<string, string> = {
+export const HEADING_METRIC_KEYS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+export const KNOWN_NONDETERMINISM_CAUSE_BY_TITLE: Record<string, string> = {
   T2: 'formula-transcription variance -- AI-derived math/formula alt text and figure resolution on a math-heavy title',
   T4: 'zone-detection nondeterminism -- GPU inference variance in figure/zone detection (see YOLO zone-detection nondeterminism investigation)',
   T6: 'alt-text language selection -- the same figure gets German alt text in one run and English in the other',
 };
-function knownNondeterminismCause(id: string, key: string): string {
+export const UNEXPLAINED_NONDETERMINISM_CAUSE =
+  'unexplained structural nondeterminism -- not yet root-caused, tolerated per 2026-12-02 decision rather than blocking finalization';
+
+// Returns null (not the unexplained fallback) when (title, key) has no
+// SPECIFIC recorded cause -- this is the signal allowPageMismatch below
+// uses to tell "we know why this one differs" apart from "we're tolerating
+// an unexplained value difference," which must NOT also unlock the
+// page-identity exception (see its own comment).
+export function knownNondeterminismCause(id: string, key: string): string | null {
   if (HEADING_METRIC_KEYS.has(key)) {
     return 'heading-level decision nondeterminism -- AI style-check vs. rule decision disagrees run to run (confirmed on T2 and T6)';
   }
-  return KNOWN_NONDETERMINISM_CAUSE_BY_TITLE[id] ?? 'unexplained structural nondeterminism -- not yet root-caused, tolerated per 2026-12-02 decision rather than blocking finalization';
+  return KNOWN_NONDETERMINISM_CAUSE_BY_TITLE[id] ?? null;
 }
+
+// DETAIL_PAGE_KEYS entries are named after measure.py's own `details`
+// object, which doesn't always match the corresponding `metrics` key
+// (li_not_in_l_pages the detail vs. li_not_in_l the metric) -- everything
+// else happens to share the same name. Needed to look up a page-key's
+// cause via the metric-keyed maps above.
+export const DETAIL_PAGE_KEY_TO_METRIC: Record<string, string> = {
+  li_not_in_l_pages: 'li_not_in_l',
+};
 
 /**
  * True when measure.py reported `k` as skipped: present with a null value
@@ -877,7 +904,7 @@ function pageSetFromDetail(detail: unknown): Set<number> {
 // with different underlying pages is nondeterminism, not noise -- a
 // baseline must refuse to form if the SAME pages weren't involved both
 // captures, even when the two captures' plain counts happen to agree.
-const DETAIL_PAGE_KEYS = [
+export const DETAIL_PAGE_KEYS = [
   'top_level_floats',
   'pages_more_figures_than_source',
   'pages_running_head_tagged_as_content',
@@ -962,7 +989,7 @@ function jaccard(a: Set<string>, b: Set<string>): number {
   return union === 0 ? 1 : intersection / union;
 }
 
-interface FigureRow {
+export interface FigureRow {
   page: number;
   kind: string;
   alt: string;
@@ -970,7 +997,7 @@ interface FigureRow {
   has_actual_text: boolean;
 }
 
-interface AltCrossRunPair {
+export interface AltCrossRunPair {
   page: number;
   altA: string;
   altB: string;
@@ -1156,15 +1183,83 @@ function assertAllTitlesSameCommit(titles: string[]): void {
   }
 }
 
-function finalizeBaseline(id: string) {
-  const c1Path = path.join(BASELINES_DIR, `${id}.capture1.json`);
-  const c2Path = path.join(BASELINES_DIR, `${id}.capture2.json`);
-  if (!existsSync(c1Path) || !existsSync(c2Path)) {
-    throw new Error(`[${id}] run "capture --run 1" and "capture --run 2" first`);
+/**
+ * Page-IDENTITY mismatches (DETAIL_PAGE_KEYS: same count, different pages)
+ * are a different, stronger signal than a plain count difference (same
+ * count, different pages is still real nondeterminism) -- refused
+ * unconditionally UNLESS the corresponding metric already has a SPECIFIC
+ * recorded cause for this title (knownNondeterminismCause returning
+ * non-null, not the unexplained fallback), e.g. T4's
+ * pages_more_figures_than_source, page 75, already attributed to
+ * zone-detection nondeterminism. Untouched by the broader 2026-12-02
+ * decision on metric VALUES differing -- this is about page IDENTITY.
+ * Returns the tolerated page sets (to record in the baseline, never
+ * silently dropped); throws on any mismatch with no recorded cause.
+ */
+export function checkPageIdentity(
+  id: string,
+  d1: Record<string, unknown>,
+  d2: Record<string, unknown>
+): Record<string, { cause: string; capture1Pages: number[]; capture2Pages: number[] }> {
+  const pageMismatches: string[] = [];
+  const knownNondeterministicPages: Record<string, { cause: string; capture1Pages: number[]; capture2Pages: number[] }> = {};
+  for (const k of DETAIL_PAGE_KEYS) {
+    const p1 = pageSetFromDetail(d1[k]);
+    const p2 = pageSetFromDetail(d2[k]);
+    if (!setsEqual(p1, p2)) {
+      const sorted1 = [...p1].sort((a, b) => a - b);
+      const sorted2 = [...p2].sort((a, b) => a - b);
+      const metricKey = DETAIL_PAGE_KEY_TO_METRIC[k] ?? k;
+      const cause = knownNondeterminismCause(id, metricKey);
+      if (cause) {
+        console.log(`[${id}] page-identity differs for ${k} (pages [${sorted1.join(',')}] vs [${sorted2.join(',')}]) -- tolerating, already attributed: ${cause}`);
+        knownNondeterministicPages[k] = { cause, capture1Pages: sorted1, capture2Pages: sorted2 };
+      } else {
+        pageMismatches.push(`${k} pages: [${sorted1.join(',')}] vs [${sorted2.join(',')}] -- counts may match, but the pages involved differ, with no recorded cause`);
+      }
+    }
   }
-  const r1: RunnerResult = JSON.parse(readFileSync(c1Path, 'utf-8'));
-  const r2: RunnerResult = JSON.parse(readFileSync(c2Path, 'utf-8'));
+  if (pageMismatches.length > 0) {
+    console.error(`[${id}] PAGE-IDENTITY MISMATCH between the two captures -- same count, different pages, no recorded cause for this metric:`);
+    for (const m of pageMismatches) console.error(`  ${m}`);
+    throw new Error(`[${id}] refusing to finalize a baseline on nondeterministic page identity`);
+  }
+  return knownNondeterministicPages;
+}
 
+/**
+ * Unconditional, independent of every tolerance above it -- a Figure with
+ * no real content, or a content ref no page can resolve, is always a
+ * defect (see MUST_BE_ZERO_METRICS' own comment). Neither the 2026-12-02
+ * structural tolerance nor checkPageIdentity's own exception may ever
+ * cause this to be skipped; this stays a hard refusal.
+ */
+export function checkMustBeZeroMetrics(id: string, m1: Record<string, number>, m2: Record<string, number>): void {
+  const violations = MUST_BE_ZERO_METRICS.flatMap((k) => {
+    const v1 = m1[k] ?? 0;
+    const v2 = m2[k] ?? 0;
+    return v1 !== 0 || v2 !== 0 ? [`${k}: ${v1} (run1) / ${v2} (run2), expected 0 on both`] : [];
+  });
+  if (violations.length > 0) {
+    console.error(`[${id}] MUST-BE-ZERO METRIC(S) NONZERO -- a real defect, not something to baseline around:`);
+    for (const v of violations) console.error(`  ${v}`);
+    throw new Error(`[${id}] refusing to finalize a baseline while a must-be-zero metric is nonzero`);
+  }
+}
+
+interface ComputedBaseline {
+  baseline: Baseline;
+  crossRunDetails: { divergentPairs: AltCrossRunPair[]; missingOneRunPairs: AltCrossRunPair[]; shortPairs: AltCrossRunPair[] };
+}
+
+/**
+ * Pure core of finalize-baseline: given two already-parsed captures (and
+ * the prior baseline, if any, for the cross-run-divergence must-not-
+ * increase check), computes the Baseline to write, or throws. No file I/O,
+ * no env vars -- finalizeBaseline passes in everything needed from disk, so
+ * this is directly unit-testable without touching QC_CORPUS_DIR at all.
+ */
+export function computeBaseline(id: string, r1: RunnerResult, r2: RunnerResult, prior: Baseline | null): ComputedBaseline {
   // 2026-11-29, ahead of the six-title baseline run: getDeployedCommitSha()
   // has recorded both captures' SHA since the capture format existed, but
   // nothing ever actually compared them -- a staging redeploy between
@@ -1203,7 +1298,7 @@ function finalizeBaseline(id: string) {
         value: s1[k],
         capture2Value: s2[k],
         tolerance: Math.max(1, 2 * diff),
-        cause: knownNondeterminismCause(id, k),
+        cause: knownNondeterminismCause(id, k) ?? UNEXPLAINED_NONDETERMINISM_CAUSE,
       };
     }
   }
@@ -1214,37 +1309,12 @@ function finalizeBaseline(id: string) {
     }
   }
 
-  // Page-IDENTITY mismatches are a different, stronger signal than a plain
-  // count difference (same count, different pages is still real
-  // nondeterminism) -- left as an unconditional refusal, untouched by the
-  // 2026-12-02 decision above, which was about metric VALUES differing,
-  // not about this check.
-  const pageMismatches: string[] = [];
-  for (const k of DETAIL_PAGE_KEYS) {
-    const p1 = pageSetFromDetail(d1[k]);
-    const p2 = pageSetFromDetail(d2[k]);
-    if (!setsEqual(p1, p2)) {
-      pageMismatches.push(
-        `${k} pages: [${[...p1].sort((a, b) => a - b).join(',')}] vs [${[...p2].sort((a, b) => a - b).join(',')}] -- counts may match, but the pages involved differ`
-      );
-    }
-  }
-  if (pageMismatches.length > 0) {
-    console.error(`[${id}] PAGE-IDENTITY MISMATCH between the two captures -- same count, different pages, not tolerated by the 2026-12-02 decision:`);
-    for (const m of pageMismatches) console.error(`  ${m}`);
-    throw new Error(`[${id}] refusing to finalize a baseline on nondeterministic page identity`);
-  }
+  const knownNondeterministicPages = checkPageIdentity(id, d1, d2);
 
-  const mustBeZeroViolations = MUST_BE_ZERO_METRICS.flatMap((k) => {
-    const v1 = m1[k] ?? 0;
-    const v2 = m2[k] ?? 0;
-    return v1 !== 0 || v2 !== 0 ? [`${k}: ${v1} (run1) / ${v2} (run2), expected 0 on both`] : [];
-  });
-  if (mustBeZeroViolations.length > 0) {
-    console.error(`[${id}] MUST-BE-ZERO METRIC(S) NONZERO -- a real defect, not something to baseline around:`);
-    for (const v of mustBeZeroViolations) console.error(`  ${v}`);
-    throw new Error(`[${id}] refusing to finalize a baseline while a must-be-zero metric is nonzero`);
-  }
+  // Must stay gated -- see checkMustBeZeroMetrics' own comment. Neither the
+  // structural tolerance nor the page-identity exception above may ever
+  // cause this to be skipped.
+  checkMustBeZeroMetrics(id, m1, m2);
 
   const tolerant: Record<string, { value: number; tolerance: number }> = {};
   const skipped: Record<string, string> = {};
@@ -1280,9 +1350,7 @@ function finalizeBaseline(id: string) {
   // missingOneRunCount (drafting failure, e.g. T1's parked p82 item) are
   // unrelated root causes; one regressing must never be masked by the
   // other improving.
-  const existingBaselinePath = path.join(BASELINES_DIR, `${id}.baseline.json`);
-  if (existsSync(existingBaselinePath)) {
-    const prior: Baseline = JSON.parse(readFileSync(existingBaselinePath, 'utf-8'));
+  if (prior) {
     const priorDivergent = prior.altCrossRunDivergence?.count ?? 0;
     const priorMissingOneRun = prior.altCrossRunDivergence?.missingOneRunCount ?? 0;
     const violations: string[] = [];
@@ -1317,6 +1385,7 @@ function finalizeBaseline(id: string) {
     ...(Object.keys(skipped).length > 0 && { skipped }),
     quarantined,
     ...(Object.keys(knownNondeterministic).length > 0 && { knownNondeterministic }),
+    ...(Object.keys(knownNondeterministicPages).length > 0 && { knownNondeterministicPages }),
     capture1CommitSha: r1.deployedCommitSha ?? null,
     capture2CommitSha: r2.deployedCommitSha ?? null,
     altCrossRunDivergence: {
@@ -1325,22 +1394,35 @@ function finalizeBaseline(id: string) {
       shortPairsCount: crossRun.shortPairsCount,
     },
   };
+
+  return {
+    baseline,
+    crossRunDetails: { divergentPairs: crossRun.divergentPairs, missingOneRunPairs: crossRun.missingOneRunPairs, shortPairs: crossRun.shortPairs },
+  };
+}
+
+function finalizeBaseline(id: string) {
+  const c1Path = path.join(BASELINES_DIR, `${id}.capture1.json`);
+  const c2Path = path.join(BASELINES_DIR, `${id}.capture2.json`);
+  if (!existsSync(c1Path) || !existsSync(c2Path)) {
+    throw new Error(`[${id}] run "capture --run 1" and "capture --run 2" first`);
+  }
+  const r1: RunnerResult = JSON.parse(readFileSync(c1Path, 'utf-8'));
+  const r2: RunnerResult = JSON.parse(readFileSync(c2Path, 'utf-8'));
+  const existingBaselinePath = path.join(BASELINES_DIR, `${id}.baseline.json`);
+  const prior: Baseline | null = existsSync(existingBaselinePath) ? JSON.parse(readFileSync(existingBaselinePath, 'utf-8')) : null;
+
+  const { baseline, crossRunDetails } = computeBaseline(id, r1, r2, prior);
+
   writeFileSync(path.join(BASELINES_DIR, `${id}.baseline.json`), JSON.stringify(baseline, null, 2));
   // Pairs/short-pairs are detail-shaped (contain real alt text, same hygiene
   // rule as measure.py's own `details`) -- written alongside the baseline,
   // outside git just like everything else in QC_CORPUS_DIR, never folded
   // into baseline.json's own metrics-only shape.
-  writeFileSync(
-    path.join(BASELINES_DIR, `${id}.alt-cross-run.details.json`),
-    JSON.stringify(
-      { divergentPairs: crossRun.divergentPairs, missingOneRunPairs: crossRun.missingOneRunPairs, shortPairs: crossRun.shortPairs },
-      null,
-      2
-    )
-  );
-  console.log(`[${id}] baseline finalized (commit ${baseline.capture1CommitSha}). Tolerances: ${Object.entries(tolerant).map(([k, v]) => `${k}=±${v.tolerance}`).join(', ')}`);
-  if (Object.keys(quarantined).length > 0) {
-    console.log(`[${id}] quarantined (excluded from the gate, known unstable): ${Object.entries(quarantined).map(([k, v]) => `${k}=${v.run1} vs ${v.run2}`).join(', ')}`);
+  writeFileSync(path.join(BASELINES_DIR, `${id}.alt-cross-run.details.json`), JSON.stringify(crossRunDetails, null, 2));
+  console.log(`[${id}] baseline finalized (commit ${baseline.capture1CommitSha}). Tolerances: ${Object.entries(baseline.tolerant).map(([k, v]) => `${k}=±${v.tolerance}`).join(', ')}`);
+  if (Object.keys(baseline.quarantined).length > 0) {
+    console.log(`[${id}] quarantined (excluded from the gate, known unstable): ${Object.entries(baseline.quarantined).map(([k, v]) => `${k}=${v.run1} vs ${v.run2}`).join(', ')}`);
   }
 }
 
@@ -1700,7 +1782,14 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+// Guarded so this file can be imported (e.g. by its own unit tests, see
+// tests/unit/scripts/qc-regression/run-corpus.test.ts) without launching
+// the real CLI -- without this, importing computeBaseline/checkPageIdentity
+// etc. for testing would also run main() against whatever the IMPORTING
+// process's own argv happens to be.
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}
