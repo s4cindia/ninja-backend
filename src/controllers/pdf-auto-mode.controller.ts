@@ -75,6 +75,39 @@ function lockHeldError(lockStatus: { lockedAt?: Date; source?: string }): AppErr
   );
 }
 
+interface AiAnalysisProgress {
+  startedAt?: string;
+  completedAt?: string;
+}
+
+/**
+ * Real incident, T6 (job OnZkmxB8pLKJXC3HbXIvX, 2026-11-30): a caller
+ * (run-corpus.ts, but any client hits the same gap) called this endpoint
+ * at 06:19:31 while the job's upload-time AI analysis
+ * (accessibility.processor.ts's own fire-and-forget analyzeJob call) was
+ * still running. Nothing here rejected it, so the explicit loop ran
+ * alongside that still-in-flight analysis for 33 minutes, re-analyzing
+ * and potentially duplicating cost for the same issues the upload-time
+ * pass was concurrently still discovering. When that pass finally
+ * finished at 06:52:05, its own Full Auto Mode auto-start tried to start
+ * a SECOND run, which the remediation lock correctly (but only silently,
+ * in a log line) refused. This check closes the actual gap -- rejecting
+ * BEFORE a second run is ever attempted, not just after.
+ *
+ * `startedAt` set with no `completedAt` means the pass is genuinely
+ * in-flight (not merely absent, e.g. for a job AI analysis was never run
+ * or is disabled for -- that case has no startedAt either, and is NOT
+ * blocked here).
+ */
+function analysisInProgressError(aiAnalysisProgress: AiAnalysisProgress): AppError {
+  return AppError.conflict(
+    `This job's initial AI analysis started at ${aiAnalysisProgress.startedAt} and has not finished yet -- ` +
+    'starting Auto Mode now would run the loop concurrently with that still-in-flight pass. ' +
+    'Poll this job until aiAnalysisProgress.completedAt is set, then retry.',
+    'ANALYSIS_IN_PROGRESS'
+  );
+}
+
 export class PdfAutoModeController {
   /**
    * POST /pdf/:jobId/auto-mode/start
@@ -85,6 +118,13 @@ export class PdfAutoModeController {
     try {
       if (!req.user) throw AppError.unauthorized('Not authenticated');
       const jobId = req.job!.id;
+
+      const aiAnalysisProgress = (req.job!.input as Record<string, unknown> | null)?.aiAnalysisProgress as
+        | AiAnalysisProgress
+        | undefined;
+      if (aiAnalysisProgress?.startedAt && !aiAnalysisProgress?.completedAt) {
+        throw analysisInProgressError(aiAnalysisProgress);
+      }
 
       let trial = await prisma.comparisonTrial.findUnique({ where: { ninjaJobId: jobId } });
       if (trial) {

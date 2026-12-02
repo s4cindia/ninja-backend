@@ -46,7 +46,7 @@ vi.mock('../../../src/lib/prisma', () => ({
   default: {
     job: { findUnique: vi.fn(), update: vi.fn().mockResolvedValue({}) },
     acrJob: { create: vi.fn().mockResolvedValue({}) },
-    pdfAutoRemediationRun: { upsert: vi.fn() },
+    pdfAutoRemediationRun: { upsert: vi.fn(), findUnique: vi.fn() },
   },
 }));
 
@@ -100,6 +100,14 @@ describe('accessibility.processor — Full Auto Mode trigger', () => {
     // the mock doesn't need to honor `select` the way the real DB would.
     vi.mocked(prisma.job.findUnique).mockResolvedValue({ input: {}, fullAutoMode: null } as any);
     vi.mocked(prisma.pdfAutoRemediationRun.upsert).mockResolvedValue({ id: 'run-1', jobId: 'job-1' } as any);
+    // No existing run / no remediation-cycle lock held, by default -- the
+    // Full Auto Mode trigger's own new pre-check (fix for the T6 incident,
+    // 2026-11-30) reads this via pdfAutoRemediationRun.findUnique and
+    // remediationCycleLockService.getLockStatus (the latter rides on the
+    // SAME prisma.job.findUnique mock above, which carries no
+    // remediationCycleLockedAt field, so it resolves inProgress: false
+    // without needing its own separate mock).
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(null as any);
   });
 
   afterEach(() => {
@@ -166,5 +174,67 @@ describe('accessibility.processor — Full Auto Mode trigger', () => {
 
     await expect(runAndSettleAnalysis()).resolves.not.toThrow();
     expect(enqueueOrRunAutoLoop).not.toHaveBeenCalled();
+  });
+
+  // T6 incident fix, part (b): previously this trigger went straight to
+  // upsert+enqueueOrRunAutoLoop, relying ENTIRELY on enqueueOrRunAutoLoop's
+  // own deep, silent lock-acquire failure to avoid a double-run -- which is
+  // exactly what swallowed the T6 job's second attempt into a single log
+  // line. It now checks first and skips loudly.
+  describe('skips loudly instead of attempting a second run', () => {
+    beforeEach(() => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({ input: {}, fullAutoMode: true } as any);
+      vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ fullAutoModeDefault: true } as any);
+      vi.mocked(resolveFullAutoMode).mockReturnValue(true);
+    });
+
+    it('when a PdfAutoRemediationRun is already running for this job', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStatus: 'running' } as any);
+
+      await runAndSettleAnalysis();
+
+      expect(prisma.pdfAutoRemediationRun.upsert).not.toHaveBeenCalled();
+      expect(enqueueOrRunAutoLoop).not.toHaveBeenCalled();
+    });
+
+    it('when the remediation-cycle lock is already held by a non-stale source', async () => {
+      // Shared with the fullAutoMode lookup above (the mock doesn't honor
+      // `select`) -- carries a fresh remediationCycleLockedAt so
+      // remediationCycleLockService.getLockStatus's own read of it resolves
+      // inProgress: true.
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        input: {}, fullAutoMode: true,
+        remediationCycleLockedAt: new Date(), remediationCycleLockedBy: 'user-2', remediationCycleSource: 'apply_all',
+      } as any);
+
+      await runAndSettleAnalysis();
+
+      expect(prisma.pdfAutoRemediationRun.upsert).not.toHaveBeenCalled();
+      expect(enqueueOrRunAutoLoop).not.toHaveBeenCalled();
+    });
+  });
+
+  // T6 incident fix, part (c): aiAnalysisProgress.completedAt must be
+  // written and durably committed BEFORE this trigger ever runs its own
+  // fullAutoMode check -- the two used to be independent fire-and-forget
+  // operations with no ordering between them at all.
+  it('writes aiAnalysisProgress.completedAt before running the fullAutoMode check', async () => {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ input: {}, fullAutoMode: true } as any);
+    vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ fullAutoModeDefault: false } as any);
+    vi.mocked(resolveFullAutoMode).mockReturnValue(true);
+
+    const callOrder: string[] = [];
+    vi.mocked(prisma.job.update).mockImplementation(async (args: any) => {
+      if (args?.data?.input?.aiAnalysisProgress) callOrder.push('completedAt-written');
+      return {} as any;
+    });
+    vi.mocked(getEffectiveAiRemediationConfig).mockImplementation(async () => {
+      callOrder.push('fullAutoMode-checked');
+      return { fullAutoModeDefault: false } as any;
+    });
+
+    await runAndSettleAnalysis();
+
+    expect(callOrder).toEqual(['completedAt-written', 'fullAutoMode-checked']);
   });
 });

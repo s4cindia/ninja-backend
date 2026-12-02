@@ -99,6 +99,49 @@ describe('PdfAutoModeController', () => {
     mockQueueAdd.mockResolvedValue(undefined);
   });
 
+  // T6 incident fix (job OnZkmxB8pLKJXC3HbXIvX, 2026-11-30): a caller
+  // started Auto Mode explicitly at 06:19:31 while the job's upload-time AI
+  // analysis was still running, ran alongside it for 33 minutes, and only
+  // then hit a conflict (silently, when the analysis's own Full Auto Mode
+  // auto-start was refused by the remediation lock). This gate rejects the
+  // FIRST, premature start attempt outright instead. Checked before either
+  // the trial or job-native branch, since both read the same underlying Job.
+  describe('start -- ANALYSIS_IN_PROGRESS gate', () => {
+    it('rejects with 409 ANALYSIS_IN_PROGRESS when aiAnalysisProgress has started but not completed', async () => {
+      const req = makeReq({ job: { id: 'job-1', tenantId: 'tenant-1', input: { aiAnalysisProgress: { startedAt: '2026-11-30T06:19:00.000Z' } } } as any });
+
+      await pdfAutoModeController.start(req, makeRes(), next);
+
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: 'ANALYSIS_IN_PROGRESS' }));
+      expect(prisma.comparisonTrial.findUnique).not.toHaveBeenCalled();
+      expect(autoRemediationLoopService.startAutoLoop).not.toHaveBeenCalled();
+    });
+
+    it('proceeds normally once aiAnalysisProgress.completedAt is set', async () => {
+      const req = makeReq({
+        job: { id: 'job-1', tenantId: 'tenant-1', fullAutoMode: null, input: { aiAnalysisProgress: { startedAt: '2026-11-30T06:19:00.000Z', completedAt: '2026-11-30T06:20:00.000Z' } } } as any,
+      });
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(null);
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(null);
+      vi.mocked(prisma.pdfAutoRemediationRun.upsert).mockResolvedValue({ id: 'run-1' } as any);
+
+      await pdfAutoModeController.start(req, makeRes(), next);
+
+      expect(next).not.toHaveBeenCalledWith(expect.objectContaining({ code: 'ANALYSIS_IN_PROGRESS' }));
+    });
+
+    it('proceeds normally when aiAnalysisProgress is entirely absent (analysis never run for this job)', async () => {
+      const req = makeReq({ job: { id: 'job-1', tenantId: 'tenant-1', fullAutoMode: null, input: {} } as any });
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(null);
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(null);
+      vi.mocked(prisma.pdfAutoRemediationRun.upsert).mockResolvedValue({ id: 'run-1' } as any);
+
+      await pdfAutoModeController.start(req, makeRes(), next);
+
+      expect(next).not.toHaveBeenCalledWith(expect.objectContaining({ code: 'ANALYSIS_IN_PROGRESS' }));
+    });
+  });
+
   describe('start -- trial-linked job', () => {
     it('rejects with 400 when the trial is not in auto mode', async () => {
       vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue({ id: 'trial-1', mode: 'manual', autoStatus: null } as any);
