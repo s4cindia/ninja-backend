@@ -1,0 +1,256 @@
+/**
+ * aiAnalysisService.tryReuseFreshAnalysis
+ *
+ * T6 incident fix (run-corpus.ts's own 2026-11-30 finding): round 1 of a
+ * freshly-started Auto Mode run calls this BEFORE analyzeJob. analyzeJob has
+ * no "skip if already fresh" optimization of its own -- every issue's
+ * suggestion is unconditionally regenerated, a real AI call each time -- so
+ * round 1, which runs immediately after the job's own upload-time analysis
+ * already analyzed the exact same issue set, would otherwise re-pay for and
+ * recompute the exact same suggestions seconds after they were produced.
+ *
+ * This is a conservative, exact-match-only check: one issue lacking a
+ * fingerprint-matching AiAnalysis row is enough to return null, and the
+ * caller (auto-remediation-loop.service.ts) falls back to a real analyzeJob
+ * call whenever that happens.
+ */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+vi.mock('../../../../src/lib/prisma', () => ({
+  default: {
+    job: { findUnique: vi.fn(), update: vi.fn() },
+    tenant: { findUnique: vi.fn() },
+    aiAnalysis: { findMany: vi.fn() },
+  },
+}));
+vi.mock('../../../../src/services/storage/file-storage.service');
+vi.mock('../../../../src/services/pdf/pdf-parser.service');
+vi.mock('../../../../src/lib/logger', () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+import prisma from '../../../../src/lib/prisma';
+import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
+import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
+import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
+
+const issues = [
+  { id: 'issue-1', code: 'FIGURE-NO-ALT', element: 'fig-1', pageNumber: 1 },
+  { id: 'issue-2', code: 'FIGURE-NO-ALT', element: 'fig-2', pageNumber: 2 },
+];
+
+// Matches DEFAULT_CONFIG exactly (no tenant settings, no session overrides,
+// a tagged PDF -- the untagged downgrade doesn't apply) -- i.e. the modes
+// an upload-time analyzeJob call would have stored for this same job under
+// jobRow()'s own default mocks below.
+const DEFAULT_MODES = {
+  colorContrastMode: 'guidance-only',
+  altTextMode: 'apply-to-pdf',
+  linkTextMode: 'guidance-only',
+  bookmarkMode: 'guidance-only',
+  tableFixMode: 'summaries-to-pdf-headers-as-guidance',
+};
+
+function jobRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'job-1',
+    status: 'COMPLETED',
+    output: { fileName: 'doc.pdf', auditReport: { issues }, effectiveAiRemediationModes: DEFAULT_MODES },
+    ...overrides,
+  };
+}
+
+describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow() as any);
+    vi.mocked(prisma.tenant.findUnique).mockResolvedValue(null as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(null);
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
+    vi.mocked(pdfParserService.close).mockResolvedValue(undefined as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
+      { issueFingerprint: 'FIGURE-NO-ALT:fig-2' },
+    ] as any);
+    vi.mocked(prisma.job.update).mockResolvedValue({} as any);
+  });
+
+  it('returns the reused result and zeroes aiAnalysisStats when every current issue already has a fresh suggestion', async () => {
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toEqual({
+      analyzed: 2,
+      skipped: 0,
+      colorContrastMode: expect.any(String),
+      altTextMode: expect.any(String),
+      linkTextMode: expect.any(String),
+      bookmarkMode: expect.any(String),
+      tableFixMode: expect.any(String),
+    });
+    expect(prisma.job.update).toHaveBeenCalledWith({
+      where: { id: 'job-1' },
+      data: {
+        output: expect.objectContaining({
+          aiAnalysisStats: expect.objectContaining({ totalCostUsd: 0, totalTokens: 0, reusedFromUploadTimeAnalysis: true }),
+        }),
+      },
+    });
+  });
+
+  it('preserves the cumulative altTextGuardRejections total when zeroing stats, rather than resetting it', async () => {
+    vi.mocked(prisma.job.findUnique)
+      .mockResolvedValueOnce(jobRow() as any) // the initial job load
+      .mockResolvedValueOnce({ output: { aiAnalysisStats: { altTextGuardRejections: 7 } } } as any); // the stats re-read before zeroing
+
+    await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(prisma.job.update).toHaveBeenCalledWith({
+      where: { id: 'job-1' },
+      data: { output: expect.objectContaining({ aiAnalysisStats: expect.objectContaining({ altTextGuardRejections: 7 }) }) },
+    });
+  });
+
+  // Review finding on PR #951: "Confirm the job's total cost still includes
+  // the upload analysis after aiAnalysisStats is zeroed." totalCostUsd is
+  // correctly zeroed (this round genuinely spent $0), but cumulativeCostUsd
+  // -- what comparison-study.service.ts's getTrialReport actually reports
+  // as the job's own AI cost -- must carry the upload-time analysis's own
+  // already-incurred real cost forward unchanged, same preservation
+  // pattern as altTextGuardRejections above.
+  it('preserves cumulativeCostUsd (the job\'s total AI cost) when zeroing totalCostUsd for a reused round', async () => {
+    vi.mocked(prisma.job.findUnique)
+      .mockResolvedValueOnce(jobRow() as any) // the initial job load
+      .mockResolvedValueOnce({ output: { aiAnalysisStats: { cumulativeCostUsd: 0.08 } } } as any); // the stats re-read before zeroing
+
+    await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(prisma.job.update).toHaveBeenCalledWith({
+      where: { id: 'job-1' },
+      data: {
+        output: expect.objectContaining({
+          aiAnalysisStats: expect.objectContaining({ totalCostUsd: 0, cumulativeCostUsd: 0.08 }),
+        }),
+      },
+    });
+  });
+
+  it('returns null when one current issue has no matching AiAnalysis row -- one gap disqualifies the whole round', async () => {
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
+      // fig-2's own row is missing entirely.
+    ] as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toBeNull();
+    expect(prisma.job.update).not.toHaveBeenCalled();
+  });
+
+  it('returns null when the job has no issues at all (lets analyzeJob\'s own cheap zero-issues path run instead)', async () => {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({ output: { fileName: 'doc.pdf', auditReport: { issues: [] } } }) as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toBeNull();
+  });
+
+  it('returns null when the job is not COMPLETED', async () => {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({ status: 'PROCESSING' }) as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toBeNull();
+  });
+
+  it('returns null when the PDF buffer cannot be loaded', async () => {
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(null);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toBeNull();
+  });
+
+  it('returns null (falls back to a real analyzeJob call) when the lightweight parse itself throws', async () => {
+    vi.mocked(pdfParserService.parseBuffer).mockRejectedValue(new Error('parse failed'));
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toBeNull();
+  });
+
+  it('downgrades altTextMode to guidance-only for an untagged PDF, same as analyzeJob itself would', async () => {
+    // The upload-time analysis saw the SAME untagged PDF, so it stored the
+    // SAME downgraded modes -- this is the realistic case (a PDF's
+    // isTagged status doesn't change between the upload-time pass and
+    // Auto Mode's own round 1 start moments later).
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+      output: {
+        fileName: 'doc.pdf', auditReport: { issues },
+        effectiveAiRemediationModes: { ...DEFAULT_MODES, altTextMode: 'guidance-only', tableFixMode: 'guidance-only' },
+      },
+    }) as any);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: false } } } as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result?.altTextMode).toBe('guidance-only');
+  });
+
+  it('respects a session override when it matches the mode the upload-time analysis actually stored', async () => {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+      output: {
+        fileName: 'doc.pdf', auditReport: { issues },
+        effectiveAiRemediationModes: { ...DEFAULT_MODES, colorContrastMode: 'disabled' },
+      },
+    }) as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1', { colorContrastMode: 'disabled' });
+
+    expect(result?.colorContrastMode).toBe('disabled');
+  });
+
+  // Review finding on PR #951: a fingerprint match alone (above) only
+  // confirms the ISSUE is unchanged -- it says nothing about whether the
+  // stored suggestion was produced under the SAME effective mode round 1
+  // would run under right now. Without this check, reuse would silently
+  // hand back e.g. a guidance-only contrast suggestion as if it were an
+  // apply-to-pdf fix (or vice versa) whenever a session override or
+  // tenant-config change shifted the effective mode between the
+  // upload-time pass and this Auto Mode start.
+  describe('effective-mode mismatch (colorContrast/altText/linkText/bookmark/tableFix)', () => {
+    it('returns null when a session override makes round 1\'s effective colorContrastMode differ from what the upload-time analysis stored', async () => {
+      // jobRow()'s default effectiveAiRemediationModes.colorContrastMode is
+      // 'guidance-only' (DEFAULT_MODES) -- this override asks for a
+      // genuinely different mode.
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1', { colorContrastMode: 'apply-to-pdf' });
+
+      expect(result).toBeNull();
+      expect(prisma.job.update).not.toHaveBeenCalled();
+    });
+
+    it('returns null when round 1\'s effective tableFixMode differs from the stored upload-time tableFixMode', async () => {
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1', { tableFixMode: 'apply-to-pdf' });
+
+      expect(result).toBeNull();
+    });
+
+    it('returns null when effectiveAiRemediationModes was never stored at all (a job predating this field, or no prior analyzeJob call)', async () => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+        output: { fileName: 'doc.pdf', auditReport: { issues } }, // no effectiveAiRemediationModes
+      }) as any);
+
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+      expect(result).toBeNull();
+    });
+
+    it('still reuses when every mode matches exactly, including tableFixMode', async () => {
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+      expect(result).not.toBeNull();
+      expect(result?.tableFixMode).toBe(DEFAULT_MODES.tableFixMode);
+    });
+  });
+});

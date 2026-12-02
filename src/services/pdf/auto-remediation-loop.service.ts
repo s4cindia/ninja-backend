@@ -1386,6 +1386,7 @@ class AutoRemediationLoopService {
           resolveLinkTextMode(state.autoLinkTextMode),
           resolveBookmarkMode(state.autoBookmarkMode),
           stageRef,
+          roundsCompleted === 0,
         );
 
         // A fresh analysis pass (against whatever the *previous* round's
@@ -1674,6 +1675,7 @@ class AutoRemediationLoopService {
     linkTextModeOverride: LinkTextMode | undefined,
     bookmarkModeOverride: BookmarkMode | undefined,
     stageRef: { current: string },
+    isFirstRound: boolean,
   ): Promise<{ actionableFound: number; applied: number; resolvedCount: number; regressionCount: number }> {
     const roundStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_ai_analysis`;
@@ -1683,16 +1685,18 @@ class AutoRemediationLoopService {
     // comment.
     const aiAnalysisEventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
     aiAnalysisEventLoopDelay.enable();
-    const analysis = await aiAnalysisService.analyzeJob(
-      jobId,
-      tenantId,
-      {
-        ...(colorContrastModeOverride !== undefined && { colorContrastMode: colorContrastModeOverride }),
-        ...(altTextModeOverride !== undefined && { altTextMode: altTextModeOverride }),
-        ...(linkTextModeOverride !== undefined && { linkTextMode: linkTextModeOverride }),
-        ...(bookmarkModeOverride !== undefined && { bookmarkMode: bookmarkModeOverride }),
-      },
-    );
+    const sessionOverrides = {
+      ...(colorContrastModeOverride !== undefined && { colorContrastMode: colorContrastModeOverride }),
+      ...(altTextModeOverride !== undefined && { altTextMode: altTextModeOverride }),
+      ...(linkTextModeOverride !== undefined && { linkTextMode: linkTextModeOverride }),
+      ...(bookmarkModeOverride !== undefined && { bookmarkMode: bookmarkModeOverride }),
+    };
+    // Round 1 only -- see tryReuseFreshAnalysis's own doc comment (the T6
+    // run-corpus incident this closes the cost side of). Every later round
+    // has a genuine reason to re-analyze (this round's own apply+reaudit
+    // changed the issue set), so this is never even attempted past round 1.
+    const reused = isFirstRound ? await aiAnalysisService.tryReuseFreshAnalysis(jobId, tenantId, sessionOverrides) : null;
+    const analysis = reused ?? await aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
     aiAnalysisEventLoopDelay.disable();
     const aiAnalysisMaxEventLoopLagMs = Math.round(aiAnalysisEventLoopDelay.max / 1e6);
     // This round's AI spend (Operational Reports Group 2 -- see

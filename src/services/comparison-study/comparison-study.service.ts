@@ -124,7 +124,13 @@ export async function registerTrial(input: {
 type JobOutputForReporting = {
   taggerSource?: 'seam-c' | 'adobe';
   autoTagStatus?: 'complete' | 'skipped' | 'failed';
-  aiAnalysisStats?: { totalCostUsd?: number };
+  // cumulativeCostUsd, not totalCostUsd -- the latter is per-ANALYSIS-PASS
+  // only (see ai-analysis.service.ts's own analyzeJob comment) and gets
+  // zeroed whenever Auto Mode's round 1 reuses the upload-time analysis
+  // instead of re-running it (tryReuseFreshAnalysis, PR #951), which would
+  // otherwise silently erase the upload-time analysis's own already-
+  // incurred real cost from this report.
+  aiAnalysisStats?: { cumulativeCostUsd?: number };
 };
 
 function extractTaggerFields(output: unknown): {
@@ -424,7 +430,7 @@ export async function getTrialReport(id: string): Promise<TrialReport> {
   });
 
   const jobOutput = trial.job?.output as JobOutputForReporting | null;
-  const ninjaAiCostUsd = jobOutput?.aiAnalysisStats?.totalCostUsd ?? null;
+  const ninjaAiCostUsd = jobOutput?.aiAnalysisStats?.cumulativeCostUsd ?? null;
   const ninjaCostUsd =
     ninjaAiCostUsd !== null || trial.ninjaGpuCostUsd !== null
       ? (ninjaAiCostUsd ?? 0) + (trial.ninjaGpuCostUsd ?? 0)
