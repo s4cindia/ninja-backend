@@ -1899,6 +1899,128 @@ class AiAnalysisService {
   }
 
   /**
+   * Round 1 of a freshly-started Auto Mode run calls this BEFORE
+   * analyzeJob. Real incident, run-corpus.ts's own T6 finding (2026-11-30,
+   * see its uploadAndStartJob doc comment): the job's upload-time AI
+   * analysis (accessibility.processor.ts) already analyzes every current
+   * issue once, but analyzeJob has no "skip if already fresh" optimization
+   * of its own -- every issue's suggestion is unconditionally regenerated
+   * (a real AI call each time), so Auto Mode's own round 1, which starts
+   * immediately after that upload-time pass against the SAME unchanged
+   * issue set, would otherwise re-pay for and recompute the exact same
+   * suggestions seconds after they were already produced.
+   *
+   * Returns the analyzeJob-shaped result built entirely from what is
+   * already stored (zero AI calls) when every CURRENT issue already has a
+   * fingerprint-matching AiAnalysis row -- an exact-match check, never a
+   * guess: one gap is enough to fall back to a real analyzeJob call, which
+   * the caller does whenever this returns null. Only ever worth calling
+   * for round 1 -- every later round has a genuine reason to re-analyze
+   * (that round's own apply+reaudit changed the issue set), so this always
+   * returns null once anything has actually changed.
+   *
+   * Resets job.output.aiAnalysisStats to a zero-cost snapshot on a
+   * successful reuse (preserving altTextGuardRejections' own cumulative
+   * total, same as a real analyzeJob write would) so the existing,
+   * already-correct per-round cost accounting
+   * (AutoRemediationLoopService.getRoundAiCostUsd and the outer loop's own
+   * cumulative costSpentUsd) reports this round as the $0 it actually was,
+   * without needing any change to that trusted logic.
+   */
+  async tryReuseFreshAnalysis(
+    jobId: string,
+    tenantId: string,
+    sessionOverrides?: Partial<AiRemediationConfig>
+  ): Promise<{
+    analyzed: number;
+    skipped: number;
+    colorContrastMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
+    altTextMode: 'apply-to-pdf' | 'guidance-only';
+    linkTextMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
+    bookmarkMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
+  } | null> {
+    const job = await prisma.job.findUnique({ where: { id: jobId } });
+    if (!job || job.status !== 'COMPLETED') return null;
+
+    const tenantSettings = await this.getTenantConfig(tenantId);
+    const config: AiRemediationConfig = { ...DEFAULT_CONFIG, ...tenantSettings, ...sessionOverrides };
+
+    const output = job.output as Record<string, unknown>;
+    const auditReport = output?.auditReport as Record<string, unknown> | undefined;
+    const issues = (auditReport?.issues as AuditIssue[] | undefined) ?? [];
+    const fileName = (output?.fileName as string | undefined) ?? 'document.pdf';
+    if (issues.length === 0) return null; // let analyzeJob's own (cheap) zero-issues path run as normal
+
+    // Same untagged-PDF downgrade analyzeJob itself applies, via the SAME
+    // lightweight parse getOriginalFileBodyMedianFontSize already uses
+    // elsewhere in this file -- not pdfComprehensiveParserService (image
+    // extraction, table lookup), which this check has no use for.
+    const remediatedBuffer = await fileStorageService.getRemediatedFile(jobId, fileName);
+    const buffer = remediatedBuffer ?? await fileStorageService.getFile(jobId, fileName);
+    if (!buffer) return null;
+    let parsedLight: ParsedPDF | null = null;
+    try {
+      parsedLight = await pdfParserService.parseBuffer(buffer, fileName);
+      if (!parsedLight.structure.metadata.isTagged) {
+        config.altTextMode = 'guidance-only';
+        config.tableFixMode = 'guidance-only';
+      }
+    } catch {
+      return null; // can't confirm isTagged safely -- fall back to a real analyzeJob call
+    } finally {
+      if (parsedLight) await pdfParserService.close(parsedLight).catch(() => {});
+    }
+
+    const existingRows = await prisma.aiAnalysis.findMany({
+      where: { jobId },
+      select: { issueFingerprint: true },
+    });
+    const existingFingerprints = new Set(existingRows.map(r => r.issueFingerprint));
+
+    for (const issue of issues) {
+      if (!existingFingerprints.has(buildIssueFingerprint(issue))) return null; // one gap disqualifies the whole round
+    }
+
+    try {
+      const latestJob = await prisma.job.findUnique({ where: { id: jobId }, select: { output: true } });
+      const latestOutput = (latestJob?.output ?? {}) as Record<string, unknown>;
+      const priorAltTextGuardRejections =
+        (latestOutput.aiAnalysisStats as { altTextGuardRejections?: number } | undefined)?.altTextGuardRejections ?? 0;
+      await prisma.job.update({
+        where: { id: jobId },
+        data: {
+          output: {
+            ...latestOutput,
+            aiAnalysisStats: {
+              gemini: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: 0 },
+              claude: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: 0 },
+              totalTokens: 0,
+              totalCostUsd: 0,
+              analyzedAt: new Date().toISOString(),
+              serviceStatus: 'ok' as const,
+              serviceError: null,
+              altTextGuardRejections: priorAltTextGuardRejections,
+              reusedFromUploadTimeAnalysis: true,
+            },
+          } as Prisma.InputJsonObject,
+        },
+      });
+    } catch (err) {
+      logger.warn(`[AiAnalysis] Failed to zero aiAnalysisStats for reused round 1 analysis on job ${jobId} (non-fatal -- cost reporting for this round may be stale): ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    logger.info(`[AiAnalysis] Reusing ${issues.length} fresh suggestion(s) from the upload-time analysis for job ${jobId} -- skipping a redundant analyzeJob call for round 1`);
+    return {
+      analyzed: issues.length,
+      skipped: 0,
+      colorContrastMode: config.colorContrastMode,
+      altTextMode: config.altTextMode,
+      linkTextMode: config.linkTextMode,
+      bookmarkMode: config.bookmarkMode,
+    };
+  }
+
+  /**
    * Analyze all eligible issues for a completed audit job and store AI suggestions.
    */
   async analyzeJob(

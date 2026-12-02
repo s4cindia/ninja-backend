@@ -174,6 +174,65 @@ function mockEmptyRound(colorContrastMode?: ColorContrastMode, altTextMode?: Alt
   vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(0);
 }
 
+// T6 incident fix (run-corpus.ts's own 2026-11-30 finding): round 1 of a
+// freshly-started loop runs immediately after the job's own upload-time
+// analysis already analyzed every current issue -- analyzeJob has no
+// "skip if fresh" optimization of its own, so round 1 used to always
+// re-pay for and recompute the exact same suggestions. runRound now tries
+// aiAnalysisService.tryReuseFreshAnalysis first, ONLY on round 1.
+describe('round 1 reuses the upload-time analysis instead of re-analyzing (tryReuseFreshAnalysis)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ autoEscalateOnStallDefault: false } as any);
+  });
+
+  it('skips analyzeJob entirely for round 1 when tryReuseFreshAnalysis succeeds, then calls analyzeJob normally from round 2 on', async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce({
+      analyzed: 1, skipped: 0, colorContrastMode: 'apply-to-pdf', altTextMode: 'apply-to-pdf', linkTextMode: 'apply-to-pdf', bookmarkMode: 'apply-to-pdf',
+    } as any);
+    mockProductiveRound(1); // round 1's own apply+reaudit, using the REUSED result
+    mockEmptyRound(); // round 2: a genuine fresh analyzeJob call, finds nothing -> converges
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(aiAnalysisService.tryReuseFreshAnalysis).toHaveBeenCalledTimes(1);
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(1); // only round 2's real call
+  });
+
+  it('falls back to a real analyzeJob call on round 1 when tryReuseFreshAnalysis returns null (nothing safely reusable)', async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce(null);
+    mockEmptyRound(); // round 1's own real analyzeJob call, converges immediately
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(aiAnalysisService.tryReuseFreshAnalysis).toHaveBeenCalledTimes(1);
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('never attempts tryReuseFreshAnalysis past round 1, even across multiple rounds', async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce(null);
+    mockProductiveRound(1);
+    mockEmptyRound();
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(aiAnalysisService.tryReuseFreshAnalysis).toHaveBeenCalledTimes(1);
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('autoRemediationLoopService memory heartbeat (writeMemoryHeartbeat, private)', () => {
   // Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf, 377 pages) was
   // killed by the ECS health check mid cycle1_apply_fixes while a second
