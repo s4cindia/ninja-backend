@@ -252,7 +252,16 @@ export class RenderWorkerPool {
     const workers = this.workers;
     this.workers = [];
     this.idleWorkers = [];
-    for (const call of this.inFlight.values()) clearTimeout(call.timer);
+    // Reject, not just clear the timer -- an in-flight call's caller is
+    // awaiting this promise, and clearing the timer alone left it settled
+    // by NOTHING: handleWorkerDeath's own respawn guard is a no-op by the
+    // time each worker's 'exit' event fires below (this.workers is already
+    // []), so a caller mid-call when terminate() runs hung forever instead
+    // of ever seeing a result. Queued calls already got this treatment.
+    for (const call of this.inFlight.values()) {
+      clearTimeout(call.timer);
+      call.reject(new Error('render worker pool terminated'));
+    }
     this.inFlight.clear();
     for (const queued of this.queue) queued.reject(new Error('render worker pool terminated'));
     this.queue.length = 0;

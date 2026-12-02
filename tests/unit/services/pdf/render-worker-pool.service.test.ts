@@ -99,6 +99,15 @@ describe('RenderWorkerPool', () => {
     expect(result).toBe('healed after timeout');
   }, 10_000);
 
+  it('rejects an in-flight call (not just a queued one) when terminate() is called, instead of leaving its caller hanging forever', async () => {
+    const p = pool({ poolSize: 1, timeoutMs: 10_000 }); // long timeout -- the rejection below must come from terminate() itself, not from this timer ever firing
+    const callPromise = p.run('hangForever', []);
+    await new Promise((resolve) => setTimeout(resolve, 50)); // let the worker actually start processing, not just enqueue
+    const terminatePromise = p.terminate();
+    await expect(callPromise).rejects.toThrow(/terminated/);
+    await terminatePromise;
+  }, 10_000);
+
   // The core payoff: a CPU-bound busy-loop on a worker thread must not
   // block the MAIN thread's own event loop, unlike the exact same work
   // run directly on the main thread.
