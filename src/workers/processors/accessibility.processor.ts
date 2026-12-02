@@ -9,6 +9,7 @@ import { createAuditProgressCallbacks } from '../../services/pdf/pdf-audit-progr
 import { aiAnalysisService } from '../../services/pdf/ai-analysis.service';
 import { getEffectiveAiRemediationConfig } from '../../services/pdf/ai-remediation-tenant-config.service';
 import { resolveFullAutoMode, enqueueOrRunAutoLoop, JobAutoRemediationDriver } from '../../services/pdf/auto-remediation-loop.service';
+import { remediationCycleLockService } from '../../services/pdf/remediation-cycle-lock.service';
 import { pdfModifierService } from '../../services/pdf/pdf-modifier.service';
 import { pdfStructureWriterService } from '../../services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../services/pdf/pdf-parser.service';
@@ -19,6 +20,35 @@ import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { notificationService } from '../../services/notification/notification.service';
 import { loadEpubAuditFile, runEpubAuditForJob, runEpubReauditForJob, REAUDIT_AUDIT_TYPE } from '../../services/epub/epub-audit-job.service';
+
+/**
+ * Merges `patch` into job.input.aiAnalysisProgress, preserving every
+ * other `input` field and every OTHER aiAnalysisProgress field not named
+ * in `patch` (so a later call -- e.g. the completion write -- doesn't
+ * need to re-specify fields an earlier call, e.g. the startedAt write,
+ * already set). Used at three points around the AI-analysis pass below:
+ * immediately before it starts (startedAt alone), on successful
+ * completion (the full stats), and on a genuine rejection (completedAt +
+ * failed:true + error, so a thrown/rejected pass doesn't leave this job
+ * stuck at {startedAt} forever -- see PdfAutoModeController's own
+ * ANALYSIS_IN_PROGRESS gate, which this is what makes safe to rely on).
+ */
+async function writeAiAnalysisProgress(dbJobId: string, patch: Record<string, unknown>): Promise<void> {
+  const ej = await prisma.job.findUnique({ where: { id: dbJobId }, select: { input: true } });
+  const ei = ej?.input && typeof ej.input === 'object' && !Array.isArray(ej.input)
+    ? ej.input as Record<string, unknown> : {};
+  const existingProgress = ei.aiAnalysisProgress && typeof ei.aiAnalysisProgress === 'object' && !Array.isArray(ei.aiAnalysisProgress)
+    ? ei.aiAnalysisProgress as Record<string, unknown> : {};
+  await prisma.job.update({
+    where: { id: dbJobId },
+    data: {
+      input: {
+        ...ei,
+        aiAnalysisProgress: { ...existingProgress, ...patch },
+      } as Prisma.InputJsonObject,
+    },
+  });
+}
 
 // ─── Language utilities (Step 8) ─────────────────────────────────────────────
 
@@ -416,9 +446,22 @@ async function processPdfAccessibility(
   // Delayed 3s to allow base.worker to mark the job COMPLETED and write job.output
   // before analyzeJob() reads issues from the DB.
   const aiStartedAt = new Date().toISOString();
+  // Written NOW, before the 3s delay and the real analysis pass -- not
+  // retroactively once analysis finishes. Review finding on PR #950:
+  // aiAnalysisProgress used to be written ATOMICALLY only on completion
+  // (startedAt and completedAt always appearing together), so
+  // PdfAutoModeController's own ANALYSIS_IN_PROGRESS check could never
+  // actually observe "started but not completed" in production at all --
+  // its own unit test only passed because it fabricated a state
+  // (startedAt with no completedAt) that nothing in this file ever
+  // produced. This write is what makes that state real, for the entire
+  // genuine duration analysis is in flight.
+  await writeAiAnalysisProgress(dbJobId, { startedAt: aiStartedAt }).catch((err) => {
+    logger.warn(`[PDF Worker] Failed to write aiAnalysisProgress.startedAt for job ${dbJobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  });
   setTimeout(() => {
     aiAnalysisService.analyzeJob(dbJobId, tenantId)
-      .then(({ analyzed, skipped, serviceDegraded, serviceError }) => {
+      .then(async ({ analyzed, skipped, serviceDegraded, serviceError }) => {
         if (serviceDegraded) {
           logger.error(
             `[PDF Worker] AI Analysis for job ${dbJobId}: ${analyzed} analyzed, ${skipped} skipped — AI SERVICE DEGRADED: ${serviceError}`
@@ -434,7 +477,8 @@ async function processPdfAccessibility(
         // there's no risk of this firing right before Auto Mode immediately
         // consumes the same suggestions on a normal, non-Full-Auto job).
         // Fire-and-forget, same convention as every other notification
-        // call in this codebase.
+        // call in this codebase -- unrelated to the ordering fix below, so
+        // it stays unawaited.
         notificationService.createNotification({
           userId,
           tenantId,
@@ -448,6 +492,27 @@ async function processPdfAccessibility(
           logger.error(`[PDF Worker] Failed to create audit-complete notification for job ${dbJobId}: ${notifyErr instanceof Error ? notifyErr.message : String(notifyErr)}`);
         });
 
+        // Estimate token usage: ~700 tokens per analyzed issue (Gemini Flash + Claude Haiku mix).
+        // AWAITED, and ordered BEFORE the Full Auto Mode check below --
+        // real incident, T6 (job OnZkmxB8pLKJXC3HbXIvX, 2026-11-30): this
+        // write and the Full Auto Mode IIFE used to be two independent
+        // fire-and-forget operations racing each other with no ordering at
+        // all. A caller (run-corpus.ts, but any client hits the same gap)
+        // saw aiAnalysisProgress with no completedAt yet because THIS write
+        // hadn't landed, started Auto Mode explicitly, and ran it for 33
+        // minutes alongside the still-in-flight analysis -- before
+        // PdfAutoModeController's own new ANALYSIS_IN_PROGRESS check
+        // existed to reject that outright. That check only works if
+        // completedAt is reliably written before anything else here
+        // happens, which this ordering now guarantees.
+        const tokensUsed = analyzed * 700;
+        const estimatedCostUsd = parseFloat((tokensUsed * 0.000000375).toFixed(4));
+        try {
+          await writeAiAnalysisProgress(dbJobId, { startedAt: aiStartedAt, completedAt: new Date().toISOString(), analyzed, skipped, tokensUsed, estimatedCostUsd });
+        } catch (err) {
+          logger.warn(`[PDF Worker] Failed to write aiAnalysisProgress.completedAt for job ${dbJobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+        }
+
         // Full Auto Mode: skip the manual "Start Auto Remediation" click
         // entirely when the effective flag (Job.fullAutoMode override, or
         // the tenant's aiRemediation.fullAutoModeDefault) resolves true.
@@ -457,45 +522,58 @@ async function processPdfAccessibility(
         // Never let a failure here affect the job otherwise completing
         // normally (the audit + AI analysis already succeeded).
         if (!serviceDegraded) {
-          (async () => {
+          try {
             const [job, aiRemediationConfig] = await Promise.all([
               prisma.job.findUnique({ where: { id: dbJobId }, select: { fullAutoMode: true } }),
               getEffectiveAiRemediationConfig(tenantId),
             ]);
-            if (!resolveFullAutoMode(job?.fullAutoMode ?? null, aiRemediationConfig.fullAutoModeDefault)) return;
-
-            const run = await prisma.pdfAutoRemediationRun.upsert({
-              where: { jobId: dbJobId },
-              create: { jobId: dbJobId },
-              update: {},
-            });
-            logger.info(`[PDF Worker] Full Auto Mode: auto-starting Auto Mode loop for job ${dbJobId} (run ${run.id})`);
-            enqueueOrRunAutoLoop('jobRun', run.id, new JobAutoRemediationDriver(run.id));
-          })().catch((fullAutoErr) => {
+            if (resolveFullAutoMode(job?.fullAutoMode ?? null, aiRemediationConfig.fullAutoModeDefault)) {
+              // A caller may have already started this job's loop
+              // explicitly in the window between the completedAt write
+              // above and this check (exactly the signal a polling client
+              // waits for) -- check first and skip loudly rather than
+              // relying ENTIRELY on enqueueOrRunAutoLoop's own deep,
+              // silent lock-acquire failure (the T6 incident's second
+              // attempt was refused this way, but with nothing to show for
+              // it beyond a buried log line).
+              const [existingRun, lockStatus] = await Promise.all([
+                prisma.pdfAutoRemediationRun.findUnique({ where: { jobId: dbJobId } }),
+                remediationCycleLockService.getLockStatus(dbJobId),
+              ]);
+              if (existingRun?.autoStatus === 'running' || lockStatus.inProgress) {
+                logger.info(
+                  `[PDF Worker] Full Auto Mode: skipping auto-start for job ${dbJobId} -- a remediation cycle is already ` +
+                  `${existingRun?.autoStatus === 'running' ? 'running' : `in progress (source: ${lockStatus.source ?? 'unknown'})`}`
+                );
+              } else {
+                const run = await prisma.pdfAutoRemediationRun.upsert({
+                  where: { jobId: dbJobId },
+                  create: { jobId: dbJobId },
+                  update: {},
+                });
+                logger.info(`[PDF Worker] Full Auto Mode: auto-starting Auto Mode loop for job ${dbJobId} (run ${run.id})`);
+                enqueueOrRunAutoLoop('jobRun', run.id, new JobAutoRemediationDriver(run.id));
+              }
+            }
+          } catch (fullAutoErr) {
             logger.error(`[PDF Worker] Full Auto Mode trigger failed for job ${dbJobId} (non-fatal -- job's own audit already completed normally): ${fullAutoErr instanceof Error ? fullAutoErr.message : String(fullAutoErr)}`);
-          });
+          }
         }
-        // Estimate token usage: ~700 tokens per analyzed issue (Gemini Flash + Claude Haiku mix)
-        const tokensUsed = analyzed * 700;
-        const estimatedCostUsd = parseFloat((tokensUsed * 0.000000375).toFixed(4));
-        prisma.job.findUnique({ where: { id: dbJobId }, select: { input: true } })
-          .then(ej => {
-            const ei = ej?.input && typeof ej.input === 'object' && !Array.isArray(ej.input)
-              ? ej.input as Record<string, unknown> : {};
-            return prisma.job.update({
-              where: { id: dbJobId },
-              data: {
-                input: {
-                  ...ei,
-                  aiAnalysisProgress: { startedAt: aiStartedAt, completedAt: new Date().toISOString(), analyzed, skipped, tokensUsed, estimatedCostUsd },
-                } as Prisma.InputJsonObject,
-              },
-            });
-          })
-          .catch(() => {});
       })
-      .catch(err => {
-        logger.warn(`[PDF Worker] AI Analysis failed for job ${dbJobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      .catch(async (err) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        logger.warn(`[PDF Worker] AI Analysis failed for job ${dbJobId} (non-fatal): ${reason}`);
+        // Review finding on PR #950: a genuinely REJECTED analyzeJob call
+        // (as opposed to a resolved-but-serviceDegraded result, which
+        // already reaches the normal completion write above) must still
+        // write completedAt -- otherwise aiAnalysisProgress is stuck at
+        // {startedAt} forever, since nothing else ever retries or
+        // completes analysis for this job again, and
+        // PdfAutoModeController's own ANALYSIS_IN_PROGRESS gate would
+        // then block Auto Mode from EVER starting on this job.
+        await writeAiAnalysisProgress(dbJobId, { startedAt: aiStartedAt, completedAt: new Date().toISOString(), failed: true, error: reason }).catch((writeErr) => {
+          logger.warn(`[PDF Worker] Failed to write aiAnalysisProgress failure state for job ${dbJobId} (non-fatal): ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`);
+        });
       });
   }, 3000);
 
