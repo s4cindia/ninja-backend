@@ -42,6 +42,7 @@ router.patch('/job/:jobId/remediation/task/:taskId/fix', authenticate, authorize
 // maintained: authenticate still runs first, and authorizeJob checks ownership
 // after the file is buffered (file is discarded if ownership fails).
 router.post('/job/:jobId/reaudit', authenticate, upload.single('file'), authorizeJob, epubController.reauditEpub);
+router.get('/job/:jobId/reaudit/:reauditJobId', authenticate, authorizeJob, epubController.getReauditResult);
 router.post('/job/:jobId/transfer-to-acr', authenticate, authorizeJob, epubController.transferToAcr);
 router.get('/acr/:acrWorkflowId', authenticate, epubController.getAcrWorkflow);
 router.patch('/acr/:acrWorkflowId/criteria/:criteriaId', authenticate, epubController.updateAcrCriteria);

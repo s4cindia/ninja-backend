@@ -751,9 +751,15 @@ class RemediationService {
     };
   }
 
+  /**
+   * Re-audits a remediated EPUB against the job's plan. With
+   * options.reauditJobId the caller has already created the re-audit job
+   * (the worker path, 5a-2); otherwise one is created here.
+   */
   async reauditEpub(
     jobId: string,
-    file: { buffer: Buffer; originalname: string }
+    file: { buffer: Buffer; originalname: string },
+    options: { reauditJobId?: string } = {},
   ): Promise<{
     originalIssues: number;
     newIssues: number;
@@ -775,6 +781,10 @@ class RemediationService {
         backMatter: number;
       };
     };
+    /** The re-audit's own score, and whether it covers every check (Ace ran). */
+    score: number;
+    scoreComplete: boolean;
+    scoreIncompleteReason?: string;
   }> {
     const originalPlan = await this.getRemediationPlan(jobId);
     if (!originalPlan) {
@@ -793,9 +803,9 @@ class RemediationService {
       throw new Error('Original job not found');
     }
 
-    // Create a new job for the re-audit
-    const reauditJobId = nanoid();
-    await prisma.job.create({
+    // Create a new job for the re-audit, unless the caller already did.
+    const reauditJobId = options.reauditJobId ?? nanoid();
+    if (!options.reauditJobId) await prisma.job.create({
       data: {
         id: reauditJobId,
         tenantId: originalJob.tenantId,
@@ -875,6 +885,9 @@ class RemediationService {
         after: { total: newAuditResult.combinedIssues.length, bySeverity: afterBySeverity },
       },
       coverage: newAuditResult.coverage,
+      score: newAuditResult.score,
+      scoreComplete: newAuditResult.scoreComplete,
+      ...(newAuditResult.scoreIncompleteReason !== undefined && { scoreIncompleteReason: newAuditResult.scoreIncompleteReason }),
     };
   }
 

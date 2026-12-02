@@ -2,7 +2,9 @@ import { Request, Response } from 'express';
 import { nanoid } from 'nanoid';
 import { FileStatus } from '@prisma/client';
 import { epubAuditService } from '../services/epub/epub-audit.service';
-import { enqueueEpubAudit } from '../services/epub/epub-audit-job.service';
+import {
+  enqueueEpubAudit, startEpubReaudit, getEpubReauditState, type EpubReauditState,
+} from '../services/epub/epub-audit-job.service';
 import { remediationService } from '../services/epub/remediation.service';
 import { autoRemediationService } from '../services/epub/auto-remediation.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -762,6 +764,12 @@ export const epubController = {
     }
   },
 
+  /**
+   * Re-audits a remediated EPUB (5a-2). The re-audit runs on the worker as
+   * its own job; this waits up to REAUDIT_WAIT_MS for it, so a quick one
+   * answers exactly as before. A longer one answers 202 with its
+   * reauditJobId, to poll at GET /epub/job/:jobId/reaudit/:reauditJobId.
+   */
   async reauditEpub(req: AuthenticatedRequest, res: Response) {
     try {
       const { jobId } = req.params;
@@ -774,59 +782,34 @@ export const epubController = {
       }
 
       logger.info(`[Re-audit] Starting re-audit for job ${jobId}, file: ${req.file.originalname}`);
-
-      // Race against a 25-second timeout to ensure we respond before CloudFront's
-      // 30-second origin timeout. If the EPUB is too large/complex, we return a
-      // helpful 408 (with CORS headers already set) instead of letting CloudFront
-      // silently 504 with no CORS headers.
-      const REAUDIT_TIMEOUT_MS = 25_000;
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(
-          () => reject(new Error('Re-audit timed out. The EPUB may be too large to process synchronously. Please try again with a smaller file.')),
-          REAUDIT_TIMEOUT_MS,
-        ),
-      );
-
-      const result = await Promise.race([
-        remediationService.reauditEpub(jobId, {
-          buffer: req.file.buffer,
-          originalname: req.file.originalname,
-        }),
-        timeoutPromise,
-      ]);
-
-      logger.info(`[Re-audit] Completed: ${result.resolved} issues resolved, ${result.stillPending} still pending`);
-
-      // Transform result for frontend consumption
-      const isFullyCompliant = result.newIssues === 0;
-      const message = isFullyCompliant
-        ? 'All issues fixed - EPUB is fully compliant'
-        : `Remediation incomplete: ${result.newIssues} issue(s) remain`;
-
-      return res.json({
-        success: isFullyCompliant,
-        message,
-        data: {
-          originalIssues: result.originalIssues,
-          fixedIssues: result.resolved,
-          newIssues: result.newIssuesFound.length,
-          remainingIssues: result.newIssues,
-          auditCoverage: result.coverage,
-          remainingIssuesList: result.newIssuesFound
-        },
-        error: !isFullyCompliant ? { message } : null,
-        errorCode: !isFullyCompliant ? 'REMEDIATION_INCOMPLETE' : undefined,
-        // Include raw result for backward compatibility
-        rawResult: result
+      const { reauditJobId } = await startEpubReaudit(jobId, {
+        buffer: req.file.buffer,
+        originalname: req.file.originalname,
       });
+
+      const deadline = Date.now() + REAUDIT_WAIT_MS;
+      let state = await getEpubReauditState(jobId, reauditJobId);
+      while (state && (state.status === 'QUEUED' || state.status === 'PROCESSING') && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, REAUDIT_POLL_MS));
+        state = await getEpubReauditState(jobId, reauditJobId);
+      }
+      return sendReauditState(res, jobId, reauditJobId, state);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Re-audit failed';
-      const isTimeout = message.includes('timed out');
-      logger.error(`Re-audit ${isTimeout ? 'timed out' : 'failed'}`, error instanceof Error ? error : undefined);
-      return res.status(isTimeout ? 408 : 500).json({
-        success: false,
-        error: message,
-      });
+      logger.error('Re-audit failed to start', error instanceof Error ? error : undefined);
+      return res.status(500).json({ success: false, error: message });
+    }
+  },
+
+  /** GET /epub/job/:jobId/reaudit/:reauditJobId -- a queued re-audit's status, or its result. */
+  async getReauditResult(req: AuthenticatedRequest, res: Response) {
+    try {
+      const { jobId, reauditJobId } = req.params;
+      const state = await getEpubReauditState(jobId, reauditJobId);
+      return sendReauditState(res, jobId, reauditJobId, state);
+    } catch (error) {
+      logger.error('Failed to read re-audit result', error instanceof Error ? error : undefined);
+      return res.status(500).json({ success: false, error: 'Failed to read the re-audit result' });
     }
   },
 
@@ -2738,3 +2721,64 @@ Return JSON only (no markdown):
   },
 };
 
+/** How long POST /reaudit waits for the worker before answering 202 (under CloudFront's 30 s origin timeout). */
+const REAUDIT_WAIT_MS = 20_000;
+const REAUDIT_POLL_MS = 1_000;
+
+interface ReauditComparison {
+  originalIssues: number;
+  newIssues: number;
+  resolved: number;
+  newIssuesFound: unknown[];
+  coverage?: unknown;
+  score?: number;
+  scoreComplete?: boolean;
+  scoreIncompleteReason?: string;
+}
+
+/**
+ * Answers with a re-audit's state. A finished one uses the same response
+ * as the old synchronous endpoint (plus reauditJobId and the score with its
+ * completeness); an unfinished one is a 202 to poll.
+ */
+function sendReauditState(res: Response, jobId: string, reauditJobId: string, state: EpubReauditState | null) {
+  if (!state) return res.status(404).json({ success: false, error: 'Re-audit not found for this job' });
+  if (state.status === 'FAILED') {
+    return res.status(500).json({ success: false, error: state.error, data: { reauditJobId, status: 'FAILED' } });
+  }
+  if (state.status !== 'COMPLETED') {
+    return res.status(202).json({
+      success: true,
+      data: { reauditJobId, status: state.status, pollUrl: `/api/v1/epub/job/${jobId}/reaudit/${reauditJobId}` },
+      message: 'Re-audit is running; poll pollUrl for the result.',
+    });
+  }
+
+  const result = state.result as unknown as ReauditComparison;
+  logger.info(`[Re-audit] ${reauditJobId}: ${result.resolved} issues resolved`);
+  const isFullyCompliant = result.newIssues === 0;
+  const message = isFullyCompliant
+    ? 'All issues fixed - EPUB is fully compliant'
+    : `Remediation incomplete: ${result.newIssues} issue(s) remain`;
+  return res.json({
+    success: isFullyCompliant,
+    message,
+    data: {
+      reauditJobId,
+      status: 'COMPLETED',
+      originalIssues: result.originalIssues,
+      fixedIssues: result.resolved,
+      newIssues: result.newIssuesFound.length,
+      remainingIssues: result.newIssues,
+      auditCoverage: result.coverage,
+      remainingIssuesList: result.newIssuesFound,
+      score: result.score,
+      scoreComplete: result.scoreComplete,
+      ...(result.scoreIncompleteReason !== undefined && { scoreIncompleteReason: result.scoreIncompleteReason }),
+    },
+    error: !isFullyCompliant ? { message } : null,
+    errorCode: !isFullyCompliant ? 'REMEDIATION_INCOMPLETE' : undefined,
+    // Include raw result for backward compatibility
+    rawResult: result,
+  });
+}
