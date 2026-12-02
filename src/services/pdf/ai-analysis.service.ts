@@ -6970,7 +6970,16 @@ class AiAnalysisService {
         recordSuggestionOutcome(suggestionType, false);
         const reason = err instanceof Error ? err.message : String(err);
         errors.push({ issueId: analysis.issueId, suggestionType, reason });
-        logger.warn(`[AiAnalysis] applyApprovedSuggestions: error for ${analysis.issueId}: ${reason}`);
+        // Pass `err` itself (not just its message) -- logger.warn's own
+        // existing stack-printing only fires when the second arg is an
+        // Error, and this call site never passed one before. See the
+        // T3 "Invalid page request" investigation (2026-12-01): the
+        // Auto Mode loop's own autoLoopLastError recorder deliberately
+        // keeps only err.message + the first stack frame, so without a
+        // full stack logged HERE too, a fixer throw that escapes this
+        // catch's own understanding (e.g. a finally-block override) has no
+        // trail back to its real origin.
+        logger.warn(`[AiAnalysis] applyApprovedSuggestions: error for ${analysis.issueId}: ${reason}`, err);
         await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason);
       }
 
@@ -7040,7 +7049,34 @@ class AiAnalysisService {
         Array.from(byPage.values()).map(pageSuggestions =>
           limit(async () => {
             for (const analysis of pageSuggestions) {
-              await timedApply(analysis);
+              try {
+                await timedApply(analysis);
+              } catch (err) {
+                // Belt-and-suspenders beyond applyOneSuggestion's own
+                // try/catch (which should already turn a normal fixer
+                // failure into failed++ without throwing at all). This is
+                // the backstop for the failure class the T3 "Invalid page
+                // request" investigation (2026-12-01) found: a throw that
+                // escapes applyOneSuggestion's catch here (e.g. a
+                // finally-block destroy() override in color-contrast-
+                // verification.ts, now fixed separately, or anything else
+                // that manages to slip past it in the future) used to
+                // reject this WHOLE page's closure -- and therefore the
+                // outer Promise.all across every OTHER page too, ending
+                // the entire round. One throwing suggestion must cost only
+                // itself: this page's own REMAINING suggestions still run.
+                failed++;
+                recordSuggestionOutcome(analysis.suggestionType, false);
+                const reason = err instanceof Error ? err.message : String(err);
+                const pageNumber = issueById.get(analysis.issueId)?.pageNumber;
+                errors.push({ issueId: analysis.issueId, suggestionType: analysis.suggestionType, reason });
+                logger.error(
+                  `[AiAnalysis] applyApprovedSuggestions: color-contrast-fix escaped its own try/catch for ` +
+                  `${analysis.issueId} (page ${pageNumber ?? 'unknown'}): ${reason}`,
+                  err
+                );
+                await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason);
+              }
             }
           })
         )

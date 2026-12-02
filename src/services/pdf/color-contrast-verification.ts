@@ -20,6 +20,26 @@
 import { createCanvas } from '@napi-rs/canvas';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { pdfContrastValidator, RgbColor, FLAT_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
+import { logger } from '../../lib/logger';
+
+// A throw from pdfjsDoc.destroy() inside a `finally` block supersedes
+// whatever the try/catch above it was about to return -- including a
+// successful result, or the catch's own `return null` -- turning a
+// cleanup-only failure into this whole function silently REJECTING
+// instead. Confirmed as a real risk class (not hypothetical) during the
+// T3 "Invalid page request" investigation (2026-12-01): every getPage
+// call in this file already has its own try/catch, so a reject reaching
+// Promise.all in ai-analysis.service.ts's color-contrast-fix page loop
+// has to be coming from somewhere a try/catch doesn't cover -- a finally
+// block's own throw is exactly that. destroy() failing to tear down an
+// already-finished pdfjs document has no bearing on whether THIS call's
+// own result is valid, so it's logged and swallowed here, never allowed
+// to replace that result.
+function destroySafely(doc: pdfjsLib.PDFDocumentProxy, context: string): Promise<void> {
+  return Promise.resolve(doc.destroy()).catch((err: unknown) => {
+    logger.warn(`[ColorContrastVerification] ${context}: pdfjsDoc.destroy() failed (non-fatal, already-computed result is unaffected)`, err);
+  });
+}
 
 // Must match PdfContrastValidator's own render scale — the sampled region
 // only lines up with the original detection if both render at the same scale.
@@ -186,7 +206,7 @@ export async function verifyContrastInRegion(
   } catch {
     return null;
   } finally {
-    if (pdfjsDoc) await pdfjsDoc.destroy();
+    if (pdfjsDoc) await destroySafely(pdfjsDoc, 'verifyContrastInRegion');
   }
 }
 
@@ -241,7 +261,7 @@ export async function verifyStillNoDetectableInk(
   } catch {
     return null;
   } finally {
-    if (pdfjsDoc) await pdfjsDoc.destroy();
+    if (pdfjsDoc) await destroySafely(pdfjsDoc, 'verifyStillNoDetectableInk');
   }
 }
 
@@ -321,6 +341,6 @@ export async function verifyBackplateContrast(
   } catch {
     return null;
   } finally {
-    if (pdfjsDoc) await pdfjsDoc.destroy();
+    if (pdfjsDoc) await destroySafely(pdfjsDoc, 'verifyBackplateContrast');
   }
 }
