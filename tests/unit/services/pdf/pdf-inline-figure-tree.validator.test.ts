@@ -10,7 +10,7 @@
  * /K array with an exact one-slot gap at its own MCID position.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFDict } from 'pdf-lib';
+import { PDFArray, PDFDocument, PDFName, PDFDict, PDFRef } from 'pdf-lib';
 import { pdfInlineFigureTreeValidator } from '../../../../src/services/pdf/validators/pdf-inline-figure-tree.validator';
 import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 
@@ -81,6 +81,26 @@ describe('PdfInlineFigureTreeValidator', () => {
 
     expect(result.metadata).toEqual({ totalFigures: 1, disconnectedFigures: 0 });
     expect(result.issues).toHaveLength(0);
+  });
+
+  it('checks a custom tag that /RoleMap maps to /Figure, and ignores the same tag when unmapped', async () => {
+    const retag = async (mapToFigure: boolean) => {
+      const parsedPdf = await buildDoc({ connected: false });
+      const doc = parsedPdf.pdfLibDoc;
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+      const nums = (root.get(PDFName.of('ParentTree')) as PDFDict).get(PDFName.of('Nums')) as PDFArray;
+      const figure = doc.context.lookup((nums.get(1) as PDFArray).get(1) as PDFRef, PDFDict);
+      figure.set(PDFName.of('S'), PDFName.of('InlineGraphic'));
+      if (mapToFigure) root.set(PDFName.of('RoleMap'), doc.context.obj({ InlineGraphic: PDFName.of('Figure') }));
+      return pdfInlineFigureTreeValidator.validate(parsedPdf);
+    };
+
+    const mapped = await retag(true);
+    expect(mapped.metadata).toEqual({ totalFigures: 1, disconnectedFigures: 1 });
+    expect(mapped.issues.map((i) => i.code)).toEqual(['INLINE-FIGURE-DISCONNECTED']);
+
+    const unmapped = await retag(false);
+    expect(unmapped.metadata).toEqual({ totalFigures: 0, disconnectedFigures: 0 });
   });
 
   it('detects the same disconnection through a hierarchical /Kids-based ParentTree, not just a flat /Nums array', async () => {

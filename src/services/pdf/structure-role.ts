@@ -47,6 +47,12 @@ export function resolveStructureRole(type: string, roleMap: ReadonlyMap<string, 
   return role;
 }
 
+/** A structure element's /S resolved through `resolve`, or undefined when it has no /S name. */
+export function elementRole(dict: PDFDict, resolve: (rawType: string) => string): string | undefined {
+  const s = dict.get(PDFName.of('S'));
+  return s instanceof PDFName ? resolve(s.decodeText()) : undefined;
+}
+
 /** The role resolver for a document: reads its /RoleMap once (an empty map when it has no structure tree). */
 export function documentRoleResolver(context: PDFContext, structTreeRoot: PDFDict | undefined): (rawType: string) => string {
   const roleMap = structTreeRoot ? readRoleMap(context, structTreeRoot) : new Map<string, string>();

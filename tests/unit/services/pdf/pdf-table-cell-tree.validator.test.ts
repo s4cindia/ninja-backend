@@ -10,7 +10,7 @@
  * across 5 different pages/tables.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFDict } from 'pdf-lib';
+import { PDFArray, PDFDocument, PDFName, PDFDict, PDFRef } from 'pdf-lib';
 import { pdfTableCellTreeValidator } from '../../../../src/services/pdf/validators/pdf-table-cell-tree.validator';
 import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 
@@ -135,6 +135,27 @@ describe('PdfTableCellTreeValidator', () => {
     expect(rowIssues[0].pageNumber).toBe(1);
     // Derived from the row's own first (lowest-MCID) cell, mc0.
     expect(rowIssues[0].element).toBe('tablerow_p1_mc0');
+  });
+
+  it('checks custom tags that /RoleMap maps to /TD and /TR, and ignores the same tags when unmapped', async () => {
+    const retag = async (mapped: boolean) => {
+      const parsedPdf = await buildDoc({ connected: true, orphanRow: true });
+      const doc = parsedPdf.pdfLibDoc;
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+      const nums = (root.get(PDFName.of('ParentTree')) as PDFDict).get(PDFName.of('Nums')) as PDFArray;
+      const cells = (nums.get(1) as PDFArray).asArray().map((r) => doc.context.lookup(r as PDFRef, PDFDict));
+      for (const cell of cells) cell.set(PDFName.of('S'), PDFName.of('Cell'));
+      doc.context.lookup(cells[0].get(PDFName.of('P')) as PDFRef, PDFDict).set(PDFName.of('S'), PDFName.of('Row'));
+      if (mapped) root.set(PDFName.of('RoleMap'), doc.context.obj({ Cell: PDFName.of('TD'), Row: PDFName.of('TR') }));
+      return pdfTableCellTreeValidator.validate(parsedPdf);
+    };
+
+    const withMap = await retag(true);
+    expect(withMap.metadata).toEqual({ totalCells: 3, disconnectedCells: 3, totalRows: 1, disconnectedRows: 1 });
+    expect(withMap.issues.filter((i) => i.code === 'TABLE-ROW-DISCONNECTED')).toHaveLength(1);
+
+    const withoutMap = await retag(false);
+    expect(withoutMap.metadata).toEqual({ totalCells: 0, disconnectedCells: 0, totalRows: 0, disconnectedRows: 0 });
   });
 
   it('does not flag a /TR that IS reachable from the structure tree root', async () => {

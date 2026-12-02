@@ -112,6 +112,7 @@ import { imageExtractorService } from '../image-extractor.service';
 import { decodePageContent } from '../pdf-content-stream-io';
 import { locateMcidBoundingBoxes, type FormXObjectInfo } from '../mcid-bounding-box';
 import { logger } from '../../../lib/logger';
+import { documentRoleResolver, elementRole } from '../structure-role';
 
 export interface FigureStructTreeValidationResult {
   issues: AuditIssue[];
@@ -143,6 +144,7 @@ class PdfFigureStructTreeValidator {
     if (!root) {
       return { issues, metadata: { totalFigures: 0, figuresWithAlternate: 0, figuresCoveredByImagePath: 0, figuresMissingAlternate: 0 } };
     }
+    const resolveRole = documentRoleResolver(doc.context, root);
 
     // Every Figure the image-based path (pdf-alttext.validator.ts) already
     // resolves to a real image, regardless of whether that image has alt
@@ -187,7 +189,8 @@ class PdfFigureStructTreeValidator {
 
       const ownPage = pageInfoFor(node.get(PDFName.of('Pg'))) ?? inheritedPage;
 
-      if (node.get(PDFName.of('S'))?.toString() === '/Figure') {
+      // Resolved through /RoleMap: a custom tag mapped to /Figure is a Figure.
+      if (elementRole(node, resolveRole) === 'Figure') {
         totalFigures++;
         if (this.hasAlternate(node)) {
           withAlternate++;

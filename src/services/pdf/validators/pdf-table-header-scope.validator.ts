@@ -33,6 +33,7 @@ import { PDFName, PDFDict, PDFArray, PDFRef } from 'pdf-lib';
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';
 import { logger } from '../../../lib/logger';
+import { documentRoleResolver, elementRole } from '../structure-role';
 
 export interface TableHeaderScopeValidationResult {
   issues: AuditIssue[];
@@ -59,6 +60,9 @@ class PdfTableHeaderScopeValidator {
     if (!root) {
       return { issues, metadata: { totalTables: 0, tablesWithMissingScope: 0, totalThCells: 0, thCellsMissingScope: 0 } };
     }
+    // Table, section, row and header-cell checks match on the role /S resolves
+    // to through /RoleMap: a custom tag mapped to /Table, /TR or /TH is that element.
+    const resolveRole = documentRoleResolver(doc.context, root);
 
     const perPageTableIndex = new Map<number, number>();
     const seen = new Set<string>();
@@ -94,7 +98,7 @@ class PdfTableHeaderScopeValidator {
       }
       if (!(node instanceof PDFDict)) return;
 
-      if (node.get(PDFName.of('S'))?.toString() === '/Table') {
+      if (elementRole(node, resolveRole) === 'Table') {
         const directPage = this.resolvePageNumber(doc, node.get(PDFName.of('Pg')));
         const pageNumber = directPage ?? this.resolvePageNumber(doc, this.findPageRefInSubtree(doc, node));
 
@@ -105,7 +109,7 @@ class PdfTableHeaderScopeValidator {
           const tableIndex = perPageTableIndex.get(pageNumber) ?? 0;
           perPageTableIndex.set(pageNumber, tableIndex + 1);
 
-          const missing = this.findThCellsMissingScope(doc, node);
+          const missing = this.findThCellsMissingScope(doc, node, resolveRole);
           totalThCells += missing.total;
           thCellsMissingScope += missing.missing;
           if (missing.missing > 0) {
@@ -156,7 +160,11 @@ class PdfTableHeaderScopeValidator {
    * the table -- a partially tagged or malformed table would have silently
    * hidden every one of its genuinely still-missing /Scope cells).
    */
-  private findThCellsMissingScope(doc: ParsedPDF['pdfLibDoc'], table: PDFDict): { total: number; missing: number } {
+  private findThCellsMissingScope(
+    doc: ParsedPDF['pdfLibDoc'],
+    table: PDFDict,
+    resolveRole: (rawType: string) => string,
+  ): { total: number; missing: number } {
     let total = 0;
     let missing = 0;
     const allIds = new Set<string>();
@@ -171,7 +179,7 @@ class PdfTableHeaderScopeValidator {
       }
       const row = rowRef instanceof PDFRef ? doc.context.lookup(rowRef) : rowRef;
       if (!(row instanceof PDFDict)) return;
-      const tag = row.get(PDFName.of('S'))?.toString().replace(/^\//, '');
+      const tag = elementRole(row, resolveRole);
 
       if (tag === 'THead' || tag === 'TBody' || tag === 'TFoot') {
         const k = row.get(PDFName.of('K'));
@@ -190,7 +198,7 @@ class PdfTableHeaderScopeValidator {
         if (ownId) allIds.add(ownId);
         const headerIds = this.getHeadersIds(doc, cell);
         if (headerIds) headersArraysFound.push(headerIds);
-        if (cell.get(PDFName.of('S'))?.toString().replace(/^\//, '') !== 'TH') continue;
+        if (elementRole(cell, resolveRole) !== 'TH') continue;
         total++;
         if (!this.hasScopeAttribute(doc, cell)) missing++;
       }
