@@ -1912,12 +1912,24 @@ class AiAnalysisService {
    *
    * Returns the analyzeJob-shaped result built entirely from what is
    * already stored (zero AI calls) when every CURRENT issue already has a
-   * fingerprint-matching AiAnalysis row -- an exact-match check, never a
-   * guess: one gap is enough to fall back to a real analyzeJob call, which
-   * the caller does whenever this returns null. Only ever worth calling
-   * for round 1 -- every later round has a genuine reason to re-analyze
-   * (that round's own apply+reaudit changed the issue set), so this always
-   * returns null once anything has actually changed.
+   * fingerprint-matching AiAnalysis row AND round 1's own effective modes
+   * (colorContrastMode/altTextMode/linkTextMode/bookmarkMode/tableFixMode,
+   * after session overrides and the untagged-PDF downgrade) exactly match
+   * the modes stored alongside the upload-time analysis that actually
+   * produced those rows -- an exact-match check on both axes, never a
+   * guess: one gap or one mode mismatch is enough to fall back to a real
+   * analyzeJob call, which the caller does whenever this returns null
+   * (and which will itself overwrite the stored modes with round 1's own,
+   * so a later round sees the new baseline). A fingerprint match alone
+   * says nothing about mode -- buildIssueFingerprint encodes only the
+   * issue's own identity -- so without the mode check, a session override
+   * or tenant-config change landing between the upload-time pass and this
+   * Auto Mode start would silently reuse suggestions produced under a
+   * DIFFERENT mode (e.g. reusing a guidance-only contrast suggestion as if
+   * it were an apply-to-pdf fix). Only ever worth calling for round 1 --
+   * every later round has a genuine reason to re-analyze (that round's own
+   * apply+reaudit changed the issue set), so this always returns null once
+   * anything has actually changed.
    *
    * Resets job.output.aiAnalysisStats to a zero-cost snapshot on a
    * successful reuse (preserving altTextGuardRejections' own cumulative
@@ -1938,6 +1950,7 @@ class AiAnalysisService {
     altTextMode: 'apply-to-pdf' | 'guidance-only';
     linkTextMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
     bookmarkMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
+    tableFixMode: 'apply-to-pdf' | 'guidance-only' | 'summaries-to-pdf-headers-as-guidance';
   } | null> {
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job || job.status !== 'COMPLETED') return null;
@@ -1971,6 +1984,35 @@ class AiAnalysisService {
       if (parsedLight) await pdfParserService.close(parsedLight).catch(() => {});
     }
 
+    // A fingerprint match (below) only confirms the issue ITSELF is
+    // unchanged -- buildIssueFingerprint encodes code/element/page/
+    // boundingBox, never the mode the stored suggestion was produced
+    // under. Without this check, a session override (or a tenant-config
+    // change) flipping e.g. colorContrastMode from 'guidance-only' to
+    // 'apply-to-pdf' between the upload-time pass and this Auto Mode
+    // start would silently reuse guidance-only suggestions as if they
+    // were apply-to-pdf fixes (or vice versa). effectiveAiRemediationModes
+    // is written by analyzeJob itself (see its own write site) alongside
+    // aiAnalysisStats, so it always reflects the SAME pass that actually
+    // produced the AiAnalysis rows being considered for reuse here.
+    const storedModes = output?.effectiveAiRemediationModes as Partial<{
+      colorContrastMode: AiRemediationConfig['colorContrastMode'];
+      altTextMode: AiRemediationConfig['altTextMode'];
+      linkTextMode: AiRemediationConfig['linkTextMode'];
+      bookmarkMode: AiRemediationConfig['bookmarkMode'];
+      tableFixMode: AiRemediationConfig['tableFixMode'];
+    }> | undefined;
+    if (
+      !storedModes ||
+      storedModes.colorContrastMode !== config.colorContrastMode ||
+      storedModes.altTextMode !== config.altTextMode ||
+      storedModes.linkTextMode !== config.linkTextMode ||
+      storedModes.bookmarkMode !== config.bookmarkMode ||
+      storedModes.tableFixMode !== config.tableFixMode
+    ) {
+      return null; // modes differ (or predate this field entirely) -- fall back to a real analyzeJob call
+    }
+
     const existingRows = await prisma.aiAnalysis.findMany({
       where: { jobId },
       select: { issueFingerprint: true },
@@ -1986,6 +2028,13 @@ class AiAnalysisService {
       const latestOutput = (latestJob?.output ?? {}) as Record<string, unknown>;
       const priorAltTextGuardRejections =
         (latestOutput.aiAnalysisStats as { altTextGuardRejections?: number } | undefined)?.altTextGuardRejections ?? 0;
+      // Left unchanged, NOT reset to 0 -- see analyzeJob's own
+      // priorCumulativeCostUsd comment: this round genuinely added $0 new
+      // cost, but the job's own lifetime total (comparison-study.service.ts's
+      // ninjaAiCostUsd) must still reflect the upload-time analysis's own
+      // already-incurred real cost.
+      const priorCumulativeCostUsd =
+        (latestOutput.aiAnalysisStats as { cumulativeCostUsd?: number } | undefined)?.cumulativeCostUsd ?? 0;
       await prisma.job.update({
         where: { id: jobId },
         data: {
@@ -1996,6 +2045,7 @@ class AiAnalysisService {
               claude: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: 0 },
               totalTokens: 0,
               totalCostUsd: 0,
+              cumulativeCostUsd: priorCumulativeCostUsd,
               analyzedAt: new Date().toISOString(),
               serviceStatus: 'ok' as const,
               serviceError: null,
@@ -2017,6 +2067,7 @@ class AiAnalysisService {
       altTextMode: config.altTextMode,
       linkTextMode: config.linkTextMode,
       bookmarkMode: config.bookmarkMode,
+      tableFixMode: config.tableFixMode,
     };
   }
 
@@ -2047,6 +2098,9 @@ class AiAnalysisService {
     linkTextMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
     /** Same rationale as colorContrastMode above, for bookmarkMode. */
     bookmarkMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
+    /** Same rationale as colorContrastMode above, for tableFixMode -- also
+     * reflects the untagged-PDF force-downgrade to 'guidance-only' below. */
+    tableFixMode: 'apply-to-pdf' | 'guidance-only' | 'summaries-to-pdf-headers-as-guidance';
   }> {
     logger.info(`[AiAnalysis] Starting analysis for job ${jobId}`);
 
@@ -2090,7 +2144,7 @@ class AiAnalysisService {
       await prisma.aiAnalysis.deleteMany({ where: { jobId } }).catch((err) => {
         logger.warn(`[AiAnalysis] Failed to prune stale suggestions for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       });
-      return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode };
+      return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode };
     }
 
     // Load PDF from storage — prefer the remediated (Adobe-tagged) file if available
@@ -2442,6 +2496,18 @@ class AiAnalysisService {
         // (2026-11-27 -- the per-round-only count silently lost those).
         const priorAltTextGuardRejections =
           (latestOutput.aiAnalysisStats as { altTextGuardRejections?: number } | undefined)?.altTextGuardRejections ?? 0;
+        // Review finding on PR #951: totalCostUsd below is per-PASS (this
+        // call's own spend only, by design -- see its own comment), but
+        // comparison-study.service.ts's own cost report reads it as if it
+        // were the JOB's lifetime total. tryReuseFreshAnalysis zeroing
+        // totalCostUsd for a reused round 1 (correctly -- that round truly
+        // spent $0) would otherwise silently erase the upload-time
+        // analysis's own already-incurred real cost from that report.
+        // cumulativeCostUsd accumulates the same way altTextGuardRejections
+        // does above -- added to by a real pass's own new spend, left
+        // unchanged (never reset) by a reused pass.
+        const priorCumulativeCostUsd =
+          (latestOutput.aiAnalysisStats as { cumulativeCostUsd?: number } | undefined)?.cumulativeCostUsd ?? 0;
         const aiAnalysisStats = {
           gemini: {
             promptTokens: statsAcc.geminiPrompt,
@@ -2457,6 +2523,9 @@ class AiAnalysisService {
           },
           totalTokens: statsAcc.geminiPrompt + statsAcc.geminiCompletion + statsAcc.claudePrompt + statsAcc.claudeCompletion,
           totalCostUsd: Math.round((geminiCostUsd + claudeCostUsd) * 1_000_000) / 1_000_000,
+          // See priorCumulativeCostUsd's own comment above -- the job's
+          // lifetime AI cost, never reset by a reused round.
+          cumulativeCostUsd: Math.round((priorCumulativeCostUsd + geminiCostUsd + claudeCostUsd) * 1_000_000) / 1_000_000,
           analyzedAt: new Date().toISOString(),
           // Distinguishes "few issues needed AI help" from "AI service was unreachable" —
           // both look identical in the analyzed/skipped counts alone.
@@ -2466,10 +2535,25 @@ class AiAnalysisService {
           // accumulates instead of overwriting like every other field here.
           altTextGuardRejections: priorAltTextGuardRejections + altTextGuardRejections,
         };
+        // Persisted alongside aiAnalysisStats, overwritten wholesale each
+        // pass (same convention as aiAnalysisStats itself -- only the most
+        // recent analysis's own effective modes matter). Lets
+        // tryReuseFreshAnalysis confirm round 1 would run under the SAME
+        // effective modes the upload-time analysis that actually produced
+        // these AiAnalysis rows ran under, before reusing them -- a
+        // fingerprint match alone says nothing about mode, since
+        // buildIssueFingerprint encodes only the issue's own identity.
+        const effectiveAiRemediationModes = {
+          colorContrastMode: config.colorContrastMode,
+          altTextMode: config.altTextMode,
+          linkTextMode: config.linkTextMode,
+          bookmarkMode: config.bookmarkMode,
+          tableFixMode: config.tableFixMode,
+        };
 
         await prisma.job.update({
           where: { id: jobId },
-          data: { output: { ...latestOutput, aiAnalysisStats } as Prisma.InputJsonObject },
+          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes } as Prisma.InputJsonObject },
         });
         logger.info(`[AiAnalysis] Token stats saved for job ${jobId}: ${aiAnalysisStats.totalTokens} tokens, $${aiAnalysisStats.totalCostUsd}`);
       } catch (statsErr) {
@@ -2492,6 +2576,7 @@ class AiAnalysisService {
         altTextMode: config.altTextMode,
         linkTextMode: config.linkTextMode,
         bookmarkMode: config.bookmarkMode,
+        tableFixMode: config.tableFixMode,
       };
     } finally {
       if (parsed?.parsedPdf) {

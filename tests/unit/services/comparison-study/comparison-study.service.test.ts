@@ -297,7 +297,11 @@ describe('comparison-study.service', () => {
         pdfxtPageCount: 20,
         pdfxtCostUsd: 5,
         pdfxtPacResult: { ran: true, failures: [] },
-        job: { output: { aiAnalysisStats: { totalCostUsd: 0.08 } } },
+        // cumulativeCostUsd, not totalCostUsd -- see getTrialReport's own
+        // JobOutputForReporting comment (PR #951: totalCostUsd is zeroed
+        // whenever round 1 reuses the upload-time analysis, cumulativeCostUsd
+        // isn't).
+        job: { output: { aiAnalysisStats: { cumulativeCostUsd: 0.08 } } },
       });
 
       const report = await getTrialReport('trial-1');
@@ -311,6 +315,38 @@ describe('comparison-study.service', () => {
       expect(report.pdfxt.pagesPerHour).toBe(20);
       expect(report.pdfxt.costUsd).toBe(5);
       expect(report.pdfxt.pacFailureCount).toBe(0);
+    });
+
+    // Review finding on PR #951: Auto Mode's round 1 can reuse the
+    // upload-time analysis instead of re-running it (tryReuseFreshAnalysis),
+    // which correctly zeroes totalCostUsd (that round's own real spend was
+    // genuinely $0) but must not lose the upload-time analysis's own
+    // already-incurred real cost from this report.
+    it('still reports the upload-time analysis cost after a reused Auto Mode round zeroed totalCostUsd', async () => {
+      mockPrisma.comparisonTrial.findUniqueOrThrow.mockResolvedValue({
+        id: 'trial-6',
+        sourceFileName: 'sample.pdf',
+        contentType: 'text-dominant',
+        ninjaActiveMs: 30 * 60 * 1000,
+        ninjaGpuCostUsd: 0.42,
+        ninjaPacResult: null,
+        pdfxtTimeMs: null,
+        pdfxtPageCount: 20,
+        pdfxtCostUsd: null,
+        pdfxtPacResult: null,
+        job: {
+          output: {
+            // Shape tryReuseFreshAnalysis actually writes for a reused
+            // round: totalCostUsd zeroed, cumulativeCostUsd carrying the
+            // upload-time analysis's own real cost forward unchanged.
+            aiAnalysisStats: { totalCostUsd: 0, cumulativeCostUsd: 0.08 },
+          },
+        },
+      });
+
+      const report = await getTrialReport('trial-6');
+
+      expect(report.ninja.costUsd).toBeCloseTo(0.5); // 0.08 upload-time AI cost + 0.42 GPU, not 0 + 0.42
     });
 
     it('returns null pages/hour when time or page count is missing', async () => {
