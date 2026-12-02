@@ -1,7 +1,7 @@
 import { Job } from 'bullmq';
 import { Prisma } from '@prisma/client';
 import { PDFDocument, PDFName, PDFString, PDFDict, PDFArray, PDFRef } from 'pdf-lib';
-import { JobData, JobResult, JOB_TYPES } from '../../queues';
+import { JobData, JobResult, JOB_TYPES, ACCESSIBILITY_LOCK_DURATION_MS } from '../../queues';
 import { queueService } from '../../services/queue.service';
 import { pdfAuditService } from '../../services/pdf/pdf-audit.service';
 import { autoTagIfNeeded } from '../../services/pdf/pdf-auto-tag-orchestrator.service';
@@ -157,7 +157,8 @@ export function computeTimingSummary(input: Record<string, unknown>, jobStartedA
 }
 
 export async function processAccessibilityJob(
-  job: Job<JobData, JobResult>
+  job: Job<JobData, JobResult>,
+  token?: string,
 ): Promise<JobResult> {
   const { type, fileId } = job.data;
   const jobId = job.id || job.name;
@@ -172,7 +173,7 @@ export async function processAccessibilityJob(
       return await processPdfAccessibility(job);
 
     case JOB_TYPES.EPUB_ACCESSIBILITY:
-      return await processEpubAccessibility(job);
+      return await processEpubAccessibility(job, token);
 
     case JOB_TYPES.BATCH_VALIDATION:
       return await processBatchValidation(job);
@@ -554,14 +555,24 @@ async function processPdfAccessibility(
  * with the same output and the File PROCESSED, or FAILED and ERROR.
  */
 async function processEpubAccessibility(
-  job: Job<JobData, JobResult>
+  job: Job<JobData, JobResult>,
+  token?: string,
 ): Promise<JobResult> {
   const dbJobId = ((job.data.options as { dbJobId?: string } | undefined)?.dbJobId) || job.id || job.name;
   if (!job.data.fileId) throw new Error(`EPUB audit job ${dbJobId} has no fileId`);
 
   const file = await loadEpubAuditFile(job.data.fileId);
   await job.updateProgress(20);
-  const output = await runEpubAuditForJob(dbJobId, file);
+  // While EPUBCheck and Ace run (up to ~11 min for Ace alone), renew this
+  // job's lock explicitly on every heartbeat, so a stalled-job check never
+  // hands it to another worker, and keep its BullMQ progress moving.
+  const startedAt = Date.now();
+  const output = await runEpubAuditForJob(dbJobId, file, {
+    onHeartbeat: async () => {
+      if (token) await job.extendLock(token, ACCESSIBILITY_LOCK_DURATION_MS);
+      await job.updateProgress({ stage: 'auditing', elapsedSeconds: Math.round((Date.now() - startedAt) / 1000) });
+    },
+  });
   await job.updateProgress(100);
 
   return { success: true, data: output };

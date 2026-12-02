@@ -2,8 +2,7 @@ import { Request, Response } from 'express';
 import { nanoid } from 'nanoid';
 import { FileStatus } from '@prisma/client';
 import { epubAuditService } from '../services/epub/epub-audit.service';
-import { runEpubAuditInProcess, type EpubAuditFile } from '../services/epub/epub-audit-job.service';
-import { areQueuesAvailable, getAccessibilityQueue, JOB_TYPES } from '../queues';
+import { enqueueEpubAudit } from '../services/epub/epub-audit-job.service';
 import { remediationService } from '../services/epub/remediation.service';
 import { autoRemediationService } from '../services/epub/auto-remediation.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -2739,31 +2738,3 @@ Return JSON only (no markdown):
   },
 };
 
-/**
- * Hands the audit to the worker process (accessibility queue), the way PDF
- * audits go; without Redis (local development) it runs in this process.
- * One attempt, as before: the old in-process path never retried, and a
- * retry after an Ace timeout would only multiply the wait.
- */
-async function enqueueEpubAudit(
-  job: { id: string; tenantId: string; userId: string },
-  file: EpubAuditFile,
-): Promise<void> {
-  if (areQueuesAvailable()) {
-    await getAccessibilityQueue().add(
-      'epub-audit',
-      {
-        type: JOB_TYPES.EPUB_ACCESSIBILITY,
-        tenantId: job.tenantId,
-        userId: job.userId,
-        fileId: file.id,
-        options: { dbJobId: job.id, fileName: file.originalName },
-      },
-      { jobId: job.id, attempts: 1 },
-    );
-    logger.info(`[EPUB] Job ${job.id} (from fileId ${file.id}) enqueued for audit in the worker`);
-  } else {
-    logger.warn(`[EPUB] Redis not available -- auditing job ${job.id} in-process`);
-    await runEpubAuditInProcess(job.id, file);
-  }
-}

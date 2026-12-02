@@ -151,6 +151,11 @@ describe('releaseEpub', () => {
     expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['EPUB_CHECKS_NOT_PASSED']);
   });
 
+  it('shows the build-status provider reason, e.g. Ace not run (5b-2)', async () => {
+    given({ built: { checksPassed: false, problem: { code: 'ACE_NOT_RUN', message: 'Ace did not run on the EPUB (timeout).' } } });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['ACE_NOT_RUN']);
+  });
+
   it('asks the build-status seam about the active certification', async () => {
     given();
     const getBuildStatus = vi.fn().mockResolvedValue({ checksPassed: true });

@@ -1,0 +1,359 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createHash } from 'crypto';
+import JSZip from 'jszip';
+import { buildTaggedPdf, mc } from './fixtures/build-tagged-pdf';
+
+// ─── In-memory stand-ins ─────────────────────────────────────────────────
+
+const h = vi.hoisted(() => {
+  type Row = Record<string, unknown> & { id: string };
+  const db = {
+    epubBuild: new Map<string, Row>(),
+    job: new Map<string, Row>(),
+    jobCertification: new Map<string, Row>(),
+    file: new Map<string, Row>(),
+  };
+  let seq = 0;
+  const matches = (row: Row, where: Record<string, unknown>) =>
+    Object.entries(where).every(([k, v]) =>
+      v && typeof v === 'object' && 'in' in (v as object) ? (v as { in: unknown[] }).in.includes(row[k]) : row[k] === v);
+  const model = (name: keyof typeof db) => ({
+    findUnique: vi.fn(async ({ where }: { where: { id: string } }) => db[name].get(where.id) ?? null),
+    findUniqueOrThrow: vi.fn(async ({ where }: { where: { id: string } }) => {
+      const row = db[name].get(where.id);
+      if (!row) throw new Error(`${name} ${where.id} not found`);
+      return row;
+    }),
+    findFirst: vi.fn(async ({ where }: { where: Record<string, unknown> }) =>
+      [...db[name].values()].filter((r) => matches(r, where)).pop() ?? null),
+    create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+      const row: Row = {
+        status: name === 'epubBuild' ? 'QUEUED' : undefined,
+        createdAt: new Date(),
+        ...data,
+        id: (data.id as string) ?? `${name}-${++seq}`,
+      };
+      db[name].set(row.id, row);
+      return row;
+    }),
+    update: vi.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+      const row = db[name].get(where.id);
+      if (!row) throw new Error(`${name} ${where.id} not found`);
+      Object.assign(row, data);
+      return row;
+    }),
+    updateMany: vi.fn(async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+      const rows = [...db[name].values()].filter((r) => matches(r, where));
+      rows.forEach((r) => Object.assign(r, data));
+      return { count: rows.length };
+    }),
+  });
+  const prisma: Record<string, unknown> = {
+    epubBuild: model('epubBuild'),
+    job: model('job'),
+    jobCertification: model('jobCertification'),
+    file: model('file'),
+    $executeRaw: vi.fn(async () => 0),
+  };
+  prisma.$transaction = vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma));
+  return {
+    db, prisma,
+    certificationState: vi.fn(),
+    downloadFile: vi.fn(),
+    uploads: [] as { key: string; buffer: Buffer }[],
+    queueAdd: vi.fn(async () => ({})),
+    queueGetJob: vi.fn(),
+    queuesAvailable: vi.fn(() => true),
+    enqueueEpubAudit: vi.fn(async () => {}),
+  };
+});
+
+vi.mock('../../../../src/lib/prisma', () => ({ default: h.prisma, prisma: h.prisma }));
+vi.mock('../../../../src/services/certification/certification.service', () => ({ getCertificationState: h.certificationState }));
+vi.mock('../../../../src/services/storage/file-storage.service', () => ({ fileStorageService: { downloadFile: h.downloadFile } }));
+vi.mock('../../../../src/services/s3.service', () => ({
+  s3Service: {
+    isConfigured: () => true,
+    uploadBuffer: vi.fn(async (tenantId: string, fileName: string, buffer: Buffer) => {
+      const key = `uploads/${tenantId}/1-${fileName}`;
+      h.uploads.push({ key, buffer });
+      return key;
+    }),
+  },
+}));
+vi.mock('../../../../src/queues', () => ({
+  areQueuesAvailable: h.queuesAvailable,
+  getEpubBuildQueue: () => ({ add: h.queueAdd, getJob: h.queueGetJob }),
+}));
+vi.mock('../../../../src/services/epub/epub-audit-job.service', () => ({ enqueueEpubAudit: h.enqueueEpubAudit }));
+
+import {
+  startEpubBuild, runEpubBuild, epubBuildConverter, placeholderUuidFor, epubFileNameFor, epubIsbnDigits,
+} from '../../../../src/services/epub-from-pdf/epub-build.service';
+import { epubFromPdfConfig } from '../../../../src/config/epub-from-pdf.config';
+
+const minutesAgo = (m: number) => new Date(Date.now() - m * 60 * 1000);
+
+// ─── Fixtures ────────────────────────────────────────────────────────────
+
+const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+
+async function bookPdf(options: { lang?: string; emptyAlt?: boolean } = {}): Promise<Uint8Array> {
+  return buildTaggedPdf({
+    lang: options.lang,
+    title: 'Synthetic Book',
+    pages: [mc('H1', 0, 'Chapter One', '{F2}', 720) + mc('P', 1, 'First paragraph of invented text.', '{F1}', 700)],
+    tree: [{
+      tag: 'Document',
+      kids: [
+        { tag: 'H1', kids: [{ mcid: 0 }] },
+        options.emptyAlt ? { tag: 'Figure', alt: '', kids: [{ mcid: 1 }] } : { tag: 'P', kids: [{ mcid: 1 }] },
+      ],
+    }],
+  });
+}
+
+function seed(pdf: Uint8Array, job: Record<string, unknown> = {}) {
+  h.db.job.set('pdf-1', {
+    id: 'pdf-1', tenantId: 'tenant-1', userId: 'exec-1', productId: 'product-1', assignedById: 'tl-1', assignedAt: new Date(0),
+    type: 'PDF_ACCESSIBILITY', input: { fileName: 'Some Book.pdf' }, output: { remediatedFileUrl: 'remediated/key.pdf', score: 97 },
+    epubIsbn: null, ...job,
+  });
+  const cert = { id: 'cert-1', jobId: 'pdf-1', pdfSha256: sha(pdf), remediatedFileRef: 'remediated/key.pdf', revokedAt: null };
+  h.db.jobCertification.set('cert-1', cert);
+  h.certificationState.mockResolvedValue({ active: cert, history: [cert] });
+  h.downloadFile.mockResolvedValue(Buffer.from(pdf));
+}
+
+const request = { pdfJobId: 'pdf-1', certificationId: 'cert-1', trigger: 'certification' as const, requestedById: null };
+
+async function queuedBuild(): Promise<string> {
+  const { buildId } = await startEpubBuild(request);
+  return buildId;
+}
+
+beforeEach(() => {
+  Object.values(h.db).forEach((m) => m.clear());
+  h.uploads.length = 0;
+  vi.clearAllMocks();
+  h.queuesAvailable.mockReturnValue(true);
+  h.enqueueEpubAudit.mockResolvedValue(undefined);
+  h.queueGetJob.mockResolvedValue({ getState: async () => 'waiting' });
+});
+
+// ─── Requesting ──────────────────────────────────────────────────────────
+
+describe('startEpubBuild', () => {
+  it('records a QUEUED build against the certified hash and queues it once, with no retries', async () => {
+    const pdf = await bookPdf({ lang: 'en' });
+    seed(pdf);
+    const { buildId, created } = await startEpubBuild(request);
+
+    expect(created).toBe(true);
+    expect(h.db.epubBuild.get(buildId)).toMatchObject({
+      status: 'QUEUED', tenantId: 'tenant-1', pdfJobId: 'pdf-1', certificationId: 'cert-1', pdfSha256: sha(pdf), trigger: 'certification',
+    });
+    expect(h.queueAdd).toHaveBeenCalledWith('epub-build', { buildId }, { jobId: `epub-build-${buildId}`, attempts: 1 });
+  });
+
+  it('returns the build already queued or running instead of starting a second one', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    const second = await startEpubBuild({ ...request, trigger: 'manual', requestedById: 'tl-1' });
+
+    expect(second).toEqual({ buildId: first.buildId, created: false });
+    expect(h.queueAdd).toHaveBeenCalledTimes(1);
+    expect(h.db.epubBuild.size).toBe(1);
+  });
+
+  it('uses a 30-minute abandon limit by default', () => {
+    expect(epubFromPdfConfig.buildAbandonAfterMinutes).toBe(30);
+  });
+
+  it('marks a build RUNNING past the limit ABANDONED and starts a new one (a deploy killed it)', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    Object.assign(h.db.epubBuild.get(first.buildId)!, { status: 'RUNNING', startedAt: minutesAgo(epubFromPdfConfig.buildAbandonAfterMinutes + 1) });
+
+    const second = await startEpubBuild(request);
+
+    expect(second.created).toBe(true);
+    expect(second.buildId).not.toBe(first.buildId);
+    expect(h.db.epubBuild.get(first.buildId)).toMatchObject({ status: 'FAILED', errorCode: 'ABANDONED' });
+    expect(h.db.epubBuild.get(first.buildId)!.errorMessage).toMatch(/RUNNING after 30 minutes/);
+  });
+
+  it('keeps a build RUNNING within the limit', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    Object.assign(h.db.epubBuild.get(first.buildId)!, { status: 'RUNNING', startedAt: minutesAgo(epubFromPdfConfig.buildAbandonAfterMinutes - 1) });
+
+    expect(await startEpubBuild(request)).toEqual({ buildId: first.buildId, created: false });
+  });
+
+  it('never abandons a QUEUED build that is still waiting in the queue, however old', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    h.db.epubBuild.get(first.buildId)!.createdAt = minutesAgo(600);
+
+    expect(await startEpubBuild(request)).toEqual({ buildId: first.buildId, created: false });
+    expect(h.queueGetJob).toHaveBeenCalledWith(`epub-build-${first.buildId}`);
+  });
+
+  it('abandons a QUEUED build whose queue job is gone', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    h.queueGetJob.mockResolvedValueOnce(undefined);
+
+    const second = await startEpubBuild(request);
+    expect(second.created).toBe(true);
+    expect(h.db.epubBuild.get(first.buildId)).toMatchObject({ status: 'FAILED', errorCode: 'ABANDONED', errorMessage: 'Still QUEUED, but its queue job is gone.' });
+  });
+
+  it('marks the build FAILED when it cannot be queued', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    h.queueAdd.mockRejectedValueOnce(new Error('redis down'));
+    await expect(startEpubBuild(request)).rejects.toThrow('redis down');
+    expect([...h.db.epubBuild.values()][0]).toMatchObject({ status: 'FAILED', errorCode: 'ENQUEUE_FAILED' });
+  });
+
+  it('is the converter requestEpubGeneration uses', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    expect(epubBuildConverter.isAvailable()).toBe(true);
+    await epubBuildConverter.start(request);
+    expect(h.db.epubBuild.size).toBe(1);
+  });
+});
+
+// ─── Running ─────────────────────────────────────────────────────────────
+
+describe('runEpubBuild', () => {
+  it('builds the EPUB, stores it and hands it to a linked EPUB job queued for audit', async () => {
+    const pdf = await bookPdf({ lang: 'en' });
+    seed(pdf);
+    const buildId = await queuedBuild();
+
+    expect(await runEpubBuild(buildId)).toBe('SUCCEEDED');
+
+    const build = h.db.epubBuild.get(buildId)!;
+    expect(build).toMatchObject({ status: 'SUCCEEDED', stage: 'handing-off' });
+    expect((build.stats as { stages: { stage: string }[] }).stages.map((s) => s.stage))
+      .toEqual(['reading', 'model', 'images', 'writing', 'storing', 'handing-off']);
+    for (const s of (build.stats as { stages: Record<string, unknown>[] }).stages) {
+      expect(s).toMatchObject({ durationMs: expect.any(Number), maxEventLoopLagMs: expect.any(Number) });
+    }
+
+    // Stored EPUB: the bytes the row's hash describes, a real EPUB with the placeholder identifier.
+    expect(h.uploads).toHaveLength(1);
+    const epub = h.uploads[0].buffer;
+    expect(build.epubSha256).toBe(sha(epub));
+    const zip = await JSZip.loadAsync(epub);
+    expect(await zip.file('mimetype')!.async('string')).toBe('application/epub+zip');
+    const opfPath = Object.keys(zip.files).find((f) => f.endsWith('.opf'))!;
+    expect(await zip.file(opfPath)!.async('string')).toContain(`urn:uuid:${placeholderUuidFor('pdf-1')}`);
+
+    const file = h.db.file.get(build.epubFileId as string)!;
+    expect(file).toMatchObject({
+      tenantId: 'tenant-1', originalName: 'Some Book.epub', mimeType: 'application/epub+zip', size: epub.length,
+      storageType: 'S3', storagePath: h.uploads[0].key, status: 'PROCESSING',
+    });
+
+    const epubJob = h.db.job.get(build.epubJobId as string)!;
+    expect(epubJob).toMatchObject({
+      type: 'EPUB_ACCESSIBILITY', status: 'QUEUED', tenantId: 'tenant-1', userId: 'exec-1', productId: 'product-1', assignedById: 'tl-1',
+      input: expect.objectContaining({ fileId: file.id, sourcePdfJobId: 'pdf-1', sourceCertificationId: 'cert-1', sourceEpubBuildId: buildId }),
+    });
+    expect(file.latestJobId).toBe(epubJob.id);
+    // The PDF job keeps its output and gains the link.
+    expect(h.db.job.get('pdf-1')!.output).toEqual({ remediatedFileUrl: 'remediated/key.pdf', score: 97, derivedEpubJobId: epubJob.id });
+    expect(h.enqueueEpubAudit).toHaveBeenCalledWith(epubJob, file);
+  }, 60000);
+
+  it('writes the job\'s EPUB ISBN as the identifier when it is valid', async () => {
+    seed(await bookPdf({ lang: 'en' }), { epubIsbn: '978-0-306-40615-7' });
+    await runEpubBuild(await queuedBuild());
+    const zip = await JSZip.loadAsync(h.uploads[0].buffer);
+    const opf = await zip.file(Object.keys(zip.files).find((f) => f.endsWith('.opf'))!)!.async('string');
+    expect(opf).toContain('9780306406157');
+    expect(opf).not.toContain('urn:uuid:');
+  }, 60000);
+
+  it('stops before reading when the certification is no longer active', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const buildId = await queuedBuild();
+    h.certificationState.mockResolvedValue({ active: null, history: [] });
+
+    expect(await runEpubBuild(buildId)).toBe('FAILED');
+    expect(h.db.epubBuild.get(buildId)).toMatchObject({ status: 'FAILED', stage: 'reading', errorCode: 'CERTIFICATION_NOT_ACTIVE' });
+    expect(h.downloadFile).not.toHaveBeenCalled();
+    expect(h.uploads).toHaveLength(0);
+  });
+
+  it('stops when the stored PDF no longer matches the certified hash', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const buildId = await queuedBuild();
+    h.downloadFile.mockResolvedValue(Buffer.from('%PDF-1.7 changed'));
+
+    await runEpubBuild(buildId);
+    expect(h.db.epubBuild.get(buildId)).toMatchObject({ status: 'FAILED', stage: 'reading', errorCode: 'PDF_CHANGED' });
+  });
+
+  it('records the Book Model\'s refusal (no document language) with its code', async () => {
+    seed(await bookPdf());
+    const buildId = await queuedBuild();
+
+    await runEpubBuild(buildId);
+    expect(h.db.epubBuild.get(buildId)).toMatchObject({ status: 'FAILED', stage: 'model', errorCode: 'LANGUAGE_MISSING' });
+    expect(h.db.job.size).toBe(1);
+  }, 60000);
+
+  it('fails on an error-severity conversion issue and keeps the issues', async () => {
+    seed(await bookPdf({ lang: 'en', emptyAlt: true }));
+    const buildId = await queuedBuild();
+
+    await runEpubBuild(buildId);
+    const build = h.db.epubBuild.get(buildId)!;
+    expect(build).toMatchObject({ status: 'FAILED', stage: 'model', errorCode: 'CONVERSION_ERRORS' });
+    expect(build.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'FIGURE_WITHOUT_ALT', severity: 'error' })]));
+    expect(h.uploads).toHaveLength(0);
+  }, 60000);
+
+  it('marks the EPUB job and file failed when the audit cannot be queued', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const buildId = await queuedBuild();
+    h.enqueueEpubAudit.mockRejectedValueOnce(new Error('redis down'));
+
+    await runEpubBuild(buildId);
+    const build = h.db.epubBuild.get(buildId)!;
+    expect(build).toMatchObject({ status: 'FAILED', stage: 'handing-off', errorCode: 'AUDIT_ENQUEUE_FAILED' });
+    const epubJob = [...h.db.job.values()].find((j) => j.type === 'EPUB_ACCESSIBILITY')!;
+    expect(epubJob.status).toBe('FAILED');
+    expect([...h.db.file.values()][0].status).toBe('ERROR');
+  }, 60000);
+
+  it('leaves a build that is not QUEUED alone (a redelivered queue job)', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const buildId = await queuedBuild();
+    h.db.epubBuild.get(buildId)!.status = 'RUNNING';
+
+    expect(await runEpubBuild(buildId)).toBe('RUNNING');
+    expect(h.certificationState).not.toHaveBeenCalled();
+  });
+});
+
+describe('helpers', () => {
+  it('derives a stable, well-formed v4 UUID per PDF job', () => {
+    const a = placeholderUuidFor('pdf-1');
+    expect(a).toBe(placeholderUuidFor('pdf-1'));
+    expect(a).not.toBe(placeholderUuidFor('pdf-2'));
+    expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  it('names the EPUB after the PDF and normalises the ISBN', () => {
+    expect(epubFileNameFor('dir/Book.PDF')).toBe('Book.epub');
+    expect(epubFileNameFor(undefined)).toBe('document.epub');
+    expect(epubIsbnDigits('978-1-86197-271-2')).toBe('9781861972712');
+    expect(epubIsbnDigits('978-1-86197-271-3')).toBeNull();
+    expect(epubIsbnDigits(null)).toBeNull();
+  });
+});

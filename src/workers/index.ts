@@ -1,6 +1,6 @@
 import { Job, Worker } from 'bullmq';
 import { createWorker } from './base.worker';
-import { QUEUE_NAMES, QUEUE_PREFIX, BatchJobData, BatchJobResult, BatchProcessingJobData, BatchProcessingJobResult, AutoRemediationJobData, AutoRemediationJobResult, PdfBatchItemJobData, PdfBatchItemJobResult, JobData, JobResult, getBullMQConnection, getCitationQueue, getAccessibilityQueue, getAutoRemediationQueue, JOB_TYPES, areQueuesAvailable } from '../queues';
+import { QUEUE_NAMES, QUEUE_PREFIX, BatchJobData, BatchJobResult, BatchProcessingJobData, BatchProcessingJobResult, AutoRemediationJobData, AutoRemediationJobResult, PdfBatchItemJobData, PdfBatchItemJobResult, ACCESSIBILITY_LOCK_DURATION_MS, EpubBuildJobData, EpubBuildJobResult, JobData, JobResult, getBullMQConnection, getCitationQueue, getAccessibilityQueue, getAutoRemediationQueue, JOB_TYPES, areQueuesAvailable } from '../queues';
 import { autoRemediationLoopService } from '../services/pdf/auto-remediation-loop.service';
 import { concurrencyBudgetService } from '../services/pdf-batch/concurrency-budget.service';
 import { pdfBatchOrchestratorService } from '../services/pdf-batch/pdf-batch-orchestrator.service';
@@ -11,6 +11,7 @@ import { processBatchJob } from './processors/batch.processor';
 import { processBatchProcessingJob } from './processors/batch-processing.processor';
 import { processAutoRemediationJob } from './processors/auto-remediation.processor';
 import { processPdfBatchItemJob } from './processors/pdf-batch-item.processor';
+import { processEpubBuildJob } from './processors/epub-build.processor';
 import { processCitationJob } from './processors/citation.processor';
 import { startWorkflowWorker as createWorkflowQueueWorker } from '../queues/workflow.queue';
 import { processStyleJob } from './processors/style.processor';
@@ -409,7 +410,7 @@ export function startBackgroundWorkers(): void {
     queueName: QUEUE_NAMES.ACCESSIBILITY,
     processor: processAccessibilityJob,
     concurrency: 5,
-    lockDuration: 10 * 60 * 1000, // 10 min — PDF audits can be slow for large files
+    lockDuration: ACCESSIBILITY_LOCK_DURATION_MS, // 10 min — PDF audits can be slow for large files; EPUB audits also renew it while waiting for Ace
     stalledInterval: 5000, // 5 s — quickly reclaim orphaned active jobs from old server instances
   });
   if (accessibilityWorker) backgroundWorkers.push(accessibilityWorker);
@@ -532,6 +533,29 @@ export function startBackgroundWorkers(): void {
         logger.error('[PdfBatchItemWorker] Worker error:', err);
       });
       backgroundWorkers.push(pdfBatchItemWorker);
+
+      // EPUB-from-certified-PDF builds. concurrency: 1 -- a build is CPU and
+      // memory heavy (page renders, image encoding), and books queue rather
+      // than compete. The PDF is read in a worker thread and the other
+      // stages yield, so BullMQ's own lock renewal keeps running. Never
+      // retried silently (attempts: 1): a redelivered job skips a build that
+      // isn't QUEUED, and a build lost with its worker is marked ABANDONED
+      // when the next one is requested (epub-build.service.ts).
+      const epubBuildWorker = new Worker<EpubBuildJobData, EpubBuildJobResult>(
+        QUEUE_NAMES.EPUB_BUILD,
+        processEpubBuildJob,
+        { connection, concurrency: 1, autorun: true, prefix: QUEUE_PREFIX, lockDuration: 10 * 60 * 1000 }
+      );
+      epubBuildWorker.on('completed', (job) => {
+        logger.info(`📘 EPUB build job ${job.id} finished: ${job.returnvalue?.status}`);
+      });
+      epubBuildWorker.on('failed', (job, err) => {
+        logger.error(`📕 EPUB build job ${job?.id} failed outside the build's own error handling: ${err.message}`);
+      });
+      epubBuildWorker.on('error', (err) => {
+        logger.error('[EpubBuildWorker] Worker error:', err);
+      });
+      backgroundWorkers.push(epubBuildWorker);
     }
   }
 

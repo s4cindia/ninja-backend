@@ -21,6 +21,10 @@ import { plagiarismCheckService } from './services/plagiarism/plagiarism-check.s
 import { getWorkerFlags } from './config/process-role';
 import { ensureCanvasFontAliases } from './lib/canvas-font-aliases';
 import { registerRemediatedFileSaveHook } from './services/certification/remediated-file-save-hook';
+import { setEpubConverter } from './services/epub-from-pdf/epub-generation.service';
+import { epubBuildConverter } from './services/epub-from-pdf/epub-build.service';
+import { setEpubBuildStatusProvider } from './services/epub-from-pdf/epub-release.service';
+import { epubBuildStatusProvider } from './services/epub-from-pdf/epub-build-status';
 
 // Must run before any PDF page render (contrast detection/verification,
 // alt-text page-render-crop) -- see canvas-font-aliases.ts's own doc
@@ -30,6 +34,12 @@ ensureCanvasFontAliases();
 // Both roles save remediated files (web: manual apply; worker: Auto Mode),
 // so both register the EPUB-from-PDF certification's post-save hook.
 registerRemediatedFileSaveHook();
+
+// EPUB-from-certified-PDF: builds are requested from the web role (certify,
+// settings, Generate EPUB) and run on the worker's epub-build queue.
+setEpubConverter(epubBuildConverter);
+// Release asks whether the built EPUB passed its checks (Ace must have run).
+setEpubBuildStatusProvider(epubBuildStatusProvider);
 
 // Web/worker process split -- see the doc comment on config.processRole.
 // null (unset) is the legacy/monolith default: runs both the HTTP server

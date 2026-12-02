@@ -305,6 +305,7 @@ model Job {
   jobExternalAcrobatReport JobExternalAcrobatReport?
   jobCertifications        JobCertification[]
   epubReleaseEvents        JobEpubReleaseEvent[]
+  epubBuilds               EpubBuild[]
 
   @@index([tenantId])
   @@index([status])
@@ -2978,6 +2979,43 @@ model JobExternalAcrobatReport {
 // Every EPUB release and withdrawal on a PDF job (EPUB-from-certified-PDF,
 // B5), oldest first by `at`. Job.epubReleased* hold the current release;
 // this is the audit trail. Never updated or deleted except with the job.
+// EPUB-from-certified-PDF, Phase 1 (5b-1): one row per build of an EPUB
+// from a PDF job's certified remediated file. Never updated after it
+// finishes; a retry is a new row.
+model EpubBuild {
+  id              String    @id @default(cuid())
+  tenantId        String
+  pdfJobId        String
+  pdfJob          Job       @relation(fields: [pdfJobId], references: [id], onDelete: Cascade)
+  // The certification built from, and the PDF bytes it certified.
+  certificationId String
+  pdfSha256       String
+  // 'certification' | 'flag-enabled' | 'manual'
+  trigger         String
+  requestedById   String?
+  // 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED'
+  status          String    @default("QUEUED")
+  // The stage running, or the one that failed: 'reading' | 'model' |
+  // 'images' | 'writing' | 'storing' | 'handing-off'
+  stage           String?
+  errorCode       String?
+  errorMessage    String?
+  // ConversionIssue[] from every stage, in order.
+  issues          Json?
+  // Per-stage duration and max event-loop lag, image stats, EPUB size.
+  stats           Json?
+  // The EPUB written, and the EPUB_ACCESSIBILITY job it was handed to.
+  epubFileId      String?
+  epubSha256      String?
+  epubJobId       String?
+  createdAt       DateTime  @default(now())
+  startedAt       DateTime?
+  finishedAt      DateTime?
+
+  @@index([pdfJobId, createdAt])
+  @@index([status])
+}
+
 model JobEpubReleaseEvent {
   id              String   @id @default(cuid())
   jobId           String

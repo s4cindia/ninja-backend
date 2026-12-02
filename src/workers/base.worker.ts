@@ -16,7 +16,8 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   EPUB_ACCESSIBILITY: 'EPUB accessibility job',
 };
 
-export type JobProcessor = (job: Job<JobData, JobResult>) => Promise<JobResult>;
+/** `token` is BullMQ's lock token for the job, for processors that extend their own lock (job.extendLock). */
+export type JobProcessor = (job: Job<JobData, JobResult>, token?: string) => Promise<JobResult>;
 
 export interface WorkerOptions {
   queueName: string;
@@ -49,14 +50,14 @@ export function createWorker(options: WorkerOptions): Worker<JobData, JobResult>
 
     const worker = new Worker<JobData, JobResult>(
       queueName,
-      async (job: Job<JobData, JobResult>) => {
+      async (job: Job<JobData, JobResult>, token?: string) => {
         const jobId = job.id || job.name;
         logger.info(`Processing job ${jobId}: ${job.data.type}`);
 
         try {
           await queueService.updateJobStatus(jobId, 'PROCESSING');
 
-          const result = await processor(job);
+          const result = await processor(job, token);
 
           await queueService.updateJobStatus(jobId, 'COMPLETED', {
             output: result.data,

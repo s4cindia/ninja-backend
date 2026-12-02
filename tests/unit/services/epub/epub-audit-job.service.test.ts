@@ -5,6 +5,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const calls: string[] = [];
+const queue = vi.hoisted(() => ({ add: vi.fn(), available: true }));
+
+vi.mock('../../../../src/queues', async (orig) => {
+  const actual = await orig<typeof import('../../../../src/queues')>();
+  return { ...actual, areQueuesAvailable: () => queue.available, getAccessibilityQueue: () => ({ add: queue.add }) };
+});
 
 vi.mock('../../../../src/lib/prisma', () => ({
   default: {
@@ -38,7 +44,7 @@ import { epubAuditService } from '../../../../src/services/epub/epub-audit.servi
 import { remediationService } from '../../../../src/services/epub/remediation.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import {
-  loadEpubAuditFile, runEpubAuditForJob, runEpubAuditInProcess, type EpubAuditFile,
+  loadEpubAuditFile, runEpubAuditForJob, runEpubAuditInProcess, enqueueEpubAudit, EPUB_AUDIT_HEARTBEAT_MS, type EpubAuditFile,
 } from '../../../../src/services/epub/epub-audit-job.service';
 
 const S3_FILE: EpubAuditFile = { id: 'file-1', originalName: 'synthetic.epub', storageType: 'S3', storagePath: 'uploads/synthetic.epub', path: null };
@@ -102,5 +108,85 @@ describe('loadEpubAuditFile', () => {
     vi.mocked(prisma.file.findUnique).mockResolvedValueOnce(S3_FILE as never).mockResolvedValueOnce(null);
     await expect(loadEpubAuditFile('file-1')).resolves.toEqual(S3_FILE);
     await expect(loadEpubAuditFile('missing')).rejects.toThrow('File missing not found');
+  });
+});
+
+describe('enqueueEpubAudit', () => {
+  beforeEach(() => { calls.length = 0; vi.clearAllMocks(); queue.available = true; });
+  const job = { id: 'job-1', tenantId: 't-1', userId: 'u-1' };
+
+  it('queues the audit on the accessibility queue, once, under the job id', async () => {
+    await enqueueEpubAudit(job, S3_FILE);
+    expect(queue.add).toHaveBeenCalledWith(
+      'epub-audit',
+      { type: 'EPUB_ACCESSIBILITY', tenantId: 't-1', userId: 'u-1', fileId: 'file-1', options: { dbJobId: 'job-1', fileName: 'synthetic.epub' } },
+      { jobId: 'job-1', attempts: 1 },
+    );
+    expect(epubAuditService.runAudit).not.toHaveBeenCalled();
+  });
+
+  it('runs the audit in this process when Redis is not available', async () => {
+    queue.available = false;
+    await enqueueEpubAudit(job, S3_FILE);
+    expect(queue.add).not.toHaveBeenCalled();
+    expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub');
+  });
+
+  it('passes a queue failure to the caller', async () => {
+    queue.add.mockRejectedValueOnce(new Error('Redis down'));
+    await expect(enqueueEpubAudit(job, S3_FILE)).rejects.toThrow('Redis down');
+  });
+});
+
+describe('runEpubAuditForJob: progress while a long audit runs', () => {
+  beforeEach(() => { calls.length = 0; vi.clearAllMocks(); });
+
+  it('touches the job and calls onHeartbeat every 30 s through an 11-minute EPUBCheck + Ace wait, then stops', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: unknown) => void;
+      vi.mocked(epubAuditService.runAudit).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+      const beats: number[] = [];
+      const onHeartbeat = vi.fn(async () => { beats.push(Date.now()); });
+      const started = Date.now();
+
+      const running = runEpubAuditForJob('job-1', S3_FILE, { onHeartbeat });
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+      finish({ score: 80 });
+      await running;
+
+      expect(EPUB_AUDIT_HEARTBEAT_MS).toBeLessThanOrEqual(60_000);
+      expect(onHeartbeat).toHaveBeenCalledTimes(22);
+      // Never more than one interval without a beat (so never a minute without progress,
+      // and the 10-minute lock is renewed long before it could lapse).
+      const gaps = beats.map((t, i) => t - (i === 0 ? started : beats[i - 1]));
+      expect(Math.max(...gaps)).toBe(EPUB_AUDIT_HEARTBEAT_MS);
+      const touches = vi.mocked(prisma.job.update).mock.calls.filter(([args]) => 'updatedAt' in (args as { data: object }).data);
+      expect(touches).toHaveLength(22);
+      expect(touches[0][0]).toEqual({ where: { id: 'job-1' }, data: { updatedAt: expect.any(Date) } });
+
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      expect(onHeartbeat).toHaveBeenCalledTimes(22);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the audit when a heartbeat fails', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: unknown) => void;
+      vi.mocked(epubAuditService.runAudit).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+      const onHeartbeat = vi.fn(async () => { throw new Error('lock lost'); });
+
+      const running = runEpubAuditForJob('job-1', S3_FILE, { onHeartbeat });
+      await vi.advanceTimersByTimeAsync(2 * EPUB_AUDIT_HEARTBEAT_MS);
+      finish({ score: 80 });
+
+      await expect(running).resolves.toEqual({ score: 80 });
+      expect(onHeartbeat).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

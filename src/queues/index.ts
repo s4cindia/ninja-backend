@@ -23,9 +23,16 @@ export const QUEUE_NAMES = {
   CALIBRATION: 'calibration',
   AUTO_REMEDIATION: 'auto-remediation',
   PDF_BATCH_ITEM: 'pdf-batch-item',
+  EPUB_BUILD: 'epub-build',
 } as const;
 
 export type QueueName = typeof QUEUE_NAMES[keyof typeof QUEUE_NAMES];
+
+/**
+ * The accessibility worker's BullMQ lock duration. Long EPUB audits also
+ * renew it explicitly while they wait (accessibility.processor.ts).
+ */
+export const ACCESSIBILITY_LOCK_DURATION_MS = 10 * 60 * 1000;
 
 export const JOB_TYPES = {
   PDF_ACCESSIBILITY: 'PDF_ACCESSIBILITY',
@@ -123,6 +130,17 @@ export interface PdfBatchItemJobResult {
   itemId: string;
 }
 
+// One job per EpubBuild row (EPUB from a certified PDF). The processor reads
+// everything else from Postgres, so the payload is just the row's id.
+export interface EpubBuildJobData {
+  buildId: string;
+}
+
+export interface EpubBuildJobResult {
+  buildId: string;
+  status: 'SUCCEEDED' | 'FAILED';
+}
+
 interface BullMQConnectionOptions {
   host: string;
   port: number;
@@ -211,6 +229,7 @@ let _styleQueue: Queue<JobData, JobResult> | null = null;
 let _calibrationQueue: Queue<JobData, JobResult> | null = null;
 let _autoRemediationQueue: Queue<AutoRemediationJobData, AutoRemediationJobResult> | null = null;
 let _pdfBatchItemQueue: Queue<PdfBatchItemJobData, PdfBatchItemJobResult> | null = null;
+let _epubBuildQueue: Queue<EpubBuildJobData, EpubBuildJobResult> | null = null;
 let _accessibilityQueueEvents: QueueEvents | null = null;
 let _vpatQueueEvents: QueueEvents | null = null;
 let _fileProcessingQueueEvents: QueueEvents | null = null;
@@ -292,6 +311,13 @@ function ensureQueuesInitialized(): void {
   // check is the recovery path, not a BullMQ retry.
   _pdfBatchItemQueue = new Queue<PdfBatchItemJobData, PdfBatchItemJobResult>(
     QUEUE_NAMES.PDF_BATCH_ITEM,
+    { connection, defaultJobOptions: { ...defaultJobOptions, attempts: 1 }, prefix }
+  );
+
+  // attempts: 1 -- the processor records every failure on the EpubBuild row
+  // itself; a build is retried by requesting a new one, never silently.
+  _epubBuildQueue = new Queue<EpubBuildJobData, EpubBuildJobResult>(
+    QUEUE_NAMES.EPUB_BUILD,
     { connection, defaultJobOptions: { ...defaultJobOptions, attempts: 1 }, prefix }
   );
 
@@ -377,6 +403,14 @@ export function getPdfBatchItemQueue(): Queue<PdfBatchItemJobData, PdfBatchItemJ
   return _pdfBatchItemQueue;
 }
 
+export function getEpubBuildQueue(): Queue<EpubBuildJobData, EpubBuildJobResult> {
+  ensureQueuesInitialized();
+  if (!_epubBuildQueue) {
+    throw new Error('Queues not available - Redis not configured');
+  }
+  return _epubBuildQueue;
+}
+
 export function getAutoRemediationQueue(): Queue<AutoRemediationJobData, AutoRemediationJobResult> | null {
   ensureQueuesInitialized();
   return _autoRemediationQueue;
@@ -438,6 +472,7 @@ export async function closeQueues(): Promise<void> {
   if (_batchProcessingQueue) closePromises.push(_batchProcessingQueue.close());
   if (_autoRemediationQueue) closePromises.push(_autoRemediationQueue.close());
   if (_pdfBatchItemQueue) closePromises.push(_pdfBatchItemQueue.close());
+  if (_epubBuildQueue) closePromises.push(_epubBuildQueue.close());
   if (_citationQueue) closePromises.push(_citationQueue.close());
   if (_styleQueue) closePromises.push(_styleQueue.close());
   if (_calibrationQueue) closePromises.push(_calibrationQueue.close());

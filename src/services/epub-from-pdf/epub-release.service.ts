@@ -65,7 +65,8 @@ export interface EpubReleaseActor { id: string; role?: string; tenantId?: string
 
 /** Whether the EPUB built from a certification exists and passed its checks (Phase 1). */
 export interface EpubBuildStatusProvider {
-  getBuildStatus(pdfJobId: string, certificationId: string): Promise<{ checksPassed: boolean } | null>;
+  /** null: nothing built from it yet. `problem` says why the checks haven't passed, when known. */
+  getBuildStatus(pdfJobId: string, certificationId: string): Promise<{ checksPassed: boolean; problem?: EpubReleaseProblem } | null>;
 }
 
 const noBuilds: EpubBuildStatusProvider = { getBuildStatus: async () => null };
@@ -133,7 +134,7 @@ async function releaseProblems(
     if (!build) {
       problems.push({ code: 'EPUB_NOT_BUILT', message: 'No EPUB has been built from the current certification yet.' });
     } else if (!build.checksPassed) {
-      problems.push({ code: 'EPUB_CHECKS_NOT_PASSED', message: "The EPUB's checks have not passed yet." });
+      problems.push(build.problem ?? { code: 'EPUB_CHECKS_NOT_PASSED', message: "The EPUB's checks have not passed yet." });
     }
   }
   return problems;
