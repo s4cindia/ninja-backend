@@ -1110,6 +1110,93 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     expect(result.failed).toBe(0);
   });
 
+  // PR #949 review finding: the per-page isolation backstop added for the
+  // T3 "Invalid page request" investigation calls recordApplyFailure
+  // (prisma.aiAnalysis.update) in its own catch -- if THAT write itself
+  // throws (a transient DB error, not exotic), it used to escape the
+  // backstop entirely, defeating the whole point of adding it. Confirmed
+  // live here that a failing recordApplyFailure write doesn't need an
+  // exotic trigger: applyOneSuggestion's own ordinary failure branch
+  // already calls it unprotected, so a normal fixColorContrast failure is
+  // enough to reach it. The fix wraps the backstop's own call in a second
+  // try/catch; this proves the round still completes (and a sibling page's
+  // suggestion still applies) instead of the whole Promise.all rejecting.
+  it('does not let recordApplyFailure itself throwing escape the per-page backstop or take down a sibling page', async () => {
+    // Distinct pages (1 and 2) -- resolveColorContrastTargets' own
+    // page-grouping puts these in SEPARATE Promise.all entries, so this
+    // genuinely exercises "one page's failure doesn't cost a DIFFERENT
+    // page's own closure", not just "the next suggestion in the same
+    // page's sequential for-loop still runs".
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      id: 'job-1',
+      output: {
+        fileName: 'doc.pdf',
+        auditReport: {
+          issues: [
+            { id: 'contrast-fails', code: 'COLOR-CONTRAST', pageNumber: 1, contrastData: { foreground: '#ff0000', background: '#ffffff', ratio: 3.7, requiredRatio: 4.5, isLargeText: false } },
+            { id: 'contrast-succeeds', code: 'COLOR-CONTRAST', pageNumber: 2, contrastData: { foreground: '#ff0000', background: '#ffffff', ratio: 3.7, requiredRatio: 4.5, isLargeText: false } },
+          ],
+        },
+      },
+    } as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'contrast-fails', suggestionType: 'color-contrast-fix', value: '#cc0000' },
+      { issueId: 'contrast-succeeds', suggestionType: 'color-contrast-fix', value: '#111111' },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+    vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+    // recordApplyFailure's own write for contrast-fails throws every time
+    // (simulating a transient DB error reaching it from either
+    // applyOneSuggestion's own ordinary failure branch or the backstop's
+    // own now-protected retry) -- scoped to that one issueId specifically
+    // so contrast-succeeds' own unrelated "mark applied" write still
+    // succeeds normally, matching what this test is actually isolating.
+    // This mockImplementation persists on this SHARED mock beyond this
+    // test -- this file's own beforeEach only clearAllMocks (call
+    // history), not resetAllMocks (implementations) -- so it's explicitly
+    // restored at the end of this test, below.
+    vi.mocked(prisma.aiAnalysis.update).mockImplementation(async (args: any) => {
+      if (args?.where?.jobId_issueId?.issueId === 'contrast-fails') {
+        throw new Error('transient DB error');
+      }
+      return {} as any;
+    });
+
+    const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
+    vi.mocked(resolveColorContrastTargets).mockReturnValue(new Map());
+    // Keyed by issueId (not call order) -- contrast-fails' own
+    // applyOneSuggestion attempt can legitimately call fixColorContrast
+    // more than once (its own catch's recordApplyFailure throwing turns
+    // into a SECOND, escaped attempt via the backstop's own retry logic),
+    // so a plain mockResolvedValueOnce sequence would desync from which
+    // issue is actually being retried.
+    vi.mocked(pdfContrastWriterService.fixColorContrast).mockImplementation(async (_doc: any, issue: any) =>
+      issue.id === 'contrast-fails'
+        ? { issueId: 'contrast-fails', success: false, before: 'a', after: 'unknown', error: 'simulated fixer failure' }
+        : { issueId: 'contrast-succeeds', success: true, before: 'c', after: 'd' }
+    );
+
+    try {
+      // Must resolve, not reject -- a recordApplyFailure throw escaping the
+      // backstop would reject this whole call instead.
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+      // contrast-fails may be counted failed more than once (its own
+      // escape-then-backstop-retry shape double-counts under this
+      // artificial always-throws mock) -- the real assertion is that it
+      // never masks itself as a clean success, and that it never costs
+      // the DIFFERENT page's own sibling suggestion.
+      expect(result.failed).toBeGreaterThanOrEqual(1);
+      expect(result.applied).toBe(1);
+      expect(result.errors.some(e => e.issueId === 'contrast-fails')).toBe(true);
+      expect(result.errors.every(e => e.issueId !== 'contrast-succeeds')).toBe(true);
+    } finally {
+      vi.mocked(prisma.aiAnalysis.update).mockReset();
+    }
+  });
+
   it('dispatches a tagged-content-artifact-split-fix suggestion (no value, rule-based) to fixTaggedContentInsideArtifact', async () => {
     vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
       { issueId: 'nested-1', suggestionType: 'tagged-content-artifact-split-fix' },

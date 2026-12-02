@@ -7075,7 +7075,24 @@ class AiAnalysisService {
                   `${analysis.issueId} (page ${pageNumber ?? 'unknown'}): ${reason}`,
                   err
                 );
-                await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason);
+                // Review finding (PR #949): this backstop exists specifically
+                // to stop a throw from taking down the whole page/round --
+                // recordApplyFailure's own DB write throwing here (e.g. a
+                // transient connection error) would do exactly that, one
+                // level deeper, undoing the whole point of this catch.
+                // Logged and swallowed, same as every other best-effort
+                // write in this file; the suggestion is still correctly
+                // counted failed and reported in `errors` above regardless
+                // of whether this persists.
+                try {
+                  await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason);
+                } catch (recordErr) {
+                  logger.error(
+                    `[AiAnalysis] applyApprovedSuggestions: recordApplyFailure itself failed for ${analysis.issueId} (non-fatal -- the suggestion is still counted failed above): ` +
+                    (recordErr instanceof Error ? recordErr.message : String(recordErr)),
+                    recordErr
+                  );
+                }
               }
             }
           })
