@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B1a (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B1a (the 2026-11-23 QC brief (internal, not in this repo)):
  * figureHasOverlaidContent -- two independent signals, both sourced from
  * extractStructureTagsForPage's own page-level struct-tag inventory (a
  * module mock here).
@@ -7,7 +7,7 @@
  * Signal 1 finds the Figure struct element by matching ITS OWN bbox
  * against that inventory, NOT via pdfModifierService.resolveFigureForImage
  * -- confirmed via direct pre-merge verification against the real
- * Karsaklian file that resolveFigureForImage's own matching returns null
+ * T1 file that resolveFigureForImage's own matching returns null
  * for Fig 5.2 itself (the brief's own named motivating example, F-09/F-30):
  * its single bare MCID wraps the image's Do call AND unrelated text
  * together, a shape that resolver doesn't handle. The bbox match needs

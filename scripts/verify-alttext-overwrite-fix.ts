@@ -2,12 +2,12 @@
 // analyzeAltTextImprovement used to always auto-apply an AI "improvement"
 // over whatever alt text already existed, under Full Auto Mode -- real
 // incident, confirmed via measure.py's source_alt_lost: ~100 of T3's
-// (Whiting_186772) 311 existing alt texts were lost this way.
+// (T3) 311 existing alt texts were lost this way.
 //
 // Runs the REAL image extraction + REAL suggestion-generation dispatch +
 // REAL setAltText apply path against a source PDF directly from
 // QC_CORPUS_DIR -- no Job row, no Prisma, no staging upload -- same
-// DB-free-forensic spirit as verify-farrar-fixes.ts, scoped to exactly the
+// DB-free-forensic spirit as verify-T4-fixes.ts, scoped to exactly the
 // alt-text subsystem this fix touches (not a full Auto Mode simulation).
 // Targets every image with real existing alt text directly (a synthetic
 // ALT-TEXT-QUALITY issue per image) rather than going through

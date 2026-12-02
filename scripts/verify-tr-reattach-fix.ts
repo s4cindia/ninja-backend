@@ -1,5 +1,5 @@
 // Real-document verification of the new TR-reattachment fix: runs the
-// updated pdfTableCellTreeValidator against the actual Farrar remediated
+// updated pdfTableCellTreeValidator against the actual T4 remediated
 // PDF, confirms it reports 5 TABLE-ROW-DISCONNECTED issues, applies
 // pdfStructureWriterService.reattachTableRow to all of them, and reports
 // before/after results -- expecting 4 successes (the clean first-row

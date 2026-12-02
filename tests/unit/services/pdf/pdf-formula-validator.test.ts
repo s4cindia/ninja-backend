@@ -113,7 +113,7 @@ describe('pdfFormulaValidator', () => {
 
   // /Pg is inheritable per PDF32000-1:2008 §14.7.2 -- a struct element with
   // no /Pg of its own takes its nearest ancestor's. Real incident on
-  // Math_Nikitopoulos_PDF.pdf: Seam-C stamps /Pg on an ancestor Sect, not on
+  // T5.pdf: Seam-C stamps /Pg on an ancestor Sect, not on
   // the /Formula node itself, and the old code only ever checked the
   // Formula's OWN /Pg -- silently defaulting to page 1 with no boundingBox.
   // dispatchIssue's own gate (`if (!issue.pageNumber || !parsed.parsedPdf ||

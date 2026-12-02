@@ -64,7 +64,7 @@ q BT 1 0 0 1 50 148 Tm <42> Tj ET Q
     expect(match!.confidence).toBeCloseTo(0.75); // 0.95 tier - 0.2 ambiguity penalty
   });
 
-  // Real incident, confirmed live on Math_Weir_PDF.pdf: statistical notation
+  // Real incident, confirmed live on T2.pdf: statistical notation
   // like "H0 true" (H with a subscript 0) renders the subscript as its own
   // tiny run positioned just before the following word -- close enough to
   // trigger the plain proximity-ambiguity check above even though the
@@ -212,7 +212,7 @@ ET
     expect(third!.internalFillColorOp).toBeUndefined();
   });
 
-  // Real-world regression, confirmed live on a real Math_Kim page: a run
+  // Real-world regression, confirmed live on a real X2 page: a run
   // positioned via a relative Td (not T*, which multiLineBlock above uses
   // for its continuation lines and never exercises this) must begin AFTER
   // the Td -- not at Td's own start, which sits between Td's two operands
@@ -269,7 +269,7 @@ ET
     expect(followedByTdBlock.slice(match!.end, match!.end + 12)).toBe('5.453 0 Td\n(');
   });
 
-  // Real-world regression, confirmed live on a real Math_Kim page: a color-
+  // Real-world regression, confirmed live on a real X2 page: a color-
   // setting op that comes AFTER a run's only (or last) show op -- but
   // before the run's `end` boundary, since a run only closes on a
   // positioning op, not on "no more shows follow" -- paints nothing within
@@ -581,7 +581,7 @@ describe('locateTextRunsForPage', () => {
   // Built to fix a real gap: locateTextRun correctly REFUSES a run that
   // changes its own fill color more than once internally (mixedColor ->
   // confidence 0) since it has no way to tell which color belongs to which
-  // target. Confirmed live on Math_Kim's real remaining COLOR-CONTRAST
+  // target. Confirmed live on X2's real remaining COLOR-CONTRAST
   // issues: this is exactly the shape of a colored word embedded in
   // otherwise plain-colored text (e.g. "The answer is <red>one</red>.").
   // locateTextRunsForPage resolves this WITHOUT font metrics by relying on
@@ -902,7 +902,7 @@ ET
   });
 
   it('does NOT treat a color set inside an already-closed q...Q as still ambient', () => {
-    // Regression test for a real bug found live on Math_Weir_PDF.pdf: a
+    // Regression test for a real bug found live on T2.pdf: a
     // naive linear "nearest preceding rg" scan picks up a color set inside
     // a q...Q block that has already been popped by the queried position --
     // exactly what pdf-contrast-backplate.ts's spliceBackplate does
@@ -985,7 +985,7 @@ ET
     expect(result[2]).toBeCloseTo(0.8);
   });
 
-  it('reproduces the real Math_Weir_PDF.pdf regression: a backplate immediately before a later cell must not leak white into that cell\'s restore', () => {
+  it('reproduces the real T2.pdf regression: a backplate immediately before a later cell must not leak white into that cell\'s restore', () => {
     // Simplified real-shape excerpt of page 343's content stream: a genuine
     // ambient text color set once, well upstream (matching this real
     // document's convention where the overwhelming majority of runs carry
@@ -1032,7 +1032,7 @@ EMC
   // ICCBased colorspace rather than bare rg/g/k. findPrecedingColor can now
   // resolve this when the caller supplies a resolver (pdf-contrast-writer.
   // service.ts's resolveSourceColor, which reads the actual /ColorSpace
-  // resource and -- as of the Math_Olszewski_PDF.pdf fix -- also resolves
+  // resource and -- as of the X1.pdf fix -- also resolves
   // Indexed/Separation/DeviceN via the operand numbers, not just a kind
   // classification -- these tests only exercise the token-walk/dispatch
   // side, using a fake resolver, since this module stays pdf-lib-free).
@@ -1192,7 +1192,7 @@ ET
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
   });
 
-  // Real shape from Karsaklian_189165_9781606497623 page 155: a bare space
+  // Real shape from T1 page 155: a bare space
   // between two words inherits whatever color was last set (InDesign's own
   // redundant per-glyph color-state emission), but shows no visible ink of
   // its own -- it must never be returned as a sibling candidate at all, even

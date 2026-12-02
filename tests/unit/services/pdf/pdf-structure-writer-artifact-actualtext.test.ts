@@ -2,7 +2,7 @@
  * Regression coverage for fixArtifactActualTextSibling -- retags a real
  * letter an authoring tool mis-marked /Artifact beside an already-tagged
  * /Span <</ActualText>> sibling. Confirmed live on
- * Karsaklian_189165_9781606497623: Adobe InDesign's own running-header
+ * T1: Adobe InDesign's own running-header
  * export splits a word letter-by-letter, and the letters whose decorative/
  * swash glyph substitution it couldn't resolve back to Unicode at export
  * time got /Artifact instead of the ActualText fallback its OTHER letters
@@ -71,7 +71,7 @@ async function buildDescriptionDoc(): Promise<{ doc: PDFDocument; fontTag: strin
 }
 
 describe('PdfStructureWriterService.fixArtifactActualTextSibling', () => {
-  it('retags the real Karsaklian_189165 "Description" shape -- D and O -- as /Span <</ActualText>>, leaving the already-tagged siblings untouched', async () => {
+  it('retags the real T1 "Description" shape -- D and O -- as /Span <</ActualText>>, leaving the already-tagged siblings untouched', async () => {
     const { doc } = await buildDescriptionDoc();
     const before = decodePageContent(doc, 1)!;
 
@@ -90,7 +90,7 @@ describe('PdfStructureWriterService.fixArtifactActualTextSibling', () => {
     expect(after).not.toBe(before);
   });
 
-  // Real, confirmed incident (WPVP_180188_9798986469300_txt.pdf, 84 pages,
+  // Real, confirmed incident (X6.pdf, 84 pages,
   // 2026-11-10): a completely ordinary, spec-legal "open tag -> set font ->
   // show text" sequence -- /Artifact BMC opens, THEN its own /Tf sets the
   // font, THEN the text shows -- used to permanently decline with "Could
@@ -157,7 +157,7 @@ describe('PdfStructureWriterService.fixArtifactActualTextSibling', () => {
     expect(decodePageContent(doc, 1)).toBe(before);
   });
 
-  // Real, confirmed pattern (WPVP_180188_9798986469300_txt.pdf, 2026-11-10):
+  // Real, confirmed pattern (X6.pdf, 2026-11-10):
   // two different fonts (/TT1, /TT0) each had a /ToUnicode CMap with no
   // entry for byte 149 (0x95) -- CP1252's bullet character. Both declared
   // WinAnsiEncoding, so the byte's own code-point identity under that

@@ -4,7 +4,7 @@
  * the real multi-fragment inline math expressions extractSingleGlyphAltText
  * doesn't cover (see that method's own doc comment for the single-glyph
  * shape this one is the complement of). Confirmed real and live on
- * Math_Weir_PDF.pdf: 217/217 (100%) of the remaining struct-tree-only
+ * T2.pdf: 217/217 (100%) of the remaining struct-tree-only
  * missing-alt Figures build a non-null transcript.
  */
 import { describe, it, expect } from 'vitest';

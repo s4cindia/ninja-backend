@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
  * findNearbyCaptionText -- best-effort lookup of a Caption sibling's own
  * text, used by the short-alt-baseline rejection filter to decline a
  * drafted alt text that just echoes the printed caption verbatim. Uses a

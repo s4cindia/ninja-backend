@@ -524,7 +524,7 @@ describe('analyzeBookmark (missing bookmarks from headings)', () => {
     ).resolves.toBeNull();
   });
 
-  // Real Math_Weir_PDF.pdf incident: pdf-structure-writer.service.ts's own
+  // Real T2.pdf incident: pdf-structure-writer.service.ts's own
   // generateBookmarksFromHeadings (a deterministic, no-AI-call writer) was
   // already wired on the APPLY side (STRUCTURE_WRITER_TYPES /
   // 'bookmark-generate' in applyApprovedSuggestions) but nothing ever

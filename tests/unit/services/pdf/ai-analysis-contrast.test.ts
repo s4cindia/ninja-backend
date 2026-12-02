@@ -70,7 +70,7 @@ describe('analyzeColorContrast', () => {
 });
 
 describe('dispatchIssue: COLOR-CONTRAST without contrastData routes to invisible-text-artifact-fix, not analyzeColorContrast', () => {
-  // Confirmed real on Math_Weir_PDF.pdf: pdf-contrast.validator.ts never
+  // Confirmed real on T2.pdf: pdf-contrast.validator.ts never
   // populates contrastData for its own "single uniform color" (genuinely
   // invisible text) detection path -- there's no real foreground/
   // background pair to report a ratio for. That absence is the exact
@@ -105,12 +105,12 @@ describe('dispatchIssue: COLOR-CONTRAST without contrastData routes to invisible
   });
 
   it('auto-applies when the text matches the print-production slug-line shape AND colorContrastMode is apply-to-pdf', async () => {
-    // Real Math_Weir_PDF.pdf shape: all 55 real no-contrastData issues on
+    // Real T2.pdf shape: all 55 real no-contrastData issues on
     // that document were confirmed to be exactly this -- see
     // PRINT_PRODUCTION_SLUG_LINE_RE's own doc comment.
     const slugLineIssue: AuditIssue = {
       ...NO_CONTRAST_DATA_ISSUE,
-      context: 'Text: "E9472/Weir/F02.01/746848/mh-R1", rendered as a single uniform color (#ffffff)',
+      context: 'Text: "J0000/Author/F02.01/000000/xx-R1", rendered as a single uniform color (#ffffff)',
     };
     const parsed = { isTagged: true, pages: [] } as unknown as import('../../../../src/services/pdf/pdf-comprehensive-parser.service').PdfParseResult;
     const config = { colorContrastMode: 'apply-to-pdf' } as unknown as import('../../../../src/services/pdf/ai-analysis.service').AiRemediationConfig;
@@ -128,7 +128,7 @@ describe('dispatchIssue: COLOR-CONTRAST without contrastData routes to invisible
     // every other apply-to-pdf contrast path.
     const slugLineIssue: AuditIssue = {
       ...NO_CONTRAST_DATA_ISSUE,
-      context: 'Text: "E9472/Weir/F02.01/746848/mh-R1", rendered as a single uniform color (#ffffff)',
+      context: 'Text: "J0000/Author/F02.01/000000/xx-R1", rendered as a single uniform color (#ffffff)',
     };
     const parsed = { isTagged: true, pages: [] } as unknown as import('../../../../src/services/pdf/pdf-comprehensive-parser.service').PdfParseResult;
     const config = { colorContrastMode: 'guidance-only' } as unknown as import('../../../../src/services/pdf/ai-analysis.service').AiRemediationConfig;
@@ -317,7 +317,7 @@ describe('buildSuggestionCacheKey', () => {
     expect(buildSuggestionCacheKey(a)).not.toBe(buildSuggestionCacheKey(b));
   });
 
-  // Same collision shape, pre-emptively avoided: real data (Curiel_187961_
+  // Same collision shape, pre-emptively avoided: real data (X3
   // CSHP.pdf) confirms a single page routinely carries several independent
   // LINK-MISSING-ANNOTATION issues (page 85 has 3, page 102 has 6), with no
   // stable `element` id to key on.

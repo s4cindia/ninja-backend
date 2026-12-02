@@ -2,7 +2,7 @@
  * Regression coverage for pdf-figure-structtree.validator.ts: a direct
  * struct-tree walk for /Figure elements missing /Alt or /ActualText,
  * mirroring pdf-formula.validator.ts's own pattern for /Formula. Confirmed
- * live against a real 377-page document (Math_Weir_PDF via the real PAC/
+ * live against a real 377-page document (T2 via the real PAC/
  * axesPAC desktop tool): 513 total /Figure elements, 80 with an alternate,
  * 433 without -- an exact match to this validator's own count -- while
  * Ninja's existing image-XObject-based alt-text validator found only ~2,
@@ -125,7 +125,7 @@ describe('PdfFigureStructTreeValidator', () => {
     expect(result.issues[0].element).toBe('figure_p1_0');
   });
 
-  it('reproduces the real Math_Weir_PDF.pdf shape: three bare-MCID Figures on one page, all missing alt text', async () => {
+  it('reproduces the real T2.pdf shape: three bare-MCID Figures on one page, all missing alt text', async () => {
     const { parsedPdf } = await buildTaggedDoc([{ mcid: 531 }, { mcid: 547 }, { mcid: 554 }]);
 
     const result = await pdfFigureStructTreeValidator.validate(parsedPdf);
@@ -319,7 +319,7 @@ describe('PdfFigureStructTreeValidator', () => {
       expect(result.issues[0].boundingBox).toBeUndefined();
     });
 
-    // Real incident, Math_Nikitopoulos_PDF.pdf (2026-09-25): all 6 of this
+    // Real incident, T5.pdf (2026-09-25): all 6 of this
     // document's real struct-tree-only Figures are `Do`-only spans invoking
     // Form XObjects with substantial real BBoxes (e.g. 404x268 points).
     // Before the resolveFormXObject fix, the unit-square fallback collapsed

@@ -56,7 +56,7 @@ const TIER0_ABOVE_CANVAS_PX = 5;
 const TIER0_RIGHT_GAP_CANVAS_PX = 4;
 const TIER0_RIGHT_WIDTH_CANVAS_PX = 6;
 
-// Confirmed live on Math_Weir_PDF.pdf: sizing topPad/rightPad to EXACTLY
+// Confirmed live on T2.pdf: sizing topPad/rightPad to EXACTLY
 // the tier-0 probe distance (no margin) still leaves a real fix stuck.
 // sampleBackgroundRobust checks "above" BEFORE "right" (candidates[0]
 // before candidates[1]) and picks the FIRST candidate whose variance reads
@@ -166,7 +166,7 @@ export function computeBackplateRect(boundingBox: {
  * and *is* legal here (the insertion sits before `BT`, never inside it —
  * unlike the PDF32000-1:2008 Annex A violation this module's sibling,
  * spliceColorFix, hit and fixed in PR #569). Confirmed live on
- * Math_Weir_PDF.pdf: a `q`/`Q`-bracketed rectangle insertion here reliably
+ * T2.pdf: a `q`/`Q`-bracketed rectangle insertion here reliably
  * makes the text run immediately following the inserted `Q` render
  * completely invisible in pdfjs-dist's canvas backend — reproduced across 6
  * real stuck contrast issues, bisected down to the `q`/`Q` pair itself
@@ -264,7 +264,7 @@ export function isSameBackplatePosition(a: BackplateRect, b: BackplateRect): boo
 // How many stacked blocks to walk backward through looking for THIS run's
 // own entry before giving up -- see findPrecedingBackplate's own doc
 // comment for why a stack, not just the outermost entry, must be searched.
-// Confirmed real on Farrar_2E_Comp_188910.pdf (2026-11-05): a page with 3
+// Confirmed real on T4.pdf (2026-11-05): a page with 3
 // sibling runs sharing one BT accumulated 165 backplates total, one single
 // position stacked 77 times, after ~45 unconverged Auto Mode rounds. A
 // small, fixed sibling-group size (3 here) only ever needs to look back a
@@ -298,7 +298,7 @@ const MAX_BACKPLATE_STACK_DEPTH = 30;
  * DEPTH contiguous entries, returning the first (nearest) one whose
  * position actually matches `targetRect`.
  *
- * Real incident, 2026-11-04/05 (Farrar_2E_Comp_188910.pdf, page 118): a
+ * Real incident, 2026-11-04/05 (T4.pdf, page 118): a
  * caption with 3 short lines (3 sibling COLOR-CONTRAST issues sharing one
  * enclosing BT) never converged across ~45 Auto Mode rounds -- each run's
  * own idempotency check kept finding a SIBLING's backplate immediately in
@@ -361,7 +361,7 @@ export interface BackplateDedupeResult {
  * One-time cleanup, not part of the normal fix-application path -- PR #765
  * stops *new* stacking going forward but doesn't retroactively touch a
  * document that already accumulated a pile before that fix shipped (real,
- * live case: Farrar_2E_Comp_188910.pdf page 118, 165 backplates, one
+ * live case: T4.pdf page 118, 165 backplates, one
  * position stacked 77 times). Pure function over a raw content string, so
  * it's directly testable; cleanupStackedBackplates below is the page-
  * iterating wrapper that actually applies it to a PDFDocument.

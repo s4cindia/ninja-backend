@@ -651,7 +651,7 @@ describe('setAltText — MCID-exact figure targeting', () => {
   /**
    * Regression for the confirmed root cause of "alt text describes
    * completely unrelated content" / S4 Carlisle's "Duplicate figure tags
-   * and alt text" defect (Karsaklian_189165_9781606497623.pdf): a reused
+   * and alt text" defect (T1.pdf): a reused
    * XObject resource -- the SAME embedded image invoked twice on one page,
    * at different positions, a normal and common authoring pattern -- used
    * to make mcidForXObject return only the FIRST invocation's MCID no
@@ -759,7 +759,7 @@ describe('setAltText — MCID-exact figure targeting', () => {
   });
 
   /**
-   * Real incident, 2026-11-29: T3 (Whiting_186772, 408pp) lost ~100 of its
+   * Real incident, 2026-11-29: T3 (T3, 408pp) lost ~100 of its
    * 311 existing (publisher-authored) alt texts -- confirmed via
    * measure.py's source_alt_lost. Root cause: analyzeAltTextImprovement
    * always asked an AI model to "improve" existing alt and always got a

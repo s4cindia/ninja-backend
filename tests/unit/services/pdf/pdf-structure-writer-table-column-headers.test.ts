@@ -1,7 +1,7 @@
 /**
  * Coverage for fixSimpleTableColumnHeaders -- the column-oriented counterpart
  * to fixSimpleTableHeaders, added alongside classifyTableHeaderOrientation
- * (structure-analyzer.service.ts) to fix a real gap found on Math_Kim
+ * (structure-analyzer.service.ts) to fix a real gap found on X2
  * production data: 0/101 real MATTERHORN-15-002 tables ever passed the old
  * row-only rule-based auto-fix gate, and 58/101 are exactly 2 columns -- the
  * classic key-value (label|value) shape, where the real header is the FIRST

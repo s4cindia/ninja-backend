@@ -1,6 +1,6 @@
 /**
  * Tests for findStructureParentMismatches -- see structure-parent-mismatch.ts's
- * own header comment for the real incident (Karsaklian_189165_9781606497623.pdf
+ * own header comment for the real incident (T1.pdf
  * round 15: 49 instances caught by an independent PAC/veraPDF re-check,
  * root-caused to fixReadingOrderFloatInterruption's missing /P update).
  */

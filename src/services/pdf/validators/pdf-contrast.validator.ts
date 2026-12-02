@@ -218,7 +218,7 @@ export const FLAT_VARIANCE_THRESHOLD = 0.02;
 // non-flat" (a real photo or illustration, where stamping an opaque box
 // behind the text is a visible, potentially jarring change that should stay
 // a human decision, not an auto-applied one). Tuned against a real 214-issue
-// document sample (Math_Kim): every genuinely-uncertain case measured
+// document sample (X2): every genuinely-uncertain case measured
 // 0.095-0.144, all confirmed by visual crop inspection to be plain-color
 // table cells contaminated by an adjacent border rule, not photos — none
 // anywhere near the 0.25 a 50/50 black/white straddle produces (that
@@ -336,7 +336,7 @@ export class PdfContrastValidator {
     }
 
     // Real incident (2026-10-19): this loop used to report progress nowhere
-    // at all -- on a 2040-page document (FMHE_PDF.pdf) it legitimately took
+    // at all -- on a 2040-page document (X4.pdf) it legitimately took
     // 17+ minutes (page rendering + pixel sampling per page), which looked
     // identical to a hang to pdf-audit.service.ts's own audit-wide staleness
     // timeout (the same class of problem PdfAltTextValidator's own 2026-10-17
@@ -650,7 +650,7 @@ export class PdfContrastValidator {
       // swallowed a genuinely distinct ADJACENT line (one ordinary
       // line-height away, ~15pt/22px at this module's RENDER_SCALE --
       // comfortably inside an 80px/53pt cell) into the same bucket as its
-      // neighbor. Confirmed live on Curiel_187961_CSHP.pdf: a two-line
+      // neighbor. Confirmed live on X3.pdf: a two-line
       // wrapped list item where line 1 (still ratio ~1.06, catastrophically
       // failing) and line 2 (already fixed, ratio ~15) sat in the exact same
       // grid cell, so only line 2 was ever sampled and line 1 was invisible

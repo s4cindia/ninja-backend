@@ -37,7 +37,7 @@ export function decodePageContent(doc: PDFDocument, pageNumber: number): string 
         // trailing whitespace right before one with no leading whitespace
         // (confirmed real: a running-header /Artifact BDC whose own
         // preceding /Tf lived in the PRECEDING array element, 149 pages,
-        // WPVP_180188_9798986469300_txt.pdf, 2026-11-10). Concatenating
+        // X6.pdf, 2026-11-10). Concatenating
         // with no separator silently glues the last token of one segment
         // to the first token of the next into one unrecognized token --
         // here, Tf's own font-name operand merging with the next
@@ -106,7 +106,7 @@ export function writePageContent(doc: PDFDocument, pageNumber: number, content: 
 // there), then fails to match the required literal `>>` immediately after
 // (what's actually there is a THIRD `>`, not whitespace/BDC) -- silently
 // dropping the WHOLE BDC occurrence, MCID included. Confirmed real and
-// newly load-bearing, not theoretical: Karsaklian_189165_9781606497623's
+// newly load-bearing, not theoretical: T1's
 // own InDesign-authored /ActualText values use this exact hex form
 // (confirmed via decodePdfStringLiteral's own UTF-16BE/FEFF-BOM handling
 // elsewhere), and once pdf-structure-writer.service.ts's own

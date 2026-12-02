@@ -139,7 +139,7 @@ build decision is driven by a go/no-go number, not an assumption.
 
 ### Phase 0 spike — what to run
 1. Run veraPDF across a representative corpus sample (start with the existing test
-   PDFs, incl. `BaranBookmarked_IA ISBN 9798765788493.pdf`, plus a spread of
+   PDFs, incl. `X14.pdf`, plus a spread of
    tagged/untagged docs). Requires `VERAPDF_PATH` set (`veraPdfService.isAvailable()`).
 2. For every `VeraPdfFailure`, tally:
    - % with a structured `pageNumber`
@@ -194,13 +194,13 @@ AND the **element type** (`PDLinkAnnot`). This is a precise, machine-usable join
 | PDF | failed checks | obj-ref | mcid |
 |---|---|---|---|
 | aaos_pdf | 10,011 ⚠ | 10,007 | 3,181 |
-| altman_pdf | 10,005 ⚠ | 10,004 | 0 |
-| aulakh_bookmarked | 8,579 | 8,473 | 1,043 |
-| 9781284278477_interactive | 0 | 0 | 0 |
+| x13 | 10,005 ⚠ | 10,004 | 0 |
+| x10_bookmarked | 8,579 | 8,473 | 1,043 |
+| 9780306406157_interactive | 0 | 0 | 0 |
 | kim_bookmarked_math | 9 | 9 | 0 |
 | Adobe_AutoTag_remediated | 508 | 505 | 494 (97%) |
 
-⚠ aaos & altman hit veraPDF `OutOfMemory` (~10k cap) — totals are partial, but the
+⚠ X18 & X13 hit veraPDF `OutOfMemory` (~10k cap) — totals are partial, but the
 presence *rates* are robust.
 
 Dominant clauses: `7.1-3` (18,311, content — has obj-ref, 3,394 mcid), `7.2-34`

@@ -149,7 +149,7 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
   });
 
   it('still asks the model for a large font-size cluster, but declines when the model reads it as a repeated decorative style (cluster size is a confidence penalty, not a hard pre-call gate)', async () => {
-    // Real incident (Karsaklian_189165_9781606497623.pdf, 2026-11-17): a
+    // Real incident (T1.pdf, 2026-11-17): a
     // hard pre-call decline here used to block ~30 of that file's REAL,
     // systematically mistagged section headings -- they formed exactly
     // this large-same-size-short-candidates shape, indistinguishable from
@@ -194,7 +194,7 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
     expect(res).toBeNull();
   });
 
-  it('promotes a genuine heading despite a large same-size cluster, when the model is confident enough to survive the penalty (the Karsaklian shape itself)', async () => {
+  it('promotes a genuine heading despite a large same-size cluster, when the model is confident enough to survive the penalty (the T1 shape itself)', async () => {
     vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({
       data: { isHeading: true, confidence: 0.9, rationale: 'Reads as a genuine, repeated section-title pattern, not decorative text.' },
       usage: { promptTokens: 20, completionTokens: 10 },

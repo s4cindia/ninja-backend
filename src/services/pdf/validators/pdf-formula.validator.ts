@@ -67,7 +67,7 @@ class PdfFormulaValidator {
     // no /Pg of its own takes its nearest ancestor's. The old version only
     // ever checked the Formula element's OWN /Pg, silently defaulting to
     // page 1 (and leaving boundingBox undefined) whenever that was absent --
-    // real incident on Math_Nikitopoulos_PDF.pdf: Seam-C stamps /Pg on an
+    // real incident on T5.pdf: Seam-C stamps /Pg on an
     // ancestor Sect/Div, not the /Formula node itself, so the one real
     // FORMULA-MISSING-ACTUALTEXT issue always reported page 1 with no
     // boundingBox. dispatchIssue's own gate

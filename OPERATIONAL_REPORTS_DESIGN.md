@@ -129,13 +129,13 @@ New files, following the conventions `AdminTeamsPage.tsx`/`MyTeamPage.tsx` just 
 
 Order by schema cost (cheapest/zero-schema first) and relevance to current work:
 
-1. **Group 1 (Time)** — zero schema, pure aggregation. Ships fastest, and would have answered "why is FMHE's round 1 taking so long" directly instead of needing ad hoc SSE polling.
+1. **Group 1 (Time)** — zero schema, pure aggregation. Ships fastest, and would have answered "why is X4's round 1 taking so long" directly instead of needing ad hoc SSE polling.
 2. **Group 5 (Team activity)** — zero schema, direct extension of the RBAC work just shipped in #360/#724.
 3. **Group 2 (Cost)** — one additive field (`costUsd`) plus rollups over data that already exists.
 4. **Group 4 (Reliability)** — new `RemediationCycleEvent` action/source values (no migration) + one additive `Job.errorCode` column (small migration).
-5. **Group 3 (Quality/effectiveness)** — two additive JSON fields, and the write site is `ai-analysis.service.ts`'s `applyApprovedSuggestions` — the exact function currently executing FMHE's live round 1.
+5. **Group 3 (Quality/effectiveness)** — two additive JSON fields, and the write site is `ai-analysis.service.ts`'s `applyApprovedSuggestions` — the exact function currently executing X4's live round 1.
 
-**Hard constraint carried over from this session's own finding:** `applyApprovedSuggestions` has no checkpoint — it calls `savePDF` once, after its entire loop finishes, with no interim persistence. Deploying *any* change to `ai-analysis.service.ts` (or anything else that would restart the worker task) while FMHE's round 1 is still `running` would SIGTERM the task via `forceStopForShutdown` and lose all progress made so far, forcing a restart from zero. This applies with extra force to Group 3's instrumentation specifically, since it touches that exact file. Nothing in this doc should be deployed until FMHE's round 1 reports `autoStatus != 'running'`.
+**Hard constraint carried over from this session's own finding:** `applyApprovedSuggestions` has no checkpoint — it calls `savePDF` once, after its entire loop finishes, with no interim persistence. Deploying *any* change to `ai-analysis.service.ts` (or anything else that would restart the worker task) while X4's round 1 is still `running` would SIGTERM the task via `forceStopForShutdown` and lose all progress made so far, forcing a restart from zero. This applies with extra force to Group 3's instrumentation specifically, since it touches that exact file. Nothing in this doc should be deployed until X4's round 1 reports `autoStatus != 'running'`.
 
 ## 8. Verification
 

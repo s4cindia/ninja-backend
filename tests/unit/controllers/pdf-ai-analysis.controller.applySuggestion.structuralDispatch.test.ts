@@ -6,7 +6,7 @@
  * or clicking Apply on that suggestion type falls through to the final
  * value-based branch and throws "This suggestion has no value to apply" --
  * exactly what happened for TOC-STRUCTURE-MISSING's 'toc-structure-fix'
- * suggestion on a real Karsaklian re-run. A comm(1) diff of every
+ * suggestion on a real T1 re-run. A comm(1) diff of every
  * `suggestionType === '...'` literal between the two files found the
  * single-apply controller was missing: index-structure-fix, toc-structure-fix
  * (the reported case), plus structure-parent-mismatch-fix,

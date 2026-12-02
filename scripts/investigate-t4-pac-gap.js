@@ -1,7 +1,7 @@
 // Diagnostic script: investigate why PAC/axesPAC finds hundreds of
 // "Path object not tagged"/"Text object not tagged"/"Tagged content
 // present inside an artifact" errors on a Ninja-remediated PDF that
-// Ninja's own audit reported ZERO of (Farrar 2E_Comp_188910, 2026-10-29).
+// Ninja's own audit reported ZERO of (T4, 2026-10-29).
 //
 // Two checks, mirroring the two previously-confirmed real root causes for
 // this exact PAC symptom in this codebase:
@@ -20,7 +20,7 @@
 //      inside an outer /Artifact span (the "tagged content present inside
 //      an artifact" PAC finding -- the inverse nesting problem).
 //
-// Usage: node scripts/investigate-farrar-pac-gap.js "<path-to-pdf>"
+// Usage: node scripts/investigate-T4-pac-gap.js "<path-to-pdf>"
 
 const fs = require('fs');
 const { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, decodePDFRawStream } = require('pdf-lib');
@@ -28,7 +28,7 @@ const { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, decodePDFRaw
 async function main() {
   const pdfPath = process.argv[2];
   if (!pdfPath) {
-    console.error('Usage: node investigate-farrar-pac-gap.js <path-to-pdf>');
+    console.error('Usage: node investigate-T4-pac-gap.js <path-to-pdf>');
     process.exit(1);
   }
   const bytes = fs.readFileSync(pdfPath);

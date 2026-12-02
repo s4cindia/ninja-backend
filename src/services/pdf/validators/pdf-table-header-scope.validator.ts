@@ -4,7 +4,7 @@
  * Matterhorn 15-003 ("In a table not organized with Headers attributes and
  * IDs, a TH cell does not contain a Scope attribute", UA1:7.5-2, machine-
  * testable). Confirmed live via the real PAC/axesPAC desktop tool on a real
- * 377-page document (Math_Weir_PDF): "Table header cell has no associated
+ * 377-page document (T2): "Table header cell has no associated
  * subcells" — 708 failed, 0 passed. Direct struct-tree inspection of the
  * same document confirmed an EXACT match: all 105 /Table elements have TH
  * cells (already correctly tagged — no promotion needed), and every one of
@@ -18,13 +18,13 @@
  * response to a detected "not tagged as TH" issue — a table whose header
  * row/column is ALREADY tagged TH (by the document's own original
  * producer, or an earlier remediation round, as is the case for all 105 of
- * Math_Weir_PDF.pdf's real tables) never trips that detector at all, so
+ * T2.pdf's real tables) never trips that detector at all, so
  * its missing-/Scope gap is never found or fixed. This validator exists
  * specifically to close that gap: it never promotes a TD to TH, only finds
  * an EXISTING TH with no /Scope.
  *
  * One issue per table (not per cell) — a table can have many TH cells all
- * missing /Scope at once (Math_Weir_PDF.pdf's tables average ~6.7 TH cells
+ * missing /Scope at once (T2.pdf's tables average ~6.7 TH cells
  * each), and pdf-structure-writer.service.ts's fixTableHeaderScope fixes
  * every one of a table's missing-scope cells in a single call.
  */
@@ -234,7 +234,7 @@ class PdfTableHeaderScopeValidator {
    * bug: this check originally read `cell.get('Headers')` directly, which
    * pdf-structure-writer.service.ts's own retagMultiLevelTableHeaders
    * (which correctly writes /Headers inside /A) could never satisfy --
-   * live-validated on Math_Weir_PDF.pdf: 15 of 20 real tables got genuine
+   * live-validated on T2.pdf: 15 of 20 real tables got genuine
    * /Headers written, yet every one still re-flagged as missing /Scope
    * because this exemption never fired. Fixed to mirror hasScopeAttribute's
    * own /A-array lookup exactly.

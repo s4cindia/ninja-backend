@@ -10,7 +10,7 @@
  * never encounters it at all.
  *
  * Confirmed real via direct struct-tree inspection of
- * Farrar_2E_Comp_188910.pdf's remediated output: 5 disconnected /TD
+ * T4.pdf's remediated output: 5 disconnected /TD
  * elements across 5 different pages/tables, inherited untouched from the
  * document's original (InDesign) producer alongside this same document's
  * Matterhorn 01-004 nesting defect (see pdf-structure.validator.ts's
@@ -28,7 +28,7 @@
  * disconnected /TR is invisible to that same reverse index and can only
  * be found by enumerating every indirect object in the file and checking
  * each real /TR StructElem against the (same) top-down reachable set.
- * Confirmed real on the same Farrar document: exactly 5 orphaned /TR
+ * Confirmed real on the same T4 document: exactly 5 orphaned /TR
  * elements, one per orphaned /TD's own row (raw-object-scan confirmed,
  * not a ParentTree walk).
  */

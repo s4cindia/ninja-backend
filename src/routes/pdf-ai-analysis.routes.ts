@@ -145,7 +145,7 @@ router.post(
 
 /**
  * POST /pdf/:jobId/ai-analysis/:issueId/keep-short-alt
- * QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
  * mark a requiresManualReview row's review complete without re-applying --
  * the already-applied short-alt baseline is good enough as-is.
  */

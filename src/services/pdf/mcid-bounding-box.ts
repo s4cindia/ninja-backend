@@ -1,7 +1,7 @@
 /**
  * Locates the device-space bounding box of an arbitrary marked-content
  * span's own drawn geometry, given its MCID, by walking a page's decoded
- * content stream. Built to close a real gap found live on Math_Weir_PDF.pdf
+ * content stream. Built to close a real gap found live on T2.pdf
  * (a 377-page document): pdf-figure-structtree.validator.ts's own
  * struct-tree-only /Figure detections (a Figure with no discoverable image
  * XObject -- confirmed real content: small vector-drawn math notation and
@@ -16,7 +16,7 @@
  * round for five more rounds, on a document with 283 such issues).
  *
  * Tracks the FULL affine CTM (all six a/b/c/d/e/f values, proper matrix
- * composition on `cm`) -- every real sample inspected on Math_Weir_PDF.pdf
+ * composition on `cm`) -- every real sample inspected on T2.pdf
  * (a 12-figure page, plus several single-figure pages) happens to use only
  * translation-only `cm` operands, but a rotated or skewed transform
  * elsewhere in a real document (e.g. a sideways figure caption) must not
@@ -27,7 +27,7 @@
  *
  * CTM state is tracked across the ENTIRE page content stream continuously
  * -- q/Q/cm are NEVER reset at a marked-content boundary. Confirmed
- * necessary live: a real q/Q pair on Math_Weir_PDF.pdf's own page 218 is
+ * necessary live: a real q/Q pair on T2.pdf's own page 218 is
  * NOT self-contained within a single Figure's own BDC...EMC span (one
  * Figure's span opens with a bare `Q` popping a `q` pushed by an EARLIER
  * sibling Figure's own span) -- resetting CTM at each marked-content
@@ -50,7 +50,7 @@
  *     inline image (`BI`), or when no resolver is supplied.
  *
  *     No longer dormant: confirmed LIVE and load-bearing on
- *     Math_Nikitopoulos_PDF.pdf (2026-09-25) -- unlike Math_Weir_PDF.pdf
+ *     T5.pdf (2026-09-25) -- unlike T2.pdf
  *     (this module's original target, where the one real `Do` invoked an
  *     Image XObject already covered by pdf-alttext.validator.ts's own
  *     image-based path), all 6 of this document's real struct-tree-only
@@ -124,7 +124,7 @@ export interface FormXObjectInfo {
  * own mapSubColumnsToGroupsByGeometry, which only needs a reliable X
  * position to order short, single-word table-header cells (e.g. "Good",
  * "Observed") relative to each other -- confirmed real on
- * Math_Weir_PDF.pdf's table_p269_0, where every one of its real header
+ * T2.pdf's table_p269_0, where every one of its real header
  * cells is exactly this shape (a single Tj, no leader line or clip rect),
  * and the default (area-requiring) behavior silently discarded every one
  * of them. The default stays false because the ORIGINAL caller
@@ -262,7 +262,7 @@ export function locateMcidBoundingBoxes(
         // real: the previous a/d/e/f-only version silently collapsed every
         // point to a single coordinate under a rotated or skewed `cm` (e.g.
         // a 90-degree `0 1 -1 0 e f cm`). Every real sample inspected on
-        // Math_Weir_PDF.pdf uses translation-only `cm` operands, but this is
+        // T2.pdf uses translation-only `cm` operands, but this is
         // no longer assumed -- b/c are now tracked and applied for real.
         ctm = {
           a: a * ctm.a + b * ctm.c,

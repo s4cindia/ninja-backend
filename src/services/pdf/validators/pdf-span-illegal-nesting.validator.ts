@@ -3,7 +3,7 @@
  *
  * See span-illegal-nesting.ts's own header comment for the full S4 QC
  * finding this addresses ("child Span tags incorrectly placed as parent
- * elements", Karsaklian_189165_9781606497623.pdf Round 3, 2026-11-17) and
+ * elements", T1.pdf Round 3, 2026-11-17) and
  * this feature's deliberately narrow scope (Span only, clean-dissolve
  * cases only auto-fixed).
  *

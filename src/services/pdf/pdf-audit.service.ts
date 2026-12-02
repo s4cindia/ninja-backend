@@ -255,7 +255,7 @@ class PdfTableValidatorStub implements PdfValidator {
 
 // reconcileContrastFalsePositives' own scope gate, in PDF-space points
 // (AuditIssue.boundingBox's own unit, not canvas/RENDER_SCALE-multiplied
-// pixels). Comfortably above the real Math_Weir_PDF.pdf numeric-cluster
+// pixels). Comfortably above the real T2.pdf numeric-cluster
 // issues this was investigated and validated against (observed
 // boundingBox.width ~20-41), comfortably below ordinary multi-word text
 // (e.g. "Low contrast text" at 14pt, ~126pt) -- see that method's own doc
@@ -412,7 +412,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // walk for /fc caption elements that exist and are correctly
         // ParentTree-cross-referenced but never linked into any parent's /K
         // array -- see that validator's own header comment for the real,
-        // 88%-of-captions defect this catches on Math_Weir_PDF.pdf that no
+        // 88%-of-captions defect this catches on T2.pdf that no
         // other structural check in this codebase can see. Gated on
         // willRunStructure, same as PdfStructureValidator above -- this is a
         // structure/tagging concern, not an alt-text one, even though its
@@ -436,7 +436,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // /Figure elements -- e.g. an inline math/symbol glyph embedded
         // mid-caption -- rather than a whole /fc caption's own /Story
         // wrapper. See that validator's own header comment for the real
-        // 8-figure defect this catches on Math_Weir_PDF.pdf (round 7 PAC
+        // 8-figure defect this catches on T2.pdf (round 7 PAC
         // report, pages 73/136/137) that no other structural check in this
         // codebase can see.
         if (willRunStructure) {
@@ -457,7 +457,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // shape as PdfFigureCaptionTreeValidator/PdfInlineFigureTreeValidator
         // above, but for /TD and /TH table cells -- see that validator's own
         // header comment for the real, confirmed 5-cell defect this catches
-        // on Farrar_2E_Comp_188910.pdf that no other structural check in
+        // on T4.pdf that no other structural check in
         // this codebase can see.
         if (willRunStructure) {
           try {
@@ -475,7 +475,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
 
         // 1d. Font ToUnicode Coverage Validator (Matterhorn CP10-001) -- see
         // that validator's own header comment for the real, confirmed
-        // 705-of-1080-font defect this catches on Math_Weir_PDF.pdf (round 7
+        // 705-of-1080-font defect this catches on T2.pdf (round 7
         // PAC report, 858 "cannot be mapped to Unicode" findings) that this
         // codebase's own font-tounicode.service.ts already has a proven fix
         // for, just never dispatched for an already-tagged document.
@@ -495,7 +495,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
 
         // 1e. Tab Order Validator (Matterhorn 28-008/28-009) -- see that
         // validator's own header comment for the real, confirmed 8-page
-        // defect this catches on Karsaklian_189165_9781606497623.pdf (a
+        // defect this catches on T1.pdf (a
         // live PAC 2026 report) that this codebase never checked for at all.
         if (willRunStructure) {
           try {
@@ -513,7 +513,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
 
         // 1f. MCID Page-Mismatch Validator -- see mcid-page-mismatch.ts's
         // own header comment for the real, confirmed defect this catches
-        // on Karsaklian_189165_9781606497623.pdf (a live PAC 2026 report)
+        // on T1.pdf (a live PAC 2026 report)
         // that this codebase never checked for at all.
         if (willRunStructure) {
           try {
@@ -533,7 +533,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // pdf-rolemap-integrity.validator.ts's own header comment for the
         // real defect this catches: confirmed live via a direct S4 Carlisle
         // manual QC report plus inspection of
-        // Karsaklian_189165_9781606497623.pdf's actual /RoleMap, which maps
+        // T1.pdf's actual /RoleMap, which maps
         // ~40 custom InDesign paragraph styles -- including heading, index,
         // caption, and footnote ones -- to plain /P. This is exactly why
         // that document scored 99/100 here while S4's own NVDA pass found
@@ -633,7 +633,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         }
 
         // 1k. Structure-Element-Wrong-Parent Validator -- confirmed real
-        // via an independent PAC/veraPDF re-check (Karsaklian_189165's own
+        // via an independent PAC/veraPDF re-check (T1's own
         // round-15 remediation): struct elements whose own /P disagrees
         // with their real, current /K-tree parent, root-caused to
         // fixReadingOrderFloatInterruption's own missing /P update (fixed
@@ -655,7 +655,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         }
 
         // 1l. Span-As-Parent Illegal Nesting Validator -- S4 QC Round 3
-        // finding on Karsaklian_189165_9781606497623.pdf (2026-11-17):
+        // finding on T1.pdf (2026-11-17):
         // "child Span tags incorrectly placed as parent elements." See
         // span-illegal-nesting.ts's own header comment.
         if (willRunStructure) {
@@ -673,7 +673,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         }
 
         // 1m. Duplicate Figure Tiles Validator -- S4 QC Round 3 finding on
-        // Karsaklian_189165_9781606497623.pdf (2026-11-17): "a single image
+        // T1.pdf (2026-11-17): "a single image
         // was tagged with two separate Figure tags and contained duplicate
         // alternative text descriptions." See duplicate-figure-tiles.ts's
         // own header comment.
@@ -692,7 +692,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         }
 
         // 1n. Hyphenated Line Break Validator -- S4 QC finding on
-        // DuBrin_FOB_8e.pdf (2026-11-20): "Hyphenated Words Not Merged
+        // X5.pdf (2026-11-20): "Hyphenated Words Not Merged
         // Correctly." See pdf-hyphenated-line-break.validator.ts's own
         // header comment.
         if (willRunStructure) {
@@ -1165,7 +1165,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
    * source than the pixel-rendering pdf-contrast.validator.ts's own
    * detection relies on.
    *
-   * Real incident, confirmed live on Math_Weir_PDF.pdf: small/narrow text
+   * Real incident, confirmed live on T2.pdf: small/narrow text
    * (a short numeric table cell like "99.166" against a medium-gray
    * background) is disproportionately anti-aliased-edge, not solid
    * interior -- pixel sampling's own darkest-percentile average dilutes
@@ -1208,7 +1208,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
    * regular multi-word text width, ~150px+) and was already an accepted,
    * documented gap before this change -- narrowing scope to the box sizes
    * this was actually investigated and validated against (34-41px on the
-   * real Math_Weir_PDF.pdf cluster) avoids compounding it, rather than
+   * real T2.pdf cluster) avoids compounding it, rather than
    * trying to solve a separate, pre-existing limitation here.
    */
   private reconcileContrastFalsePositives(
@@ -1477,7 +1477,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // the wrong standard type) without any '01-004'/'01-005'/PDF-UNTAGGED
     // issue at all, which the generic "Document is not tagged" wording
     // below would badly mischaracterize -- confirmed live on
-    // Karsaklian_189165_9781606497623.pdf (2502 real structure elements,
+    // T1.pdf (2502 real structure elements,
     // zero untagged-content issues, yet this exact gap).
     const untaggedIssues = validation.structureIssues.filter(
       i => i.code === 'PDF-UNTAGGED' || i.matterhornCheckpoint === '01-004' || i.matterhornCheckpoint === '01-005'
@@ -1875,7 +1875,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
    *  ~24h) still fails fast instead of permanently wedging whatever slot
    *  (BullMQ worker concurrency, a PDF batch item's weighted budget unit)
    *  is waiting on it, WITHOUT also killing a legitimately slow-but-working
-   *  audit on a huge document (real incident, 2026-10-19: FMHE_PDF.pdf's
+   *  audit on a huge document (real incident, 2026-10-19: X4.pdf's
    *  5934-image Alt Text pass needs ~53 minutes of real Gemini latency with
    *  nothing broken -- the OLD fixed-duration version of this timeout had
    *  no way to tell that apart from a genuine hang, even though

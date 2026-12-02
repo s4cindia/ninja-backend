@@ -187,7 +187,7 @@ describe('autoTagIfNeeded', () => {
   });
 
   /**
-   * Real incident (Math_Olszewski_PDF.pdf, 2026-10-21): this document sets
+   * Real incident (X1.pdf, 2026-10-21): this document sets
    * /MarkInfo /Marked (isTagged=true) but its structure tree is a complete
    * empty shell -- 415 elements, 0 semantically typed (no Figure/P/H/Table).
    * Before this fix, that strip-and-retag path only ever ran for

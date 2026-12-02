@@ -206,7 +206,7 @@ export interface TableInfo {
    * checkRowForHeaders) -- set only when structureMatched. Deliberately
    * distinct from rowCount/columnCount, which come from LAYOUT-detected
    * page content and can badly overstate a real struct element that's
-   * actually a trivial single-cell decorative box: Math_Kim has ~66 tables
+   * actually a trivial single-cell decorative box: X2 has ~66 tables
    * where layout clustering sees a multi-row/multi-column shape (a caption
    * plus nearby prose/data merged by spatial proximity) but the struct
    * tree's own /Table is genuinely just one TR with one cell wrapping the
@@ -248,12 +248,12 @@ export interface TableInfo {
  * `maxRowsToSkip` rows have exactly `columnCount` populated cells?
  *
  * Exists because row 0 is NOT reliably the real header row on real data --
- * confirmed on Math_Kim: many tables have one or more LEADING rows that are
+ * confirmed on X2: many tables have one or more LEADING rows that are
  * a running page header or a table caption/title merged into a single
  * spanning cell (e.g. "Table 3.1.1. Math Navigation Chart for Equivalent
  * Fractions", occupying only one column bucket), pushing the genuine header
  * row (e.g. "Steps" | "New Problem") down to index 1, 2, or 3. Confirmed via
- * direct measurement: 65/101 (64%) of Math_Kim's real MATTERHORN-15-002
+ * direct measurement: 65/101 (64%) of X2's real MATTERHORN-15-002
  * tables have a fully-populated row within the first 4 (row-index
  * distribution: 56 at index 1, 5 at index 2, 4 at index 3) -- a table whose
  * row 0 already happens to be the real header (columnCount is unusually
@@ -294,10 +294,10 @@ export function findRegularHeaderRowIndex(table: TableInfo, maxRowsToSkip = 4): 
  * findRegularHeaderRowIndex regardless of real orientation, so only this
  * function's real bold evidence can tell a genuine column-headered table
  * apart from an ordinary row-headered one. Confirmed empirically that
- * Math_Kim itself has zero cells anywhere with real bold-formatted text
+ * X2 itself has zero cells anywhere with real bold-formatted text
  * (0/1719 table cells, generic/subset font names with no "-Bold" suffix and
  * no bold descriptor flag), so this specific check adds no measured value
- * on Math_Kim's own data -- kept because it's a real, distinct table shape
+ * on X2's own data -- kept because it's a real, distinct table shape
  * (genuine column headers) that OTHER documents with real bold-styled
  * headers can still benefit from, and because it's independently tested
  * and correct.
@@ -582,7 +582,7 @@ class StructureAnalyzerService {
     // reading order per PDF/UA -- and re-sorting them by pageNumber can only
     // ever scramble that, never improve it, whenever /Pg resolution silently
     // defaults a node to the traversal's seed page instead of its true page.
-    // Root cause of a real false-positive HEADING-SKIP bug (Nikitopoulos
+    // Root cause of a real false-positive HEADING-SKIP bug (T5
     // trial, 2026-09-24): two headings on genuinely DIFFERENT real pages both
     // had their pageNumber wrongly default to 1 (a separate, still-open /Pg
     // resolution gap), and this sort then grouped those two page-1-tagged
@@ -727,7 +727,7 @@ class StructureAnalyzerService {
 
   /**
    * Reads /StructTreeRoot's own /RoleMap, if any: a dict of custom tag name
-   * -> standard tag name (PDF32000-1:2008 §14.7.4.3). Real Math_Weir_PDF.pdf
+   * -> standard tag name (PDF32000-1:2008 §14.7.4.3). Real T2.pdf
    * incident: its headings are tagged with the publisher's own custom role
    * names (/a, /b, /c, /cn, /ct, /cptitle, /fmbmct), mapped to /H1-/H4 via a
    * RoleMap -- traverseStructureTree's own /^\/H[1-6]?$/ test only ever
@@ -1006,7 +1006,7 @@ class StructureAnalyzerService {
       // /K is an array only when a node has more than one child -- a node
       // with exactly one child legally (and commonly, per PDF32000-1:2008
       // §14.7.2) stores it bare, not wrapped in a 1-element array. Real
-      // incident on Math_Weir_PDF.pdf: /StructTreeRoot's own /K is a bare
+      // incident on T2.pdf: /StructTreeRoot's own /K is a bare
       // ref (not an array), so this traversal previously stopped at the
       // ROOT and never found a single heading anywhere, tagged or not --
       // 79% of the tree's 33,724 elements use this same bare-child

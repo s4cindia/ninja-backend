@@ -201,7 +201,7 @@ class PDFAltTextValidator {
     // describing "the same" alt text, and applying more than one of their
     // suggestions would silently clobber the shared /Alt (setAltText
     // resolves every one of those N ids to the identical dict -- last
-    // write wins). Confirmed real and live on Whiting_186772_E9778: 18
+    // write wins). Confirmed real and live on T3: 18
     // Figures shared by 2-40 images each, including one group where an
     // unrelated stock photo was swept into the same span as a genuine
     // anatomy diagram, producing an AI "quality improvement" suggestion
@@ -258,8 +258,8 @@ class PDFAltTextValidator {
     };
 
     // Real incident (2026-10-17): this used to be a single-file-at-a-time
-    // sequential loop -- 506 images (Math_Olszewski_PDF.pdf) or 5934 images
-    // (FMHE_PDF.pdf), one Gemini vision call awaited at a time. That looked
+    // sequential loop -- 506 images (X1.pdf) or 5934 images
+    // (X4.pdf), one Gemini vision call awaited at a time. That looked
     // identical to a hang (total log silence, no errors to retry) but was
     // really just real per-image latency adding up past the 15-minute
     // audit budget with nothing actually broken. A small worker pool pulls
@@ -354,7 +354,7 @@ class PDFAltTextValidator {
 
     // A shared Figure's alt text describes the group as a whole -- no
     // single image's crop can stand in for "does this accurately describe
-    // the image" (confirmed real on Whiting_186772_E9778: one shared
+    // the image" (confirmed real on T3: one shared
     // Figure's AI-vision check against one specific crop correctly
     // described an unrelated stock photo that had been swept into the same
     // marked-content span as the real anatomy diagram, which would have

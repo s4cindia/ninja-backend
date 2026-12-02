@@ -39,7 +39,7 @@ export const aiConfig = {
   // AiAnalysisService.PAGE_RENDER_TIMEOUT_MS's own doc comment) is now
   // bounded by a 30s render timeout. Default (10) is the untouched original
   // value; raise incrementally against a large real corpus (the documented
-  // ~12k-issue FMHE_PDF.pdf case) and watch 429/retry rates and memory
+  // ~12k-issue X4.pdf case) and watch 429/retry rates and memory
   // before promoting a higher default.
   suggestionConcurrency: parseInt(process.env.AI_SUGGESTION_CONCURRENCY || '10', 10),
 };

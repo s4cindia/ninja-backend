@@ -24,7 +24,7 @@ describe('computeBackplateRect', () => {
     expect(rect.y).toBeCloseTo(700 - 250 - 14 * 0.3);
     // Width grows by the tier-0 right-probe's own gap+width (4+6 canvas px)
     // plus a 2px anti-aliasing safety margin (real bug, confirmed live on
-    // Math_Weir_PDF.pdf -- see PROBE_ANTIALIAS_MARGIN_CANVAS_PX's own doc
+    // T2.pdf -- see PROBE_ANTIALIAS_MARGIN_CANVAS_PX's own doc
     // comment: sizing to the exact probe distance still let the rendered
     // rect's own anti-aliased edge leak into the probe's sampled strip).
     expect(rect.width).toBeCloseTo(80 + 12 / RENDER_SCALE);
@@ -73,7 +73,7 @@ describe('spliceBackplate', () => {
   const rect = { x: 10, y: 20, width: 30, height: 40 };
 
   it('inserts an rg/re/f/rg sequence immediately before the enclosing BT, with NO q/Q', () => {
-    // Regression test for a real, live-confirmed bug on Math_Weir_PDF.pdf:
+    // Regression test for a real, live-confirmed bug on T2.pdf:
     // a q/Q-bracketed rectangle insertion here reliably made the text run
     // immediately after the inserted Q render completely invisible in
     // pdfjs-dist's canvas backend (bisected to the q/Q pair itself, not
@@ -157,7 +157,7 @@ describe('spliceBackplate', () => {
   });
 });
 
-// Real, live-confirmed incident, 2026-11-04 (Farrar_2E_Comp_188910.pdf,
+// Real, live-confirmed incident, 2026-11-04 (T4.pdf,
 // page 118): a COLOR-CONTRAST issue oscillated resolved/regressed every
 // single Auto Mode round instead of ever converging. Root cause: every
 // round that re-flagged the run inserted ANOTHER backplate rect on top of
@@ -262,7 +262,7 @@ describe('findPrecedingBackplate', () => {
   });
 });
 
-// Real, live-confirmed incident, 2026-11-05 (Farrar_2E_Comp_188910.pdf,
+// Real, live-confirmed incident, 2026-11-05 (T4.pdf,
 // page 118): PR #765 stopped NEW stacking but a document that hit the bug
 // before that fix shipped still carries the pile it already accumulated --
 // 165 backplates on that one page, one position stacked 77 times. A

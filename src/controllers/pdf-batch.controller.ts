@@ -289,7 +289,7 @@ class PdfBatchController {
       // the item is over at that point; there is no "paused, resumable"
       // state in the batch pipeline. A job can still genuinely keep
       // improving afterward via POST /pdf/:jobId/auto-mode/start (confirmed
-      // live on Math_Olszewski_PDF.pdf: real further progress accrued past
+      // live on X1.pdf: real further progress accrued past
       // a budget_limit stop), but nothing ever re-invokes
       // runRemediationPhase, so the stored snapshot here goes stale forever
       // while the underlying job keeps moving. Recomputing live from the

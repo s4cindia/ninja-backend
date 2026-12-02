@@ -7,7 +7,7 @@
  * buildUrlSubstringSplice turns those into real content-stream edits.
  *
  * Every fixture here mirrors a REAL confirmed shape from
- * Curiel_187961_CSHP.pdf: a leading lead-in phrase sharing one Tj's own
+ * X3.pdf: a leading lead-in phrase sharing one Tj's own
  * literal with the URL (the dominant real shape, "Retrieved from ",
  * "StatPearls Publishing. ", etc.), a TJ array where the lead-in is its
  * own separate element (the MORE common real shape per the full-population
@@ -77,7 +77,7 @@ describe('findUrlSubstringRun', () => {
     expect(run!.hasTrailingContentInSameOp).toBe(true);
   });
 
-  it('real shape, Curiel_187961_CSHP.pdf page 31: a ligature INSIDE the URL itself does not interfere with a cut at the (different) leading edge', () => {
+  it('real shape, X3.pdf page 31: a ligature INSIDE the URL itself does not interfere with a cut at the (different) leading edge', () => {
     const resolveGlyphText: GlyphTextResolver = (fontTag, byteCode) => (fontTag === '/T1_0' && byteCode === 0x1e ? 'fi' : null);
     const content = `/T1_0 1 Tf\n(Retrieved from https://example.com/de\x1eles)Tj\n`;
     const url = 'https://example.com/defiles';
@@ -167,7 +167,7 @@ describe('buildUrlSubstringSplice', () => {
     expect(splice.edits).toHaveLength(1); // only the leading cut
   });
 
-  it('end-to-end real shape, Curiel_187961_CSHP.pdf page 31: leading leftover + a ligature inside the URL itself', () => {
+  it('end-to-end real shape, X3.pdf page 31: leading leftover + a ligature inside the URL itself', () => {
     const resolveGlyphText: GlyphTextResolver = (fontTag, byteCode) => (fontTag === '/T1_0' && byteCode === 0x1e ? 'fi' : null);
     const url = 'https://example.com/defiles';
     const content = PAGE_CONTENT(`(Retrieved from https://example.com/de\x1eles)Tj`);

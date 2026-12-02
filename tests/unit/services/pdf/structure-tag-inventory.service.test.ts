@@ -94,7 +94,7 @@ describe('extractStructureTagsForPage', () => {
     expect(extractStructureTagsForPage(doc, 1)).toEqual([]);
   });
 
-  it('still returns a single-line /P (one MCID, one Tm+Tj, no path geometry) instead of silently omitting it -- real incident, Karsaklian_189165_9781606497623.pdf: ordinary body-text lines are wrapped exactly this way (no per-line path/clip-rect, no Td/T* advance -- an isolated Tm+TJ per line), making every one a true single point that the default (area-requiring) locateMcidBoundingBoxes behavior discarded, vanishing whole pages of real content from this feature\'s inventory', async () => {
+  it('still returns a single-line /P (one MCID, one Tm+Tj, no path geometry) instead of silently omitting it -- real incident, T1.pdf: ordinary body-text lines are wrapped exactly this way (no per-line path/clip-rect, no Td/T* advance -- an isolated Tm+TJ per line), making every one a true single point that the default (area-requiring) locateMcidBoundingBoxes behavior discarded, vanishing whole pages of real content from this feature\'s inventory', async () => {
     const doc = await makeDoc();
     const page = doc.getPage(0);
     const ref = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: 9 }));

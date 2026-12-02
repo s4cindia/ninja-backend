@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
  * draftComplexImageBaseline -- a fresh, vision-grounded short-alt baseline
  * for a MANUAL_IF_COMPLEX_IMAGE_TYPES image (diagram/chart-complex), auto-
  * applied so the Figure doesn't ship with no alt at all (F-08), while the

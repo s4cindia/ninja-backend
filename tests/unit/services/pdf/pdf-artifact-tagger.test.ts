@@ -40,7 +40,7 @@ describe('findUntaggedPathRuns', () => {
     expect(findUntaggedPathRuns(content)).toHaveLength(0);
   });
 
-  it('reproduces the real Math_Weir_PDF.pdf shape: a table header fill + zebra-striped row fills, separated only by color-set operators, merge into ONE run', () => {
+  it('reproduces the real T2.pdf shape: a table header fill + zebra-striped row fills, separated only by color-set operators, merge into ONE run', () => {
     // Simplified real excerpt (page 34): a dark header-row fill, a color
     // change, then a batch of alternating light zebra-stripe row fills --
     // all untagged, nothing but "k" (color) operators between them.
@@ -153,7 +153,7 @@ describe('findUntaggedPathRuns', () => {
     expect(result.content).toBe(content);
   });
 
-  it('reproduces the real Math_Weir_PDF.pdf crop-mark shape: two short tick-mark paths per page, both untagged', () => {
+  it('reproduces the real T2.pdf crop-mark shape: two short tick-mark paths per page, both untagged', () => {
     const content =
       `q 1 0 0 1 15 816 cm\n` +
       `0 0 m\n-15 0 l\n630 0 m\n645 0 l\n` +
@@ -218,7 +218,7 @@ describe('tagUntaggedPaintedPaths', () => {
     expect(result.content).toContain('199.2 729.26 260.4 -19.18 re\nf');
   });
 
-  it('round-trips real, multi-run Math_Weir_PDF.pdf page content correctly', () => {
+  it('round-trips real, multi-run T2.pdf page content correctly', () => {
     // A miniature but structurally real page: real tagged text, an
     // untagged table-shading fill, more real tagged text, then untagged
     // crop marks -- confirms independent runs interleaved with real
@@ -288,7 +288,7 @@ describe('findTaggedContentInsideArtifact', () => {
   });
 
   it('real bug regression (2026-11-27): does not flag a /Span <</ActualText>> child with no /MCID -- it is just as struct-tree-unreachable as the enclosing Artifact, so splitting around it frees nothing', () => {
-    // Confirmed real on Karsaklian_189165_9781606497623.pdf pp71-93 odd/
+    // Confirmed real on T1.pdf pp71-93 odd/
     // 171-179: InDesign's own fake-small-caps running-head rendering nests
     // several of these ActualText-only spans (no /MCID) inside one
     // correctly-decorative running-head /Artifact. Without this exclusion,
@@ -343,7 +343,7 @@ describe('splitArtifactAroundTaggedContent', () => {
     expect(result.content).not.toMatch(/EMC\s*\/Artifact BMC\s*\/Span/); // no empty wedge between the two Spans
   });
 
-  it('regression: never merges the inserted EMC with a bare preceding keyword like BT into a garbage token (confirmed real on Farrar_2E_Comp_188910.pdf page 68: "BT/Span" with no space)', () => {
+  it('regression: never merges the inserted EMC with a bare preceding keyword like BT into a garbage token (confirmed real on T4.pdf page 68: "BT/Span" with no space)', () => {
     // The real shape: a text object's own BT is immediately followed, with
     // no whitespace, by the nested real tag's BDC -- exactly the case
     // where an unspaced "EMC" insertion would tokenize as "BTEMC" (a
@@ -423,7 +423,7 @@ describe('findOversizedArtifactSpans', () => {
     expect(findOversizedArtifactSpans(content, 0)).toHaveLength(0);
   });
 
-  it('reports hasCurves false for a span built entirely from straight lines/rectangles (the real Karsaklian_189165_9781606497623.pdf table-grid shape)', () => {
+  it('reports hasCurves false for a span built entirely from straight lines/rectangles (the real T1.pdf table-grid shape)', () => {
     const gridLine = '0 0 m\n100 0 l\nS\n';
     const content = `/Artifact BMC\n${Array.from({ length: 17 }, () => gridLine).join('')}EMC\n`;
     const spans = findOversizedArtifactSpans(content, 5);
@@ -731,7 +731,7 @@ describe('buildPlacedPdfRetagEdit', () => {
 });
 
 describe('findArtifactWrappedActualTextSiblings', () => {
-  // Real shape confirmed live on Karsaklian_189165_9781606497623, page 12:
+  // Real shape confirmed live on T1, page 12:
   // the running-header word "Description" split letter-by-letter. "D" and
   // "O" are mis-marked /Artifact; "ESCRIPTI" and "N" are correctly tagged
   // /Span <</ActualText>>. Note the real document's own structure: only
@@ -744,7 +744,7 @@ describe('findArtifactWrappedActualTextSiblings', () => {
     'EMC /Artifact BMC  \n(O)Tj\n EMC ' +
     '/Span<</ActualText<FEFF006E>>> BDC \n(N)Tj\nEMC /Artifact BMC  \nET\nEMC\n';
 
-  it('reproduces the real Karsaklian_189165 defect: finds the D and O letters, excludes the correctly-tagged siblings', () => {
+  it('reproduces the real T1 defect: finds the D and O letters, excludes the correctly-tagged siblings', () => {
     const result = findArtifactWrappedActualTextSiblings(REAL_DESCRIPTION_SHAPE);
     expect(result).toHaveLength(2);
     expect(result[0].rawBytes).toBe('D');
@@ -806,7 +806,7 @@ describe('findArtifactWrappedActualTextSiblings', () => {
     expect(result[0].fontResourceName).toBe('/T1_9');
   });
 
-  // Real, confirmed incident (WPVP_180188_9798986469300_txt.pdf, 84 pages,
+  // Real, confirmed incident (X6.pdf, 84 pages,
   // 2026-11-10): an ordinary, spec-legal "open tag -> set font -> show
   // text" sequence -- the span's OWN Tf runs AFTER its BMC but BEFORE its
   // text-show -- used to leave fontResourceName permanently null whenever
@@ -826,7 +826,7 @@ describe('findArtifactWrappedActualTextSiblings', () => {
 });
 
 describe('findActualTextRunsMissingMcid', () => {
-  // Real shape confirmed live on Karsaklian_189165_9781606497623 page 12,
+  // Real shape confirmed live on T1 page 12,
   // AFTER findArtifactWrappedActualTextSiblings's own fix (PR #780)
   // retagged "D" and "O" from /Artifact to /Span <</ActualText>> -- the
   // whole word "Description" is now uniformly 4 ActualText-no-MCID
@@ -838,7 +838,7 @@ describe('findActualTextRunsMissingMcid', () => {
     'EMC /Span <</ActualText (o)>> BDC   \n(O)Tj\n EMC ' +
     '/Span<</ActualText<FEFF006E>>> BDC \n(N)Tj\nEMC\nET\n';
 
-  it('finds the real Karsaklian_189165 shape as ONE run of 4 fragments', () => {
+  it('finds the real T1 shape as ONE run of 4 fragments', () => {
     const result = findActualTextRunsMissingMcid(REAL_DESCRIPTION_SHAPE);
     expect(result).toHaveLength(1);
     expect(result[0].mcidInsertPoints).toHaveLength(4);

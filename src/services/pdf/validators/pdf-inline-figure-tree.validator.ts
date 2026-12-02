@@ -2,7 +2,7 @@
  * PDF Inline-Figure Tree-Reachability Validator
  *
  * Matterhorn 01-005 ("Content is neither marked as Artifact nor tagged as
- * real content"). Confirmed real and live on Math_Weir_PDF.pdf via a fresh
+ * real content"). Confirmed real and live on T2.pdf via a fresh
  * PAC/axesPAC report the user shared (round 7): pages 73, 136, and 137 each
  * show a small cluster of "Path object not tagged"/"Text object not tagged"
  * findings, all landing inside figure captions containing inline math/
@@ -129,7 +129,7 @@ class PdfInlineFigureTreeValidator {
             // that needs a top-down walk carrying an inherited-page value
             // down through /K (resolveContentRef's own approach), a
             // fundamentally different shape from this bottom-up /ParentTree
-            // walk; no real case found on Math_Weir_PDF.pdf needs it.
+            // walk; no real case found on T2.pdf needs it.
             const collectFromItem = (raw: unknown): void => {
               const item = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
               if (item instanceof PDFNumber) { mcids.push(item.asNumber()); return; }

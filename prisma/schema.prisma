@@ -1120,7 +1120,7 @@ model PdfAutoRemediationRun {
   /// 'guidance-only' | 'disabled' | 'apply-to-pdf', or null to inherit the
   /// tenant's own aiRemediation.bookmarkMode setting -- same semantics as
   /// autoColorContrastMode/autoLinkTextMode above. Real-world value: on a
-  /// live Karsaklian stall, regenerateGenericBookmarkTitles (a deterministic,
+  /// live T1 stall, regenerateGenericBookmarkTitles (a deterministic,
   /// already-proven fixer, no AI call) was sitting idle behind this mode with
   /// zero per-run override, the exact same gap autoLinkTextMode just closed.
   autoBookmarkMode String?
@@ -2418,7 +2418,7 @@ model AiAnalysis {
   /// image) stayed 'approved' forever and got silently re-approved and
   /// re-attempted every single auto-mode round, burning that round's AI
   /// analysis cost on a guaranteed repeat failure -- confirmed live on
-  /// Math_Olszewski_PDF.pdf (2026-10-20): the same ~190 suggestion IDs failed
+  /// X1.pdf (2026-10-20): the same ~190 suggestion IDs failed
   /// with the identical error message in all 3 rounds.
   /// 'not-applicable' (NOT_APPLICABLE_STATUS) is also terminal: nothing to apply
   /// (e.g. the image is already inside tagged content); the reason is in
@@ -2476,7 +2476,7 @@ model AiAnalysis {
   /// suggestion -- a bare re-apply alone does NOT clear it; only the next
   /// audit's own comparison can.
   appliedButUnresolved Boolean  @default(false)
-  /// QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+  /// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
   /// set the moment a human completes review of a `requiresManualReview`
   /// row -- rejecting it (accepts the gap), "Approve & apply long
   /// description" (writes the long description as the real /Alt), or
@@ -3168,7 +3168,7 @@ model RemediationCycleEvent {
   resolvedByCode          Json?
   regressionsByCode       Json?
   /// Per-suggestion-type { count, totalMs } timing for this apply_fixes
-  /// event -- real production incident, 2026-11-28: T2 (Math_Weir_PDF.pdf,
+  /// event -- real production incident, 2026-11-28: T2 (T2.pdf,
   /// 377 pages) was killed by the ECS health check mid cycle1_apply_fixes
   /// while a second worker reached Redis fine in the same window
   /// (CloudWatch-confirmed), i.e. THIS worker's own event loop was blocked,

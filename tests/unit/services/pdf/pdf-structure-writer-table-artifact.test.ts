@@ -2,7 +2,7 @@
  * Regression coverage for markTableAsArtifact (MATTERHORN-15-005 mechanical
  * fix, added alongside the trivial-struct-match reclassification in PR #546,
  * refined on PR #547 after real CodeRabbit/Codex findings against live
- * Math_Kim data): removes the specific /Table struct element each issue's id
+ * X2 data): removes the specific /Table struct element each issue's id
  * refers to from the structure tree entirely, targeting via findTargetTable
  * (same as fixSimpleTableHeaders) -- deliberately NOT a whole-document sweep
  * for "any structurally trivial /Table" (an earlier version of this fix
@@ -15,7 +15,7 @@
  * Originally retagged the element to /S /Artifact instead (bound to the PDF
  * 2.0 structure namespace so the non-standard type would stay spec-valid).
  * Switched to outright deletion after a real PAC/axesPAC report against a
- * remediated Farrar 2E PDF found PAC 26.1.0.0 doesn't recognize PDF 2.0
+ * remediated T4 2E PDF found PAC 26.1.0.0 doesn't recognize PDF 2.0
  * namespace-scoped structure types at all, regardless of how correctly
  * they're bound -- every live target this fix has ever touched has a
  * /K-less TD (no MCID, no painted content), so there's no content-stream
@@ -24,7 +24,7 @@
  * external validator. See markTableAsArtifact's own doc comment.
  *
  * That "/K-less TD" invariant is now VERIFIED, not assumed (real incident,
- * 2026-11-04): a live Farrar table (table_p15_0) broke it -- its TD carried
+ * 2026-11-04): a live T4 table (table_p15_0) broke it -- its TD carried
  * a real MCID -- and deleting it anyway produced an infinite delete/
  * resurrect cycle with reattachTableRow's own document-flow fallback,
  * every other Auto Mode round, forever. markTableAsArtifact now declines
@@ -144,7 +144,7 @@ describe('PdfStructureWriterService.markTableAsArtifact', () => {
   });
 
   /**
-   * Regression for the real bug found live against Math_Kim (6 of 49 real
+   * Regression for the real bug found live against X2 (6 of 49 real
    * cases failed before this fix): findTargetTable re-derives "the Nth
    * /Table on this page" fresh on every call by filtering for
    * `sTag === 'Table'`. Unlike fixSimpleTableHeaders (which never changes a
@@ -275,7 +275,7 @@ describe('PdfStructureWriterService.markTableAsArtifact', () => {
     expect(results[0].error).toMatch(/structure tree/i);
   });
 
-  // Real incident this guards against: Math_Olszewski_PDF.pdf's remediated
+  // Real incident this guards against: X1.pdf's remediated
   // output had a surviving struct element's /P pointing at an object that
   // had been dropped from the file entirely -- a genuine dangling reference.
   // deleteElement clears the removed table's own /K (so a TR child, even
@@ -319,7 +319,7 @@ describe('PdfStructureWriterService.markTableAsArtifact', () => {
     expect(tdDict.get(PDFName.of('P'))).toEqual(trRef);
   });
 
-  // Real incident on Farrar_2E_Comp_188910.pdf, live, 2026-11-04: without
+  // Real incident on T4.pdf, live, 2026-11-04: without
   // clearing the removed table's direct TR child's own /P, that TR is left
   // pointing at a real-but-now-unreachable /Table -- exactly the shape
   // reattachOrphanedTableAncestor (pdf-structure-writer.service.ts's
@@ -360,7 +360,7 @@ describe('PdfStructureWriterService.markTableAsArtifact', () => {
     expect(trDict.get(PDFName.of('P'))).toBeUndefined();
   });
 
-  // Real incident on Farrar_2E_Comp_188910.pdf, live, 2026-11-04: table_p15_0's
+  // Real incident on T4.pdf, live, 2026-11-04: table_p15_0's
   // TD carries a real MCID -- genuine painted content -- breaking this
   // method's own documented "/K-less TD" safety assumption. Deleting it
   // anyway produced an infinite delete/resurrect cycle with

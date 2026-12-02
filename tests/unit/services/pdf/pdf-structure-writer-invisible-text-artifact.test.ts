@@ -4,7 +4,7 @@
  * exactly matches its background -- in /Artifact BMC … EMC, located the
  * same way pdf-contrast-writer.service.ts's own fixColorContrast locates a
  * run (contrast-content-stream.ts's locateTextRun, from the issue's own
- * boundingBox). Confirmed real on Math_Weir_PDF.pdf: 55 of 88 real
+ * boundingBox). Confirmed real on T2.pdf: 55 of 88 real
  * COLOR-CONTRAST issues (identified by the ABSENCE of contrastData) are
  * print-production slug-line text that should never have been in the
  * accessible reading order at all.
@@ -12,7 +12,7 @@
  * A run sitting inside a real (non-/Artifact) structure element's own
  * marked-content span can't just be wrapped in place -- that would leave
  * it nested inside tagged content (Matterhorn 01-003), a different real
- * defect. Confirmed real and UNIVERSAL on Math_Weir_PDF.pdf: all 55 real
+ * defect. Confirmed real and UNIVERSAL on T2.pdf: all 55 real
  * cases sit inside a /Figure's own span (the Illustrator/InDesign "Place"
  * pipeline embeds slug-line text alongside the Figure's real image
  * content, under one shared MCID) -- so the fix must relocate the run's
@@ -207,7 +207,7 @@ describe('fixInvisibleTextArtifact — relocating a run out of real tagged conte
 
   it('relocates a run out of a real /Figure\'s own tagged content, preserving the Figure\'s other real content', async () => {
     const { doc, rawBlock } = await realInvisiblePage();
-    // Mirrors the real, confirmed Math_Weir_PDF.pdf shape: the slug-line
+    // Mirrors the real, confirmed T2.pdf shape: the slug-line
     // run sits inside a /Figure's own marked-content span, alongside the
     // Figure's other real (non-text) content -- represented here by a
     // trailing fill rectangle that must survive untouched.
@@ -233,7 +233,7 @@ describe('fixInvisibleTextArtifact — relocating a run out of real tagged conte
 
   it('relocates a run that relies on an ambient (not its own) fill color, explicitly restoring it', async () => {
     const { doc, rawBlock } = await realInvisiblePage();
-    // Strip the run's own color op -- matching real Math_Weir cases where
+    // Strip the run's own color op -- matching real T2 cases where
     // no explicit fill-color op sits inside the run's own text object at
     // all, relying entirely on whatever was ambient beforehand.
     const withoutOwnColor = rawBlock.replace('1 1 1 rg\n', '');
@@ -252,7 +252,7 @@ describe('fixInvisibleTextArtifact — relocating a run out of real tagged conte
   });
 
   it('preserves a clip rectangle that makes the run invisible in its original position -- NOT color-matching -- reproducing it at the relocated position', async () => {
-    // Root-caused live on Math_Weir_PDF.pdf: an earlier version of this
+    // Root-caused live on T2.pdf: an earlier version of this
     // fix only preserved fill COLOR, silently dropping the run's own clip
     // rectangle when relocating it. All 55 real invisible-slug-line-text
     // cases turned out to be invisible because their baseline sits just

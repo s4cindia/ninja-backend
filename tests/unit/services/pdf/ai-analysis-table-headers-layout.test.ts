@@ -13,7 +13,7 @@ import type { TableInfo } from '../../../../src/services/pdf/structure-analyzer.
  * fixed for analyzeFormulaActualText/analyzeTableSummary/alt-text (see
  * TABLE_HEADERS_SCHEMA's doc comment): both functions used a freeform-JSON
  * prompt (geminiService.generateText, no responseSchema, maxOutputTokens:
- * 512). Live measurement against Math_Kim's real remaining fallback tables:
+ * 512). Live measurement against X2's real remaining fallback tables:
  * 15/15 sampled analyzeTableHeaders calls returned null, and a raw-response
  * capture on 4 of them confirmed finishReason MAX_TOKENS every time
  * (completionTokens ~19-21, totalTokens ~607-618) -- the model's markdown-

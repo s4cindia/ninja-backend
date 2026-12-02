@@ -1,7 +1,7 @@
 /**
  * MCID Page-Mismatch Detection
  *
- * Real incident (Karsaklian_189165_9781606497623.pdf, 2026-11-09): PAC
+ * Real incident (T1.pdf, 2026-11-09): PAC
  * flagged "Entry for given MCID missing" on page 54. Struct element ref
  * 531 (/TX, a running text/link flow spanning pages 54-55) has /Pg = page
  * 54, and its /K mixes bare MCID numbers (1838, 1839, 1841, 1886) with

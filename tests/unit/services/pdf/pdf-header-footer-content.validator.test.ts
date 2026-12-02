@@ -162,7 +162,7 @@ describe('PdfHeaderFooterContentValidator', () => {
   // pass needs a REAL struct tree + MCID-wrapped content (unlike the
   // pdfjs-drawText-only fixtures above, which correctly never trigger it:
   // no struct tree at all). One BDC/EMC per PAGE here (not letter-by-letter
-  // like the real Karsaklian incident) is deliberate: it keeps this fixture
+  // like the real T1 incident) is deliberate: it keeps this fixture
   // simple while still exercising the real struct-tree-native code path --
   // the letter-fragmentation-specific behavior already has its own
   // dedicated coverage in header-footer-varying-content.test.ts.

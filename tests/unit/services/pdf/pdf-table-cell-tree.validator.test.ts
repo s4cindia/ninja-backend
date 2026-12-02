@@ -6,7 +6,7 @@
  * though a bottom-up MCID -> StructElem lookup resolves it fine. Same
  * disconnection shape as pdf-figure-caption-tree.validator.ts/
  * pdf-inline-figure-tree.validator.ts, confirmed real via direct
- * struct-tree inspection of Farrar_2E_Comp_188910.pdf: 5 such /TD elements
+ * struct-tree inspection of T4.pdf: 5 such /TD elements
  * across 5 different pages/tables.
  */
 import { describe, it, expect } from 'vitest';
@@ -39,7 +39,7 @@ async function buildDoc(opts: { connected: boolean; hierarchicalParentTree?: boo
 
   const trKids = opts.orphanRow || opts.connected ? [cellCol0, cellCol1, cellCol2] : [cellCol0, cellCol2];
   // /Type /StructElem matches the confirmed real-document shape (every
-  // StructElem dict in Farrar_2E_Comp_188910.pdf's remediated output sets
+  // StructElem dict in T4.pdf's remediated output sets
   // it) -- the /TR enumeration pass requires it, the same safety filter
   // that keeps it from matching unrelated dicts elsewhere in the file.
   const trRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('TR'), K: trKids }));

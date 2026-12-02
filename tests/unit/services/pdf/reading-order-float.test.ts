@@ -1,7 +1,7 @@
 /**
  * Tests for findFloatInterruptions -- see reading-order-float.ts's own
  * header comment for the real incident this was built for
- * (Karsaklian_189165_9781606497623.pdf, S4 Carlisle manual QC Round 2
+ * (T1.pdf, S4 Carlisle manual QC Round 2
  * item #2, informally described as "highlight tags... grouped at the end
  * of the document"). The real shape: a two-element /Story wrapper (whose
  * own child -- an /EPI epigraph -- carries the real /Pg) is a top-level
@@ -109,7 +109,7 @@ describe('findFloatInterruptions', () => {
   });
 
   it('does NOT flag a sibling that is merely adjacent to (not nested inside) the flow\'s own last entry -- deliberately not generalized', async () => {
-    // This is the real Karsaklian_189165_9781606497623.pdf Figure@page185
+    // This is the real T1.pdf Figure@page185
     // shape (a cover-page Figure whose own MCID is exactly one past the
     // flow's own final MCID, same page) -- a real instance, but a looser
     // "exactly adjacent" rule was tried and reverted (see findAnchor's own
@@ -148,7 +148,7 @@ describe('findFloatInterruptions', () => {
 
     // One flow child (wide) whose own /K spans MCIDs 0 AND 2 (skipping 1,
     // which belongs to the misplaced table) -- same shape as the real
-    // Karsaklian idx283 /TX mcidRange=2195-2251 case that swallowed the
+    // T1 idx283 /TX mcidRange=2195-2251 case that swallowed the
     // declined standalone-table sibling.
     const wide = doc.context.register(doc.context.obj({
       S: PDFName.of('TX'),
@@ -176,7 +176,7 @@ describe('findFloatInterruptions', () => {
     expect(results[0].anchor!.spliceParent.objectNumber).toBe(flowRef.objectNumber);
   });
 
-  it('finds an anchor one level deeper when the misplaced range is nested inside a single /LI of an /L list (the real, common Karsaklian shape)', async () => {
+  it('finds an anchor one level deeper when the misplaced range is nested inside a single /LI of an /L list (the real, common T1 shape)', async () => {
     const doc = await PDFDocument.create();
     const page1 = doc.addPage([400, 600]);
     const page2 = doc.addPage([400, 600]);
@@ -228,8 +228,8 @@ describe('findFloatInterruptions', () => {
     expect(findFloatInterruptions(doc)).toHaveLength(0);
   });
 
-  // tryGeometricAnchor coverage -- the real incident (Karsaklian_189165_
-  // 9781606497623.pdf, page 40, /H4 obj376 nested inside /LI > /Lbl): a
+  // tryGeometricAnchor coverage -- the real incident (T1_
+  // T1.pdf, page 40, /H4 obj376 nested inside /LI > /Lbl): a
   // host's own 2 children are listed in an order that does NOT match their
   // own MCID order, so findAnchorRecursive's array-order "between two"
   // check can never bracket the target no matter how deep it recurses.
@@ -279,7 +279,7 @@ describe('findFloatInterruptions', () => {
       expect(results[0].anchor!.spliceParent.objectNumber).toBe(hostLIRef.objectNumber);
     });
 
-    it('declines when the MCID-sorted bracket exists but real geometry contradicts it (the actual Karsaklian shape)', async () => {
+    it('declines when the MCID-sorted bracket exists but real geometry contradicts it (the actual T1 shape)', async () => {
       // Same MCID-sorted bracket (B=5 < target=7 < A=10), but A is drawn
       // ABOVE both B and target (y=650) instead of below -- geometry says
       // A does NOT come after target in reading order, so this must decline

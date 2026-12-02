@@ -2,7 +2,7 @@
  * Regression coverage for pdf-table-header-scope.validator.ts: a direct
  * struct-tree walk for /Table elements whose EXISTING /TH cells carry no
  * /Scope attribute (Matterhorn 15-003). Confirmed live against a real
- * 377-page document (Math_Weir_PDF via the real PAC/axesPAC desktop tool):
+ * 377-page document (T2 via the real PAC/axesPAC desktop tool):
  * "Table header cell has no associated subcells" -- 708 failed, 0 passed --
  * an exact match to a direct struct-tree count: all 105 real /Table
  * elements already have correctly-tagged TH cells (no promotion needed),
@@ -96,7 +96,7 @@ describe('PdfTableHeaderScopeValidator', () => {
     expect(result.metadata.totalThCells).toBe(0);
   });
 
-  it('reproduces the real Math_Weir_PDF.pdf shape: a 27-row, 2-column table with a TH header row and TD data rows, all TH missing /Scope', async () => {
+  it('reproduces the real T2.pdf shape: a 27-row, 2-column table with a TH header row and TD data rows, all TH missing /Scope', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
 

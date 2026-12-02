@@ -362,8 +362,8 @@ class PDFStructureValidator {
     // "<something>.indd" landing in /Info/Title verbatim): neither is a
     // real, meaningful document title a viewer should display, but a bare
     // existence check alone only ever caught the first case. Real incident:
-    // Karsaklian_189165_9781606497623.pdf's title was
-    // "9781606497623_PRINT.indd" -- non-empty, so this check never fired,
+    // T1.pdf's title was
+    // "9780306406157_PRINT.indd" -- non-empty, so this check never fired,
     // and PAC flagged "Display of document title in window title"
     // (Matterhorn 06-001) even though pdfModifierService.deriveAndSetTitle
     // already correctly derives and sets a real title once this issue code
@@ -704,7 +704,7 @@ class PDFStructureValidator {
       // never proves it's decorative -- a tagged PDF can contain a genuine
       // untagged vector chart, map, diagram, or logo, and auto-artifacting
       // one would hide real content from assistive technology. Every real
-      // instance confirmed on Math_Weir_PDF.pdf (crop marks, table
+      // instance confirmed on T2.pdf (crop marks, table
       // row/header shading) uses only straight lines/rectangles; route a
       // page containing ANY curve-based run to manual review instead of
       // auto-apply (see UNTAGGED_CONTENT_CODES' dispatch in
@@ -761,7 +761,7 @@ class PDFStructureValidator {
   /**
    * Matterhorn 01-004 ("Tagged content is present inside content marked as
    * Artifact", UA1:7.1-1, machine-testable) — confirmed live via a real
-   * PAC/axesPAC report the user shared on Farrar_2E_Comp_188910.pdf: 76
+   * PAC/axesPAC report the user shared on T4.pdf: 76
    * real structure elements (Span/Figure/PlacedPDF/H6) nested inside an
    * /Artifact span, inherited untouched from the document's original
    * (InDesign) producer -- Seam-C's own content-stream tagger produces
@@ -829,7 +829,7 @@ class PDFStructureValidator {
    * validateTaggedContentInsideArtifact (01-004), there's no nested real
    * tag here to excise; unlike validateUntaggedContent (01-005), the
    * content isn't bare -- it already sits inside SOME marked-content span,
-   * just the wrong one. Confirmed live on Farrar_2E_Comp_188910.pdf: 23 of
+   * just the wrong one. Confirmed live on T4.pdf: 23 of
    * 124 pages, 1,955 total swallowed text/path operations (see
    * findOversizedArtifactSpans's own doc comment for the full forensic
    * trail). Reported against 01-005 -- PAC/axesPAC itself reports this
@@ -948,7 +948,7 @@ class PDFStructureValidator {
    * Validates for real letters an authoring tool mis-marked `/Artifact`
    * immediately beside an already-correctly-tagged `/Span <</ActualText>>`
    * sibling -- see findArtifactWrappedActualTextSiblings's own doc comment
-   * for the full defect (confirmed real on Karsaklian_189165_9781606497623:
+   * for the full defect (confirmed real on T1:
    * Adobe InDesign's export splits a running-header word letter-by-letter,
    * and the letters whose decorative/swash glyph substitution it couldn't
    * resolve back to Unicode at export time got `/Artifact` instead of the
@@ -1008,7 +1008,7 @@ class PDFStructureValidator {
    * real text sitting in the content stream with no struct-tree
    * reachability at all. The ACTUAL fix for the defect
    * validateArtifactHidesActualText targets: confirmed live on
-   * Karsaklian_189165_9781606497623 AFTER that earlier check's own fix
+   * T1 AFTER that earlier check's own fix
    * (PR #780) shipped and deployed -- a fresh PAC run on the remediated
    * output still reported "Text object not tagged" on the exact same
    * running-header text, because `/Span <</ActualText>>` with no
@@ -1066,7 +1066,7 @@ class PDFStructureValidator {
    * Detects content wrapped in Adobe InDesign's own non-standard
    * `/PlacedPDF` marked-content tag -- used for vector art "placed" into
    * the layout from an external file (Illustrator logos, hand-drawn
-   * elements, diagrams). Confirmed live on Farrar_2E_Comp_188910.pdf: 56 of
+   * elements, diagrams). Confirmed live on T4.pdf: 56 of
    * 124 pages, 77 top-level spans, and in EVERY instance the tag's own
    * properties reference (e.g. `/MC0`) resolves to `<< /Metadata ... >>` --
    * InDesign's own provenance metadata for the placed object, never an
@@ -1147,7 +1147,7 @@ class PDFStructureValidator {
    */
   /**
    * Structure-tree reference integrity (new, added after a real live
-   * incident -- Math_Olszewski_PDF.pdf's remediated output had 3 struct
+   * incident -- X1.pdf's remediated output had 3 struct
    * elements silently dropped by pdf-lib's own loader, with the parent's
    * own /K array, /ParentTree's Nums entries, and a surviving child's /P
    * all left pointing at objects that no longer existed. No check anywhere
@@ -1294,7 +1294,7 @@ class PDFStructureValidator {
 
   /**
    * Content-stream operator well-formedness -- added after a real live
-   * incident: Math_Olszewski_PDF.pdf had a malformed `rg` operator (wrong
+   * incident: X1.pdf had a malformed `rg` operator (wrong
    * operand count) on one page, left behind by an old, failed color-
    * contrast fix whose revert never completed. Nothing in this pipeline
    * could see it -- only PAC 2026's own strict content-stream parser
@@ -1315,8 +1315,8 @@ class PDFStructureValidator {
    * CORRECTION (real incident, confirmed live 2026-11-21): the original
    * version of this check tokenized via a naive `content.split(/\s+/)`,
    * with no awareness of PDF string-literal boundaries at all. All 14
-   * "malformed operator" issues found across Whiting_186772, Zaidi_189320
-   * and DuBrin_FOB_8e were false positives of the exact same shape:
+   * "malformed operator" issues found across T3, X7
+   * and X5 were false positives of the exact same shape:
    * ordinary English words ending in a letter sequence that collides with
    * a tracked operator name ('...pedaling', '...peak', '...prepare', '6
    * cm proximal') inside a Tj/TJ string literal, where the raw bytes use

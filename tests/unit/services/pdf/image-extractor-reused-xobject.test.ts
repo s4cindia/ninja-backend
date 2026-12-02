@@ -1,7 +1,7 @@
 /**
  * Regression coverage for the confirmed root cause of "alt text describes
  * completely unrelated content" / S4 Carlisle's "Duplicate figure tags and
- * alt text" defect (Karsaklian_189165_9781606497623.pdf). extractPageImages
+ * alt text" defect (T1.pdf). extractPageImages
  * used to loop the Resources/XObject dict once per resource NAME and do
  * `imagePlacements.find(p => p.xObjectName === xObjectName)` -- always the
  * FIRST matching placement, silently dropping every later occurrence of a

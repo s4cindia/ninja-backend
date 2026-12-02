@@ -1,5 +1,5 @@
 -- Tracks how many times applyApprovedSuggestions has failed to apply a given
--- AiAnalysis row. Real incident (2026-10-20, Math_Olszewski_PDF.pdf): a
+-- AiAnalysis row. Real incident (2026-10-20, X1.pdf): a
 -- suggestion whose apply handler fails for a structural reason that never
 -- changes (e.g. the PDF genuinely has no Figure element for this image)
 -- stayed 'approved' forever and was silently re-approved and re-attempted

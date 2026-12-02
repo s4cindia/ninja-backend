@@ -8,7 +8,7 @@ import type { TableInfo } from '../../../../src/services/pdf/structure-analyzer.
  * table-summary drafter -- see ai-analysis-table-summary-render.test.ts for
  * the render-based pageReassigned counterpart).
  *
- * Built to fix a real bug found live against Math_Kim's 58 real remaining
+ * Built to fix a real bug found live against X2's 58 real remaining
  * TABLE-MISSING-SUMMARY-eligible tables: the original implementation used a
  * freeform-JSON prompt (geminiService.generateText, no responseSchema,
  * maxOutputTokens: 512) -- the exact same MAX_TOKENS-truncation trap already

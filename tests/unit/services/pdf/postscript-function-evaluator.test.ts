@@ -6,7 +6,7 @@
  * - Domain/Range clipping
  * - Strict rejection (null, never throws) of malformed/unsupported programs
  * - The two REAL tint-transform programs extracted from
- *   Math_Olszewski_PDF.pdf's actual DeviceN colorspaces (the document that
+ *   X1.pdf's actual DeviceN colorspaces (the document that
  *   surfaced this whole fix) -- real-world regression fixtures, not just
  *   synthetic ones.
  */
@@ -91,7 +91,7 @@ describe('evaluatePostScriptFunction', () => {
     });
   });
 
-  describe('real-world fixtures -- extracted directly from Math_Olszewski_PDF.pdf', () => {
+  describe('real-world fixtures -- extracted directly from X1.pdf', () => {
     // Both are real DeviceN tint-transform programs (Domain [0 1 0 1],
     // Range [0 1 0 1 0 1 0 1] -- 2 tint inputs, colorant names
     // "Cyan"/"Magenta", 4 CMYK outputs), decompressed directly from the

@@ -10,7 +10,7 @@
  * Usage (via ECS run-task command override):
  *   node scripts/backfill-empty-pages.js --dry-run
  *   node scripts/backfill-empty-pages.js
- *   node scripts/backfill-empty-pages.js --filter=Aulakh,Govoni_Lovell
+ *   node scripts/backfill-empty-pages.js --filter=X10,X15
  *   node scripts/backfill-empty-pages.js --force
  *
  * Environment (injected by ECS task definition):

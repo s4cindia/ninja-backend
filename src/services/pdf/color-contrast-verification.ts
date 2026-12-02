@@ -267,7 +267,7 @@ export async function verifyStillNoDetectableInk(
 
 /**
  * Verifies a BACKPLATE fix specifically -- never use verifyContrastInRegion
- * for this. Codex P1 finding on PR #575, confirmed live on Math_Weir_PDF.pdf:
+ * for this. Codex P1 finding on PR #575, confirmed live on T2.pdf:
  * verifyContrastInRegion's expectedBackgroundHex is only a soft hint for
  * sampleBackgroundRobust's candidate SEARCH, not an authoritative value --
  * after a backplate write, the ORIGINAL background (the hint pdf-contrast-

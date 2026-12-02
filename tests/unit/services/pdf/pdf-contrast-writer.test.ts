@@ -64,7 +64,7 @@ describe('spliceColorFix', () => {
     expect(result.endsWith('ET AFTER')).toBe(true);
   });
 
-  // Real-world regression, confirmed live on a real Math_Kim page (see the
+  // Real-world regression, confirmed live on a real X2 page (see the
   // matching fixture/test in contrast-content-stream.test.ts): locateTextRun
   // must hand spliceColorFix a run whose start sits AFTER a Td that
   // positioned it, not at Td's own start -- otherwise this insertion (the
@@ -90,7 +90,7 @@ ET
     expect(result).not.toMatch(/-20 -3 [\d. ]*rg\s*\nTd/);
   });
 
-  // Real-world regression, confirmed live on a real Math_Kim page (see the
+  // Real-world regression, confirmed live on a real X2 page (see the
   // matching fixture/test in contrast-content-stream.test.ts): a color-
   // setting op after a run's last show op belongs to the NEXT run, not
   // this one -- overwriting it in place recolors nothing the flagged text
@@ -270,7 +270,7 @@ describe('resolveColorSpaceKind', () => {
   });
 });
 
-// Real incident: 70 of Math_Olszewski_PDF.pdf's color-contrast suggestions
+// Real incident: 70 of X1.pdf's color-contrast suggestions
 // were stuck "failed" on every Auto Mode round, all hitting
 // resolveColorSpaceKind's intentional decline for Indexed/Separation/
 // DeviceN. Confirmed directly against the real document: its /ColorSpace
@@ -589,7 +589,7 @@ describe('PdfContrastWriterService.fixColorContrast', () => {
     expect(snippet).not.toContain('Q');
   });
 
-  // Real, live-confirmed incident (WPVP_180188_9798986469300_txt.pdf,
+  // Real, live-confirmed incident (X6.pdf,
   // contrast-138/139, 2026-11-10): when the backplate tier is attempted but
   // its own measurement still fails, the final error used to silently drop
   // that attempt entirely and blame only the earlier text-color escalation
@@ -622,7 +622,7 @@ describe('PdfContrastWriterService.fixColorContrast', () => {
     expect(afterContent).toBe(beforeContent); // fully reverted, including the reverted backplate attempt
   });
 
-  // Real, live-confirmed incident, 2026-11-04 (Farrar_2E_Comp_188910.pdf,
+  // Real, live-confirmed incident, 2026-11-04 (T4.pdf,
   // page 118): a COLOR-CONTRAST issue oscillated resolved/regressed every
   // single Auto Mode round, never converging. Root cause: fixColorContrast
   // had no idempotency check -- every round that re-flagged the SAME run
@@ -680,7 +680,7 @@ describe('PdfContrastWriterService.fixColorContrast', () => {
     expect(backplateCountAfterRound2).toBe(1); // still exactly one -- not stacked to two
   });
 
-  // Real-world incident, confirmed live on Math_Weir_PDF.pdf: several
+  // Real-world incident, confirmed live on T2.pdf: several
   // stuck backplate cases turned out to be white text on a gray table
   // cell (a real, decent-contrast design, e.g. a row-header label) that
   // the ORIGINAL AUDIT had mis-sampled as some mid-gray fg/bg pair (a
@@ -702,7 +702,7 @@ describe('PdfContrastWriterService.fixColorContrast', () => {
     src.addPage([500, 700]);
     const doc = await PDFDocument.load(await src.save());
     // The run's OWN internal color is white (1 1 1 rg) -- its true,
-    // correctly-rendered color, matching the real Math_Weir_PDF.pdf shape
+    // correctly-rendered color, matching the real T2.pdf shape
     // (a white row-header label on a solid gray cell).
     const content = `BT\n1 0 0 1 50 450 Tm\n1 1 1 rg\n(Whole) Tj\nET`;
     writePageContent(doc, 1, content);
@@ -734,7 +734,7 @@ describe('PdfContrastWriterService.fixColorContrast', () => {
     expect(parseFloat(b)).toBeLessThan(0.5);
   });
 
-  // Real-world incident, confirmed live on Math_Weir_PDF.pdf: pdfjs's own
+  // Real-world incident, confirmed live on T2.pdf: pdfjs's own
   // text-item merging coalesces "8", "749", "47" (three separate
   // content-stream runs, each its own Td-delimited span) into ONE logical
   // item for detection, producing a single meaningless BLENDED
@@ -780,7 +780,7 @@ ET
     expect(finalContent).not.toContain('0.15 0.15 0.15 rg');
   });
 
-  // Real-world incident, confirmed live on Curiel_187961_CSHP.pdf: a
+  // Real-world incident, confirmed live on X3.pdf: a
   // two-line wrapped list question where the audit's flagged position
   // anchored to the SECOND (wrapped-continuation) line -- whose own true
   // color already passed -- leaving the FIRST line (the list marker plus
@@ -905,7 +905,7 @@ ET
   });
 
   it('draws a backplate when the background is flat and known but too mid-luminance for text-color escalation alone', async () => {
-    // Real Math_Weir_PDF.pdf finding (PR #575): a confidently-FLAT medium
+    // Real T2.pdf finding (PR #575): a confidently-FLAT medium
     // gray background (e.g. #9b9c9f) caps even pure-black text's
     // theoretical ratio around 7-8:1, and small-text anti-aliasing dilution
     // (this file's own header doc comment) eats enough of that modest
@@ -972,7 +972,7 @@ ET
     expect(afterContent).toBe(beforeContent);
   });
 
-  it('backplates a variance measured against a real Math_Kim document (table-border-contaminated cell, not a photo)', async () => {
+  it('backplates a variance measured against a real X2 document (table-border-contaminated cell, not a photo)', async () => {
     // Regression for the live-validation finding that set BUSY_VARIANCE_
     // THRESHOLD to 0.15: every genuinely-uncertain case measured on that
     // 214-issue document sample fell in 0.095-0.144 (a table row's border
@@ -1001,7 +1001,7 @@ ET
     expect(result.after).toContain('backplate');
   });
 
-  // Real-world incident, confirmed live on Math_Weir_PDF.pdf: a tiny
+  // Real-world incident, confirmed live on T2.pdf: a tiny
   // "error" annotation's own original color was a one-off gray, unrelated
   // to the rest of the page. The original (pre-findPrecedingColor)
   // restore mechanism used that gray as the restore-after-run value --
@@ -1140,7 +1140,7 @@ describe('resolveColorContrastTargets + multi-segment restore-color correctness'
   });
 
   // A single run with a colored word embedded in otherwise plain text --
-  // confirmed live on Math_Kim's real remaining COLOR-CONTRAST issues to be
+  // confirmed live on X2's real remaining COLOR-CONTRAST issues to be
   // the dominant real-world pattern locateTextRun alone correctly refuses
   // (mixedColor -> confidence 0). Three issues map to this run's three
   // color-delimited segments: "black text " (inherits color, no internal

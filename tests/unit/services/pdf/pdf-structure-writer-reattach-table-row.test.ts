@@ -3,7 +3,7 @@
  * table-row struct element whose own TD/TH children are ALL correctly
  * linked to it, but which is itself missing from its containing /Table's
  * own /K array -- one level up from reattachTableCell's own /TD-into-/TR
- * case, for the SAME underlying Farrar_2E_Comp_188910.pdf defect:
+ * case, for the SAME underlying T4.pdf defect:
  * reattachTableCell finds nothing to fix on these 5 rows (each disconnected
  * /TD is already correctly linked to its own /TR), but the /TR itself was
  * never linked into its /Table.
@@ -104,7 +104,7 @@ async function buildDoc(opts: {
 }
 
 describe('PdfStructureWriterService.reattachTableRow', () => {
-  it('inserts the orphan at the start of the table when its MCID is lower than every existing row (the confirmed real Farrar shape)', async () => {
+  it('inserts the orphan at the start of the table when its MCID is lower than every existing row (the confirmed real T4 shape)', async () => {
     const { doc, tableRef, orphanTrRef } = await buildDoc({ siblingMcids: [2, 3, 5], orphanMcid: 1 });
 
     const results = pdfStructureWriterService.reattachTableRow(doc, [issueFor('tablerow_p1_mc1')]);
@@ -153,7 +153,7 @@ describe('PdfStructureWriterService.reattachTableRow', () => {
     expect(occurrences).toBe(1);
   });
 
-  it('declines when no reachable /Table has any content on the orphan\'s page, rather than guessing (the confirmed real page-15 Farrar case)', async () => {
+  it('declines when no reachable /Table has any content on the orphan\'s page, rather than guessing (the confirmed real page-15 T4 case)', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     page.node.set(PDFName.of('StructParents'), doc.context.obj(0));
@@ -181,7 +181,7 @@ describe('PdfStructureWriterService.reattachTableRow', () => {
     return found;
   }
 
-  // Document-flow fallback (page-15 Farrar follow-up): confirmed real
+  // Document-flow fallback (page-15 T4 follow-up): confirmed real
   // shape for the one orphaned /TR PR #740 declined -- a single-cell
   // "table" (content-stream tagged /Table but never wrapped in a
   // dedicated /Table struct element) sitting directly in the document's
@@ -195,7 +195,7 @@ describe('PdfStructureWriterService.reattachTableRow', () => {
   // ancestor, never bare in document flow): a new single-row /Table
   // wrapper is created AT that position instead, with the orphaned /TR
   // reattached as its sole child.
-  it('falls back to the shared document-flow parent of its left/right MCID neighbors when no /Table claims the page at all (the confirmed real page-15 Farrar shape)', async () => {
+  it('falls back to the shared document-flow parent of its left/right MCID neighbors when no /Table claims the page at all (the confirmed real page-15 T4 shape)', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     page.node.set(PDFName.of('StructParents'), doc.context.obj(0));
@@ -392,7 +392,7 @@ describe('PdfStructureWriterService.reattachTableRow', () => {
   });
 
   // Real, confirmed-live shape (PR #754's fast-follow, closed with real
-  // recon data from Farrar_2E_Comp_188910.pdf, 2026-11-04): the row's own
+  // recon data from T4.pdf, 2026-11-04): the row's own
   // /P already correctly names a REAL /Table-family element -- not a stale
   // legacy signature, a genuine table -- but that table itself has NO /P
   // at all, never linked into the document flow by anything. Before this
@@ -420,7 +420,7 @@ describe('PdfStructureWriterService.reattachTableRow', () => {
     // The real orphaned table: genuinely built, no /P at all, and the
     // orphan row's own /P already (correctly) names it. /K is OMITTED
     // entirely, not set to an empty array -- the confirmed real shape on
-    // Farrar (a never-linked table was never given a /K at all, not
+    // T4 (a never-linked table was never given a /K at all, not
     // emptied) -- an earlier draft of this test used K: [] and missed a
     // real bug this one exercise (spliceRowIntoTableIfMissing silently
     // bailing out when /K is absent rather than creating one).

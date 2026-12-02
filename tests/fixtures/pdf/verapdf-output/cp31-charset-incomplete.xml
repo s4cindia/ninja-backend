@@ -6,7 +6,7 @@
   <jobs>
     <job>
       <item size="50684269">
-        <name>Math_Weir_PDF_remediated (8).pdf</name>
+        <name>T2_remediated (8).pdf</name>
       </item>
       <validationReport jobEndStatus="normal" profileName="PDF/UA-1 validation profile" statement="PDF file is not compliant with Validation Profile requirements." isCompliant="false">
         <details passedRules="100" failedRules="6" passedChecks="2443737" failedChecks="154">

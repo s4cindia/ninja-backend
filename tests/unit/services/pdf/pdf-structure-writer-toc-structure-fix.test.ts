@@ -1,7 +1,7 @@
 /**
  * Tests for PdfStructureWriterService.fixTocStructure -- TOC-STRUCTURE-
  * MISSING. Retags a TOC page's rows (confirmed real on
- * Karsaklian_189165_9781606497623.pdf: each row is already exactly ONE
+ * T1.pdf: each row is already exactly ONE
  * existing struct element whose own /K bundles title + dot-leader + label
  * MCIDs together) into real /TOC > /TOCI structure (ISO 32000-1 Table 333),
  * one /TOC per maximal contiguous run of rows -- see that method's own doc
@@ -72,7 +72,7 @@ function buildSingleMcidLeaf(doc: PDFDocument, tag: string, mcid: number): PDFRe
 }
 
 /**
- * Real, trimmed shape from Karsaklian_189165_9781606497623.pdf's own page 7
+ * Real, trimmed shape from T1.pdf's own page 7
  * content stream (see toc-entry-extractor.test.ts's own PAGE7_EXCERPT):
  * a page heading ("Contents", MCID 35), then one row -- "List of Figures
  * and Tables" / dot-leader / "ix" (36,37,38).
@@ -389,7 +389,7 @@ EMC
     }
   });
 
-  it('resolves a row whose label MCID is nested inside a /Link child, walking up to the row\'s real owning element (regression: a prior TOC-LINK-MISSING fix wraps just the label in a new /Link struct element, which used to make the matcher land on that /Link itself -- a single-MCID element that could never match the row\'s full MCID set -- declining every row on the page, permanently, confirmed live on Karsaklian_189165_9781606497623.pdf)', async () => {
+  it('resolves a row whose label MCID is nested inside a /Link child, walking up to the row\'s real owning element (regression: a prior TOC-LINK-MISSING fix wraps just the label in a new /Link struct element, which used to make the matcher land on that /Link itself -- a single-MCID element that could never match the row\'s full MCID set -- declining every row on the page, permanently, confirmed live on T1.pdf)', async () => {
     const { doc, row1Ref } = await buildDoc();
 
     // Simulate fixTocEntryLink having already run on this row: splices a

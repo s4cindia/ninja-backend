@@ -3,7 +3,7 @@
  *
  * Matterhorn 28-008 ("A page containing an annotation does not contain a
  * Tabs entry", UA1:7.18.3-1) / PDF32000-1:2008 §12.5, §14.8.4.2. Confirmed
- * real via a live PAC 2026 report on Karsaklian_189165_9781606497623.pdf
+ * real via a live PAC 2026 report on T1.pdf
  * (2026-11-09): of 190 pages, exactly 8 have any /Annots at all (links/form
  * fields), and all 8 are missing /Tabs entirely -- never /R or /C, just
  * absent. A page with annotations but no /Tabs=/S leaves keyboard/screen-

@@ -7,7 +7,7 @@ import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehens
 /**
  * Regression coverage for HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT's
  * dispatch -- see header-footer-varying-content.ts's own header comment for
- * the real incident (Karsaklian_189165_9781606497623.pdf). Unlike
+ * the real incident (T1.pdf). Unlike
  * TOC-STRUCTURE-MISSING's 1.0 (an exact, provably-unique per-row MCID
  * match), this routes at confidence 0.75: the underlying signal is a
  * recurrence heuristic (position + distinct-variant-count + page-
@@ -41,10 +41,10 @@ function varyingIssue(overrides: Partial<AuditIssue> = {}): AuditIssue {
     source: 'pdf-header-footer-content',
     severity: 'minor',
     code: 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT',
-    message: 'A recurring, per-chapter-varying header text ("become a marketing negotiator") is tagged as real content on 67 pages instead of being marked as a PDF Artifact',
+    message: 'A recurring, per-chapter-varying header text ("a field guide to rivers") is tagged as real content on 67 pages instead of being marked as a PDF Artifact',
     category: 'structure',
     location: 'Document-wide (header region, varies per chapter/section, recurs on 67 pages)',
-    element: 'become a marketing negotiator',
+    element: 'a field guide to rivers',
     context: 'Region: header; Pages: 22, 24, 26',
     matterhornCheckpoint: '01-001',
     matterhornHow: 'H',

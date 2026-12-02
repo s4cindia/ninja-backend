@@ -3,7 +3,7 @@
  * underlying Link annotation at all. Distinct from PdfLinkValidator, which
  * only judges the text quality of links that already exist.
  *
- * Real incident: Curiel_187961_CSHP.pdf has ZERO annotations of any kind
+ * Real incident: X3.pdf has ZERO annotations of any kind
  * anywhere in the document (confirmed via direct pikepdf inspection)
  * despite ~200 reference-list citation URLs rendered as plain, unstyled
  * prose text -- PAC's "Link in text does not have a 'Link' element" /
@@ -57,7 +57,7 @@ describe('PdfLinkCompletenessValidator', () => {
 
   it('does not flag an incomplete fragment with no domain-name dot', async () => {
     // A bare "https://cyccb" (no ".tld") is not a usable link target as
-    // printed -- real incident on Curiel_187961_CSHP.pdf where a
+    // printed -- real incident on X3.pdf where a
     // line/kerning split left exactly this kind of unusable fragment.
     const issues = await linkIssuesFor('The organization (https://cyccb) offers resources.');
 
@@ -194,8 +194,8 @@ describe('PdfLinkCompletenessValidator -- cross-reference detection', () => {
     expect(issues.length).toBe(0);
   });
 
-  it('flags "in Figure N"-style prose cross-references (Karsaklian_189165 S4 QC finding, 2026-11-20)', async () => {
-    const issues = await crossRefIssuesFor('Let\'s visit the five negotiation dilemmas in Figure 5.1. Every negotiator is prone to face several dilemmas.');
+  it('flags "in Figure N"-style prose cross-references (T1 S4 QC finding, 2026-11-20)', async () => {
+    const issues = await crossRefIssuesFor('Let\'s look at the three river crossings in Figure 5.1. Every crossing has its own hazards.');
 
     expect(issues.length).toBe(1);
     expect(issues[0].context).toContain('in Figure 5.1');
@@ -275,17 +275,17 @@ describe('PdfLinkCompletenessValidator -- citation detection', () => {
   });
 
   it('captures a disambiguating suffix letter on the year ("2025b")', async () => {
-    const issues = await citationIssuesFor('A recent study (Karsaklian 2025b) demonstrated this.');
+    const issues = await citationIssuesFor('A recent study (Author 2025b) demonstrated this.');
 
     expect(issues.length).toBe(1);
     expect(issues[0].citationData?.year).toBe('2025b');
   });
 
   it('flags a citation carrying a trailing page locator ("Author Year, NN")', async () => {
-    const issues = await citationIssuesFor('As noted (Kotler 1999, 13) in the text.');
+    const issues = await citationIssuesFor('As noted (Author 1999, 13) in the text.');
 
     expect(issues.length).toBe(1);
-    expect(issues[0].citationData).toEqual({ authorText: 'Kotler', year: '1999', fullText: '(Kotler 1999, 13)' });
+    expect(issues[0].citationData).toEqual({ authorText: 'Author', year: '1999', fullText: '(Author 1999, 13)' });
   });
 
   it('does not flag a compound, multi-citation parenthetical', async () => {

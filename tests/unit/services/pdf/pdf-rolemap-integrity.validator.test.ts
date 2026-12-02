@@ -2,7 +2,7 @@
  * Tests for PDF RoleMap Integrity Validator
  *
  * Matterhorn 01-006. Confirmed real via a live S4 Carlisle manual QC
- * report plus direct inspection of Karsaklian_189165_9781606497623.pdf:
+ * report plus direct inspection of T1.pdf:
  * its /RoleMap maps H1A/H2A (headings), IDX1-3 (index), FGC (caption),
  * and TFN (footnote) all to plain /P.
  */

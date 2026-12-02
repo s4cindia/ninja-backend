@@ -1,6 +1,6 @@
 -- Apply-fixes timing diagnostics, 2026-11-28.
 --
--- Real production incident: T2 (Math_Weir_PDF.pdf, 377 pages) was killed
+-- Real production incident: T2 (T2.pdf, 377 pages) was killed
 -- by the ECS health check mid cycle1_apply_fixes while a SECOND worker
 -- reached Redis fine in the same window (CloudWatch-confirmed) -- that
 -- worker's own event loop was blocked, not Redis being down. Two strong

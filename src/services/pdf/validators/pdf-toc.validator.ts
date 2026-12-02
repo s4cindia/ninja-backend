@@ -6,7 +6,7 @@
  * required two-way navigation links between the TOC and the corresponding
  * content sections were missing."
  *
- * Confirmed real via direct inspection of Karsaklian_189165_9781606497623.pdf
+ * Confirmed real via direct inspection of T1.pdf
  * (the exact file S4 reviewed) -- its two in-content TOC pages ("Contents",
  * page 7, and "List of Figures and Tables", page 9) are detected correctly
  * by TocDetector's own heuristics (dot-leaders + a high page-ref ratio), but
@@ -100,7 +100,7 @@ interface PageTagScan {
   tableTaggedPages: Set<number>;
   /** Pages hosting a raw /IDX1-3(F)? struct element OR an already-built
    *  /Index element -- a genuine back-of-book index page, not a Table of
-   *  Contents. Confirmed live on Karsaklian_189165_9781606497623.pdf:
+   *  Contents. Confirmed live on T1.pdf:
    *  TocDetector's own dot-leader/page-ref-ratio heuristic can't tell an
    *  index entry ("Term, 5, 67-68") from a TOC row ("Chapter One....5") --
    *  both trivially score >= HIGH_CONFIDENCE -- so without this exclusion
@@ -190,7 +190,7 @@ class PdfTocValidator {
     const visited = new Set<string>();
     // insideIndex carries down through recursion once we enter a subtree
     // rooted at a real /Index or raw /IDX* element -- confirmed necessary
-    // live on Karsaklian_189165_9781606497623.pdf: fixIndexStructure builds
+    // live on T1.pdf: fixIndexStructure builds
     // ONE /Index tree that can span several pages as one contiguous run
     // (not one /Index element per page), so only its TOP element carries
     // the literal /Index tag -- every other page the SAME run covers is

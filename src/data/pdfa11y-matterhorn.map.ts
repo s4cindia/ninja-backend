@@ -80,7 +80,7 @@ export const PDFA11Y_MATTERHORN_MAP: ReadonlyMap<string, string> = new Map<strin
   ['UA-28-023', '28-015'], // [TEXT] "media clip data dictionaries carry a default /Alt description"
 
   // CP10: Character Mappings -- closes this checkpoint's previously
-  // UNTESTED condition. [FIRING] on Math_Weir_PDF.pdf: pdfa11y's own title
+  // UNTESTED condition. [FIRING] on T2.pdf: pdfa11y's own title
   // is "/ToUnicode covers every used code", description "PDF/UA-1 §7.21.3
   // requires every rendered code to have a working Unicode mapping" --
   // this is a strictly DIFFERENT, narrower condition than 31-027 (font has

@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B2 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B2 (the 2026-11-23 QC brief (internal, not in this repo)):
  * getFormulaTranscriptShapeSignals -- shares buildFormulaTranscript's own
  * content-stream walk (computeFormulaTranscriptData) so the shape signals
  * used by ai-analysis.service.ts's gate can never drift from what

@@ -159,7 +159,7 @@ class PdfReauditService {
         const onAltTextImageProgress = async (completed: number, total: number) => {
           await this.updateReauditProgress(jobId, { altTextImageProgress: { completed, total } });
         };
-        // Real incident (2026-11-13, NAEMT_EPC_German_...pdf, 321 pages,
+        // Real incident (2026-11-13, T6, 321 pages,
         // 618 high-contrast issues): this call never passed a contrast
         // progress callback at all (the 9th runAuditFromBuffer argument was
         // omitted entirely) -- the EXACT same class of gap onAltTextImageProgress
@@ -188,7 +188,7 @@ class PdfReauditService {
         // contrastPageProgress too).
         //
         // One retry, only for PDF_JS_TRANSIENT_PAGE_ERROR_RE: real incident
-        // (Whiting_186772, 2026-11-20) -- the fresh audit pass failed twice,
+        // (T3, 2026-11-20) -- the fresh audit pass failed twice,
         // weeks apart, with pdfjs-dist's own raw "Invalid page request."
         // (thrown by PDFDocumentProxy.getPage when pageNumber exceeds its
         // internal #pagesMapper.pagesNumber), both times during a re-audit
@@ -243,8 +243,8 @@ class PdfReauditService {
               continue;
             }
             if (isTransientPageError) {
-              // Recurred on the retry too -- confirmed live, DuBrin_FOB_8e.pdf
-              // and Whiting_186772, 2026-11-20: identical failure both
+              // Recurred on the retry too -- confirmed live, X5.pdf
+              // and T3, 2026-11-20: identical failure both
               // attempts, which argues against pure non-determinism and for
               // something reproducible about THIS specific buffer. The
               // buffer that actually triggers this is otherwise unrecoverable
@@ -358,7 +358,7 @@ class PdfReauditService {
    * failing to execute, as happened here, or any other internal failure),
    * the database is left claiming those suggestions are durably done while
    * the actual file on disk/S3 still doesn't reflect them at all -- on
-   * NAEMT_EPC_German_187412_9781284284386_FULL_Interactiv.pdf, this left
+   * T6.pdf, this left
    * 569 rows stuck at 'applied' against the ORIGINAL, unfixed file, which
    * a resumed round would have silently skipped re-trying. Deliberately
    * scoped to `!comparison.success` only, not also a success-but-no-
@@ -511,7 +511,7 @@ class PdfReauditService {
     // between resolved/regression round over round -- added to investigate
     // a real incident where resolved/regression counts strictly alternated
     // (3/1, 1/3, 3/1, ...) for 10 straight rounds with zero net change in
-    // open issue count, confirmed 2026-11-04 on a live Farrar Auto Mode run.
+    // open issue count, confirmed 2026-11-04 on a live T4 Auto Mode run.
     if (regressions.length > 0) {
       logger.info(
         `[PdfReaudit] Regressions this round: ` +
@@ -716,7 +716,7 @@ class PdfReauditService {
    * pageIndex,destination} request." a second time (retry exhausted) to a
    * clearly-marked diagnostic key -- NOT the original or remediated-file
    * slot, so it can never be mistaken for either and never gets served back
-   * to a user. Real incident (DuBrin_FOB_8e.pdf and Whiting_186772, both
+   * to a user. Real incident (X5.pdf and T3, both
    * 2026-11-20): this exact failure recurred identically on the retry both
    * times, which argues against pure pdfjs-dist non-determinism and for
    * something reproducible about the specific buffer -- but

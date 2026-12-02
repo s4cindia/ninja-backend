@@ -1,12 +1,12 @@
 // Real-world verification: applies the new Matterhorn 01-004 (tagged
 // content inside Artifact) and TABLE-CELL-DISCONNECTED fixes directly
-// against Farrar's actual remediated PDF (the same file
-// investigate-farrar-pac-gap.js found the real defects in), confirming
+// against T4's actual remediated PDF (the same file
+// investigate-T4-pac-gap.js found the real defects in), confirming
 // both classes of violation drop to zero -- the same direct forensic
 // method that found the bugs, now closing the loop on the real document
 // rather than trusting unit tests alone.
 //
-// Usage: npx tsx scripts/verify-farrar-fixes.ts "<path-to-pdf>"
+// Usage: npx tsx scripts/verify-T4-fixes.ts "<path-to-pdf>"
 
 import fs from 'fs';
 import { PDFDocument } from 'pdf-lib';
@@ -19,7 +19,7 @@ import type { ParsedPDF } from '../src/services/pdf/pdf-parser.service';
 async function main() {
   const pdfPath = process.argv[2];
   if (!pdfPath) {
-    console.error('Usage: npx tsx verify-farrar-fixes.ts <path-to-pdf>');
+    console.error('Usage: npx tsx verify-T4-fixes.ts <path-to-pdf>');
     process.exit(1);
   }
   const bytes = fs.readFileSync(pdfPath);

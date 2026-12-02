@@ -1,7 +1,7 @@
 /**
  * Regression coverage for fixCitationLink/resolveCitationDestination --
  * builds a real internal /Link (GoTo action) for an in-text citation
- * ("(Karsaklian 2017)") ONLY when it matches EXACTLY ONE raw /REF-tagged
+ * ("(Author 2017)") ONLY when it matches EXACTLY ONE raw /REF-tagged
  * reference-list entry, document-wide. Reuses buildLinkAnnotationFix (the
  * same splice/ParentTree/rollback core as fixLinkMissingAnnotation/
  * fixCrossReferenceLink) for the annotation-writing half; these tests focus
@@ -11,7 +11,7 @@
  * author+year matching's own "decline rather than guess" gates.
  *
  * Real document evidence this is built against
- * (Karsaklian_189165_9781606497623.pdf): 20/20 real in-text citations each
+ * (T1.pdf): 20/20 real in-text citations each
  * matched exactly one /REF entry; one real case ("Hoffman, D., and T.
  * Novak 2018") decodes its own "ff" as a single raw ligature byte without a
  * font-aware decode, which would silently break author-name matching.
@@ -104,52 +104,52 @@ async function buildDoc(
 
 describe('fixCitationLink', () => {
   it('resolves and links a citation to its single matching /ActualText-tagged /REF entry', async () => {
-    const { doc } = await buildDoc('(Karsaklian 2017)', [
-      { actualText: 'Karsaklian, E. 2017. Sustainable Negotiation. Emerald.' },
+    const { doc } = await buildDoc('(Author 2017)', [
+      { actualText: 'Author, E. 2017. A Second Synthetic Title. Example Press.' },
     ]);
 
     const result = pdfStructureWriterService.fixCitationLink(
-      doc, citationIssue(1, { authorText: 'Karsaklian', year: '2017', fullText: '(Karsaklian 2017)' })
+      doc, citationIssue(1, { authorText: 'Author', year: '2017', fullText: '(Author 2017)' })
     );
 
     expect(result.success).toBe(true);
-    expect(result.after).toContain('(Karsaklian 2017)');
+    expect(result.after).toContain('(Author 2017)');
   });
 
-  it('disambiguates same-author entries by year alone (several Karsaklian entries, one per year)', async () => {
-    const { doc } = await buildDoc('(Karsaklian 2017)', [
-      { actualText: 'Karsaklian, E. 2014. The Intelligent International Negotiator. Business Expert Press.' },
-      { actualText: 'Karsaklian, E. 2017. Sustainable Negotiation. Emerald.' },
-      { actualText: 'Karsaklian, E. 2019. The After Deal. IAP.' },
+  it('disambiguates same-author entries by year alone (several same-author entries, one per year)', async () => {
+    const { doc } = await buildDoc('(Author 2017)', [
+      { actualText: 'Author, E. 2014. A First Synthetic Title. Example Press.' },
+      { actualText: 'Author, E. 2017. A Second Synthetic Title. Example Press.' },
+      { actualText: 'Author, E. 2019. A Third Synthetic Title. Example Press.' },
     ]);
 
     const result = pdfStructureWriterService.fixCitationLink(
-      doc, citationIssue(1, { authorText: 'Karsaklian', year: '2017', fullText: '(Karsaklian 2017)' })
+      doc, citationIssue(1, { authorText: 'Author', year: '2017', fullText: '(Author 2017)' })
     );
 
     expect(result.success).toBe(true);
   });
 
   it('matches a disambiguating suffix letter exactly ("2025b" must not match "2025a")', async () => {
-    const { doc } = await buildDoc('(Karsaklian 2025b)', [
-      { actualText: 'Karsaklian, E. 2025a. AI Marketing. The Magic That Unites the World. BEP.' },
-      { actualText: 'Karsaklian, E. 2025b. The More You Measure the Less You Feel. ACR.' },
+    const { doc } = await buildDoc('(Author 2025b)', [
+      { actualText: 'Author, E. 2025a. A Fourth Synthetic Title. Example Press.' },
+      { actualText: 'Author, E. 2025b. A Fifth Synthetic Title. Example Press.' },
     ]);
 
     const result = pdfStructureWriterService.fixCitationLink(
-      doc, citationIssue(1, { authorText: 'Karsaklian', year: '2025b', fullText: '(Karsaklian 2025b)' })
+      doc, citationIssue(1, { authorText: 'Author', year: '2025b', fullText: '(Author 2025b)' })
     );
 
     expect(result.success).toBe(true);
   });
 
   it('matches a two-author citation on the FIRST author\'s surname only', async () => {
-    const { doc } = await buildDoc('(Karsaklian and Mehta 2026)', [
-      { actualText: 'Karsaklian, E., and D. Mehta. 2026. We Know About Chatbot Cost-Efficiency. ACR.' },
+    const { doc } = await buildDoc('(Author and Other 2026)', [
+      { actualText: 'Author, E., and D. Other. 2026. A Sixth Synthetic Title. Example Press.' },
     ]);
 
     const result = pdfStructureWriterService.fixCitationLink(
-      doc, citationIssue(1, { authorText: 'Karsaklian and Mehta', year: '2026', fullText: '(Karsaklian and Mehta 2026)' })
+      doc, citationIssue(1, { authorText: 'Author and Other', year: '2026', fullText: '(Author and Other 2026)' })
     );
 
     expect(result.success).toBe(true);
@@ -208,7 +208,7 @@ describe('fixCitationLink', () => {
     expect(result.success).toBe(false);
   });
 
-  // Real, live-confirmed shape on Karsaklian_189165_9781606497623.pdf's own
+  // Real, live-confirmed shape on T1.pdf's own
   // bibliography: "Hoffman, D., and T. Novak 2018" decodes its own "ff" as a
   // single raw ligature byte without font-aware resolution -- this would
   // silently break matching citation text "Hoffman" against it. Exercises
@@ -257,15 +257,15 @@ describe('fixCitationLink', () => {
     expect(result.success).toBe(false);
   });
 
-  // Real, live-confirmed shape on Whiting_186772_E9778: its own bibliography
+  // Real, live-confirmed shape on T3: its own bibliography
   // uses the lowercase custom style "/ref" (454 occurrences, role-mapping to
   // generic /P), not uppercase "/REF" -- the exact-match lookup this method
   // used before found zero reference-list entries on this document at all,
   // declining every one of 60 real CITATION-MISSING-LINK issues, none of
   // which were actually ambiguous.
-  it('resolves a citation against a lowercase "/ref"-tagged entry, not just uppercase "/REF" (real Whiting_186772_E9778 shape)', async () => {
-    const { doc } = await buildDoc('(Karsaklian 2017)', [
-      { actualText: 'Karsaklian, E. 2017. Sustainable Negotiation. Emerald.' },
+  it('resolves a citation against a lowercase "/ref"-tagged entry, not just uppercase "/REF" (real T3 shape)', async () => {
+    const { doc } = await buildDoc('(Author 2017)', [
+      { actualText: 'Author, E. 2017. A Second Synthetic Title. Example Press.' },
     ]);
     // buildDoc's own refEntries always tag with PDFName.of('REF') -- retag
     // the one it created to the real lowercase shape this test targets.
@@ -279,17 +279,17 @@ describe('fixCitationLink', () => {
     refElement.set(PDFName.of('S'), PDFName.of('ref'));
 
     const result = pdfStructureWriterService.fixCitationLink(
-      doc, citationIssue(1, { authorText: 'Karsaklian', year: '2017', fullText: '(Karsaklian 2017)' })
+      doc, citationIssue(1, { authorText: 'Author', year: '2017', fullText: '(Author 2017)' })
     );
 
     expect(result.success).toBe(true);
   });
 
   it('declines cleanly when the issue has no citationData', async () => {
-    const { doc } = await buildDoc('(Karsaklian 2017)', [
-      { actualText: 'Karsaklian, E. 2017. Sustainable Negotiation. Emerald.' },
+    const { doc } = await buildDoc('(Author 2017)', [
+      { actualText: 'Author, E. 2017. A Second Synthetic Title. Example Press.' },
     ]);
-    const issue = citationIssue(1, { authorText: 'Karsaklian', year: '2017', fullText: '(Karsaklian 2017)' });
+    const issue = citationIssue(1, { authorText: 'Author', year: '2017', fullText: '(Author 2017)' });
     delete (issue as { citationData?: unknown }).citationData;
 
     const result = pdfStructureWriterService.fixCitationLink(doc, issue);
@@ -299,10 +299,10 @@ describe('fixCitationLink', () => {
   });
 
   it('declines cleanly when the issue has no boundingBox', async () => {
-    const { doc } = await buildDoc('(Karsaklian 2017)', [
-      { actualText: 'Karsaklian, E. 2017. Sustainable Negotiation. Emerald.' },
+    const { doc } = await buildDoc('(Author 2017)', [
+      { actualText: 'Author, E. 2017. A Second Synthetic Title. Example Press.' },
     ]);
-    const issue = citationIssue(1, { authorText: 'Karsaklian', year: '2017', fullText: '(Karsaklian 2017)' });
+    const issue = citationIssue(1, { authorText: 'Author', year: '2017', fullText: '(Author 2017)' });
     delete (issue as { boundingBox?: unknown }).boundingBox;
 
     const result = pdfStructureWriterService.fixCitationLink(doc, issue);

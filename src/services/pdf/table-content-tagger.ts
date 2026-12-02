@@ -379,7 +379,7 @@ export function insertMarkedContentSpans(
   // writing a literal "/MCID n" BDC span into the content stream (e.g. one
   // registered directly by extendParentTree elsewhere), so a content-
   // stream-only scan can undercount. Real incident
-  // (Karsaklian_189165_9781606497623.pdf, page 74, 2026-11-09): this scan
+  // (T1.pdf, page 74, 2026-11-09): this scan
   // alone computed 2557 as the next free MCID, but the page's real
   // /ParentTree array already had 2559 entries (slots 2557/2558 claimed by
   // an earlier ACTUALTEXT-MISSING-MCID fix that never wrote a matching

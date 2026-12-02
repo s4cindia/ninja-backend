@@ -5,7 +5,7 @@
  * PDFDocument: creates the /Link annotation + structure element, splices it
  * into the enclosing /P's own /K, extends both ParentTree mechanisms.
  *
- * Fixture shape mirrors the REAL, live-confirmed Curiel_187961_CSHP.pdf
+ * Fixture shape mirrors the REAL, live-confirmed X3.pdf
  * remediated copy exactly: the entire page's real content sits inside ONE
  * `/P <</MCID 0>> BDC BT ... ET EMC` span (see pdf-link-completeness-
  * writer.ts's own header comment for the full real-data breakdown).
@@ -171,7 +171,7 @@ describe('fixLinkMissingAnnotation', () => {
     expect(pageAfter.node.get(PDFName.of('Tabs'))?.toString()).toBe('/S');
   });
 
-  // Real, live-confirmed shape from Curiel_187961_CSHP.pdf (page 14: content
+  // Real, live-confirmed shape from X3.pdf (page 14: content
   // stream /H6, struct element /S /H3; page 32, x5: content stream /H6,
   // struct element /S /H5) -- renameElement (used by fixHeadingHierarchy/
   // fixMultipleH1 to correct a heading-level-skip gap) only ever updates
@@ -181,7 +181,7 @@ describe('fixLinkMissingAnnotation', () => {
   // nothing else in this codebase ever reads that tag-name operand for
   // role determination, only the struct element's own /S is authoritative.
   // A prior version of this fixer declined on this exact, harmless
-  // disagreement (34/209 of Curiel's own real cases) -- regression test
+  // disagreement (34/209 of X3's own real cases) -- regression test
   // for the fix.
   it('still applies when the enclosing struct element\'s own /S disagrees with the content stream\'s own (cosmetic) BDC tag name', async () => {
     const content = `/H6 <</MCID 0>> BDC BT\n[(Some heading text before)]TJ\n0 -1.5 Td\n[(${URL})]TJ\n0 -1.5 Td\n[(More heading text after)]TJ\nET EMC`;
@@ -230,7 +230,7 @@ describe('fixLinkMissingAnnotation', () => {
     // -- that resolveParentTreePageArray (used EARLY, to find the
     // enclosing /P) fully supports, and that extendParentTree's own
     // resolveParentTreeNumsArray/findParentTreeLeafNums now also walks
-    // (fixing 11 real permanently-failed suggestions on Karsaklian_189165).
+    // (fixing 11 real permanently-failed suggestions on T1).
     // The leaf's /Limits correctly covers this page's key (so both the
     // early read and the leaf-find below succeed, reaching real /Annots +
     // content-stream + /K mutation first) -- the late failure instead
@@ -261,7 +261,7 @@ describe('fixLinkMissingAnnotation', () => {
     expect(decodePageContent(doc, 1)).toBe(PAGE_CONTENT);
   });
 
-  // Real, live-confirmed root cause of 11/209 of Curiel_187961_CSHP.pdf's
+  // Real, live-confirmed root cause of 11/209 of X3.pdf's
   // own real LINK-MISSING-ANNOTATION issues: the URL genuinely exists on
   // the page, but the document's embedded Type1 subset font encodes the
   // typographic ligature "fi" as a custom single-byte glyph code (standard
@@ -291,7 +291,7 @@ describe('fixLinkMissingAnnotation', () => {
 
   // Real, live-confirmed shape: the URL shares its own text-show operand
   // with a short lead-in phrase ("Retrieved from ", 30.1%+5.3% of
-  // Curiel_187961_CSHP.pdf's own real issues) -- the clean path
+  // X3.pdf's own real issues) -- the clean path
   // (findUrlOperatorRun) declines this; fixLinkMissingAnnotation now falls
   // back to the same-operand splitter (findUrlSubstringRun/
   // buildUrlSubstringSplice) rather than giving up.
@@ -348,7 +348,7 @@ describe('fixLinkMissingAnnotation', () => {
   });
 
   // Paragraph-ceiling follow-on (2026-11-06): real, live-confirmed finding
-  // on Curiel_187961_CSHP.pdf -- all 209 real LINK-MISSING-ANNOTATION issues
+  // on X3.pdf -- all 209 real LINK-MISSING-ANNOTATION issues
   // sit in only 28 unique (page, enclosing-MCID) paragraphs (several
   // citation URLs routinely share ONE /P). Before this fix, only the FIRST
   // URL per paragraph could ever be spliced: fixing it widens /K from a
@@ -452,7 +452,7 @@ describe('fixLinkMissingAnnotation', () => {
     });
 
     /**
-     * Real root cause behind Karsaklian_189165_9781606497623's one
+     * Real root cause behind T1's one
      * remaining "correctly skipped" failure after PR #777: MCID 1844's own
      * paragraph (an Adobe InDesign /Story -> /TX export) carries it as an
      * MCR (Marked Content Reference) dict -- <</Type /MCR /Pg ref /MCID
@@ -466,7 +466,7 @@ describe('fixLinkMissingAnnotation', () => {
       const { doc, pRef } = await buildDoc(PAGE_CONTENT);
       const pDict = doc.context.lookup(pRef, PDFDict);
       const page = doc.getPage(0);
-      // Same real shape as Karsaklian_189165: siblings before/after as bare
+      // Same real shape as T1: siblings before/after as bare
       // numbers, the target itself as an MCR dict with its own explicit /Pg.
       // The trailing sibling uses a placeholder (999) deliberately far from
       // any MCID this fixer would itself allocate, so it can't be mistaken
@@ -575,7 +575,7 @@ describe('fixLinkMissingAnnotation', () => {
    * (missed any higher key sitting in a DIFFERENT leaf) and inserted the
    * new key into the wrong leaf, violating that leaf's own /Limits.
    * Reproduced directly against a synthetic tree mirroring
-   * Karsaklian_189165's real multi-leaf shape before this was fixed.
+   * T1's real multi-leaf shape before this was fixed.
    */
   it('allocates the new annotation\'s standalone /StructParent key correctly on a MULTI-leaf hierarchical /ParentTree, widening the trailing leaf rather than corrupting the page\'s own leaf', async () => {
     const { doc, pRef, structTreeRootRef } = await buildDoc(PAGE_CONTENT);

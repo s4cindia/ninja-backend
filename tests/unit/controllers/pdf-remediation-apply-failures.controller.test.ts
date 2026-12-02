@@ -180,7 +180,7 @@ describe('PdfRemediationController.getApplyFailureReport', () => {
     expect(res.status).toHaveBeenCalledWith(500);
   });
 
-  // QC brief Theme B (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): a
+  // QC brief Theme B (the 2026-11-23 QC brief (internal, not in this repo)): a
   // suggestion marked 'applied' whose identical finding was re-detected on a
   // later audit. Doesn't fail to apply (no lastErrorReason, not in the
   // 'failed' groups above) -- its own separate bucket, enriched against the
@@ -233,7 +233,7 @@ describe('PdfRemediationController.getApplyFailureReport', () => {
     expect(payload.data.appliedButUnresolved.items[0]).toMatchObject({ code: null, pageNumber: null, element: null });
   });
 
-  // QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+  // QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
   // a requiresManualReview row whose short-alt baseline already applied
   // but no human has reviewed the long description yet -- status alone
   // can't identify this, so it's its own bucket, same enrichment pattern

@@ -494,7 +494,7 @@ export class RedisRateLimiter {
       // above), which cut short a legitimate wait of up to a full window
       // (60s) the moment the per-window count exceeded the limit -- every
       // subsequent caller that same window "timed out" after 5s and
-      // proceeded anyway, letting FMHE_PDF.pdf's 11991-issue AI analysis
+      // proceeded anyway, letting X4.pdf's 11991-issue AI analysis
       // pass blow past the configured 60/min Gemini limit by nearly 2x
       // while repeatedly logging "rate limit check timed out."
       logger.warn(`[${this.config.name}] Rate limit reached (${currentCount}/${this.config.maxRequests}), waiting ${waitTime}ms...`);

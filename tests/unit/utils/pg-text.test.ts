@@ -8,7 +8,7 @@ describe('stripPgUnsafeChars', () => {
     expect(stripPgUnsafeChars(`x${NUL}y`)).toBe('xy');
   });
 
-  it('strips a NUL embedded in extracted math text (Nikitopoulos repro)', () => {
+  it('strips a NUL embedded in extracted math text (T5 repro)', () => {
     const input = `\\theta ${NUL}= \\frac{1}{2}`;
     const out = stripPgUnsafeChars(input);
     expect(out).not.toBeNull();

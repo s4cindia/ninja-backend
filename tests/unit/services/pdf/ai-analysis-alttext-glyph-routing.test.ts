@@ -5,7 +5,7 @@
  * id) tries the deterministic single-glyph extraction FIRST, then the
  * text-transcript-based multi-fragment path, before falling through to
  * the existing image-based AI-vision path. Confirmed real and live on
- * Math_Weir_PDF.pdf: roughly half of struct-tree-only missing-alt Figures
+ * T2.pdf: roughly half of struct-tree-only missing-alt Figures
  * are a lone inline math variable ("V", "X", "d") the glyph path handles
  * with zero AI cost; most of the other half are a genuine multi-fragment
  * inline math expression the transcript path handles instead -- an AI

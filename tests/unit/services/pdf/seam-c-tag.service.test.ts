@@ -66,7 +66,7 @@ describe('SeamCTagService.tagPdf', () => {
   });
 
   it('does not count a figure zone the struct-tree builder dropped for having no bound content', async () => {
-    // Real incident (Curiel title page): the detector flagged a "figure" zone
+    // Real incident (X3 title page): the detector flagged a "figure" zone
     // over blank page space (no text/image there). struct-tree-builder.ts
     // correctly drops it from the tree, but elementCounts must not still
     // report it -- that would over-count zones that were never actually

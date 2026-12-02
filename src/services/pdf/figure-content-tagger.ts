@@ -260,7 +260,7 @@ interface McidPositionCandidate {
  * untagged images had SOME text on their page -- but a real page could still
  * be text-free, e.g. a full-page diagram with no surrounding content).
  *
- * Plural, not just the single nearest: a real investigation (Whiting/Zaidi
+ * Plural, not just the single nearest: a real investigation (T3/X7
  * jobs, 2026-11-20) found cases where the SINGLE nearest MCID is itself
  * orphaned -- opened in the content stream but never linked into the
  * structure tree by whatever tagged the document, even though the SAME page

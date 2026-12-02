@@ -133,7 +133,7 @@ describe('PdfAiAnalysisController.applySuggestion -- retry-on-failure bookkeepin
   });
 });
 
-// QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
 // "Approve & apply long description" is this SAME endpoint, called with
 // { value: <edited long description>, manualReviewCompleted: true } --
 // reuses the whole apply flow rather than a parallel one.

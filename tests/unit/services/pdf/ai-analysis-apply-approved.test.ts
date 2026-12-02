@@ -360,7 +360,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     });
   });
 
-  // Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf) had 81 TocDetector
+  // Real incident, 2026-11-28: T2 (T2.pdf) had 81 TocDetector
   // false-positive TOC pages whose toc-structure-fix suggestions ALL
   // correctly declined, but each decline still cost real time -- a round
   // with no circuit breaker kept attempting every remaining one regardless.
@@ -650,7 +650,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
   });
 
   /**
-   * Regression for a real bug found live against Math_Kim: markTableAsArtifact
+   * Regression for a real bug found live against X2: markTableAsArtifact
    * renames the /Table struct element itself, which findTargetTable's
    * positional "Nth /Table on this page" indexing depends on staying stable
    * across the whole batch. Calling it once PER ISSUE (as every other
@@ -1264,7 +1264,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
    * Regression: both suggestion types dispatch with no `value` (see their
    * own dispatchIssue branches) and were missing from STRUCTURE_WRITER_TYPES
    * when each was first added -- a real production bug confirmed live on
-   * Farrar_2E_Comp_188910.pdf (347 placedpdf-retag-fix failures, 11/11
+   * T4.pdf (347 placedpdf-retag-fix failures, 11/11
    * artifact-unwrap-complex-fix failures in a single round), where every
    * attempt failed with "No value and not a structure-writer type" before
    * ever reaching the real writer call below.
@@ -1532,7 +1532,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
   });
 
   /**
-   * Real incident (Math_Olszewski_PDF.pdf, 2026-10-20): a suggestion whose
+   * Real incident (X1.pdf, 2026-10-20): a suggestion whose
    * apply handler fails for a structural reason that never changes (e.g. the
    * PDF genuinely has no Figure element for this image) stayed 'approved'
    * forever -- nothing ever updated its status on failure -- and was
@@ -1617,7 +1617,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     });
   });
 
-  // QC brief Theme B (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): a
+  // QC brief Theme B (the 2026-11-23 QC brief (internal, not in this repo)): a
   // row already proven not to have resolved its own finding must not be
   // auto-re-applied forever by Auto Mode -- but a human explicitly clicking
   // Apply must still be able to.

@@ -8,7 +8,7 @@
  * detects it for a document that never runs veraPDF (or whose veraPDF
  * findings aren't wired into Auto Mode's own suggestion dispatch).
  *
- * Confirmed real and live on Math_Weir_PDF.pdf via a fresh PAC/axesPAC
+ * Confirmed real and live on T2.pdf via a fresh PAC/axesPAC
  * report the user shared (round 7): 858 "Characters in a text object
  * cannot be mapped to Unicode" findings, spread across many pages (e.g.
  * pages 56/69, both formula-heavy). Direct inspection of the real,

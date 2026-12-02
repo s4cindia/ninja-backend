@@ -53,13 +53,13 @@ function makeReq(overrides: Partial<Request> = {}): Request {
 const next = vi.fn();
 
 const PDF_BATCH_SHAPED_OUTPUT = {
-  fileName: 'FMHE_PDF.pdf',
+  fileName: 'X4.pdf',
   scanLevel: 'comprehensive',
   type: 'PDF_ACCESSIBILITY',
   dbJobId: 'job-1',
   auditReport: {
     jobId: 'job-1',
-    fileName: 'FMHE_PDF.pdf',
+    fileName: 'X4.pdf',
     score: 37,
     issues: [
       { id: 'i1', code: 'MATTERHORN-01-001', severity: 'critical', message: 'Missing tag' },

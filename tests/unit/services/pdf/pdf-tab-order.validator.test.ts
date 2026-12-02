@@ -2,7 +2,7 @@
  * Tests for PDF Tab Order Validator
  *
  * Matterhorn 28-008/28-009 (PDF32000-1:2008 §12.5, §14.8.4.2). Confirmed
- * real via a live PAC 2026 report on Karsaklian_189165_9781606497623.pdf
+ * real via a live PAC 2026 report on T1.pdf
  * (2026-11-09): of 190 pages, exactly 8 have any /Annots at all, and all 8
  * are missing /Tabs entirely.
  *

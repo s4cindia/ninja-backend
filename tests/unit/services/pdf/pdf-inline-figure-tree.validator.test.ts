@@ -5,7 +5,7 @@
  * correctly cross-referenced in /ParentTree, but never linked into any
  * parent's /K array -- invisible to a top-down reader even though a
  * bottom-up MCID -> StructElem lookup resolves it fine. Confirmed real on
- * Math_Weir_PDF.pdf (round 7 PAC report): 8 such /Figure elements across
+ * T2.pdf (round 7 PAC report): 8 such /Figure elements across
  * pages 73/136/137, each inside an already-correct, flat /fc caption's own
  * /K array with an exact one-slot gap at its own MCID position.
  */

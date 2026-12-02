@@ -4,7 +4,7 @@
  * stream and correctly cross-referenced in /ParentTree, but never linked
  * into its row's own /K array. See pdf-table-cell-tree.validator.ts's own
  * header comment for the real, confirmed shape on
- * Farrar_2E_Comp_188910.pdf: 5 real cases, each with a clean one-slot gap
+ * T4.pdf: 5 real cases, each with a clean one-slot gap
  * at the disconnected cell's own MCID position.
  *
  * Unlike reattachInlineFigure (its closest sibling, whose own test file
@@ -207,7 +207,7 @@ describe('PdfStructureWriterService.reattachTableCell', () => {
   });
 
   // Real, confirmed-live shape (PR #754's fast-follow, closed with real
-  // recon data from Farrar_2E_Comp_188910.pdf, 2026-11-04): the cell<->row
+  // recon data from T4.pdf, 2026-11-04): the cell<->row
   // link is already correct (alreadyLinked=true), but the row's own /P
   // names a REAL /Table-family element that itself has NO /P at all --
   // never linked into the document flow. A /TR carries no MCID of its own
@@ -225,7 +225,7 @@ describe('PdfStructureWriterService.reattachTableCell', () => {
     doc.context.lookup(cellRef, PDFDict).set(PDFName.of('P'), trRef);
 
     // /K is OMITTED entirely, not set to an empty array -- the confirmed
-    // real shape on Farrar (a never-linked table was never given a /K at
+    // real shape on T4 (a never-linked table was never given a /K at
     // all, not emptied) -- an earlier draft of this test used K: [] and
     // missed a real bug this one exercises (spliceRowIntoTableIfMissing
     // silently bailing out when /K is absent rather than creating one).
@@ -264,7 +264,7 @@ describe('PdfStructureWriterService.reattachTableCell', () => {
     expect(doc.context.lookup(trRef, PDFDict).get(PDFName.of('P'))?.toString()).toBe(orphanedTableRef.toString());
   });
 
-  // Real-world incident, confirmed live on Farrar_2E_Comp_188910.pdf: the
+  // Real-world incident, confirmed live on T4.pdf: the
   // "already linked" branch above (see the idempotency-short-circuit test)
   // already guards against an unreachable parent before declaring success
   // -- this FRESH-WRITE branch (a disconnected cell with no /P of its own

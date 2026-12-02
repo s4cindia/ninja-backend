@@ -213,7 +213,7 @@ class PdfBatchOrchestratorService {
     // pdf-batch.config.ts). cleanupStalePdfJobs (src/workers/index.ts) kills
     // any 'PROCESSING' job whose updatedAt goes stale for 20+ minutes, with
     // no awareness that a batch item can legitimately sit queued that long
-    // before real work even starts -- so FMHE_PDF.pdf's audit was killed as
+    // before real work even starts -- so X4.pdf's audit was killed as
     // "orphaned" after 20 minutes of pure queueing, never having done a
     // single second of real work. JobStatus.QUEUED (the schema's own
     // default, startedAt left null) is invisible to that watchdog's query
@@ -333,7 +333,7 @@ class PdfBatchOrchestratorService {
         onContrastPageProgress
       );
 
-      // Real incident (2026-10-19): FMHE_PDF.pdf's audit report embedded a
+      // Real incident (2026-10-19): X4.pdf's audit report embedded a
       // raw NUL byte (pdfjs emits U+0000 for an unmapped glyph, common on
       // STEM/CID-font PDFs -- this exact document had 2560 of 3457 fonts
       // missing /ToUnicode) somewhere inside report.issues' message/context

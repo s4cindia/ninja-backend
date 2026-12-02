@@ -1,7 +1,7 @@
 /**
  * Tests for PdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent --
  * see header-footer-varying-content.ts's own header comment for the real
- * incident (Karsaklian_189165_9781606497623.pdf: a per-chapter running
+ * incident (T1.pdf: a per-chapter running
  * head, letter-by-letter MCID-tagged, nested as a struct-element child of
  * an unrelated list item's /Lbl). Mechanics mirror
  * retagDecorativeFigureAsArtifact's already-proven pattern, generalized to

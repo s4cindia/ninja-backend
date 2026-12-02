@@ -7,7 +7,7 @@
  * pdf-contrast-writer.service.ts's resolveSourceColor to determine the real
  * color a `scn` operator sets when the active colorspace is Separation or
  * DeviceN with a Type 4 tint-transform -- confirmed the dominant real-world
- * case on Math_Olszewski_PDF.pdf (377 DeviceN colorspace occurrences, all
+ * case on X1.pdf (377 DeviceN colorspace occurrences, all
  * Type 4), traced directly from the real color-contrast apply failures:
  * "Could not determine the color to restore after this fix (nearest
  * preceding color op has an untracked colorspace)".
@@ -16,7 +16,7 @@
  * the color-contrast fix pipeline: returns null (never throws) on anything
  * malformed or unsupported -- unbalanced braces, an unrecognized operator, a
  * stack underflow/type mismatch, a non-finite result. A wrong color is worse
- * than no fix at all (confirmed live, Math_Weir_PDF.pdf: a bad restore color
+ * than no fix at all (confirmed live, T2.pdf: a bad restore color
  * silently leaked into unrelated later text and registered as brand-new
  * contrast regressions).
  */

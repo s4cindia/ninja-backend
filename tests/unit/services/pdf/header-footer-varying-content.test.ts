@@ -1,7 +1,7 @@
 /**
  * Tests for findVaryingHeaderFooterCandidates -- see
  * header-footer-varying-content.ts's own header comment for the real
- * incident this was built for (Karsaklian_189165_9781606497623.pdf: a
+ * incident this was built for (T1.pdf: a
  * per-chapter running head, letter-by-letter MCID-tagged, nested as a
  * struct-element child of an unrelated list item's /Lbl).
  *

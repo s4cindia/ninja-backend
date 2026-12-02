@@ -121,9 +121,9 @@ describe('PdfStructureWriterService.fixIndexStructure', () => {
     expect(result.error).toContain('No contiguous run');
   });
 
-  // Real, live-confirmed shape on Zaidi_189320_9781685691233's own
+  // Real, live-confirmed shape on X7's own
   // /RoleMap: its real index entries are named /IDX-1, /IDX-2, /IDX-3 (a
-  // hyphen between "IDX" and the digit), not Karsaklian's own un-hyphenated
+  // hyphen between "IDX" and the digit), not T1's own un-hyphenated
   // /IDX1 convention this suite's other tests use. pdf-rolemap-integrity.
   // validator.ts's own prefix-only INDEX_PATTERN (/^IDX/i) detected all
   // 374 of them as degenerate, but fixIndexStructure found zero contiguous

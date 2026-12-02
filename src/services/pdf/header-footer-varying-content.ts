@@ -1,9 +1,9 @@
 /**
  * Varying Running-Head/Footer-Tagged-As-Content Finder
  *
- * Real incident (Karsaklian_189165_9781606497623.pdf): InDesign's own export
+ * Real incident (T1.pdf): InDesign's own export
  * nests the page's running head (the chapter title, e.g. "BECOME A
- * MARKETING NEGOTIATOR") as a real, tagged struct element -- in this
+ * GUIDE TO RIVERS") as a real, tagged struct element -- in this
  * document's case, letter-by-letter, each glyph individually
  * `/Span <</MCID n /ActualText (letter)>> BDC ... EMC`-wrapped (InDesign's
  * own letter-kerned export convention) -- rather than as a bare /Artifact.
@@ -23,7 +23,7 @@
  * This module is struct-tree-native instead: it walks each CANDIDATE struct
  * element's own bare /K MCIDs directly and reconstructs the full text by
  * concatenating their content-stream Tj/TJ operands in order -- the same
- * technique that correctly reassembled "BECOME A MARKETING NEGOTIATOR" as
+ * technique that correctly reassembled "A FIELD GUIDE TO RIVERS" as
  * one string during this investigation, when pdfjs-item text could not.
  *
  * findVaryingHeaderFooterCandidates is the single source of truth for this

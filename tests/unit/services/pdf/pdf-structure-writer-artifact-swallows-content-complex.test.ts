@@ -1,7 +1,7 @@
 /**
  * Regression coverage for fixArtifactSwallowsContentComplex -- the "has
  * path-paint ops too" sibling of fixArtifactSwallowsContent. Confirmed live
- * on Farrar_2E_Comp_188910.pdf: 9 of 16 remaining "complex" oversized-
+ * on T4.pdf: 9 of 16 remaining "complex" oversized-
  * Artifact pages had real text (two-column glossary tables, running heads,
  * body paragraphs) interleaved with decorative drawing (grid lines, header
  * bars, background shading) inside the SAME top-level Artifact span, which
@@ -145,7 +145,7 @@ describe('fixArtifactSwallowsContentComplex', () => {
     const structTreeRootRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [] }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
     setFlatParentTree(doc, structTreeRootRef, []); // no tagged neighbors exist at all -- matches the live
-    // Farrar whole-page-is-one-Artifact cases (pages 12/46/123), where this
+    // T4 whole-page-is-one-Artifact cases (pages 12/46/123), where this
     // method must decline rather than guess at a document-flow anchor.
 
     const result = pdfStructureWriterService.fixArtifactSwallowsContentComplex(doc, issueForPage(1));

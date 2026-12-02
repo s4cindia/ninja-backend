@@ -116,7 +116,7 @@ describe('findNearestMcidForPosition', () => {
 
 describe('findNearestMcidCandidatesForPosition', () => {
   /**
-   * Regression for a real investigation finding (Whiting/Zaidi jobs,
+   * Regression for a real investigation finding (T3/X7 jobs,
    * 2026-11-20): a single "nearest MCID" can itself be orphaned in the
    * structure tree even while a real, correctly-tagged element sits a
    * little farther away on the same page -- buildFigureFromImage needs

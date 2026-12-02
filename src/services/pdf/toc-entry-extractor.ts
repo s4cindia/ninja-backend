@@ -5,7 +5,7 @@
  * item #4 -- "the required two-way navigation links between the TOC and
  * the corresponding content sections were missing").
  *
- * Confirmed real via direct inspection of Karsaklian_189165_9781606497623.pdf's
+ * Confirmed real via direct inspection of T1.pdf's
  * own InDesign-exported content stream (pages 7 "Contents" and 9 "List of
  * Figures and Tables"): a Table of Contents row is NOT one shared /P
  * paragraph -- it's several flat, sibling /P-role-mapped structure
@@ -122,7 +122,7 @@ export interface TocRowCandidate {
    * pdf-structure-writer.service.ts's fixTocStructure as a structural fact:
    * the MCID set a row's own existing struct element must match before that
    * element is trusted to BE this row (and only this row). Confirmed real
-   * on Karsaklian_189165_9781606497623.pdf: a row's struct element's own /K
+   * on T1.pdf: a row's struct element's own /K
    * already bundles title + dot-leader + label MCIDs together (e.g. one
    * /CFM element with /K [36,37,38] for a row whose label span alone is
    * MCID 38) -- omitting the dot-leader MCID here would make every single

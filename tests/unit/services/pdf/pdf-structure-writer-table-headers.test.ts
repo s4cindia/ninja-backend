@@ -160,7 +160,7 @@ describe('PdfStructureWriterService.fixSimpleTableHeaders targeting', () => {
 
 /**
  * Coverage for fixSimpleTableHeaders' mode-based row-skip logic -- the real
- * Math_Kim regression this was built for: row 0 is often a running page
+ * X2 regression this was built for: row 0 is often a running page
  * header or a table caption merged into a single cell, not the real header.
  * The writer must find the real header row on its own from the struct tree
  * (no columnCount available at apply time), using the MODE cell count
@@ -201,7 +201,7 @@ describe('PdfStructureWriterService.fixSimpleTableHeaders mode-based row skip', 
     });
   }
 
-  it('skips a single-cell leading caption row and promotes the real 2-cell header row (real Math_Kim shape)', async () => {
+  it('skips a single-cell leading caption row and promotes the real 2-cell header row (real X2 shape)', async () => {
     // Real shape confirmed live: row 0 = caption merged into one cell, row 1
     // = the genuine header, rows 2+ = real 2-cell data rows -- mode is 2.
     const { doc, tableRef } = await buildDocWithRows([1, 2, 2, 2, 2]);

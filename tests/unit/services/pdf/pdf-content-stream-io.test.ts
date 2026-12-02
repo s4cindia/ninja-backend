@@ -37,7 +37,7 @@ describe('decodePageContent', () => {
     expect(decodePageContent(doc, 99)).toBeNull();
   });
 
-  // Real, confirmed incident (WPVP_180188_9798986469300_txt.pdf, 2026-11-10):
+  // Real, confirmed incident (X6.pdf, 2026-11-10):
   // a /Contents array whose boundary falls right between a /Tf operator and
   // the tag that needs it glued the two segments' adjacent tokens into one
   // unrecognized token when concatenated with no separator -- silently
@@ -132,7 +132,7 @@ describe('pageContentMcids', () => {
   });
 
   /**
-   * Real, load-bearing bug found live on Karsaklian_189165_9781606497623
+   * Real, load-bearing bug found live on T1
    * (2026-11-07): a dict ending in a nested `<...>` HEX STRING immediately
    * followed by the dict's own closing `>>` -- e.g.
    * `<</MCID 7 /ActualText<FEFF0041>>>` -- produces three consecutive `>`

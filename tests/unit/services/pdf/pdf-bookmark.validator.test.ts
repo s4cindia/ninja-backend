@@ -1,7 +1,7 @@
 /**
  * Tests for PDF Bookmark Validator
  *
- * Real Math_Weir_PDF.pdf incident: BOOKMARK-MISSING (and its sibling
+ * Real T2.pdf incident: BOOKMARK-MISSING (and its sibling
  * BOOKMARK-INSUFFICIENT) omitted pageNumber entirely, unlike every other
  * document-level issue elsewhere in the codebase (pdf-structure.validator.ts's
  * missing-title/missing-language/multiple-H1 issues all anchor to page 1).
@@ -70,7 +70,7 @@ describe('PdfBookmarkValidator', () => {
     expect(generic!.pageNumber).toBe(7);
   });
 
-  it('flags "Section p.NN"-style titles -- the real shape found on Karsaklian_189165_9781606497623.pdf (67 bookmarks, every single one this exact pattern)', async () => {
+  it('flags "Section p.NN"-style titles -- the real shape found on T1.pdf (67 bookmarks, every single one this exact pattern)', async () => {
     const outline: PDFOutlineItem[] = [
       { title: 'Section p.25', destination: 25, children: [] },
       { title: 'Section p.138', destination: 138, children: [] },
@@ -90,10 +90,10 @@ describe('PdfBookmarkValidator', () => {
     expect(issues.find(i => i.code === 'BOOKMARK-GENERIC-TEXT')).toBeUndefined();
   });
 
-  it('flags BOOKMARK-MISSING-FRONT-MATTER when the outline is otherwise plentiful but starts well past page 1 -- the real shape found on Karsaklian_189165_9781606497623_R4_1.pdf (67 real, correctly-nested bookmarks, first one targeting page 25, pages 1-24 uncovered)', async () => {
+  it('flags BOOKMARK-MISSING-FRONT-MATTER when the outline is otherwise plentiful but starts well past page 1 -- the real shape found on T1_R4_1.pdf (67 real, correctly-nested bookmarks, first one targeting page 25, pages 1-24 uncovered)', async () => {
     const outline: PDFOutlineItem[] = [
       {
-        title: 'Definitions from Armstrong and Kotler (2023)',
+        title: 'Definitions from Smith and Jones (2023)',
         destination: 25,
         children: [
           { title: 'The Marketing Mix', destination: 30, children: [] },

@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B1b (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md,
+ * QC brief Theme B1b (the 2026-11-23 QC brief (internal, not in this repo),
  * F-13): convertToBase64's jpeg branch previously only checked the JPEG SOI
  * marker and returned the raw bytes -- a one-channel DeviceN/Separation
  * /Black JPEG's samples are ink amounts, not light amounts, so the raw
@@ -33,14 +33,14 @@ async function decodedGrayValue(base64: string): Promise<number> {
 }
 
 /** A real, genuinely 3-channel-encoded JPEG whose pixels happen to be
- * grayscale (R=G=B) -- the real-world shape that broke live on Karsaklian
+ * grayscale (R=G=B) -- the real-world shape that broke live on T1
  * (QC brief Theme B regression report, 2026-11-24): a producer emitted a
  * declared single-colorant /DeviceN [/Black] image as a standard 3-
  * component JPEG, not a true 1-component one. Built by encoding genuinely
  * 3-channel raw data (never 1-channel raw reinterpreted), so sharp's own
  * decoder really does report channels:3 for this fixture -- confirmed by
  * the first assertion below, not assumed. Synthetic end-to-end: no bytes
- * from the real Karsaklian file are used anywhere. */
+ * from the real T1 file are used anywhere. */
 async function makeThreeChannelGrayscaleJpeg(tint: number): Promise<Buffer> {
   const raw = Buffer.alloc(8 * 8 * 3, tint);
   return sharp(raw, { raw: { width: 8, height: 8, channels: 3 } }).jpeg({ quality: 100 }).toBuffer();

@@ -1,6 +1,6 @@
 /**
  * Regression coverage for structureRowCount/structureCellCount/
- * isGenuinelyTabularDespiteTrivialMatch, added after a real Math_Kim
+ * isGenuinelyTabularDespiteTrivialMatch, added after a real X2
  * finding: EVERY /Table structure element matched in that document
  * (165/165) turned out to be a trivial single-cell decorative box (a
  * caption/label styling box), never a real multi-row grid. Two distinct

@@ -26,7 +26,7 @@
 
 ### Original EPUB Issues (5 total)
 
-From `9781801611794-issues-2026-02-05.csv`:
+From `9780306406157-issues-2026-02-05.csv`:
 
 | Code | Severity | Issue | File | WCAG | Status |
 |------|----------|-------|------|------|--------|
@@ -42,7 +42,7 @@ From `9781801611794-issues-2026-02-05.csv`:
 
 ### Remediation Results
 
-From `9781801611794-comparison-2026-02-05.csv`:
+From `9780306406157-comparison-2026-02-05.csv`:
 
 **Metrics:**
 - Before Score: 45
@@ -64,7 +64,7 @@ From `9781801611794-comparison-2026-02-05.csv`:
 
 ### Remediated EPUB Issues (1 remaining)
 
-From `9798894104539_EPUB-remediated-issues-2026-02-05.csv`:
+From `9791090636071_EPUB-remediated-issues-2026-02-05.csv`:
 
 | Code | Severity | Issue | File | WCAG | Status |
 |------|----------|-------|------|------|--------|

@@ -110,7 +110,7 @@ describe('fixCrossReferenceLink', () => {
     expect(result.error).toContain('unambiguously');
   });
 
-  // Real, live-confirmed collision on Karsaklian_189165_9781606497623.pdf:
+  // Real, live-confirmed collision on T1.pdf:
   // "CHAPTER 1" (a real heading) and "CHAPTER 10" (a DIFFERENT real
   // heading) both matched a "see Chapter 1" reference under a bare
   // .startsWith("chapter 1") check -- "chapter 10" is itself a string-
@@ -223,7 +223,7 @@ describe('fixCrossReferenceLink', () => {
 });
 
 /**
- * Real incident (Whiting_186772_E9778, confirmed live): this document's own
+ * Real incident (T3, confirmed live): this document's own
  * real H1-H4 headings carry no /ActualText or /Alt at all (ordinary
  * InDesign-exported rendered-glyph text) -- the SAME gap
  * pdf-structure-writer-bookmark-real-text.test.ts already covers for

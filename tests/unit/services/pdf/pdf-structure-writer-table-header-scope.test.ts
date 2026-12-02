@@ -173,7 +173,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope', () => {
     expect(scopeOf(doc, middleTh)).toBeUndefined();
   });
 
-  it('writes scope="Column" to a repeated header row mid-table (same TH shape as row 0), matching the real Math_Weir_PDF.pdf long-table pattern', async () => {
+  it('writes scope="Column" to a repeated header row mid-table (same TH shape as row 0), matching the real T2.pdf long-table pattern', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
 
@@ -211,7 +211,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope', () => {
   });
 
   /**
-   * Real, confirmed-live gap on Whiting_186772 (4 tables, identical shape):
+   * Real, confirmed-live gap on T3 (4 tables, identical shape):
    * row 0 is a LONE spanning TH (a table title/caption, not a real
    * per-column header), and row 1 is the actual column-header row -- 2 TH
    * cells describing the table's 2 data columns. Column 0 of row 1 was
@@ -220,7 +220,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope', () => {
    * row-0-shaped repeated header row) and was left unscoped. 0/4 declines
    * after this fix, verified against the real document.
    */
-  it('writes scope="Column" to a second-level header row when row 0 is a lone spanning title cell, matching the real Whiting_186772 shape', async () => {
+  it('writes scope="Column" to a second-level header row when row 0 is a lone spanning title cell, matching the real T3 shape', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
 
@@ -380,7 +380,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope', () => {
 });
 
 describe('PdfStructureWriterService.fixTableHeaderScope -- multi-level header Headers/IDs retagging', () => {
-  it('Headers/IDs-tags a genuine two-level header block (corner+group row, row-label+sub-headers row), matching the real Math_Weir_PDF.pdf shape', async () => {
+  it('Headers/IDs-tags a genuine two-level header block (corner+group row, row-label+sub-headers row), matching the real T2.pdf shape', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
 
@@ -432,7 +432,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope -- multi-level header He
     expect(headersOf(doc, data1c)).toEqual([rowLabelId, groupId, sub3Id]);
   });
 
-  it('retags multiple repeated header blocks within the SAME table, matching the real 110-row Math_Weir_PDF.pdf table (3 blocks, 32 cells)', async () => {
+  it('retags multiple repeated header blocks within the SAME table, matching the real 110-row T2.pdf table (3 blocks, 32 cells)', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
 
@@ -525,7 +525,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope -- multi-level header He
     expect(headersOf(doc, d4)).toEqual([rowLabelId, group2Id, sub4Id]);
   });
 
-  it('maps sub-columns to multiple group headers via real on-page geometry when NO group cell carries /ColSpan at all, matching the real Math_Weir_PDF.pdf table_p269_0 shape (3 groups, 6 sub-columns)', async () => {
+  it('maps sub-columns to multiple group headers via real on-page geometry when NO group cell carries /ColSpan at all, matching the real T2.pdf table_p269_0 shape (3 groups, 6 sub-columns)', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
 
@@ -555,7 +555,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope -- multi-level header He
     doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [docRef] })));
 
     // Single-POINT positions (0-width `re`), directly modeled on the real,
-    // confirmed X coordinates from Math_Weir_PDF.pdf's table_p269_0: each
+    // confirmed X coordinates from T2.pdf's table_p269_0: each
     // group header's own text anchor sits CENTERED over its own pair of
     // sub-columns (e.g. "Average" at x=331 sits BETWEEN its own "Observed"
     // at x=299 and "Expected" at x=357), never at or before its own first
@@ -599,7 +599,7 @@ describe('PdfStructureWriterService.fixTableHeaderScope -- multi-level header He
     expect(headersOf(doc, data[5])).toEqual([rowLabelId, group3Id, subIds[5]]);
   });
 
-  it('gives a BLANK (zero-MCID) group-header cell a position from its own structural slot instead of declining, matching the real Whiting-job table_p87_0/table_p205_0 shape (an unlabeled spacer group next to a real banner group)', async () => {
+  it('gives a BLANK (zero-MCID) group-header cell a position from its own structural slot instead of declining, matching the real T3-job table_p87_0/table_p205_0 shape (an unlabeled spacer group next to a real banner group)', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
 

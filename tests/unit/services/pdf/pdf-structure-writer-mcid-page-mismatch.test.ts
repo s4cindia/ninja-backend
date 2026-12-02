@@ -1,7 +1,7 @@
 /**
  * Tests for PdfStructureWriterService.fixMcidPageMismatch -- see
  * mcid-page-mismatch.ts's own header comment for the real incident this
- * fixes (Karsaklian_189165_9781606497623.pdf, page 54, struct element 531).
+ * fixes (T1.pdf, page 54, struct element 531).
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFArray, PDFDict, PDFNumber, PDFRef } from 'pdf-lib';
