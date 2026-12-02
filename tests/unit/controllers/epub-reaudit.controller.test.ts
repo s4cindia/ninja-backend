@@ -6,11 +6,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Response } from 'express';
 
-const svc = vi.hoisted(() => ({ start: vi.fn(), state: vi.fn() }));
+const svc = vi.hoisted(() => {
+  class ReauditFileError extends Error {
+    constructor(message: string, readonly status: 400 | 404) { super(message); }
+  }
+  return { start: vi.fn(), state: vi.fn(), loadUpload: vi.fn(), ReauditFileError };
+});
 vi.mock('../../../src/services/epub/epub-audit-job.service', () => ({
   enqueueEpubAudit: vi.fn(),
   startEpubReaudit: svc.start,
   getEpubReauditState: svc.state,
+  loadReauditUpload: svc.loadUpload,
+  ReauditFileError: svc.ReauditFileError,
 }));
 vi.mock('../../../src/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock('../../../src/lib/prisma', () => ({ default: {} }));
@@ -27,8 +34,8 @@ const COMPARISON = {
 function response() {
   return { status: vi.fn().mockReturnThis(), json: vi.fn().mockReturnThis() } as unknown as Response;
 }
-const post = (res: Response, file: unknown = { buffer: Buffer.from('PK'), originalname: 'b.epub' }) =>
-  epubController.reauditEpub({ params: { jobId: 'src-1' }, file, user: { id: 'u-1', tenantId: 't-1' } } as unknown as AuthenticatedRequest, res);
+const post = (res: Response, file: unknown = { buffer: Buffer.from('PK'), originalname: 'b.epub' }, reqBody: unknown = {}) =>
+  epubController.reauditEpub({ params: { jobId: 'src-1' }, file, body: reqBody, user: { id: 'u-1', tenantId: 't-1' } } as unknown as AuthenticatedRequest, res);
 const body = (res: Response) => vi.mocked(res.json).mock.calls[0][0] as Record<string, unknown> & { data: Record<string, unknown> };
 
 beforeEach(() => {
@@ -83,6 +90,40 @@ describe('POST /epub/job/:jobId/reaudit', () => {
     await post(noFile, null);
     expect(noFile.status).toHaveBeenCalledWith(400);
     expect(svc.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-audits a file uploaded through the presigned flow, sent as { fileId }, read for the caller’s tenant', async () => {
+    svc.loadUpload.mockResolvedValue({ buffer: Buffer.from('PK-s3'), originalname: 'fixed.epub' });
+    svc.state.mockResolvedValue({ status: 'COMPLETED', result: COMPARISON });
+    const res = response();
+    await post(res, null, { fileId: ' file-9 ' });
+
+    expect(svc.loadUpload).toHaveBeenCalledWith('file-9', 't-1');
+    expect(svc.start).toHaveBeenCalledWith('src-1', { buffer: Buffer.from('PK-s3'), originalname: 'fixed.epub' });
+    expect(body(res).data).toMatchObject({ reauditJobId: 'reaudit-1', status: 'COMPLETED', score: 81 });
+  });
+
+  it('answers the file check’s status for an unusable fileId (another tenant’s: 404; unconfirmed: 400) without starting a re-audit', async () => {
+    svc.loadUpload.mockRejectedValueOnce(new svc.ReauditFileError('File not found', 404));
+    const other = response();
+    await post(other, null, { fileId: 'file-of-another-tenant' });
+    expect(other.status).toHaveBeenCalledWith(404);
+    expect(body(other)).toEqual({ success: false, error: 'File not found' });
+
+    svc.loadUpload.mockRejectedValueOnce(new svc.ReauditFileError('File upload not confirmed (status PENDING_UPLOAD)', 400));
+    const pending = response();
+    await post(pending, null, { fileId: 'file-pending' });
+    expect(pending.status).toHaveBeenCalledWith(400);
+
+    expect(svc.start).not.toHaveBeenCalled();
+  });
+
+  it('keeps the multipart upload: a sent file wins over a fileId, and is not looked up', async () => {
+    svc.state.mockResolvedValue({ status: 'COMPLETED', result: COMPARISON });
+    const res = response();
+    await post(res, { buffer: Buffer.from('PK'), originalname: 'b.epub' }, { fileId: 'file-9' });
+    expect(svc.loadUpload).not.toHaveBeenCalled();
+    expect(svc.start).toHaveBeenCalledWith('src-1', { buffer: Buffer.from('PK'), originalname: 'b.epub' });
   });
 });
 

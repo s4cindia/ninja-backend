@@ -4,6 +4,7 @@ import { FileStatus } from '@prisma/client';
 import { epubAuditService } from '../services/epub/epub-audit.service';
 import {
   enqueueEpubAudit, startEpubReaudit, getEpubReauditState, type EpubReauditState,
+  loadReauditUpload, ReauditFileError,
 } from '../services/epub/epub-audit-job.service';
 import { remediationService } from '../services/epub/remediation.service';
 import { autoRemediationService } from '../services/epub/auto-remediation.service';
@@ -774,18 +775,36 @@ export const epubController = {
     try {
       const { jobId } = req.params;
 
-      if (!req.file) {
-        return res.status(400).json({
-          success: false,
-          error: 'No EPUB file uploaded. Please upload the remediated EPUB file.',
-        });
+      // The EPUB comes as a multipart upload (direct callers), or as { fileId } of a file
+      // uploaded through the presigned S3 flow (the frontend, like its other uploads; see
+      // loadReauditUpload).
+      let upload: { buffer: Buffer; originalname: string };
+      if (req.file) {
+        upload = { buffer: req.file.buffer, originalname: req.file.originalname };
+      } else {
+        const fileId = (req.body as { fileId?: unknown } | undefined)?.fileId;
+        if (typeof fileId !== 'string' || !fileId.trim()) {
+          return res.status(400).json({
+            success: false,
+            error: 'No EPUB file uploaded. Please upload the remediated EPUB file.',
+          });
+        }
+        const tenantId = req.user?.tenantId;
+        if (!tenantId) {
+          return res.status(401).json({ success: false, error: 'Authentication required' });
+        }
+        try {
+          upload = await loadReauditUpload(fileId.trim(), tenantId);
+        } catch (error) {
+          if (error instanceof ReauditFileError) {
+            return res.status(error.status).json({ success: false, error: error.message });
+          }
+          throw error;
+        }
       }
 
-      logger.info(`[Re-audit] Starting re-audit for job ${jobId}, file: ${req.file.originalname}`);
-      const { reauditJobId } = await startEpubReaudit(jobId, {
-        buffer: req.file.buffer,
-        originalname: req.file.originalname,
-      });
+      logger.info(`[Re-audit] Starting re-audit for job ${jobId}, file: ${upload.originalname}`);
+      const { reauditJobId } = await startEpubReaudit(jobId, upload);
 
       const deadline = Date.now() + REAUDIT_WAIT_MS;
       let state = await getEpubReauditState(jobId, reauditJobId);
