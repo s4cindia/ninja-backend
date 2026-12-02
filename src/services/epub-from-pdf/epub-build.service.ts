@@ -166,6 +166,46 @@ export const epubBuildConverter: EpubConverter = {
   },
 };
 
+// ─── Storing an EPUB ─────────────────────────────────────────────────────
+
+/**
+ * Stores an EPUB as a File (UPLOADED): S3 under the existing uploads/
+ * prefix, or a local file without S3. Used for built and released EPUBs.
+ */
+export async function storeEpubFile(
+  tenantId: string,
+  fileName: string,
+  buffer: Buffer,
+  metadata: Record<string, string>,
+) {
+  let location: { storageType: 'S3' | 'LOCAL'; key: string };
+  if (s3Service.isConfigured()) {
+    location = { storageType: 'S3', key: await s3Service.uploadBuffer(tenantId, fileName, buffer, 'application/epub+zip') };
+  } else {
+    const dir = path.join(process.cwd(), 'uploads', 'epub-builds', tenantId);
+    await fs.promises.mkdir(dir, { recursive: true });
+    const local = path.join(dir, `${nanoid()}.epub`);
+    await fs.promises.writeFile(local, buffer);
+    location = { storageType: 'LOCAL', key: local };
+  }
+  return prisma.file.create({
+    data: {
+      id: nanoid(),
+      tenantId,
+      filename: fileName,
+      originalName: fileName,
+      mimeType: 'application/epub+zip',
+      size: buffer.length,
+      path: location.key,
+      storageType: location.storageType,
+      storagePath: location.storageType === 'S3' ? location.key : null,
+      status: 'UPLOADED',
+      metadata,
+      updatedAt: new Date(),
+    },
+  });
+}
+
 // ─── Running a build ─────────────────────────────────────────────────────
 
 function messageOf(error: unknown): string {
@@ -301,35 +341,9 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
     // ── storing ──
     const input = (pdfJob.input && typeof pdfJob.input === 'object' ? pdfJob.input : {}) as Record<string, unknown>;
     const fileName = epubFileNameFor(input.fileName);
-    const file = await runStage('storing', async () => {
-      const buffer = await fs.promises.readFile(epubPath);
-      let location: { storageType: 'S3' | 'LOCAL'; key: string };
-      if (s3Service.isConfigured()) {
-        location = { storageType: 'S3', key: await s3Service.uploadBuffer(pdfJob.tenantId, fileName, buffer, 'application/epub+zip') };
-      } else {
-        const dir = path.join(process.cwd(), 'uploads', 'epub-builds', pdfJob.tenantId);
-        await fs.promises.mkdir(dir, { recursive: true });
-        const local = path.join(dir, `${buildId}.epub`);
-        await fs.promises.writeFile(local, buffer);
-        location = { storageType: 'LOCAL', key: local };
-      }
-      return prisma.file.create({
-        data: {
-          id: nanoid(),
-          tenantId: pdfJob.tenantId,
-          filename: fileName,
-          originalName: fileName,
-          mimeType: 'application/epub+zip',
-          size: buffer.length,
-          path: location.key,
-          storageType: location.storageType,
-          storagePath: location.storageType === 'S3' ? location.key : null,
-          status: 'UPLOADED',
-          metadata: { sourcePdfJobId: pdfJob.id, epubBuildId: buildId },
-          updatedAt: new Date(),
-        },
-      });
-    });
+    const file = await runStage('storing', async () =>
+      storeEpubFile(pdfJob.tenantId, fileName, await fs.promises.readFile(epubPath), { sourcePdfJobId: pdfJob.id, epubBuildId: buildId }),
+    );
 
     // ── handing-off ──
     const epubJob = await runStage('handing-off', async () => {

@@ -550,6 +550,11 @@ class EpubAuditService {
     }
   }
 
+  /** EPUBCheck alone on a file already on disk (5b-3: the stamped EPUB at release). */
+  async checkEpubFile(epubPath: string): Promise<EpubCheckResult> {
+    return this.runEpubCheck(epubPath);
+  }
+
   private async runEpubCheck(epubPath: string): Promise<EpubCheckResult> {
     const outputPath = epubPath + '.json';
 

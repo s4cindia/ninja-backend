@@ -15,8 +15,16 @@
  *   - the PDF has an active, still-valid certification;
  *   - a valid EPUB ISBN is set (Q1: delivery is blocked without one);
  *   - the EPUB was built from that certification and its checks passed
- *     (EpubBuildStatusProvider; Phase 1 -- until then always unmet);
- *   - the confirmed release checklist.
+ *     (EpubBuildStatusProvider: Ace ran, EPUBCheck clean, no critical or
+ *     serious Ace violations);
+ *   - the tenant's certifying organisation is set (5b-3);
+ *   - the confirmed release checklist;
+ *   - the EPUB job's stored file is still the one its audit checked.
+ * Releasing then writes the conformance claim (dcterms:conformsTo,
+ * a11y:certifiedBy, optional a11y:certifierCredential) into the audited
+ * EPUB's OPF only, re-runs EPUBCheck on the result (must be clean), stores
+ * it as a new File, and records that file and its sha256 on the job and the
+ * release event. The converter itself never claims conformance.
  *
  * Job.epubReleased* hold the current release; every release and withdrawal
  * is also written to JobEpubReleaseEvent in the same transaction, and GET
@@ -40,6 +48,13 @@ import { canTakeTeamLeaderAction } from '../../utils/authorization';
 import { getEffectiveAiRemediationConfig } from '../pdf/ai-remediation-tenant-config.service';
 import { getCertificationState } from '../certification/certification.service';
 import { isValidIsbn13, resolveProduceAccessibleEpub } from './epub-settings';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { createHash } from 'crypto';
+import { epubAuditService } from '../epub/epub-audit.service';
+import { EPUB_CONFORMANCE_CLAIM, EpubStampError, stampAccessibilityClaim } from './epub-accessibility-stamp';
+import { storeEpubFile } from './epub-build.service';
 
 export interface EpubReleaseChecklist {
   /** The Ace report of the built EPUB was reviewed. */
@@ -63,8 +78,23 @@ export interface EpubReleaseProblem { code: string; message: string }
 
 export interface EpubReleaseActor { id: string; role?: string; tenantId?: string }
 
+/** The audited EPUB to release, read from storage and checked against the audited hash (5b-3). */
+export interface ReleasableEpub {
+  bytes: Buffer;
+  /** File name for the released copy. */
+  fileName: string;
+  epubJobId: string;
+  sourceFileId: string;
+}
+
 /** Whether the EPUB built from a certification exists and passed its checks (Phase 1). */
 export interface EpubBuildStatusProvider {
+  /**
+   * At release only: the audited EPUB's bytes, or the problem that stops it
+   * (e.g. EPUB_CHANGED_SINCE_AUDIT when the stored file no longer matches
+   * the audited hash). Absent: nothing can be released.
+   */
+  loadReleasableEpub?(pdfJobId: string, certificationId: string): Promise<{ epub: ReleasableEpub } | { problem: EpubReleaseProblem }>;
   /** null: nothing built from it yet. `problem` says why the checks haven't passed, when known. */
   getBuildStatus(pdfJobId: string, certificationId: string): Promise<{ checksPassed: boolean; problem?: EpubReleaseProblem } | null>;
 }
@@ -80,7 +110,7 @@ export function setEpubBuildStatusProvider(next: EpubBuildStatusProvider | null)
 const releaseSelect = {
   id: true, type: true, tenantId: true, userId: true, produceAccessibleEpub: true, epubIsbn: true,
   epubReleasedById: true, epubReleasedAt: true, epubReleaseCertificationId: true, epubReleasedIsbn: true,
-  epubReleaseChecklist: true,
+  epubReleaseChecklist: true, epubReleasedFileId: true, epubReleasedSha256: true,
 } as const;
 
 type ReleaseJob = Prisma.JobGetPayload<{ select: typeof releaseSelect }>;
@@ -112,6 +142,7 @@ async function releaseProblems(
   actor: EpubReleaseActor,
   requested: boolean,
   active: { id: string; certifiedById: string } | null,
+  certifyingOrganisation: string | null,
 ): Promise<EpubReleaseProblem[]> {
   const problems: EpubReleaseProblem[] = [];
   const isLeader = actor.role === 'ADMIN' || await isTeamLeaderOfExecutive(actor.id, job.userId);
@@ -128,6 +159,12 @@ async function releaseProblems(
   }
   if (!job.epubIsbn || !isValidIsbn13(job.epubIsbn)) {
     problems.push({ code: 'ISBN_MISSING', message: 'Set the EPUB ISBN before release.' });
+  }
+  if (!certifyingOrganisation?.trim()) {
+    problems.push({
+      code: 'CERTIFYING_ORGANISATION_MISSING',
+      message: 'An admin must set the certifying organisation in the tenant settings before an EPUB can be released (it is written into the EPUB as a11y:certifiedBy).',
+    });
   }
   if (active) {
     const build = await buildStatus.getBuildStatus(job.id, active.id);
@@ -148,6 +185,9 @@ export interface EpubReleaseEvent {
   isbn: string | null;
   checklist: Prisma.JsonValue;
   reason: string | null;
+  /** The stamped EPUB file released, and its sha256; releases only. */
+  releasedFileId: string | null;
+  releasedSha256: string | null;
 }
 
 export interface EpubReleaseState {
@@ -160,6 +200,9 @@ export interface EpubReleaseState {
     certificationId: string | null;
     isbn: string | null;
     checklist: Prisma.JsonValue;
+    /** The stamped EPUB file delivered, and its sha256. */
+    fileId: string | null;
+    sha256: string | null;
   } | null;
   /** A release exists and still holds. */
   released: boolean;
@@ -187,7 +230,10 @@ export async function getEpubReleaseState(jobId: string, viewer: EpubReleaseActo
     prisma.jobEpubReleaseEvent.findMany({
       where: { jobId },
       orderBy: { at: 'desc' },
-      select: { type: true, userId: true, at: true, certificationId: true, isbn: true, checklist: true, reason: true },
+      select: {
+        type: true, userId: true, at: true, certificationId: true, isbn: true, checklist: true, reason: true,
+        releasedFileId: true, releasedSha256: true,
+      },
     }),
   ]);
   const active = certification.active;
@@ -195,7 +241,10 @@ export async function getEpubReleaseState(jobId: string, viewer: EpubReleaseActo
   const released = !!job.epubReleasedAt && invalidReason === null;
   const blockers = released
     ? []
-    : await releaseProblems(job, viewer, resolveProduceAccessibleEpub(job.produceAccessibleEpub, config.epubFromPdfDefault), active);
+    : await releaseProblems(
+      job, viewer, resolveProduceAccessibleEpub(job.produceAccessibleEpub, config.epubFromPdfDefault), active,
+      config.epubCertifyingOrganisation,
+    );
 
   return {
     required: config.epubTlReleaseRequired,
@@ -206,6 +255,8 @@ export async function getEpubReleaseState(jobId: string, viewer: EpubReleaseActo
           certificationId: job.epubReleaseCertificationId,
           isbn: job.epubReleasedIsbn,
           checklist: job.epubReleaseChecklist,
+          fileId: job.epubReleasedFileId,
+          sha256: job.epubReleasedSha256,
         }
       : null,
     released,
@@ -215,6 +266,55 @@ export async function getEpubReleaseState(jobId: string, viewer: EpubReleaseActo
     viewerCanWithdraw: !!job.epubReleasedAt && await canTakeTeamLeaderAction(jobId, viewer),
     history: events.map((e) => ({ ...e, type: e.type as EpubReleaseEvent['type'] })),
   };
+}
+
+function releaseBlocked(problems: EpubReleaseProblem[]): AppError {
+  return new AppError(
+    `EPUB release blocked: ${problems.length} requirement(s) not met`,
+    422,
+    'EPUB_RELEASE_BLOCKED',
+    { problems },
+  );
+}
+
+/**
+ * Writes the claim into the audited EPUB's OPF, re-runs EPUBCheck on the
+ * result (any error or fatal blocks the release), and stores it as a File.
+ */
+async function stampAndStore(
+  job: ReleaseJob,
+  epub: ReleasableEpub,
+  claim: Parameters<typeof stampAccessibilityClaim>[1],
+  actor: EpubReleaseActor,
+): Promise<{ fileId: string; sha256: string }> {
+  let stamped: Buffer;
+  try {
+    stamped = await stampAccessibilityClaim(epub.bytes, claim);
+  } catch (error) {
+    if (error instanceof EpubStampError) {
+      throw releaseBlocked([{ code: 'EPUB_STAMP_FAILED', message: `The conformance claim could not be written: ${error.message}` }]);
+    }
+    throw error;
+  }
+
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'epub-release-'));
+  try {
+    const file = path.join(dir, 'released.epub');
+    await fs.promises.writeFile(file, stamped);
+    const check = await epubAuditService.checkEpubFile(file);
+    const errors = [...check.fatalErrors, ...check.errors];
+    if (errors.length > 0) {
+      const sample = errors.slice(0, 3).map((e) => e.message).join(' | ');
+      throw releaseBlocked([{ code: 'RELEASED_EPUB_INVALID', message: `EPUBCheck reports ${errors.length} error(s) in the EPUB with its conformance claim: ${sample}` }]);
+    }
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  const stored = await storeEpubFile(job.tenantId, epub.fileName, stamped, {
+    sourcePdfJobId: job.id, epubJobId: epub.epubJobId, sourceFileId: epub.sourceFileId, releasedById: actor.id,
+  });
+  return { fileId: stored.id, sha256: createHash('sha256').update(stamped).digest('hex') };
 }
 
 export interface ReleaseInput {
@@ -236,20 +336,26 @@ export async function releaseEpub(jobId: string, actor: EpubReleaseActor, input:
 
   const problems = await releaseProblems(
     job, actor, resolveProduceAccessibleEpub(job.produceAccessibleEpub, config.epubFromPdfDefault), active,
+    config.epubCertifyingOrganisation,
   );
   for (const [key, label] of Object.entries(RELEASE_CHECKLIST_LABELS) as [keyof EpubReleaseChecklist, string][]) {
     if (input.checklist?.[key] !== true) problems.push({ code: 'CHECKLIST_INCOMPLETE', message: `Confirm that ${label}.` });
   }
-  if (problems.length > 0) {
-    throw new AppError(
-      `EPUB release blocked: ${problems.length} requirement(s) not met`,
-      422,
-      'EPUB_RELEASE_BLOCKED',
-      { problems },
-    );
-  }
+  if (problems.length > 0) throw releaseBlocked(problems);
+
+  // The audited EPUB, still byte-identical to what its audit checked.
+  const loaded = buildStatus.loadReleasableEpub
+    ? await buildStatus.loadReleasableEpub(job.id, active!.id)
+    : { problem: { code: 'EPUB_NOT_BUILT', message: 'No EPUB has been built from the current certification yet.' } };
+  if ('problem' in loaded) throw releaseBlocked([loaded.problem]);
 
   const at = new Date();
+  const released = await stampAndStore(job, loaded.epub, {
+    conformsTo: EPUB_CONFORMANCE_CLAIM,
+    certifiedBy: config.epubCertifyingOrganisation!.trim(),
+    certifierCredential: config.epubCertifierCredential,
+    modified: at,
+  }, actor);
   const checklist = {
     aceReportReviewed: true,
     epubSpotChecked: true,
@@ -266,16 +372,19 @@ export async function releaseEpub(jobId: string, actor: EpubReleaseActor, input:
         epubReleaseCertificationId: active!.id,
         epubReleasedIsbn: job.epubIsbn,
         epubReleaseChecklist: checklist,
+        epubReleasedFileId: released.fileId,
+        epubReleasedSha256: released.sha256,
       },
     }),
     prisma.jobEpubReleaseEvent.create({
       data: {
         jobId, type: 'released', userId: actor.id, at,
         certificationId: active!.id, isbn: job.epubIsbn, checklist,
+        releasedFileId: released.fileId, releasedSha256: released.sha256,
       },
     }),
   ]);
-  logger.info(`[EpubRelease] Job ${jobId}: EPUB released by ${actor.id} (certification ${active!.id})`);
+  logger.info(`[EpubRelease] Job ${jobId}: EPUB released by ${actor.id} (certification ${active!.id}, file ${released.fileId}, sha256 ${released.sha256})`);
   return getEpubReleaseState(jobId, actor);
 }
 
@@ -292,6 +401,8 @@ export async function withdrawEpubRelease(jobId: string, actor: EpubReleaseActor
         epubReleaseCertificationId: null,
         epubReleasedIsbn: null,
         epubReleaseChecklist: Prisma.DbNull,
+        epubReleasedFileId: null,
+        epubReleasedSha256: null,
       },
     }),
     prisma.jobEpubReleaseEvent.create({

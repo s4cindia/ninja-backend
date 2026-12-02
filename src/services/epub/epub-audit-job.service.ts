@@ -21,6 +21,7 @@
  */
 
 import fs from 'fs';
+import { createHash } from 'crypto';
 import { FileStatus, Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
@@ -52,7 +53,8 @@ export async function loadEpubAuditFile(fileId: string): Promise<EpubAuditFile> 
   return file;
 }
 
-async function readFileBuffer(file: EpubAuditFile): Promise<Buffer> {
+/** The EPUB's bytes, from S3 or the local path (also used at release, 5b-3). */
+export async function readFileBuffer(file: EpubAuditFile): Promise<Buffer> {
   if (file.storageType === 'S3' && file.storagePath) {
     logger.info(`[EPUB audit] Fetching file from S3: ${file.storagePath}`);
     return s3Service.getFileBuffer(file.storagePath);
@@ -89,6 +91,8 @@ export async function runEpubAuditForJob(
     `EPUB audit ${jobId}`,
   );
   const output = JSON.parse(JSON.stringify(result)) as Record<string, unknown>;
+  // The exact bytes audited: release refuses an EPUB whose file changed since (5b-3).
+  output.auditedFileSha256 = createHash('sha256').update(fileBuffer).digest('hex');
 
   await prisma.job.update({
     where: { id: jobId },

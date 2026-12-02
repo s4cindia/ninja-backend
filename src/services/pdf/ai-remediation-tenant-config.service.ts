@@ -47,6 +47,11 @@ export const DEFAULT_AI_REMEDIATION_CONFIG = {
   // When true (the default), an EPUB generated from a certified PDF needs a
   // Team Leader's release before delivery; a tenant can switch it off.
   epubTlReleaseRequired: true,
+  // EPUB-from-certified-PDF (5b-3): who certifies a released EPUB, written as
+  // a11y:certifiedBy (and, optionally, a11y:certifierCredential) at release.
+  // No default: release is blocked until an admin sets the organisation.
+  epubCertifyingOrganisation: null as string | null,
+  epubCertifierCredential: null as string | null,
 };
 
 /**
