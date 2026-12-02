@@ -29,6 +29,23 @@ import path from 'node:path';
 import { logger } from '../../lib/logger';
 import { pdfConfig } from '../../config/pdf.config';
 
+/**
+ * True when THIS process was itself launched via the tsx CLI (`npx tsx
+ * ...`) -- detected from its own loader paths in execArgv (e.g.
+ * `.../node_modules/tsx/dist/preflight.cjs`), confirmed live by probing
+ * `process.execArgv` under `npx tsx`. Spawning a worker_thread with
+ * `--require tsx/cjs` from such a process is a confirmed hang: the
+ * item-4 acceptance run on 2026-12-02 hung silent for 30+ minutes on
+ * T1/T3/T6 this way, while the identical rendering code ran clean in
+ * under 90s/title against a compiled dist/ build (plain node, no tsx
+ * anywhere) -- see RenderWorkerPool's constructor. Exported for its own
+ * unit test; parameterized so the test doesn't need to mutate the real
+ * process.execArgv.
+ */
+export function isLaunchedViaTsxCli(execArgv: string[] = process.execArgv): boolean {
+  return execArgv.some((arg) => /[\\/]node_modules[\\/]tsx[\\/]/.test(arg));
+}
+
 interface WorkerResponseMessage {
   requestId: number;
   result?: unknown;
@@ -66,6 +83,7 @@ export class RenderWorkerPool {
   private readonly queue: QueuedCall[] = [];
   private nextRequestId = 0;
   private started = false;
+  private readonly renderInProcess: boolean;
 
   constructor(options?: { poolSize?: number; timeoutMs?: number; workerPath?: string; execArgv?: string[] }) {
     this.poolSize = Math.max(1, options?.poolSize ?? pdfConfig.renderWorkerPoolSize);
@@ -77,6 +95,18 @@ export class RenderWorkerPool {
     // worker's own isolate -- a worker thread does not inherit whatever
     // transpilation hook the spawning process itself is running under.
     const runningCompiled = __filename.endsWith('.js');
+    // Nested-tsx guard: only relevant to the DEFAULT, no-overrides
+    // construction (the real production/dev singleton below) -- a test
+    // that explicitly wires its own workerPath/execArgv (e.g. against the
+    // synthetic fixture worker) is deliberately choosing its own loading
+    // strategy and must not be redirected into the in-process fallback.
+    const noExplicitWiring = !options?.workerPath && !options?.execArgv;
+    this.renderInProcess = !runningCompiled && noExplicitWiring && isLaunchedViaTsxCli();
+    if (this.renderInProcess) {
+      logger.warn(
+        '[RenderWorkerPool] parent process is running under the tsx CLI -- spawning a worker with a nested tsx loader is a confirmed hang (item 4, 2026-12-02 build sequence). Falling back to in-process rendering instead; never hit in production, which always runs compiled.'
+      );
+    }
     this.workerPath = options?.workerPath ?? path.join(__dirname, `color-contrast-render.worker.${runningCompiled ? 'js' : 'ts'}`);
     this.execArgv = options?.execArgv ?? (runningCompiled ? [] : ['--require', 'tsx/cjs']);
   }
@@ -195,6 +225,7 @@ export class RenderWorkerPool {
    * an already-small, already-single-page buffer, not worth that risk.
    */
   run<T>(task: string, args: unknown[]): Promise<T> {
+    if (this.renderInProcess) return runTaskInProcess<T>(task, args);
     this.ensureStarted();
     return new Promise<T>((resolve, reject) => {
       const idle = this.idleWorkers.shift();
@@ -227,6 +258,23 @@ export class RenderWorkerPool {
     this.queue.length = 0;
     await Promise.all(workers.map((w) => w.terminate()));
   }
+}
+
+/**
+ * Runs a render task on THIS thread instead of a worker -- only reachable
+ * via RenderWorkerPool's own nested-tsx guard (see its constructor). A
+ * dynamic import, not a top-level one: color-contrast-render-tasks.ts's
+ * own dependencies (color-contrast-verification.ts, pdf-contrast.
+ * validator.ts) already import FROM this module, so a top-level import
+ * here would be a real circular dependency. By the time run() is ever
+ * actually called, module initialization has long finished, so this
+ * resolves from the ordinary require cache, not mid-cycle.
+ */
+async function runTaskInProcess<T>(task: string, args: unknown[]): Promise<T> {
+  const { RENDER_TASKS } = await import('./color-contrast-render-tasks');
+  const handler = RENDER_TASKS[task];
+  if (!handler) throw new Error(`Unknown render worker task: ${task}`);
+  return handler(...args) as Promise<T>;
 }
 
 export const colorContrastRenderWorkerPool = new RenderWorkerPool();

@@ -10,10 +10,25 @@
  * color-contrast-verification.test.ts's own "destroy() cannot override"
  * suite separately covers the REAL worker file's business logic.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import path from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { RenderWorkerPool } from '../../../../src/services/pdf/render-worker-pool.service';
+
+vi.mock('../../../../src/lib/logger', () => ({
+  logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
+// Synthetic, not the real registry -- the nested-tsx guard test below only
+// needs to prove run() took the in-process path (no worker spawned), not
+// exercise real pdfjs/canvas rendering.
+vi.mock('../../../../src/services/pdf/color-contrast-render-tasks', () => ({
+  RENDER_TASKS: {
+    __syntheticInProcessTask: async (msg: string) => `in-process:${msg}`,
+  },
+}));
+
+import { RenderWorkerPool, isLaunchedViaTsxCli } from '../../../../src/services/pdf/render-worker-pool.service';
+import { logger } from '../../../../src/lib/logger';
 
 const SYNTHETIC_WORKER_PATH = path.join(__dirname, '../../../fixtures/workers/synthetic-pool-worker.ts');
 // Same tsx-register-hook reasoning as RenderWorkerPool's own constructor --
@@ -117,5 +132,62 @@ describe('RenderWorkerPool', () => {
     pooledHistogram.disable();
     const pooledMaxLagMs = Math.round(pooledHistogram.max / 1e6);
     expect(pooledMaxLagMs).toBeLessThan(BUSY_MS / 4); // the main thread stayed free while the worker was busy
+  }, 10_000);
+});
+
+/**
+ * Nested-tsx guard (item 4, 2026-12-02 build sequence, part 3). Spawning a
+ * worker with `--require tsx/cjs` from a process itself launched via the
+ * tsx CLI hung silent for 30+ minutes on real corpus titles during the
+ * acceptance run -- confirmed by elimination: the identical code ran clean
+ * against a compiled dist/ build (plain node, no tsx anywhere). The guard
+ * detects that precondition from the parent's own process.execArgv and
+ * falls back to in-process rendering instead of ever risking it again.
+ */
+describe('RenderWorkerPool nested-tsx guard', () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('isLaunchedViaTsxCli detects the tsx CLI\'s own loader paths in execArgv, on both URL and Windows-path forms, and is false otherwise', () => {
+    expect(isLaunchedViaTsxCli(['--require', 'C:\\proj\\node_modules\\tsx\\dist\\preflight.cjs'])).toBe(true);
+    expect(isLaunchedViaTsxCli(['--import', 'file:///proj/node_modules/tsx/dist/loader.mjs'])).toBe(true);
+    expect(isLaunchedViaTsxCli([])).toBe(false);
+    expect(isLaunchedViaTsxCli(['--inspect', '--require', 'C:\\proj\\node_modules\\dotenv\\config.js'])).toBe(false);
+  });
+
+  it('falls back to in-process rendering (never spawns a worker) and logs a warning when the parent process is launched via the tsx CLI', async () => {
+    const originalExecArgv = [...process.execArgv];
+    process.execArgv.push('C:\\fake-project\\node_modules\\tsx\\dist\\preflight.cjs');
+    let p: RenderWorkerPool | undefined;
+    try {
+      // Deliberately no workerPath/execArgv override -- this is the real
+      // default construction path (matches `new RenderWorkerPool()`, the
+      // production/dev singleton), not the synthetic-fixture wiring the
+      // rest of this file uses.
+      p = new RenderWorkerPool({ poolSize: 1, timeoutMs: 500 });
+      const result = await p.run<string>('__syntheticInProcessTask', ['hi']);
+      expect(result).toBe('in-process:hi');
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Falling back to in-process rendering'));
+    } finally {
+      process.execArgv.length = 0;
+      process.execArgv.push(...originalExecArgv);
+      await p?.terminate(); // no-op (no worker was ever spawned) but exercises terminate() safely on this path too
+    }
+  });
+
+  it('does NOT take the in-process fallback when the caller explicitly wires its own workerPath/execArgv, even under a tsx-CLI-launched parent', async () => {
+    const originalExecArgv = [...process.execArgv];
+    process.execArgv.push('C:\\fake-project\\node_modules\\tsx\\dist\\preflight.cjs');
+    let p: RenderWorkerPool | undefined;
+    try {
+      p = makePool({ poolSize: 1, timeoutMs: 2000 }); // explicit workerPath + execArgv, via the shared test helper
+      const result = await p.run<string>('echo', ['still spawns a real worker']);
+      expect(result).toBe('still spawns a real worker');
+    } finally {
+      process.execArgv.length = 0;
+      process.execArgv.push(...originalExecArgv);
+      await p?.terminate();
+    }
   }, 10_000);
 });
