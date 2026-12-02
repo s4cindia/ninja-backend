@@ -1,0 +1,96 @@
+/**
+ * Inline assembly for the Book Model (EPUB-from-PDF Phase 1, PR 2).
+ * Synthetic text only.
+ */
+import { describe, it, expect } from 'vitest';
+import { assembleInlines, inlineText, type InlineToken, type Wrapper } from '../../../../src/services/epub-from-pdf/book-model-inlines';
+
+const SHY = String.fromCharCode(0xad);
+const NBSP = String.fromCharCode(0xa0);
+
+const t = (text: string, o: { bold?: boolean; italic?: boolean; wrappers?: Wrapper[] } = {}): InlineToken =>
+  ({ t: 'text', text, bold: !!o.bold, italic: !!o.italic, wrappers: o.wrappers ?? [] });
+const br: InlineToken = { t: 'break' };
+
+describe('assembleInlines', () => {
+  it('joins lines with one space, and trusts pdfjs spacing within a line', () => {
+    const r = assembleInlines([t('The first'), t(' line'), br, t('and the second.')]);
+    expect(r.plainText).toBe('The first line and the second.');
+  });
+
+  it('removes a soft hyphen at a line end and joins the halves', () => {
+    expect(assembleInlines([t(`accessi${SHY}`), br, t('bility matters')]).plainText).toBe('accessibility matters');
+  });
+
+  it('keeps a hard hyphen between letters at a line end, joins without a space, and counts it', () => {
+    const r = assembleInlines([t('a well-'), br, t('known case')]);
+    expect(r.plainText).toBe('a well-known case');
+    expect(r.lineEndHyphens).toBe(1);
+  });
+
+  it('joins ranges and capitalised compounds at a line-end hyphen without counting them as ambiguous', () => {
+    const r = assembleInlines([t('pages 10-'), br, t('20 and East-'), br, t('West')]);
+    expect(r.plainText).toBe('pages 10-20 and East-West');
+    expect(r.lineEndHyphens).toBe(0);
+  });
+
+  it('keeps a spaced dash at a line end as a word boundary', () => {
+    expect(assembleInlines([t('before -'), br, t('after')]).plainText).toBe('before - after');
+  });
+
+  it('drops mid-line soft hyphens, collapses whitespace, trims the block and keeps no-break spaces', () => {
+    const r = assembleInlines([br, t(`  hy${SHY}phen   and\ttabs `), t(` 10${NBSP}km  `), br]);
+    expect(r.plainText).toBe(`hyphen and tabs 10${NBSP}km`);
+  });
+
+  it('builds strong and em from the run styles, keeping a space between same-style runs inside them', () => {
+    const r = assembleInlines([t('plain '), t('bold', { bold: true }), t(' ', {}), t('words', { bold: true }), t(' and '), t('italic', { italic: true })]);
+    expect(r.inlines).toEqual([
+      { kind: 'text', text: 'plain ' },
+      { kind: 'strong', children: [{ kind: 'text', text: 'bold words' }] },
+      { kind: 'text', text: ' and ' },
+      { kind: 'em', children: [{ kind: 'text', text: 'italic' }] },
+    ]);
+  });
+
+  it('nests em inside strong for bold italic', () => {
+    expect(assembleInlines([t('x', { bold: true, italic: true })]).inlines).toEqual([
+      { kind: 'strong', children: [{ kind: 'em', children: [{ kind: 'text', text: 'x' }] }] },
+    ]);
+  });
+
+  it('drops bold that covers the whole block when asked (headings), but not partial bold', () => {
+    expect(assembleInlines([t('Chapter', { bold: true }), t(' ', { bold: true }), t('One', { bold: true })], { stripWholeBlockBold: true }).inlines)
+      .toEqual([{ kind: 'text', text: 'Chapter One' }]);
+    expect(assembleInlines([t('Key', { bold: true }), t(' term')], { stripWholeBlockBold: true }).inlines[0].kind).toBe('strong');
+  });
+
+  it('wraps link, span and abbr runs, with styles inside the wrappers', () => {
+    const link: Wrapper = { kind: 'link', key: 1, target: { kind: 'uri', uri: 'https://example.org/' } };
+    const span: Wrapper = { kind: 'span', key: 2, lang: 'de-DE' };
+    const r = assembleInlines([t('See '), t('the ', { wrappers: [link] }), t('site', { wrappers: [link], italic: true }), t(' and '), t('Hallo', { wrappers: [span] })]);
+    expect(r.inlines).toEqual([
+      { kind: 'text', text: 'See ' },
+      { kind: 'link', target: { kind: 'uri', uri: 'https://example.org/' }, children: [
+        { kind: 'text', text: 'the ' },
+        { kind: 'em', children: [{ kind: 'text', text: 'site' }] },
+      ] },
+      { kind: 'text', text: ' and ' },
+      { kind: 'span', lang: 'de-DE', children: [{ kind: 'text', text: 'Hallo' }] },
+    ]);
+    expect(inlineText(r.inlines)).toBe('See the site and Hallo');
+  });
+
+  it('keeps a link whole across a line break inside it', () => {
+    const link: Wrapper = { kind: 'link', key: 7, target: { kind: 'page', pageIndex: 3 } };
+    const r = assembleInlines([t('see the', { wrappers: [link] }), br, t('appendix', { wrappers: [link] })]);
+    expect(r.inlines).toEqual([{ kind: 'link', target: { kind: 'page', pageIndex: 3 }, children: [{ kind: 'text', text: 'see the appendix' }] }]);
+  });
+
+  it('returns nothing for blank content and does not change the tokens it was given', () => {
+    const tokens = [t(`end${SHY}`), br, t('ing')];
+    expect(assembleInlines([t('  '), br, t('\n')]).plainText).toBe('');
+    assembleInlines(tokens);
+    expect((tokens[0] as { text: string }).text).toBe(`end${SHY}`);
+  });
+});
