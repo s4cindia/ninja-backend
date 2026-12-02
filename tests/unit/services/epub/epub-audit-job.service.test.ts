@@ -1,0 +1,106 @@
+/**
+ * EPUB audit moved to the worker (EPUB-from-PDF Phase 1, PR 5a): the job
+ * service keeps the old in-process steps and their order.
+ */
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const calls: string[] = [];
+
+vi.mock('../../../../src/lib/prisma', () => ({
+  default: {
+    job: { update: vi.fn(async (args: { data: Record<string, unknown> }) => { calls.push(`job.update:${Object.keys(args.data).sort().join(',')}`); }) },
+    file: {
+      findUnique: vi.fn(),
+      update: vi.fn(async (args: { data: { status: string } }) => { calls.push(`file.update:${args.data.status}`); }),
+    },
+  },
+}));
+vi.mock('../../../../src/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
+vi.mock('../../../../src/services/s3.service', () => ({
+  s3Service: { getFileBuffer: vi.fn(async () => { calls.push('s3.get'); return Buffer.from('epub-s3'); }) },
+}));
+vi.mock('../../../../src/services/storage/file-storage.service', () => ({
+  fileStorageService: { saveFile: vi.fn(async () => { calls.push('storage.save'); }) },
+}));
+vi.mock('../../../../src/services/epub/epub-audit.service', () => ({
+  epubAuditService: { runAudit: vi.fn(async () => { calls.push('runAudit'); return { score: 80, combinedIssues: [{ code: 'X', note: undefined }], when: new Date('2026-11-30T00:00:00Z') }; }) },
+}));
+vi.mock('../../../../src/services/epub/remediation.service', () => ({
+  remediationService: { createRemediationPlan: vi.fn(async () => { calls.push('plan'); }) },
+}));
+vi.mock('fs', async (orig) => {
+  const actual = await orig<typeof import('fs')>();
+  return { ...actual, default: { ...actual, promises: { ...actual.promises, readFile: vi.fn(async () => { calls.push('fs.read'); return Buffer.from('epub-local'); }) } } };
+});
+
+import prisma from '../../../../src/lib/prisma';
+import { epubAuditService } from '../../../../src/services/epub/epub-audit.service';
+import { remediationService } from '../../../../src/services/epub/remediation.service';
+import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
+import {
+  loadEpubAuditFile, runEpubAuditForJob, runEpubAuditInProcess, type EpubAuditFile,
+} from '../../../../src/services/epub/epub-audit-job.service';
+
+const S3_FILE: EpubAuditFile = { id: 'file-1', originalName: 'synthetic.epub', storageType: 'S3', storagePath: 'uploads/synthetic.epub', path: null };
+const LOCAL_FILE: EpubAuditFile = { id: 'file-2', originalName: 'local.epub', storageType: 'LOCAL', storagePath: null, path: '/tmp/local.epub' };
+
+describe('runEpubAuditForJob', () => {
+  beforeEach(() => { calls.length = 0; vi.clearAllMocks(); });
+
+  it('reads from S3, saves to job storage, audits, writes the output, then creates the plan', async () => {
+    const output = await runEpubAuditForJob('job-1', S3_FILE);
+
+    expect(calls).toEqual(['s3.get', 'storage.save', 'runAudit', 'job.update:output', 'plan']);
+    expect(fileStorageService.saveFile).toHaveBeenCalledWith('job-1', 'synthetic.epub', Buffer.from('epub-s3'));
+    expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub');
+    // JSON round trip, as before: undefined dropped, dates as strings.
+    expect(output).toEqual({ score: 80, combinedIssues: [{ code: 'X' }], when: '2026-11-30T00:00:00.000Z' });
+    expect(prisma.job.update).toHaveBeenCalledWith({ where: { id: 'job-1' }, data: { output } });
+    expect(remediationService.createRemediationPlan).toHaveBeenCalledWith('job-1');
+  });
+
+  it('reads a local file when the upload is not in S3', async () => {
+    await runEpubAuditForJob('job-2', LOCAL_FILE);
+    expect(calls[0]).toBe('fs.read');
+  });
+
+  it('fails when the file has no S3 key and no local path', async () => {
+    await expect(runEpubAuditForJob('job-3', { ...S3_FILE, storagePath: null })).rejects.toThrow(/No valid file path/);
+    expect(epubAuditService.runAudit).not.toHaveBeenCalled();
+  });
+
+  it('keeps the audit when the remediation plan fails, as before', async () => {
+    vi.mocked(remediationService.createRemediationPlan).mockRejectedValueOnce(new Error('plan broke'));
+    await expect(runEpubAuditForJob('job-4', S3_FILE)).resolves.toMatchObject({ score: 80 });
+  });
+});
+
+describe('runEpubAuditInProcess (no Redis)', () => {
+  beforeEach(() => { calls.length = 0; vi.clearAllMocks(); });
+
+  it('moves the job PROCESSING -> COMPLETED and the file to PROCESSED', async () => {
+    await runEpubAuditInProcess('job-5', S3_FILE);
+    expect(calls).toEqual([
+      'job.update:startedAt,status', 's3.get', 'storage.save', 'runAudit', 'job.update:output', 'plan',
+      'job.update:completedAt,output,status', 'file.update:PROCESSED',
+    ]);
+  });
+
+  it('marks the job FAILED and the file ERROR when the audit throws', async () => {
+    vi.mocked(epubAuditService.runAudit).mockRejectedValueOnce(new Error('Ace unreachable'));
+    await runEpubAuditInProcess('job-6', S3_FILE);
+    expect(prisma.job.update).toHaveBeenLastCalledWith({
+      where: { id: 'job-6' },
+      data: { status: 'FAILED', error: 'Ace unreachable', completedAt: expect.any(Date) },
+    });
+    expect(calls[calls.length - 1]).toBe('file.update:ERROR');
+  });
+});
+
+describe('loadEpubAuditFile', () => {
+  it('loads the file fields the audit needs, or fails clearly', async () => {
+    vi.mocked(prisma.file.findUnique).mockResolvedValueOnce(S3_FILE as never).mockResolvedValueOnce(null);
+    await expect(loadEpubAuditFile('file-1')).resolves.toEqual(S3_FILE);
+    await expect(loadEpubAuditFile('missing')).rejects.toThrow('File missing not found');
+  });
+});

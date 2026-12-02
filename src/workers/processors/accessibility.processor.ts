@@ -18,6 +18,7 @@ import { pdfConfig } from '../../config/pdf.config';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { notificationService } from '../../services/notification/notification.service';
+import { loadEpubAuditFile, runEpubAuditForJob } from '../../services/epub/epub-audit-job.service';
 
 // ─── Language utilities (Step 8) ─────────────────────────────────────────────
 
@@ -543,31 +544,27 @@ async function processPdfAccessibility(
   };
 }
 
+/**
+ * The real EPUB audit (EPUBCheck, Ace, validators), moved here from the web
+ * process (epub.controller.ts's processAuditInBackground). This replaces a
+ * simulated stub that reported a fixed score of 100 without auditing.
+ *
+ * The audit writes its output to the job and creates the remediation plan
+ * (epub-audit-job.service.ts); the base worker then marks the job COMPLETED
+ * with the same output and the File PROCESSED, or FAILED and ERROR.
+ */
 async function processEpubAccessibility(
   job: Job<JobData, JobResult>
 ): Promise<JobResult> {
-  const jobId = job.id || job.name;
+  const dbJobId = ((job.data.options as { dbJobId?: string } | undefined)?.dbJobId) || job.id || job.name;
+  if (!job.data.fileId) throw new Error(`EPUB audit job ${dbJobId} has no fileId`);
 
-  await simulateProcessing(job, jobId, [
-    { progress: 20, message: 'Parsing EPUB structure' },
-    { progress: 40, message: 'Validating EPUB 3 accessibility' },
-    { progress: 60, message: 'Checking navigation elements' },
-    { progress: 80, message: 'Analyzing media overlays' },
-    { progress: 100, message: 'Generating report' },
-  ]);
+  const file = await loadEpubAuditFile(job.data.fileId);
+  await job.updateProgress(20);
+  const output = await runEpubAuditForJob(dbJobId, file);
+  await job.updateProgress(100);
 
-  return {
-    success: true,
-    data: {
-      type: 'EPUB_ACCESSIBILITY',
-      validationComplete: true,
-      issuesFound: 0,
-      passedChecks: 12,
-      totalChecks: 12,
-      score: 100,
-      timestamp: new Date().toISOString(),
-    },
-  };
+  return { success: true, data: output };
 }
 
 async function processBatchValidation(
