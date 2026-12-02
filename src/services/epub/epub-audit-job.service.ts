@@ -76,6 +76,41 @@ export async function readFileBuffer(file: EpubAuditFile): Promise<Buffer> {
   throw new Error('No valid file path available (neither S3 nor local)');
 }
 
+/** A re-audit's `{ fileId }` that can't be used; `status` is the HTTP status to answer with. */
+export class ReauditFileError extends Error {
+  constructor(message: string, readonly status: 400 | 404) {
+    super(message);
+    this.name = 'ReauditFileError';
+  }
+}
+
+/**
+ * The EPUB for a re-audit sent as `{ fileId }`: a file uploaded through the presigned flow
+ * (POST /uploads/presign, PUT to S3, POST /uploads/:fileId/confirm). Large binary multipart
+ * bodies can be rejected before they reach the API, so the frontend uploads to S3 directly,
+ * as it does for other files.
+ *
+ * The file must belong to the caller's tenant (404 otherwise, so another tenant's file IDs
+ * aren't confirmed to exist), be confirmed (status UPLOADED) and be an EPUB.
+ */
+export async function loadReauditUpload(
+  fileId: string,
+  tenantId: string,
+): Promise<{ buffer: Buffer; originalname: string }> {
+  const file = await prisma.file.findFirst({
+    where: { id: fileId, tenantId },
+    select: { id: true, originalName: true, storageType: true, storagePath: true, path: true, status: true },
+  });
+  if (!file) throw new ReauditFileError('File not found', 404);
+  if (file.status !== 'UPLOADED') {
+    throw new ReauditFileError(`File upload not confirmed (status ${file.status})`, 400);
+  }
+  if (!file.originalName.toLowerCase().endsWith('.epub')) {
+    throw new ReauditFileError('The file is not an EPUB', 400);
+  }
+  return { buffer: await readFileBuffer(file), originalname: file.originalName };
+}
+
 /**
  * Runs the audit for `jobId` and writes its output to the job (status is
  * left to the caller). Returns the output as written.

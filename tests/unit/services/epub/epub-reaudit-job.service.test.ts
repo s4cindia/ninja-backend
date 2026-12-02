@@ -25,7 +25,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
         return row;
       }),
     },
-    file: { update: vi.fn(), findUnique: vi.fn() },
+    file: { update: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn() },
   },
 }));
 vi.mock('../../../../src/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
@@ -46,8 +46,10 @@ vi.mock('../../../../src/queues', async (orig) => {
 });
 
 import prisma from '../../../../src/lib/prisma';
+import { s3Service } from '../../../../src/services/s3.service';
 import {
   startEpubReaudit, runEpubReauditForJob, runEpubReauditInProcess, getEpubReauditState, EPUB_AUDIT_HEARTBEAT_MS,
+  loadReauditUpload, ReauditFileError,
 } from '../../../../src/services/epub/epub-audit-job.service';
 
 const UPLOAD = { buffer: Buffer.from('PK remediated epub'), originalname: 'dir/Book-fixed.epub' };
@@ -184,5 +186,37 @@ describe('getEpubReauditState', () => {
     expect(await getEpubReauditState('other-job', id)).toBeNull();
     expect(await getEpubReauditState('src-1', 'src-1')).toBeNull();
     expect(await getEpubReauditState('src-1', 'missing')).toBeNull();
+  });
+});
+
+describe('loadReauditUpload (a re-audit sent as { fileId } after a presigned upload)', () => {
+  const S3_FILE = { id: 'file-9', originalName: 'Book-fixed.epub', storageType: 'S3', storagePath: 'uploads/t-1/k.epub', path: null };
+
+  it('reads a confirmed EPUB of the caller’s tenant from S3', async () => {
+    vi.mocked(prisma.file.findFirst).mockResolvedValue({ ...S3_FILE, status: 'UPLOADED' } as never);
+    vi.mocked(s3Service.getFileBuffer).mockResolvedValue(Buffer.from('PK from s3'));
+
+    const upload = await loadReauditUpload('file-9', 't-1');
+
+    expect(prisma.file.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'file-9', tenantId: 't-1' } }));
+    expect(s3Service.getFileBuffer).toHaveBeenCalledWith('uploads/t-1/k.epub');
+    expect(upload).toEqual({ buffer: Buffer.from('PK from s3'), originalname: 'Book-fixed.epub' });
+  });
+
+  it('404s a file of another tenant (looked up with the caller’s tenant, so it is not found)', async () => {
+    vi.mocked(prisma.file.findFirst).mockResolvedValue(null);
+    const error = await loadReauditUpload('file-of-t-2', 't-1').catch((e) => e);
+    expect(error).toBeInstanceOf(ReauditFileError);
+    expect(error).toMatchObject({ status: 404, message: 'File not found' });
+    expect(s3Service.getFileBuffer).not.toHaveBeenCalled();
+  });
+
+  it('400s an upload that was never confirmed, and a file that is not an EPUB', async () => {
+    vi.mocked(prisma.file.findFirst).mockResolvedValueOnce({ ...S3_FILE, status: 'PENDING_UPLOAD' } as never);
+    await expect(loadReauditUpload('file-9', 't-1')).rejects.toMatchObject({ status: 400, message: 'File upload not confirmed (status PENDING_UPLOAD)' });
+
+    vi.mocked(prisma.file.findFirst).mockResolvedValueOnce({ ...S3_FILE, originalName: 'Book.pdf', status: 'UPLOADED' } as never);
+    await expect(loadReauditUpload('file-9', 't-1')).rejects.toMatchObject({ status: 400, message: 'The file is not an EPUB' });
+    expect(s3Service.getFileBuffer).not.toHaveBeenCalled();
   });
 });
