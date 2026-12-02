@@ -18,6 +18,16 @@ import { PdfParseResult } from '../pdf-comprehensive-parser.service';
 import { pdfConfig } from '../../../config/pdf.config';
 import { prepareClipExclusionCheck } from '../contrast-content-stream';
 import { decodePageContent } from '../pdf-content-stream-io';
+import { colorContrastRenderWorkerPool } from '../render-worker-pool.service';
+
+// Same options loadWithPdfjs (pdf-parser.service.ts) uses to build the
+// SHARED pdfjsDoc this validator used to render pages from directly --
+// renderPageForContrastFromBuffer below builds its OWN fresh pdfjs
+// document per page instead (from a single-page-extracted buffer, not
+// the whole file), and must match these exactly or page rendering could
+// subtly differ (font substitution, eval support) between the two,
+// which would show up as a real contrast-measurement regression.
+const PDFJS_LOAD_OPTIONS = { useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true };
 
 /**
  * RGB color representation
@@ -313,6 +323,62 @@ export class PdfContrastValidator {
   // parallel render pool (Stage A).
   private backgroundSignatureCounts = new Map<string, number>();
 
+  // Serializes copyPages-based single-page extraction (extractSinglePageBuffer
+  // below) against every OTHER concurrent extraction on the SAME pdfLibDoc --
+  // same reasoning and pattern as PdfContrastWriterService's own docLocks
+  // (item 1 of the 2026-12-02 build sequence, PR #949): copyPages reads
+  // pdfLibDoc's shared, mutable context, and this validator's own Stage A
+  // deliberately runs contrastRenderConcurrency pages' extractions
+  // concurrently. Detection never WRITES to pdfLibDoc (unlike the writer's
+  // apply loop), so the risk here is narrower -- concurrent reads of the
+  // same context, not a read racing a write -- but pd-lib was never
+  // documented as safe for concurrent access at all, and the acceptance
+  // bar for this migration (contrast results identical to main) leaves no
+  // room for even a rare, hard-to-reproduce corruption. Keyed by doc (a
+  // WeakMap, not one instance-wide lock) so unrelated concurrent jobs on
+  // this same singleton never block each other.
+  private readonly docLocks = new WeakMap<PDFDocument, Promise<void>>();
+
+  private async withDocLock<T>(doc: PDFDocument, fn: () => Promise<T>): Promise<T> {
+    const previous = this.docLocks.get(doc) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    this.docLocks.set(doc, next);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Copies ONE page of `pdfLibDoc` into a fresh, throwaway single-page
+   * PDFDocument and serializes it (useObjectStreams: false -- this buffer
+   * is immediately re-parsed by pdfjs/pd-lib inside the worker and never
+   * persisted), for Stage A's render pool to hand to a worker thread
+   * instead of the whole shared document. Returns null (never throws) on
+   * any failure -- the caller already treats that as "render failed for
+   * this page," same as the pre-existing renderPageForContrast's own
+   * try/catch did.
+   */
+  private async extractSinglePageBuffer(pdfLibDoc: PDFDocument, pageNumber: number): Promise<Buffer | null> {
+    return this.withDocLock(pdfLibDoc, async () => {
+      try {
+        const singlePageDoc = await PDFDocument.create();
+        const [copiedPage] = await singlePageDoc.copyPages(pdfLibDoc, [pageNumber - 1]);
+        singlePageDoc.addPage(copiedPage);
+        return Buffer.from(await singlePageDoc.save({ useObjectStreams: false }));
+      } catch (err) {
+        logger.warn(
+          `[PdfContrastValidator] Failed to extract single-page buffer for page ${pageNumber} (non-fatal, treated as unrenderable): ` +
+          (err instanceof Error ? err.message : String(err))
+        );
+        return null;
+      }
+    });
+  }
+
   async validate(
     parsed: PdfParseResult,
     onProgress?: (completed: number, total: number) => void | Promise<void>
@@ -438,7 +504,17 @@ export class PdfContrastValidator {
           continue;
         }
         try {
-          renderResults[i] = await this.renderPageForContrast(parsedPdf.pdfjsDoc, parsedPdf.pdfLibDoc, page);
+          // Item 4 of the 2026-12-02 build sequence: a single-page buffer,
+          // not the whole shared pdfjsDoc/pdfLibDoc, crosses onto a worker
+          // thread for the actual render+extract -- see
+          // renderPageForContrastFromBuffer's own doc comment. A null
+          // buffer (extraction itself failed) is the same "can't render
+          // this page" outcome the old direct-render path's own catch
+          // handled, so it's treated identically.
+          const singlePageBuffer = await this.extractSinglePageBuffer(parsedPdf.pdfLibDoc, page.pageNumber);
+          renderResults[i] = singlePageBuffer
+            ? await colorContrastRenderWorkerPool.run<ContrastPageRenderResult>('renderPageForContrast', [singlePageBuffer, page])
+            : null;
         } catch (err) {
           logger.warn(
             `[PdfContrastValidator] Page ${page.pageNumber} failed to render (non-fatal): ` +
@@ -462,112 +538,6 @@ export class PdfContrastValidator {
 
     logger.info(`[PdfContrastValidator] Found ${issues.length} contrast issue(s)`);
     return issues;
-  }
-
-  /**
-   * Stage A: render one page to canvas and extract its text content. Safe
-   * to run in parallel across pages -- touches no cross-page state (see
-   * backgroundSignatureCounts' own doc comment for the one piece of state
-   * that DOES require page-ordered, sequential handling, done separately in
-   * scorePageContrast below).
-   */
-  private async renderPageForContrast(
-    pdfjsDoc: pdfjsLib.PDFDocumentProxy,
-    pdfLibDoc: PDFDocument,
-    page: PdfParseResult['pages'][0]
-  ): Promise<ContrastPageRenderResult> {
-    const pdfjsPage = await pdfjsDoc.getPage(page.pageNumber);
-    try {
-      const viewport = pdfjsPage.getViewport({ scale: RENDER_SCALE });
-
-      // Render page to an @napi-rs/canvas
-      const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-      const ctx = canvas.getContext('2d');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await pdfjsPage.render({ canvas: canvas as any, canvasContext: ctx as any, viewport }).promise;
-
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const { data } = imgData;
-      const cw = canvas.width;
-      const ch = canvas.height;
-
-      // Get text items (position + dimensions in PDF space). includeMarkedContent
-      // interleaves TextMarkedContent begin/end markers (each carrying the REAL
-      // tag name, e.g. "Artifact" or "Figure" -- confirmed live, not a synthetic
-      // MCID-only hint) among the TextItem entries, letting artifactTextItemIndices
-      // below exclude any text a fix has already marked /Artifact -- otherwise a
-      // pdf-structure-writer.service.ts fixInvisibleTextArtifact fix (or any
-      // other Artifact-tagging fix) would be invisible to THIS validator's own
-      // plain-geometry text scan, and Auto Mode's own re-audit would show zero
-      // progress for a fix that actually succeeded (CodeRabbit finding on
-      // PR #585, confirmed real).
-      const textContent = await pdfjsPage.getTextContent({ includeMarkedContent: true });
-      const styles = textContent.styles as Record<string, { fontFamily?: string }> | undefined;
-      const artifactTextItemIndices = this.findArtifactTextItemIndices(textContent.items);
-
-      // Every text item's own canvas-space box, computed once up front so
-      // sampleBackgroundRobust can exclude a candidate strip that lands on a
-      // *different* line's own glyphs instead of true background (see that
-      // method's otherTextBoxes doc comment). Includes short/skipped items
-      // too -- a 1-2 character word still physically occupies space that can
-      // contaminate a neighboring line's background candidate.
-      // A `null` slot (rather than omitting the entry) keeps this array
-      // index-aligned with textItemIndex below -- CodeRabbit finding on
-      // PR #585, confirmed real: omitting artifact slots entirely shifted
-      // every LATER item's own box left by one per preceding artifact,
-      // so otherTextBoxes' "exclude my own index" filter removed some
-      // unrelated later item's box instead of this one's, leaving this
-      // item's own real box in the neighbor-avoidance set to wrongly
-      // self-disqualify a correctly-positioned background candidate.
-      const allItemBoxes: Array<{ x: number; y: number; w: number; h: number } | null> = [];
-      {
-        let boxItemIndex = -1;
-        for (const rawItem of textContent.items) {
-          if (!('str' in rawItem)) continue;
-          boxItemIndex++;
-          if (artifactTextItemIndices.has(boxItemIndex)) { allItemBoxes.push(null); continue; } // already-excluded content shouldn't shape neighbor-avoidance either
-          const it = rawItem as { transform: number[]; width?: number };
-          const itFontSize = this.textItemFontSize(it.transform);
-          allItemBoxes.push(this.computeItemCanvasBox(it.transform, it.width ?? 40, itFontSize, viewport.transform));
-        }
-      }
-
-      // null when undecodable -- scorePageContrast's isClippedOut then
-      // falls back to "never clipped", the exact pre-existing behavior.
-      const contentStream = decodePageContent(pdfLibDoc, page.pageNumber);
-
-      return {
-        page,
-        data,
-        cw,
-        ch,
-        textItems: textContent.items,
-        styles,
-        artifactTextItemIndices,
-        allItemBoxes,
-        viewportTransform: viewport.transform,
-        contentStream,
-      };
-    } finally {
-      // Releases pdfjs-dist's own internal per-page caches (rendered
-      // operator list, etc.) immediately once this page's render/extraction
-      // is done, rather than leaving that to GC timing or deferring it until
-      // Stage B's scoring pass (which can run well after this, once every
-      // page's Stage A work is queued). Confirmed live: a 377-page document
-      // OOM-killed the ECS task (exit 137) during this exact per-page render
-      // loop -- see maxContrastPages' doc comment in pdf.config.ts for the
-      // full incident. Best-effort: a cleanup failure must never mask a real
-      // error from above, or throw and break the per-page try/catch in
-      // validate()'s own render worker.
-      try {
-        await pdfjsPage.cleanup();
-      } catch (cleanupErr) {
-        logger.debug(
-          `[PdfContrastValidator] Page ${page.pageNumber} cleanup failed (non-fatal): ` +
-          (cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr))
-        );
-      }
-    }
   }
 
   /**
@@ -840,7 +810,10 @@ export class PdfContrastValidator {
    * whose magnitude equals the font size regardless of rotation angle --
    * Math.hypot(0, 8) and Math.hypot(-8, 0) both correctly give 8.
    */
-  private textItemFontSize(transform: number[]): number {
+  // Not private: renderPageForContrastFromBuffer (module-level, exported
+  // for the worker thread) reuses this pure helper via the singleton
+  // rather than duplicating it.
+  textItemFontSize(transform: number[]): number {
     return Math.hypot(transform[2], transform[3]);
   }
 
@@ -854,7 +827,8 @@ export class PdfContrastValidator {
    * 'beginMarkedContentProps', tag: 'Figure', id: '...'}`), not merely a
    * synthetic MCID -- no struct-tree cross-referencing needed here.
    */
-  private findArtifactTextItemIndices(
+  // Not private -- same reason as textItemFontSize above.
+  findArtifactTextItemIndices(
     items: Array<{ type?: string; tag?: string; str?: string }>,
   ): Set<number> {
     const artifactIndices = new Set<number>();
@@ -894,7 +868,8 @@ export class PdfContrastValidator {
    * their min/max, rather than assuming the box's edges stay parallel to
    * the canvas axes.
    */
-  private computeItemCanvasBox(
+  // Not private -- same reason as textItemFontSize above.
+  computeItemCanvasBox(
     transform: number[],
     itemWidth: number,
     fontSize: number,
@@ -1580,3 +1555,109 @@ export class PdfContrastValidator {
 }
 
 export const pdfContrastValidator = new PdfContrastValidator();
+
+/**
+ * The worker-thread-callable form of Stage A's per-page render+extract
+ * (item 4 of the 2026-12-02 build sequence). Takes a single-page-extracted
+ * buffer (see PdfContrastValidator.extractSinglePageBuffer) instead of the
+ * whole shared pdfjsDoc/pdfLibDoc -- builds its OWN fresh pdfjs AND pd-lib
+ * documents from that one small buffer, so it has no shared state with
+ * the main thread at all and is safe to call from
+ * color-contrast-render.worker.ts. Reuses PdfContrastValidator's own
+ * (pure, stateless) findArtifactTextItemIndices/computeItemCanvasBox/
+ * textItemFontSize via the already-exported singleton, rather than
+ * duplicating them.
+ *
+ * `page` is the ORIGINAL page's own metadata (pageNumber, content, etc.)
+ * -- passed straight through to the returned ContrastPageRenderResult
+ * unchanged; only the single-page buffer's own internal page number is
+ * always 1 (a single-page extraction has exactly one page).
+ */
+export async function renderPageForContrastFromBuffer(
+  singlePageBuffer: Buffer,
+  page: PdfParseResult['pages'][0]
+): Promise<ContrastPageRenderResult> {
+  let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  try {
+    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(singlePageBuffer), ...PDFJS_LOAD_OPTIONS }).promise;
+    const pdfjsPage = await pdfjsDoc.getPage(1);
+    try {
+      const viewport = pdfjsPage.getViewport({ scale: RENDER_SCALE });
+
+      const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+      const ctx = canvas.getContext('2d');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await pdfjsPage.render({ canvas: canvas as any, canvasContext: ctx as any, viewport }).promise;
+
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const { data } = imgData;
+      const cw = canvas.width;
+      const ch = canvas.height;
+
+      const textContent = await pdfjsPage.getTextContent({ includeMarkedContent: true });
+      const styles = textContent.styles as Record<string, { fontFamily?: string }> | undefined;
+      const artifactTextItemIndices = pdfContrastValidator.findArtifactTextItemIndices(textContent.items);
+
+      const allItemBoxes: Array<{ x: number; y: number; w: number; h: number } | null> = [];
+      {
+        let boxItemIndex = -1;
+        for (const rawItem of textContent.items) {
+          if (!('str' in rawItem)) continue;
+          boxItemIndex++;
+          if (artifactTextItemIndices.has(boxItemIndex)) { allItemBoxes.push(null); continue; }
+          const it = rawItem as { transform: number[]; width?: number };
+          const itFontSize = pdfContrastValidator.textItemFontSize(it.transform);
+          allItemBoxes.push(pdfContrastValidator.computeItemCanvasBox(it.transform, it.width ?? 40, itFontSize, viewport.transform));
+        }
+      }
+
+      // Same single buffer, parsed again via pd-lib -- cheap for a
+      // one-page document, and keeps this function's only input a single
+      // plain Buffer (no second, separately-extracted argument to keep in
+      // sync with the pdfjs one above).
+      let contentStream: string | null = null;
+      try {
+        const singlePageLibDoc = await PDFDocument.load(singlePageBuffer);
+        contentStream = decodePageContent(singlePageLibDoc, 1);
+      } catch {
+        contentStream = null; // scorePageContrast's isClippedOut falls back to "never clipped"
+      }
+
+      return {
+        page,
+        data,
+        cw,
+        ch,
+        textItems: textContent.items,
+        styles,
+        artifactTextItemIndices,
+        allItemBoxes,
+        viewportTransform: viewport.transform,
+        contentStream,
+      };
+    } finally {
+      try {
+        await pdfjsPage.cleanup();
+      } catch (cleanupErr) {
+        logger.debug(
+          `[PdfContrastValidator] Page ${page.pageNumber} cleanup failed (non-fatal): ` +
+          (cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr))
+        );
+      }
+    }
+  } finally {
+    if (pdfjsDoc) {
+      try {
+        await pdfjsDoc.destroy();
+      } catch (err) {
+        // Same destroySafely discipline as color-contrast-verification.ts
+        // -- a destroy() failure must never override the result the try
+        // block above already computed.
+        logger.warn(
+          `[PdfContrastValidator] Page ${page.pageNumber}: pdfjsDoc.destroy() failed (non-fatal, already-computed result is unaffected): ` +
+          (err instanceof Error ? err.message : String(err))
+        );
+      }
+    }
+  }
+}

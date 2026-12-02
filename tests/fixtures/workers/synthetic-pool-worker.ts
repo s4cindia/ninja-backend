@@ -43,7 +43,13 @@ parentPort.on('message', (msg: { requestId: number; task: string; args: unknown[
     process.exit(1);
   }
 
-  if (task === 'hangForever') {
+  if (task === 'hangForever' || task === 'renderPageForContrast') {
+    // 'renderPageForContrast' is also treated as a permanent hang -- lets
+    // an integration test substitute THIS synthetic worker in for the
+    // real color-contrast-render.worker.ts under the validator's own
+    // exact task name, to prove the pool's timeout fires even when
+    // dispatched through PdfContrastValidator.validate() itself, not just
+    // through the pool in isolation.
     return; // deliberately never responds -- exercises the pool's own timeout
   }
 

@@ -8,23 +8,26 @@
  * page to release pdfjs-dist's own internal per-page render caches instead
  * of leaving that entirely to GC timing.
  *
- * These tests exercise renderPageForContrast (Stage A of validate()'s
- * render/score split -- see that method's own header comment) directly
- * against a minimal fake pdfjsDoc/pdfjsPage (no real rendering) to prove the
- * cleanup contract: cleanup() fires after every page regardless of success
- * or failure, and a cleanup() failure itself is swallowed (best-effort)
- * rather than masking a real result or crashing the render worker in
- * validate().
+ * Item 4 of the 2026-12-02 build sequence moved this render off the main
+ * thread onto a worker_threads pool, replacing the old private
+ * renderPageForContrast(pdfjsDoc, pdfLibDoc, page) -- which took the
+ * already-shared, already-live pdfjs/pd-lib documents as injectable
+ * parameters -- with renderPageForContrastFromBuffer(buffer, page), which
+ * builds its own fresh pdfjs document internally (so it has no shared
+ * state to inject a fake into via parameters). These tests exercise it the
+ * same way color-contrast-verification.test.ts's own destroy()-safety
+ * suite does: mocking pdfjs-dist's getDocument itself to return a
+ * controllable fake document/page, with no real rendering.
  */
-import { describe, it, expect, vi } from 'vitest';
-import { pdfContrastValidator } from '../../../../src/services/pdf/validators/pdf-contrast.validator';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { renderPageForContrastFromBuffer } from '../../../../src/services/pdf/validators/pdf-contrast.validator';
 import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehensive-parser.service';
 
-// renderPageForContrast is private; exercise via cast, same pattern used
-// throughout this test suite for private helpers (see
-// pdf-contrast-rotated-text.test.ts).
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const validator = pdfContrastValidator as any;
+vi.mock('pdfjs-dist/legacy/build/pdf.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('pdfjs-dist/legacy/build/pdf.mjs')>();
+  return { ...actual, getDocument: vi.fn() };
+});
 
 function buildFakePage(overrides: Record<string, unknown> = {}) {
   return {
@@ -36,22 +39,37 @@ function buildFakePage(overrides: Record<string, unknown> = {}) {
   };
 }
 
-const FAKE_PAGE_INFO = { pageNumber: 1 } as PdfParseResult['pages'][0];
-// renderPageForContrast also decodes the page's raw content stream (for the
-// clip-exclusion check) via decodePageContent(pdfLibDoc, pageNumber) --
-// unrelated to this file's own cleanup-contract tests. decodePageContent
-// already swallows any failure and returns null, so this fake (which has no
-// real pdf-lib shape) is enough: it exercises that failure path safely
-// without needing a real PDFDocument.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const FAKE_LIB_DOC = {} as any;
+function mockFakeDocument(fakePage: ReturnType<typeof buildFakePage>, destroy = vi.fn().mockResolvedValue(undefined)) {
+  const fakeDoc = { getPage: vi.fn().mockResolvedValue(fakePage), destroy };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  vi.mocked(pdfjsLib.getDocument).mockReturnValue({ promise: Promise.resolve(fakeDoc) } as any);
+  return fakeDoc;
+}
 
-describe('PdfContrastValidator -- per-page pdfjs cleanup', () => {
+const FAKE_PAGE_INFO = { pageNumber: 1 } as PdfParseResult['pages'][0];
+// renderPageForContrastFromBuffer also decodes the single-page buffer's raw
+// content stream (for the clip-exclusion check) via pd-lib's own
+// PDFDocument.load, independent of the mocked pdfjs-dist above --
+// unrelated to this file's own cleanup-contract tests. That decode already
+// swallows a parse failure and returns null (contentStream), so a buffer
+// that isn't a real PDF at all is enough: it exercises that failure path
+// safely without needing a real single-page PDF.
+const FAKE_BUFFER = Buffer.from('not a real pdf');
+
+describe('PdfContrastValidator -- per-page pdfjs cleanup (renderPageForContrastFromBuffer)', () => {
+  beforeEach(() => {
+    vi.mocked(pdfjsLib.getDocument).mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('calls pdfjsPage.cleanup() after successfully processing a page', async () => {
     const fakePage = buildFakePage();
-    const fakeDoc = { getPage: vi.fn().mockResolvedValue(fakePage) };
+    mockFakeDocument(fakePage);
 
-    const rendered = await validator.renderPageForContrast(fakeDoc, FAKE_LIB_DOC, FAKE_PAGE_INFO);
+    const rendered = await renderPageForContrastFromBuffer(FAKE_BUFFER, FAKE_PAGE_INFO);
 
     // No text items on this fake page, so nothing for Stage B to score --
     // the real assertion here is the cleanup contract below.
@@ -65,9 +83,9 @@ describe('PdfContrastValidator -- per-page pdfjs cleanup', () => {
         throw new Error('pdfjs internal render failure');
       },
     });
-    const fakeDoc = { getPage: vi.fn().mockResolvedValue(fakePage) };
+    mockFakeDocument(fakePage);
 
-    await expect(validator.renderPageForContrast(fakeDoc, FAKE_LIB_DOC, FAKE_PAGE_INFO)).rejects.toThrow(
+    await expect(renderPageForContrastFromBuffer(FAKE_BUFFER, FAKE_PAGE_INFO)).rejects.toThrow(
       'pdfjs internal render failure'
     );
     expect(fakePage.cleanup).toHaveBeenCalledTimes(1);
@@ -77,11 +95,11 @@ describe('PdfContrastValidator -- per-page pdfjs cleanup', () => {
     const fakePage = buildFakePage({
       cleanup: vi.fn().mockRejectedValue(new Error('cleanup exploded')),
     });
-    const fakeDoc = { getPage: vi.fn().mockResolvedValue(fakePage) };
+    mockFakeDocument(fakePage);
 
     // Resolves normally (empty text items) -- the cleanup failure must not
     // propagate or replace this result.
-    await expect(validator.renderPageForContrast(fakeDoc, FAKE_LIB_DOC, FAKE_PAGE_INFO)).resolves.toMatchObject({
+    await expect(renderPageForContrastFromBuffer(FAKE_BUFFER, FAKE_PAGE_INFO)).resolves.toMatchObject({
       textItems: [],
     });
   });
@@ -93,11 +111,20 @@ describe('PdfContrastValidator -- per-page pdfjs cleanup', () => {
       },
       cleanup: vi.fn().mockRejectedValue(new Error('cleanup exploded')),
     });
-    const fakeDoc = { getPage: vi.fn().mockResolvedValue(fakePage) };
+    mockFakeDocument(fakePage);
 
     // The ORIGINAL error must win -- not the cleanup failure.
-    await expect(validator.renderPageForContrast(fakeDoc, FAKE_LIB_DOC, FAKE_PAGE_INFO)).rejects.toThrow(
+    await expect(renderPageForContrastFromBuffer(FAKE_BUFFER, FAKE_PAGE_INFO)).rejects.toThrow(
       'pdfjs internal render failure'
     );
+  });
+
+  it('does not let a pdfjsDoc.destroy() failure mask a successful page result', async () => {
+    const fakePage = buildFakePage();
+    mockFakeDocument(fakePage, vi.fn().mockRejectedValue(new Error('destroy exploded')));
+
+    await expect(renderPageForContrastFromBuffer(FAKE_BUFFER, FAKE_PAGE_INFO)).resolves.toMatchObject({
+      textItems: [],
+    });
   });
 });
