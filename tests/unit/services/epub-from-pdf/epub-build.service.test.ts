@@ -183,6 +183,21 @@ describe('startEpubBuild', () => {
     expect(h.db.epubBuild.get(first.buildId)!.errorMessage).toMatch(/RUNNING after 30 minutes/);
   });
 
+  it('starts a new build at once after one was INTERRUPTED by a worker shutdown, without waiting for the abandon limit', async () => {
+    seed(await bookPdf({ lang: 'en' }));
+    const first = await startEpubBuild(request);
+    // What interruptActiveEpubBuildsBeforeShutdown (workers/index.ts) writes, a minute into the build.
+    Object.assign(h.db.epubBuild.get(first.buildId)!, {
+      status: 'FAILED', errorCode: 'INTERRUPTED', startedAt: minutesAgo(1), finishedAt: new Date(),
+    });
+
+    const second = await startEpubBuild(request);
+
+    expect(second.created).toBe(true);
+    expect(second.buildId).not.toBe(first.buildId);
+    expect(h.db.epubBuild.get(first.buildId)).toMatchObject({ status: 'FAILED', errorCode: 'INTERRUPTED' });
+  });
+
   it('keeps a build RUNNING within the limit', async () => {
     seed(await bookPdf({ lang: 'en' }));
     const first = await startEpubBuild(request);

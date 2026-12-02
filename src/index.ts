@@ -10,7 +10,8 @@ import { notFoundHandler } from './middleware/not-found.middleware';
 import routes from './routes';
 import { closeQueues } from './queues';
 import { closeRedisConnection } from './lib/redis';
-import { startBackgroundWorkers, stopBackgroundWorkers, startWorkflowQueueWorker, stopWorkflowQueueWorker, failActiveJobsBeforeShutdown, failActiveAutoRemediationBeforeShutdown } from './workers';
+import { startBackgroundWorkers, stopBackgroundWorkers, startWorkflowQueueWorker, stopWorkflowQueueWorker, failActiveJobsBeforeShutdown, failActiveAutoRemediationBeforeShutdown, interruptActiveEpubBuildsBeforeShutdown, pauseBackgroundWorkersForDrain } from './workers';
+import { beginDrain } from './workers/drain';
 import { startWorkflowRecovery, stopWorkflowRecovery } from './services/workflow/workflow-recovery.service';
 import { isRedisConfigured } from './config/redis.config';
 import { sseService } from './sse/sse.service';
@@ -272,8 +273,20 @@ if (processRole === 'worker') {
   });
 }
 
+let shuttingDown = false;
+
 const gracefulShutdown = async () => {
+  // SIGTERM and SIGINT can both arrive; the shutdown runs once.
+  if (shuttingDown) return;
+  shuttingDown = true;
   logger.info('Shutting down gracefully...');
+
+  // Drain first (workers/drain.ts): stop taking new jobs at once, before
+  // server.close() waits for open HTTP connections.
+  if (runsBackgroundWorkers) {
+    beginDrain();
+    await pauseBackgroundWorkersForDrain();
+  }
 
   server.close(async () => {
     logger.info(processRole === 'worker' ? 'Worker HTTP listener closed' : 'HTTP server closed');
@@ -287,9 +300,11 @@ const gracefulShutdown = async () => {
       // See failActiveJobsBeforeShutdown()'s own doc comment for the incident
       // this fixes. failActiveAutoRemediationBeforeShutdown is the same fix
       // for the auto-remediation queue (2026-10-14 incident).
+      // Each acts only on this process's own jobs (workers/drain.ts registry).
       await failActiveJobsBeforeShutdown();
+      await interruptActiveEpubBuildsBeforeShutdown();
       await failActiveAutoRemediationBeforeShutdown();
-      await stopBackgroundWorkers();
+      await stopBackgroundWorkers({ force: true });
     }
     if (runsWorkflowWorker) {
       await stopWorkflowQueueWorker();
