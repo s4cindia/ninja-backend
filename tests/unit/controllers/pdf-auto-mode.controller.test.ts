@@ -108,7 +108,12 @@ describe('PdfAutoModeController', () => {
   // the trial or job-native branch, since both read the same underlying Job.
   describe('start -- ANALYSIS_IN_PROGRESS gate', () => {
     it('rejects with 409 ANALYSIS_IN_PROGRESS when aiAnalysisProgress has started but not completed', async () => {
-      const req = makeReq({ job: { id: 'job-1', tenantId: 'tenant-1', input: { aiAnalysisProgress: { startedAt: '2026-11-30T06:19:00.000Z' } } } as any });
+      // Recent, relative to "now" -- NOT the T6 incident's own fixed
+      // 2026-11-30 timestamp (now well past ANALYSIS_STALE_AFTER_MS as
+      // real time has moved on), which would hit the staleness allowance
+      // instead of this gate. See the "stale" test below for that case.
+      const recentStartedAt = new Date(Date.now() - 60_000).toISOString();
+      const req = makeReq({ job: { id: 'job-1', tenantId: 'tenant-1', input: { aiAnalysisProgress: { startedAt: recentStartedAt } } } as any });
 
       await pdfAutoModeController.start(req, makeRes(), next);
 

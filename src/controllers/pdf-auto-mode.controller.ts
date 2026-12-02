@@ -28,6 +28,7 @@
 import { Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
 import { AppError } from '../utils/app-error';
+import { logger } from '../lib/logger';
 import {
   autoRemediationLoopService,
   resolveColorContrastMode,
@@ -80,6 +81,17 @@ interface AiAnalysisProgress {
   completedAt?: string;
 }
 
+// Review finding on PR #950: accessibility.processor.ts's own analysis
+// pass can be killed mid-flight (a worker crash/ECS drain) after writing
+// startedAt but before ever reaching its own completedAt write (success
+// OR failure) -- with no staleness allowance, a job unlucky enough to hit
+// that exact window would be permanently blocked from ever starting Auto
+// Mode again. 2 hours comfortably exceeds every real analysis duration
+// seen in this codebase's own history (even the largest real corpus
+// titles complete in minutes), so a startedAt this old with no
+// completedAt is treated as "the worker died", not "still running".
+const ANALYSIS_STALE_AFTER_MS = 2 * 60 * 60 * 1000;
+
 /**
  * Real incident, T6 (job OnZkmxB8pLKJXC3HbXIvX, 2026-11-30): a caller
  * (run-corpus.ts, but any client hits the same gap) called this endpoint
@@ -123,7 +135,17 @@ export class PdfAutoModeController {
         | AiAnalysisProgress
         | undefined;
       if (aiAnalysisProgress?.startedAt && !aiAnalysisProgress?.completedAt) {
-        throw analysisInProgressError(aiAnalysisProgress);
+        const startedAtMs = Date.parse(aiAnalysisProgress.startedAt);
+        const isStale = Number.isFinite(startedAtMs) && Date.now() - startedAtMs > ANALYSIS_STALE_AFTER_MS;
+        if (isStale) {
+          logger.warn(
+            `[PdfAutoMode] Job ${jobId}: aiAnalysisProgress.startedAt (${aiAnalysisProgress.startedAt}) is stale ` +
+            `(>${ANALYSIS_STALE_AFTER_MS / 1000}s old, no completedAt) -- the analysis worker likely died ` +
+            'mid-flight; allowing this start instead of blocking the job forever.'
+          );
+        } else {
+          throw analysisInProgressError(aiAnalysisProgress);
+        }
       }
 
       let trial = await prisma.comparisonTrial.findUnique({ where: { ninjaJobId: jobId } });
