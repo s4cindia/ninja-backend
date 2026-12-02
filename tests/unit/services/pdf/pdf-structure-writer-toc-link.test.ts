@@ -6,7 +6,7 @@
  * Unlike fixLinkMissingAnnotation/fixCrossReferenceLink, this does NOT
  * search the content stream for the label's own text -- tocLinkData.mcid
  * already names the exact, already-isolated bare-MCID span (confirmed real
- * via Karsaklian_189165_9781606497623.pdf's own content stream: see
+ * via T1.pdf's own content stream: see
  * toc-entry-extractor.ts's own header comment). These tests focus on the
  * direct-MCID splice path and its own "decline rather than guess" gates,
  * reusing the SAME applyLinkSplice tail fixCrossReferenceLink's own tests

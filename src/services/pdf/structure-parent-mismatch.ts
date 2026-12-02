@@ -1,7 +1,7 @@
 /**
  * Structure-Element-Wrong-Parent Detection
  *
- * Real incident (Karsaklian_189165_9781606497623.pdf, round 15 -- the first
+ * Real incident (T1.pdf, round 15 -- the first
  * remediation round run after PR #821's float-interruption fix went live):
  * an independent PAC/veraPDF re-check flagged 49 instances of "Structure
  * element refers to a different parent than the actual parent" that this

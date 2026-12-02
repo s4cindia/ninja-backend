@@ -247,7 +247,7 @@ describe('PDFAltTextValidator', () => {
 
     it('processes images concurrently and preserves document order in the output regardless of completion order (real incident fix, 2026-10-17)', async () => {
       // Real incident: validate() used to await one image at a time --
-      // with 506 (Math_Olszewski_PDF.pdf) or 5934 (FMHE_PDF.pdf) images,
+      // with 506 (X1.pdf) or 5934 (X4.pdf) images,
       // real per-image Gemini latency alone added up past the 15-minute
       // audit timeout even though nothing was actually broken. This proves
       // the fix: multiple images are in flight at once (all 4 Gemini calls

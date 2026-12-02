@@ -143,7 +143,7 @@ describe('fontToUnicodeService.synthesizeToUnicode', () => {
 });
 
 describe('fontToUnicodeService.extendPartialToUnicode', () => {
-  // Real incident, confirmed live on Math_Weir_PDF.pdf: pdfa11y's UA-10-002
+  // Real incident, confirmed live on T2.pdf: pdfa11y's UA-10-002
   // ("/ToUnicode CMap exists but doesn't cover every rendered code") fires
   // when a font's own CMap covers SOME but not all the codes it actually
   // shows. synthesizeToUnicode above explicitly skips any font that
@@ -219,7 +219,7 @@ describe('fontToUnicodeService.extendPartialToUnicode', () => {
     expect(decodeToUnicode(reloaded, fontDict)).toContain('<42> <0042>');
   });
 
-  // Real incident, confirmed live on Math_Weir_PDF.pdf: font
+  // Real incident, confirmed live on T2.pdf: font
   // 'BOXDSW+MathematicalPiLTStd-4' (page 295) has /FirstChar=/LastChar=98
   // and its content stream literally never shows any other code through
   // this font object -- content-stream-usage scanning alone finds nothing

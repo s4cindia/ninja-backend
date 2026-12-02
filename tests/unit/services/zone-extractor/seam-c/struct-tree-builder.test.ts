@@ -152,7 +152,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   });
 
   it('drops a Figure zone that overlaps no real content (a zone-detector false positive)', async () => {
-    // Real incident (2026-09-27, Curiel title page): the YOLO detector flagged a
+    // Real incident (2026-09-27, X3 title page): the YOLO detector flagged a
     // "figure" region over blank whitespace -- no text, image, or path painted
     // anywhere inside its bbox. Creating a Figure StructElem there left an
     // orphan with no /K (invalid PDF/UA) and an unfixable "missing alt text"
@@ -180,7 +180,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
     // real Figure struct element, which Auto Mode's own alt-text drafting
     // then hallucinated page-irrelevant alt text for (confirmed live on a
     // real title). This text is NOT an image/vector, and it's NOT a
-    // genuine diagram caption either (Karsaklian's own legitimate
+    // genuine diagram caption either (T1's own legitimate
     // text-only diagrams must still survive -- see the next test) --
     // it's a pure internal artifact a reader never needs announced.
     const doc = await PDFDocument.create();
@@ -208,7 +208,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   });
 
   it('keeps a genuine text-only Figure (a real diagram made of positioned text, not a production stamp)', async () => {
-    // Karsaklian pp72/74's own real shape: a text-only Figure that's a
+    // T1 pp72/74's own real shape: a text-only Figure that's a
     // legitimate diagram, not a stamp -- must NOT be demoted just because
     // it has no image/vector content. looksLikeProductionStamp's own
     // pattern (3+ slash-delimited short tokens, no internal spaces) is
@@ -234,7 +234,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   });
 
   it('artifact-wraps a page with zero detected zones instead of skipping it entirely', async () => {
-    // Real incident (Curiel, confirmed by an external PAC-tool report): pages
+    // Real incident (X3, confirmed by an external PAC-tool report): pages
     // with only print-shop registration marks / production slug text and no
     // real body content got zero detected zones, so the old per-page loop
     // (keyed off zonesByPage) skipped them completely -- leaving their raw

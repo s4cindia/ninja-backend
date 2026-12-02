@@ -108,7 +108,7 @@ export interface AuditIssue {
    * Populated only by PdfTocValidator for TOC-LINK-MISSING issues. `mcid`
    * is the TOC entry's own trailing page-number/roman-numeral label span --
    * already a completely isolated bare-MCID structure element in every real
-   * case seen (confirmed via Karsaklian_189165_9781606497623.pdf's own
+   * case seen (confirmed via T1.pdf's own
    * InDesign-exported content stream: a TOC row is three flat sibling /P
    * spans -- title, dot-leader, label -- never one shared span), so the
    * fixer locates it directly via findBdcTagSpanForMcid rather than
@@ -131,7 +131,7 @@ export interface AuditIssue {
    * "and"/"&" for a multi-author citation, e.g. "Hirschman and Holbrook"),
    * `year` is the matched year (may carry a disambiguating suffix letter,
    * e.g. "2025b"), `fullText` is the complete matched parenthetical (e.g.
-   * "(Karsaklian 2017)") -- same "exact text a fixer needs to relocate in
+   * "(Author 2017)") -- same "exact text a fixer needs to relocate in
    * the content stream" role crossReferenceData.fullText/
    * linkCompletenessData.url already play for their own codes.
    */

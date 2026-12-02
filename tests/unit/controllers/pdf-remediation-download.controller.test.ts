@@ -59,8 +59,8 @@ describe('PdfRemediationController.downloadRemediatedPdf', () => {
       vi.mocked(prisma.job.findFirst).mockResolvedValue({
         id: 'job-1',
         type: 'PDF_ACCESSIBILITY',
-        input: { fileName: 'math_kim.pdf' },
-        output: { remediatedFileUrl: 'job-storage/job-1/remediated/math_kim.pdf' },
+        input: { fileName: 'X2.pdf' },
+        output: { remediatedFileUrl: 'job-storage/job-1/remediated/X2.pdf' },
       } as any);
       vi.mocked(getActiveReviewBlock).mockResolvedValue({
         reviewId: 'r-1',
@@ -86,8 +86,8 @@ describe('PdfRemediationController.downloadRemediatedPdf', () => {
       vi.mocked(prisma.job.findFirst).mockResolvedValue({
         id: 'job-1',
         type: 'PDF_ACCESSIBILITY',
-        input: { fileName: 'math_kim.pdf' },
-        output: { remediatedFileUrl: 'job-storage/job-1/remediated/math_kim.pdf' },
+        input: { fileName: 'X2.pdf' },
+        output: { remediatedFileUrl: 'job-storage/job-1/remediated/X2.pdf' },
       } as any);
       const pdfBytes = Buffer.from('%PDF-1.4 fake remediated bytes');
       vi.mocked(fileStorageService.downloadFile).mockResolvedValue(pdfBytes);
@@ -105,8 +105,8 @@ describe('PdfRemediationController.downloadRemediatedPdf', () => {
     vi.mocked(prisma.job.findFirst).mockResolvedValue({
       id: 'job-1',
       type: 'PDF_ACCESSIBILITY',
-      input: { fileName: 'math_kim.pdf' },
-      output: { remediatedFileUrl: 'job-storage/job-1/remediated/math_kim.pdf' },
+      input: { fileName: 'X2.pdf' },
+      output: { remediatedFileUrl: 'job-storage/job-1/remediated/X2.pdf' },
     } as any);
     const pdfBytes = Buffer.from('%PDF-1.4 fake remediated bytes');
     vi.mocked(fileStorageService.downloadFile).mockResolvedValue(pdfBytes);
@@ -115,10 +115,10 @@ describe('PdfRemediationController.downloadRemediatedPdf', () => {
     const res = makeRes();
     await pdfRemediationController.downloadRemediatedPdf(req, res);
 
-    expect(fileStorageService.downloadFile).toHaveBeenCalledWith('job-storage/job-1/remediated/math_kim.pdf');
+    expect(fileStorageService.downloadFile).toHaveBeenCalledWith('job-storage/job-1/remediated/X2.pdf');
     expect(fileStorageService.getRemediatedFile).not.toHaveBeenCalled();
     expect(res.send).toHaveBeenCalledWith(pdfBytes);
-    expect(res.setHeader).toHaveBeenCalledWith('Content-Disposition', expect.stringMatching(/filename="math_kim_v\d{4}-\d{2}-\d{2}\.pdf"/));
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Disposition', expect.stringMatching(/filename="X2_v\d{4}-\d{2}-\d{2}\.pdf"/));
     expect(res.status).not.toHaveBeenCalledWith(404);
   });
 
@@ -144,10 +144,10 @@ describe('PdfRemediationController.downloadRemediatedPdf', () => {
     vi.mocked(prisma.job.findFirst).mockResolvedValue({
       id: 'job-1',
       type: 'PDF_ACCESSIBILITY',
-      input: { fileName: 'math_kim.pdf' },
-      output: { remediatedFileUrl: 'job-storage/job-1/remediated/math_kim.pdf' },
+      input: { fileName: 'X2.pdf' },
+      output: { remediatedFileUrl: 'job-storage/job-1/remediated/X2.pdf' },
     } as any);
-    vi.mocked(fileStorageService.downloadFile).mockRejectedValue(new Error('File not found in S3: job-storage/job-1/remediated/math_kim.pdf'));
+    vi.mocked(fileStorageService.downloadFile).mockRejectedValue(new Error('File not found in S3: job-storage/job-1/remediated/X2.pdf'));
 
     const req = makeReq();
     const res = makeRes();
@@ -189,8 +189,8 @@ describe('PdfRemediationController.downloadRemediatedPdf', () => {
     vi.mocked(prisma.job.findFirst).mockResolvedValue({
       id: 'job-1',
       type: 'PDF_ACCESSIBILITY',
-      input: { fileName: 'math_kim.pdf' },
-      output: { remediatedFileUrl: 'job-storage/job-1/remediated/math_kim.pdf' },
+      input: { fileName: 'X2.pdf' },
+      output: { remediatedFileUrl: 'job-storage/job-1/remediated/X2.pdf' },
     } as any);
     const accessDenied = new Error('Access Denied');
     (accessDenied as any).name = 'AccessDenied';

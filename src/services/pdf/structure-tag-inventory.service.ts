@@ -255,8 +255,8 @@ export function extractStructureTagsForPage(doc: PDFDocument, targetPageNumber: 
   const allMcids = new Set<number>();
   for (const p of onThisPage) for (const mcid of p.mcids) allMcids.add(mcid);
 
-  // allowSinglePointBoxes: true -- real incident, 2026-11-17: Karsaklian_189165_
-  // 9781606497623.pdf (and, going by its own doc comment, likely every
+  // allowSinglePointBoxes: true -- real incident, 2026-11-17: T1_
+  // T1.pdf (and, going by its own doc comment, likely every
   // InDesign-style export) wraps each PHYSICAL LINE of a /P in its own
   // single-Tm/single-TJ marked-content span, not one span per paragraph with
   // per-line Td/T* advances -- so an ordinary line's own geometry, considered

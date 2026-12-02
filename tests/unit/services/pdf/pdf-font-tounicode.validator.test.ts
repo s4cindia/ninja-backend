@@ -2,7 +2,7 @@
  * Regression coverage for pdf-font-tounicode.validator.ts: detects a simple
  * font (Type1/TrueType/MMType1/Type3) actually referenced by some page's
  * own /Resources that carries no /ToUnicode CMap (Matterhorn CP10-001).
- * Confirmed real on Math_Weir_PDF.pdf (round 7 PAC report): 705 of 1080
+ * Confirmed real on T2.pdf (round 7 PAC report): 705 of 1080
  * real font objects, spread across many pages, produced 858 "Characters in
  * a text object cannot be mapped to Unicode" findings.
  */

@@ -1,6 +1,6 @@
 /**
  * Regression coverage for a real false-positive HEADING-SKIP bug
- * (Math_Nikitopoulos_PDF.pdf trial, 2026-09-24).
+ * (T5.pdf trial, 2026-09-24).
  *
  * analyzeHeadings() unconditionally re-sorted ALL headings by
  * (pageNumber, position.y) after populating them from extractTaggedHeadings

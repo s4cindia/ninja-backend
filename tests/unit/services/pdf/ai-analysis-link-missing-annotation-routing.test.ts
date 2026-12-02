@@ -78,7 +78,7 @@ describe('dispatchIssue: LINK-MISSING-ANNOTATION routing', () => {
 });
 
 describe('buildSuggestionCacheKey: LINK-MISSING-ANNOTATION', () => {
-  // Real data (Curiel_187961_CSHP.pdf): page 85 has 3 independent
+  // Real data (X3.pdf): page 85 has 3 independent
   // LINK-MISSING-ANNOTATION issues, page 102 has 6 -- confirms the
   // per-issue cache key added alongside this dispatch, not the default
   // per-page one every other PLACEDPDF/ARTIFACT-style deterministic code

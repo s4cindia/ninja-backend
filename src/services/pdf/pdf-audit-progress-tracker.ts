@@ -190,7 +190,7 @@ export function createAuditProgressCallbacks(options: AuditProgressTrackerOption
   // Contrast sub-progress: touches Job.updatedAt every ~30s while
   // PdfContrastValidator renders+samples a large page set, independent of
   // onValidatorComplete above (which only fires once, after ALL pages are
-  // done). Real incident (2026-10-19): FMHE_PDF.pdf's 2040-page Color
+  // done). Real incident (2026-10-19): X4.pdf's 2040-page Color
   // Contrast pass ran for 17+ minutes with no intervening update, which the
   // audit-wide staleness timeout (pdf-audit.service.ts's withAuditTimeout)
   // then correctly-but-unhelpfully killed as a suspected hang -- it was

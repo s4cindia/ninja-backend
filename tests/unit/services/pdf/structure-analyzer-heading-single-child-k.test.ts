@@ -2,7 +2,7 @@
  * Regression coverage for structureAnalyzerService's tagged-heading
  * extraction (extractTaggedHeadings / traverseStructureTree).
  *
- * Real incident, Math_Weir_PDF.pdf (a 377-page tagged textbook):
+ * Real incident, T2.pdf (a 377-page tagged textbook):
  * /StructTreeRoot's own /K is a bare single ref, not wrapped in a 1-element
  * array -- entirely legal PDF (PDF32000-1:2008 §14.7.2 permits a single
  * child to be stored bare), and in fact how 79% of this real document's
@@ -88,7 +88,7 @@ describe('structureAnalyzerService — tagged-heading extraction with bare (non-
   });
 
   /**
-   * Real Math_Weir_PDF.pdf incident, part 2: even after the single-child-/K
+   * Real T2.pdf incident, part 2: even after the single-child-/K
    * fix above let the traversal actually reach every element, the very
    * chapter-title heading that fixMultipleH1 deliberately leaves under its
    * ORIGINAL custom role name (only the H1s AFTER the first ever get

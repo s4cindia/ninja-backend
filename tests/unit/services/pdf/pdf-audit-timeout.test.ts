@@ -8,7 +8,7 @@
  * withAuditTimeout bounds that call so a hang fails fast instead.
  *
  * Real incident #2 (2026-10-19): the original fixed-duration version of this
- * timeout then killed a LEGITIMATELY working audit -- FMHE_PDF.pdf's
+ * timeout then killed a LEGITIMATELY working audit -- X4.pdf's
  * 5934-image Alt Text pass needs ~53 minutes of real Gemini latency with
  * nothing broken, but the whole audit (parse + all validators) raced
  * against one 15-minute timer that never reset. withAuditTimeout now takes
@@ -61,7 +61,7 @@ describe('PdfAuditService.withAuditTimeout', () => {
     await expect(withAuditTimeout(failingWork)).rejects.toThrow('parse exploded');
   });
 
-  it('survives past the configured gap as long as resetTimeout keeps getting called -- the actual FMHE_PDF.pdf fix', async () => {
+  it('survives past the configured gap as long as resetTimeout keeps getting called -- the actual X4.pdf fix', async () => {
     // Simulates a slow-but-working audit: 5 "progress events" spaced 30ms
     // apart (each comfortably under the 50ms gap, but the total -- 150ms --
     // is 3x the old fixed-duration timeout, which would have killed this).

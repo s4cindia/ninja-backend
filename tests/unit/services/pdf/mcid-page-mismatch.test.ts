@@ -1,7 +1,7 @@
 /**
  * Tests for findMcidPageMismatches -- see mcid-page-mismatch.ts's own
  * header comment for the real incident this was built for
- * (Karsaklian_189165_9781606497623.pdf, page 54, struct element 531).
+ * (T1.pdf, page 54, struct element 531).
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFRef, PDFNumber } from 'pdf-lib';

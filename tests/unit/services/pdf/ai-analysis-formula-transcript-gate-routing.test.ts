@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B2 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B2 (internal 2026-11-23 QC brief):
  * dispatchIssue's gate in front of buildFormulaTranscript. Real incident --
  * buildFormulaTranscript's own only refusal is a Do/sh/EI operator in the
  * span, so a vector-drawn diagram (fill/line ops only, several widely-

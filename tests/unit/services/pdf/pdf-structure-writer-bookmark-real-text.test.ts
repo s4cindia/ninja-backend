@@ -3,7 +3,7 @@
  * and the "nearest preceding heading" matching algorithm it enables in
  * regenerateGenericBookmarkTitles/generateBookmarksFromHeadings.
  *
- * Real incident (Karsaklian_189165_9781606497623.pdf, 2026-11-16): pdf-lib's
+ * Real incident (T1.pdf, 2026-11-16): pdf-lib's
  * own extractTextFromStructElem (ActualText/Alt only) resolved ZERO of 69
  * real, normally-tagged headings on that file -- ordinary rendered-glyph
  * text was never reachable through that lookup at all. These tests use
@@ -112,15 +112,15 @@ async function toParsedPdf(doc: PDFDocument): Promise<ParsedPDF> {
 }
 
 describe('resolveRealHeadingInfo pdfjs fallback (via regenerateGenericBookmarkTitles)', () => {
-  it('resolves real drawn text with no ActualText at all -- the actual Karsaklian failure mode', async () => {
-    const { doc } = await buildDocWithRealHeadings(1, [{ pageIndex: 0, y: 700, text: 'Definitions from Armstrong and Kotler' }]);
+  it('resolves real drawn text with no ActualText at all -- the actual T1 failure mode', async () => {
+    const { doc } = await buildDocWithRealHeadings(1, [{ pageIndex: 0, y: 700, text: 'Definitions from Smith and Jones' }]);
     const bookmarkRef = addGenericBookmark(doc, 0);
     const parsedPdf = await toParsedPdf(doc);
 
     try {
       const result = await pdfStructureWriterService.regenerateGenericBookmarkTitles(doc, parsedPdf);
       expect(result.updated).toBe(1);
-      expect(titleOf(doc, bookmarkRef)).toBe('Definitions from Armstrong and Kotler');
+      expect(titleOf(doc, bookmarkRef)).toBe('Definitions from Smith and Jones');
     } finally {
       await pdfParserService.close(parsedPdf);
     }

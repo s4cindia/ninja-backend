@@ -185,7 +185,7 @@ describe('PdfAutoModeController', () => {
     });
 
     /**
-     * Real incident (Whiting_186772, 2026-11-20): a crashed round left the
+     * Real incident (T3, 2026-11-20): a crashed round left the
      * remediation-cycle lock held but non-stale; every retry during that
      * window got back this endpoint's unconditional 202 "started" even
      * though the fire-and-forget loop silently did nothing (lock still
@@ -344,7 +344,7 @@ describe('PdfAutoModeController', () => {
       expect(prisma.pdfAutoRemediationRun.upsert).not.toHaveBeenCalled();
     });
 
-    it('rejects with 409 when the remediation-cycle lock is currently held (not stale) -- real incident, Whiting_186772, 2026-11-20', async () => {
+    it('rejects with 409 when the remediation-cycle lock is currently held (not stale) -- real incident, T3, 2026-11-20', async () => {
       vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValueOnce({ id: 'run-1', jobId: 'job-1', autoStatus: 'stopped' } as any);
       vi.mocked(prisma.job.findUnique).mockResolvedValueOnce({
         remediationCycleLockedAt: new Date(),

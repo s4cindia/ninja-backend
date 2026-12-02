@@ -11,7 +11,7 @@
  * it (not flagged, not counted, not skipped-with-a-reason — it simply
  * doesn't exist as far as that pipeline is concerned).
  *
- * Confirmed live on a real 377-page document (Math_Weir_PDF) via the real
+ * Confirmed live on a real 377-page document (T2) via the real
  * PAC/axesPAC desktop tool: 513 total /Figure elements, 80 with an
  * alternate, 433 without — an EXACT match to this validator's own
  * struct-tree walk. Ninja's own audit for the same document reported only
@@ -99,7 +99,7 @@
  *    page produced an IDENTICAL key, silently collapsing multiple real,
  *    distinct issues into one in the final audit's result.issues (though
  *    not result.altTextIssues, which isn't deduplicated) -- confirmed a
- *    real, live-relevant bug: the real Math_Weir_PDF.pdf document's page 17
+ *    real, live-relevant bug: the real T2.pdf document's page 17
  *    alone has 3 such Figures. The element id, which is unique per Figure,
  *    is now included in the message.
  */
@@ -271,7 +271,7 @@ class PdfFigureStructTreeValidator {
    * Figure, every separate issue got the IDENTICAL full-page image with no
    * way to tell which one it was being asked about. Confirmed as the real
    * cause of Auto Mode's yield collapsing to near zero after its first
-   * round on a real 377-page document (Math_Weir_PDF.pdf): 433 -> 303 in
+   * round on a real 377-page document (T2.pdf): 433 -> 303 in
    * round 2 (real embedded images, handled fine by the image-based path),
    * then only 3-7 out of 283 struct-tree-only Figures per round for five
    * more rounds.
@@ -294,7 +294,7 @@ class PdfFigureStructTreeValidator {
    * already makes and this whole codebase's AuditIssue.boundingBox
    * convention is built on — a pre-existing, shared limitation, not one
    * newly introduced by this file, and unconfirmed to matter for any real
-   * document exercised so far (Math_Weir_PDF.pdf has no rotated pages).
+   * document exercised so far (T2.pdf has no rotated pages).
    */
   private attachBoundingBoxes(
     doc: ParsedPDF['pdfLibDoc'],
@@ -425,7 +425,7 @@ class PdfFigureStructTreeValidator {
 
 /**
  * Builds a locateMcidBoundingBoxes-shaped resolver for a single page's
- * /Resources/XObject dict -- real incident, Math_Nikitopoulos_PDF.pdf
+ * /Resources/XObject dict -- real incident, T5.pdf
  * (2026-09-25): all 6 of this document's real struct-tree-only Figures
  * are `Do`-only spans invoking Form XObjects (the standard "/Fm{N}"
  * naming convention) with substantial real BBoxes, which

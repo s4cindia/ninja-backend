@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { extractTocSpans, extractTocRowCandidates } from '../../../../src/services/pdf/toc-entry-extractor';
 
-// Real, live-confirmed shapes from Karsaklian_189165_9781606497623.pdf's own
+// Real, live-confirmed shapes from T1.pdf's own
 // page 7 ("Contents") content stream, captured via direct pdf-lib inspection
 // (2026-11-13) -- an already-tagged InDesign export with zero TOC/TOCI
 // structure and zero Link annotations anywhere in the document (S4 Carlisle
@@ -111,7 +111,7 @@ BT
 ( )Tj
 EMC
 5.048 0 Td
-(the negotiators five dilemmas)Tj
+(the five river crossings)Tj
 ET
 EMC
 /P <</Lang (en-US)/MCID 92 >>BDC
@@ -184,7 +184,7 @@ describe('extractTocRowCandidates', () => {
     expect(rows[0].label).toBe('52');
     expect(rows[0].labelMcid).toBe(93);
     expect(rows[0].titleText).toContain('Figure 5.1');
-    expect(rows[0].titleText).toContain('the negotiators five dilemmas');
+    expect(rows[0].titleText).toContain('the five river crossings');
   });
 
   it('never classifies a pure dot-leader span as a label or a title', () => {
@@ -198,7 +198,7 @@ describe('extractTocRowCandidates', () => {
     expect(extractTocRowCandidates('q /GS0 gs Q')).toEqual([]);
   });
 
-  // Real, live-confirmed shape on Karsaklian_189165_9781606497623.pdf: a
+  // Real, live-confirmed shape on T1.pdf: a
   // row's own existing struct element bundles title + dot-leader + label
   // MCIDs together in its own /K (e.g. one /CFM element with /K [36,37,38]
   // for the "ix" row below, whose label span alone is MCID 38). mcids must

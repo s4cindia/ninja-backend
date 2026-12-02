@@ -999,7 +999,7 @@ function setsEqual(a: Set<number>, b: Set<number>): boolean {
 // figure icon..."), while an ungrounded fabrication has no reason to agree
 // with itself at all run to run. Validated directly against the real T4
 // capture pair that found this bug, plus T1 (independently rediscovering
-// the already-known Karsaklian p155 case with zero tuning) and T5: every
+// the already-known T1 p155 case with zero tuning) and T5: every
 // known-real fabrication scored EXACTLY 0.00 Jaccard; the lowest score among
 // legitimate (reworded-but-accurate) pairs was 0.04 across all three
 // documents. ALT_CROSS_RUN_JACCARD_THRESHOLD sits well inside that gap.
@@ -1115,7 +1115,7 @@ function matchFiguresGreedy(figsA: FigureRow[], figsB: FigureRow[]): AltCrossRun
 interface AltCrossRunResult {
   // Both sides non-empty, Jaccard < threshold -- the fabrication signal
   // (confirmed real: T4's "AWS architecture diagram..." vs "Flowchart
-  // illustrating the decision process...", T1's Karsaklian p155, T5's
+  // illustrating the decision process...", T1's T1 p155, T5's
   // SWOT/MLOps/Strategic-Planning fabrications). This is the metric the
   // draftComplexImageBaseline vision fix targets -- expected to reach 0
   // once that fix is live.

@@ -55,7 +55,7 @@ function buildParsed(): PdfParseResult {
 describe('dispatchIssue: CITATION-MISSING-LINK routing', () => {
   it('routes to the deterministic rule-based guidance-only suggestion when citationData is present', async () => {
     const parsed = buildParsed();
-    const issue = citationIssue({ authorText: 'Karsaklian', year: '2017', fullText: '(Karsaklian 2017)' });
+    const issue = citationIssue({ authorText: 'Author', year: '2017', fullText: '(Author 2017)' });
 
     const res = await svc.dispatchIssue(issue, parsed, CONFIG, new Map(), new Map(), new Map());
 

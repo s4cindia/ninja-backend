@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { findUrlOperatorRun, findEnclosingTagSpan, buildLinkCompletenessSplice, extractDecodedTextInRange } from '../../../../src/services/pdf/pdf-link-completeness-writer';
 
-// Real, live-confirmed shapes from Curiel_187961_CSHP.pdf (2026-11-05) -- a
+// Real, live-confirmed shapes from X3.pdf (2026-11-05) -- a
 // reference-list document with zero /Annots anywhere, where citation URLs
 // are plain prose sharing a page-level MCID with everything else on the
 // page. Checked directly against the real document before writing this
@@ -92,7 +92,7 @@ describe('findUrlOperatorRun', () => {
     expect(run!.matchedText).toBe('www.hex.ca');
   });
 
-  // Real, live-confirmed root cause of 11/209 of Curiel_187961_CSHP.pdf's
+  // Real, live-confirmed root cause of 11/209 of X3.pdf's
   // own real LINK-MISSING-ANNOTATION issues being "not found at all": the
   // URL genuinely exists on the page, but the document's own embedded
   // Type1 subset font encodes the typographic ligature "fi" as a custom
@@ -123,7 +123,7 @@ describe('findUrlOperatorRun', () => {
   });
 
   it('resolves the SAME byte code differently under two different fonts (no fixed, reusable code table)', () => {
-    // Real, live-confirmed shape: Curiel_187961_CSHP.pdf's own ACaslonPro-
+    // Real, live-confirmed shape: X3.pdf's own ACaslonPro-
     // Regular and ACaslonPro-Italic subsets assign DIFFERENT byte codes to
     // the same "ff" ligature -- each subsetted font gets its own
     // independent encoding. Modeled as two independent documents (not two
@@ -146,7 +146,7 @@ describe('findUrlOperatorRun', () => {
   });
 });
 
-// Real, live-confirmed shape from Curiel_187961_CSHP.pdf's REMEDIATED copy
+// Real, live-confirmed shape from X3.pdf's REMEDIATED copy
 // (2026-11-06, the Seam-C-tagged + Auto-Mode-remediated file an eventual
 // fixer actually runs against -- the raw original upload has no structure
 // tree or MCID tagging at all, confirmed separately): a reference list's
@@ -171,7 +171,7 @@ describe('findEnclosingTagSpan', () => {
     expect(content.slice(enclosing!.closeOpStart, enclosing!.closeOpEnd)).toBe('EMC');
   });
 
-  it('regression: returns null (not a LATER, unrelated tag) when nothing actually encloses the position -- real bug, caught against Curiel_187961_CSHP.pdf\'s own content stream', () => {
+  it('regression: returns null (not a LATER, unrelated tag) when nothing actually encloses the position -- real bug, caught against X3.pdf\'s own content stream', () => {
     // A first version left `target` unset while the stack was momentarily
     // empty at `position`, then kept scanning and latched onto the NEXT
     // tag it saw open further down the content -- reporting an "enclosing"
@@ -228,7 +228,7 @@ describe('buildLinkCompletenessSplice', () => {
   });
 
   it('does not reopen a remainder span when the URL is the last real content before the enclosing tag\'s own close, even with a trailing ET in between', () => {
-    // Real shape: every page in Curiel_187961_CSHP.pdf wraps its entire /P
+    // Real shape: every page in X3.pdf wraps its entire /P
     // span's content in one BT...ET, so when a URL is the last citation's
     // own last piece of text, what actually sits between the match's end
     // and the enclosing EMC is NOT nothing -- it's the text object's own

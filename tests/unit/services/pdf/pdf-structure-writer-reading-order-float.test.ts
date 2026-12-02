@@ -1,7 +1,7 @@
 /**
  * Tests for PdfStructureWriterService.fixReadingOrderFloatInterruption --
  * see reading-order-float.ts's own header comment for the real incident
- * this fixes (Karsaklian_189165_9781606497623.pdf, S4 Carlisle manual QC
+ * this fixes (T1.pdf, S4 Carlisle manual QC
  * Round 2 item #2).
  */
 import { describe, it, expect } from 'vitest';
@@ -91,7 +91,7 @@ describe('PdfStructureWriterService.fixReadingOrderFloatInterruption', () => {
     expect(epiDict.get(PDFName.of('S'))?.toString()).toBe('/EPI');
     expect(epiDict.get(PDFName.of('K'))?.toString()).toBe('2');
 
-    // Real regression (Karsaklian_189165_9781606497623.pdf round 15, caught
+    // Real regression (T1.pdf round 15, caught
     // by an independent PAC/veraPDF re-check): the /K move above happened
     // correctly, but the wrapper's own /P was never updated to match --
     // locking that in here.

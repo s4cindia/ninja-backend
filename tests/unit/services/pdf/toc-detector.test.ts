@@ -1,6 +1,6 @@
 /**
  * Tests for TocDetector's position gate -- added after a real incident,
- * 2026-11-28: T2 (Math_Weir_PDF.pdf, 377 pages) had 81 pages scattered
+ * 2026-11-28: T2 (T2.pdf, 377 pages) had 81 pages scattered
  * throughout the book misdetected as TOC purely from dot-leader/page-ref
  * content signals (a maths/STEM book's dense numbered tables and reference
  * lists trip the same two signals a real TOC row does). Each false page then
@@ -78,7 +78,7 @@ function romanNumeral(n: number): string {
 
 describe('TocDetector position gate', () => {
   it('detects a front-matter page (before the first outline destination), even with a gap to another front-matter TOC page', async () => {
-    // Mirrors T1 (Karsaklian): two real TOC pages (7, 9) that are NOT
+    // Mirrors T1 (T1): two real TOC pages (7, 9) that are NOT
     // literally adjacent -- both must still be detected since both sit in
     // the front matter (destination page 10).
     const parsed = buildParsed(

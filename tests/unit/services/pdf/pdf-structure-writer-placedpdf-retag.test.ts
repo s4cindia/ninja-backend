@@ -1,7 +1,7 @@
 /**
  * Regression coverage for retagPlacedPdfAsFigure -- fixes Adobe InDesign's
  * own non-standard `/PlacedPDF` marked-content tag for placed vector art.
- * Confirmed live on Farrar_2E_Comp_188910.pdf: 56 of 124 pages, 77
+ * Confirmed live on T4.pdf: 56 of 124 pages, 77
  * top-level spans, and in EVERY instance the tag's own properties
  * reference resolves to `<< /Metadata ... >>`, never an `/MCID` -- so this
  * content has no possible connection to the structure tree despite

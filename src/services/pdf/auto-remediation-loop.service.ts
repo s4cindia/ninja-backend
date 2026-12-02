@@ -268,7 +268,7 @@ export function describeAutoLoopStop(
   stuckCategorySummary?: string,
   /** 'converged' only: how many requiresManualReview rows still have no
    *  manualReviewCompletedAt (QC brief Theme B3, docs/qc/2026-11-23-ninja-
-   *  qc-karsaklian-brief.md) -- a complex diagram/chart whose short-alt
+   *  qc-T1-brief.md) -- a complex diagram/chart whose short-alt
    *  baseline auto-applied, but whose long description (or a deliberate
    *  "keep the short alt" decision) no human has reviewed yet. These rows
    *  were never counted as actionable/stuck work by the loop itself (see
@@ -407,7 +407,7 @@ export interface AutoRemediationDriver {
    *  suggestion that failed in an early round because of some OTHER
    *  structural problem on its page may well succeed now if a later
    *  round's unrelated fix already cleared that blocker, but nothing ever
-   *  gave it a second chance before this (real incident, DuBrin_FOB_8e.pdf,
+   *  gave it a second chance before this (real incident, X5.pdf,
    *  2026-11-20 -- see fixLinkMissingAnnotation's own apply history on that
    *  job: failed twice by round 2 citing an untagged /Artifact span that a
    *  later round's own fix resolved, then sat 'failed' for 8 more rounds). */
@@ -532,7 +532,7 @@ export class JobAutoRemediationDriver implements AutoRemediationDriver {
    *  escalation attempt per run"): this field is only ever set true by
    *  escalateStalledModes and was never cleared anywhere else, so it
    *  silently meant "one escalation attempt ever for this job" instead.
-   *  Real incident (DuBrin_FOB_8e.pdf, 2026-11-20): the original run
+   *  Real incident (X5.pdf, 2026-11-20): the original run
    *  escalated once, stalled again, and stopped; a fresh round started
    *  afterward inherited autoStallEscalated: true from that same row and
    *  would have skipped escalation entirely on a second stall, defeating
@@ -915,7 +915,7 @@ class AutoRemediationLoopService {
    */
   private async writeMemoryHeartbeat(jobId: string, stage: string, eventLoopDelay: ReturnType<typeof monitorEventLoopDelay>): Promise<void> {
     try {
-      // Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf, 377 pages) was
+      // Real incident, 2026-11-28: T2 (T2.pdf, 377 pages) was
       // killed by the ECS health check during cycle1_apply_fixes while a
       // SECOND worker reached Redis fine in the same window (CloudWatch-
       // confirmed) -- not Redis being down, THIS worker's own event loop
@@ -1312,7 +1312,7 @@ class AutoRemediationLoopService {
     // here: it stays true for the rest of the run, so using it directly
     // would grant a grace round at ANY later round-limit hit, not just the
     // one the escalation actually collided with. Real incident
-    // (Karsaklian_189165, 2026-11-16): escalation fired cleanly at round 8
+    // (T1, 2026-11-16): escalation fired cleanly at round 8
     // with 2 rounds still left in a 10-round cap (rounds 7 & 8 both
     // resolved 0 -- a genuine stall, nothing to do with the cap), round 9
     // then made real progress (27 applied/25 resolved) -- and the run still
@@ -1424,7 +1424,7 @@ class AutoRemediationLoopService {
         // shows zero real progress, e.g. because most of what got "applied"
         // was actually re-approved, permanently-failing suggestions from an
         // earlier round net cancelling out against a small amount of real
-        // work. Real incident (Math_Olszewski_PDF.pdf, 2026-10-20): rounds 2
+        // work. Real incident (X1.pdf, 2026-10-20): rounds 2
         // and 3 each applied 2 (non-zero), so this check never fired under
         // the old `applied === 0` condition, even though the re-audit showed
         // resolvedCount: 0, remainingCount: 948 unchanged both times -- stop
@@ -1435,7 +1435,7 @@ class AutoRemediationLoopService {
         // itself -- a bare `resolvedCount <= 0` check still misses a round
         // that resolves one issue and regresses a different one, which looks
         // identical to real progress by that check alone even though
-        // remainingCount hasn't moved. Real incident (Zaidi_189320,
+        // remainingCount hasn't moved. Real incident (X7,
         // 2026-11-20): 7 consecutive rounds each resolved exactly 1 issue and
         // regressed exactly 1 issue (remainingCount pinned at 290 throughout),
         // but resolvedCount was 1 (never 0) every round, so consecutiveStalls
@@ -1582,7 +1582,7 @@ class AutoRemediationLoopService {
           // Only worth the extra query for a genuine stall -- every other
           // stop reason's message is already specific enough without it.
           notifiableStopReason === 'stalled' ? this.getStuckCategorySummary(jobId) : Promise.resolve(undefined),
-          // QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+          // QC brief Theme B3 (internal 2026-11-23 QC brief):
           // only worth the query on a genuine convergence -- every other
           // stop reason's message doesn't claim "nothing left to fix", so
           // there's nothing to qualify.
@@ -1899,7 +1899,7 @@ class AutoRemediationLoopService {
     // `result` itself (rather than this local) at the final `return` would
     // keep the whole `result` object, including its potentially
     // hundreds-of-MB `modifiedBuffer`, referenced for the entire reaudit
-    // call and everything after it. Real finding from the 2026-10-26 FMHE
+    // call and everything after it. Real finding from the 2026-10-26 X4
     // OOM investigation: that buffer has no reason to outlive this point.
     const appliedCount = result.applied;
     if (appliedCount === 0 || !result.modifiedBuffer || !result.fileName) {
@@ -1920,7 +1920,7 @@ class AutoRemediationLoopService {
       comparison = await pdfReauditService.reauditAndCompare(jobId, modifiedBuffer, fileName);
     } catch (err) {
       reauditEventLoopDelay.disable();
-      // Real incident (2026-11-27, Math_Weir_PDF.pdf): a THROWN exception
+      // Real incident (2026-11-27, T2.pdf): a THROWN exception
       // here (distinct from the comparison.success: false RETURN case
       // handled by the write below) left postRemediationStatus stuck at
       // 'pending' forever -- applyApprovedSuggestions sets it to 'pending'

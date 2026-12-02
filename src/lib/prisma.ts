@@ -44,7 +44,7 @@ if (process.env.NODE_ENV !== 'production') {
  * is a genuine PG limitation (its text type is NUL-terminated C strings
  * under the hood), not something any amount of valid-JSON-ness on the JS
  * side avoids. The write threw, uncaught, inside startAutoLoop's own
- * re-audit step on a 377-page document (Math_Weir_PDF.pdf) -- no
+ * re-audit step on a 377-page document (T2.pdf) -- no
  * catchable-looking signature at all from the caller's side, since
  * `JSON.stringify` itself never complains about U+0000.
  *

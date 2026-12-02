@@ -128,8 +128,8 @@ const POSITION_TOLERANCE_PT = 8;
 // the same slot) must appear on at least this many pages...
 const MIN_VARIANT_PAGES = 3;
 // ...AND its own pages must be reasonably contiguous (not scattered across
-// the whole document) -- verified against Karsaklian_189165_9781606497623.pdf:
-// the two real motivating variants ("become a marketing negotiator", 67
+// the whole document) -- verified against T1.pdf:
+// the two real motivating variants ("a field guide to rivers", 67
 // pages spanning 145; "who really needs marketers", 6 pages spanning 11)
 // clear this with room (0.462 and 0.545), while a short two-page coincidence
 // (e.g. a front/back-matter section title recurring at the same slot) does

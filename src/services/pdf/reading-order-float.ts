@@ -1,7 +1,7 @@
 /**
  * Reading-Order Float-Interruption Detection
  *
- * Real incident (Karsaklian_189165_9781606497623.pdf -- S4 Carlisle manual
+ * Real incident (T1.pdf -- S4 Carlisle manual
  * QC, Round 2, item #2): "Highlight tags were not associated with their
  * respective content locations. Instead, many highlight tags were found
  * grouped at the end of the document." Direct inspection of the real
@@ -433,7 +433,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * empirically across this document, is used only as a secondary
    * confirmation, never the sole signal). `target` must fall cleanly
    * BETWEEN two consecutive siblings (20 of the 27 real instances on
-   * Karsaklian_189165_9781606497623.pdf -- e.g. an epigraph pull-quote
+   * T1.pdf -- e.g. an epigraph pull-quote
    * sandwiched between two body paragraphs). Returns null for anything
    * else, including nested-inside-a-single-sibling (6 of the 27).
    *
@@ -491,7 +491,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * findAnchorRecursive's own doc comment for why this is the right, narrow
    * place to try it, not a tree-wide scan).
    *
-   * Real root cause confirmed on Karsaklian_189165_9781606497623.pdf (page
+   * Real root cause confirmed on T1.pdf (page
    * 40, /H4 obj376 nested inside /LI > /Lbl): this producer's own siblings
    * are NOT always listed in MCID order -- one /Lbl's own two children carry
    * MCIDs 1263-1276 and 1216 respectively (array order does not match
@@ -591,7 +591,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * contained in more than one -- an overlapping/malformed shape no real
    * instance has shown).
    *
-   * Confirmed real and necessary on Karsaklian_189165_9781606497623.pdf:
+   * Confirmed real and necessary on T1.pdf:
    * every one of its 24 currently-reconfirmed float interruptions declined
    * at the single-level findAnchor check, and every one of those is nested
    * exactly one level deep (e.g. inside one specific /LI of an /L list, or
@@ -655,7 +655,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       // would come back with range===null and simply be skipped -- a
       // missed detection, never a wrong one, consistent with this
       // module's "bail rather than guess" discipline. Every real instance
-      // confirmed on Karsaklian_189165_9781606497623.pdf carries its own
+      // confirmed on T1.pdf carries its own
       // direct /Pg at this exact level (Figure, and the Story/Sect
       // wrappers whose own child -- EPI, FGC, etc. -- carries /Pg
       // directly), so this doesn't affect any case this module was built
@@ -669,7 +669,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       // here: an earlier version `break`d out of the j-loop after the
       // FIRST match, silently missing every other misplaced sibling under
       // the same container -- confirmed real via a round-trip check
-      // against Karsaklian_189165_9781606497623.pdf, which found only 1 of
+      // against T1.pdf, which found only 1 of
       // its own 27 real instances before this fix).
       const claimed = new Set<number>();
 

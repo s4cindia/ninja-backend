@@ -280,7 +280,7 @@ describe('verifyContrastInRegion', () => {
 });
 
 describe('verifyBackplateContrast', () => {
-  // Codex P1 finding on PR #575, confirmed live on Math_Weir_PDF.pdf:
+  // Codex P1 finding on PR #575, confirmed live on T2.pdf:
   // verifyContrastInRegion (used before this function existed) reported a
   // BLACK backplate behind original LIGHT text (#f0f0f0) as "verified" by
   // reading the backplate's own fill as "foreground" against some unrelated

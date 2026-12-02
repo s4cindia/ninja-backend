@@ -11,7 +11,7 @@ import {
 
 /**
  * Built to fix a real, previously-undiscovered bug found live against
- * Math_Kim's real image data (a 1,313-image survey): convertToBase64
+ * X2's real image data (a 1,313-image survey): convertToBase64
  * always assumed 3-channel RGB raw pixel samples regardless of the image's
  * real /ColorSpace, AND fed still-Filter-encoded (never decompressed)
  * bytes straight into sharp's raw-pixel decoder. Confirmed real
@@ -61,7 +61,7 @@ describe('convertSamplesToRgb', () => {
     expect(Array.from(rgb!)).toEqual([255, 255, 255, 127, 127, 127, 0, 0, 0]);
   });
 
-  // QC brief Theme B1b (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md,
+  // QC brief Theme B1b (the internal 2026-11-23 QC brief,
   // F-13): a producer can set /Decode [1 0] on a single-component image,
   // meaning it already encoded the reversed range -- stacking our own
   // inversion on top would get it wrong the other way.
@@ -97,7 +97,7 @@ describe('convertSamplesToRgb', () => {
     expect(convertSamplesToRgb(Uint8Array.from([1]), { kind: 'rgb' }, 1)).toBeNull();
   });
 
-  // Real bug, found live on Karsaklian (QC brief Theme B regression report,
+  // Real bug, found live on T1 (QC brief Theme B regression report,
   // 2026-11-24): a caller can hand 'separation' a samples buffer LONGER
   // than pixelCount (e.g. sharp decoding a declared-single-colorant JPEG as
   // 3 actual channels) -- the old `< pixelCount` guard let that through and
@@ -159,7 +159,7 @@ describe('decodeStreamBytes', () => {
     expect(decodeStreamBytes(stream)).toBeNull();
   });
 
-  // Real, previously-undiscovered bug found live against Math_Weir_PDF.pdf:
+  // Real, previously-undiscovered bug found live against T2.pdf:
   // /Filter [/FlateDecode] (a legal, spec-equivalent single-element array
   // some producers always emit even for one filter) was compared against
   // the bare Name '/FlateDecode' via a raw .toString(), which produced

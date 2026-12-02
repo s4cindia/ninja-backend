@@ -234,7 +234,7 @@ describe('round 1 reuses the upload-time analysis instead of re-analyzing (tryRe
 });
 
 describe('autoRemediationLoopService memory heartbeat (writeMemoryHeartbeat, private)', () => {
-  // Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf, 377 pages) was
+  // Real incident, 2026-11-28: T2 (T2.pdf, 377 pages) was
   // killed by the ECS health check mid cycle1_apply_fixes while a second
   // worker reached Redis fine in the same window (CloudWatch-confirmed) --
   // this worker's own event loop was blocked, Redis wasn't down.
@@ -292,7 +292,7 @@ describe('describeAutoLoopStop', () => {
     expect(result.message).toContain('$0.42');
   });
 
-  // QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+  // QC brief Theme B3 (internal 2026-11-23 QC brief):
   // these requiresManualReview rows were never counted as actionable/stuck
   // work by the loop itself, so "converged" is still the right word -- the
   // message just also flags the still-waiting manual step.
@@ -516,7 +516,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
 
   it('regression: keeps going past a fully-successful round 1 and only converges once a fresh round finds nothing (the exact bug caught live)', async () => {
     // Round 1: 234 actionable suggestions found, all applied, re-audit
-    // succeeds (425 -> 400 issues, matching the live Altman trial). Round 2:
+    // succeeds (425 -> 400 issues, matching the live X13 trial). Round 2:
     // fresh analysis against the post-reaudit state finds nothing left.
     // Before the fix, the loop wrongly stopped as "converged" right after
     // round 1 by re-checking round 1's own (now fully-resolved) suggestions
@@ -560,7 +560,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     );
   });
 
-  it('real bug regression (2026-11-27, Math_Weir_PDF.pdf): marks postRemediationStatus failed and stops with reason error -- including the real exception message -- when the reaudit call itself throws (not a comparison.success: false return)', async () => {
+  it('real bug regression (2026-11-27, T2.pdf): marks postRemediationStatus failed and stops with reason error -- including the real exception message -- when the reaudit call itself throws (not a comparison.success: false return)', async () => {
     // applyApprovedSuggestions already set postRemediationStatus 'pending'
     // right before this call (production behavior, not asserted here);
     // without this fix, a throw leaves it stuck there forever, for the
@@ -1120,7 +1120,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
   });
 
   /**
-   * Real incident (Math_Olszewski_PDF.pdf, 2026-10-20): round 1 resolved 344
+   * Real incident (X1.pdf, 2026-10-20): round 1 resolved 344
    * issues; rounds 2 and 3 then each applied a small, non-zero number (2) of
    * genuinely new, unrelated suggestions while the re-audit showed ZERO net
    * progress both times (resolvedCount: 0, remainingCount: 948 unchanged) --
@@ -1167,7 +1167,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
   });
 
   /**
-   * Real incident (Zaidi_189320, 2026-11-20): 7 consecutive rounds each
+   * Real incident (X7, 2026-11-20): 7 consecutive rounds each
    * resolved exactly 1 issue and regressed exactly 1 different issue --
    * remainingCount pinned at 290 throughout, zero net progress -- but the
    * old `resolvedCount <= 0` check never fired because resolvedCount was 1
@@ -1319,7 +1319,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
       });
     });
 
-    it('gives every permanently-failed AiAnalysis suggestion for this job a fresh attempt budget when escalating -- real incident, DuBrin_FOB_8e.pdf (2026-11-20)', async () => {
+    it('gives every permanently-failed AiAnalysis suggestion for this job a fresh attempt budget when escalating -- real incident, X5.pdf (2026-11-20)', async () => {
       // A suggestion that failed twice in an earlier round (status: 'failed')
       // should get one more chance once a stall triggers escalation -- see
       // escalateStalledModes's own doc comment for why a stall is exactly
@@ -1362,7 +1362,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
       });
     });
 
-    it('grants one grace round past the cap when a stall is detected on what would otherwise be the last round -- real incident, Karsaklian_189165 (2026-11-16)', async () => {
+    it('grants one grace round past the cap when a stall is detected on what would otherwise be the last round -- real incident, T1 (2026-11-16)', async () => {
       // Without this, escalateStalledModes() still ran (colorContrastMode/
       // linkTextMode/bookmarkMode flipped, autoStallEscalated: true
       // persisted), but the loop's very next iteration immediately hit
@@ -1432,7 +1432,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
       });
     });
 
-    it('does not grant a second grace round when the cap is hit well after an earlier, uneventful escalation -- real incident, Karsaklian_189165 (2026-11-16)', async () => {
+    it('does not grant a second grace round when the cap is hit well after an earlier, uneventful escalation -- real incident, T1 (2026-11-16)', async () => {
       // The actual production data: rounds 7 & 8 both resolved 0 (a genuine
       // stall) -> escalated cleanly at round 8 with 2 rounds still left in
       // a 10-round cap; round 9 then made real progress (27 applied/25
@@ -2143,7 +2143,7 @@ describe('JobAutoRemediationDriver', () => {
     });
   });
 
-  it('a fresh run can escalate again after a prior run already escalated once -- real incident, DuBrin_FOB_8e.pdf (2026-11-20)', async () => {
+  it('a fresh run can escalate again after a prior run already escalated once -- real incident, X5.pdf (2026-11-20)', async () => {
     // Prior run already escalated (autoStallEscalated: true persisted on the
     // row) -- without resetForNewRun clearing it, this fresh run's own
     // stall would skip escalation entirely (see resetForNewRun's own doc
@@ -2214,7 +2214,7 @@ describe('JobAutoRemediationDriver', () => {
       expect(await new JobAutoRemediationDriver('run-1').getRoundState()).toBeNull();
     });
 
-    it('recovers from a transient null read instead of treating it as genuinely gone -- real incident, 2026-11-04 (Farrar Run 3): the job-native driver hits the exact same getRoundState() null-read gap the trial-native one does', async () => {
+    it('recovers from a transient null read instead of treating it as genuinely gone -- real incident, 2026-11-04 (T4 Run 3): the job-native driver hits the exact same getRoundState() null-read gap the trial-native one does', async () => {
       let call = 0;
       vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockImplementation(() => {
         call++;
@@ -2539,7 +2539,7 @@ describe('autoRemediationLoopService.reconcileStalePostRemediation', () => {
 });
 
 // Auto-resume after a genuinely reconciled crash (Operational Reports-
-// adjacent reliability work, 2026-10-26 FMHE incident: a worker task died
+// adjacent reliability work, 2026-10-26 X4 incident: a worker task died
 // mid-reaudit, reconcileIfOrphaned correctly marked the round stopped/error,
 // but nothing ever resumed it -- it sat for 9+ hours until someone noticed
 // by hand). maybeAutoResume is private, so every test here drives it through

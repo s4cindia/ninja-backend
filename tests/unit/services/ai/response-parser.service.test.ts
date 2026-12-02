@@ -4,7 +4,7 @@
  * Focus: fixCommonJsonIssues' regex-based repairs (unquoted keys, trailing
  * commas, single-quoted values, JS comments, undefined/NaN) must only ever
  * touch text OUTSIDE double-quoted string literals. Confirmed in production
- * (PDFAltTextValidator's AI assessment on the Altman trial) that running
+ * (PDFAltTextValidator's AI assessment on the X13 trial) that running
  * them unconditionally corrupts otherwise-valid JSON whenever a
  * model-generated string VALUE contains ordinary text that happens to look
  * like one of these patterns -- e.g. "Note: this chart shows..." reads as

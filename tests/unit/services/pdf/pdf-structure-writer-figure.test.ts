@@ -9,7 +9,7 @@
  * pdf-lib, then tags ONLY the text (via Seam-C's buildStructTreeFromZones,
  * the same real from-scratch tagger used elsewhere in this codebase's own
  * test suite) so the image is left genuinely untagged -- the exact real-world
- * shape this method targets (confirmed live: 54/224 real Math_Kim images).
+ * shape this method targets (confirmed live: 54/224 real X2 images).
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFString, PDFNumber, PDFNull } from 'pdf-lib';
@@ -410,7 +410,7 @@ describe('PdfStructureWriterService.buildFigureFromImage', () => {
   /**
    * Regression for the confirmed root cause of "alt text describes
    * completely unrelated content" / S4 Carlisle's "Duplicate figure tags
-   * and alt text" defect (Karsaklian_189165_9781606497623.pdf): a REUSED
+   * and alt text" defect (T1.pdf): a REUSED
    * XObject resource (the same embedded image invoked twice on one page,
    * at different positions -- a normal, common authoring pattern) used to
    * make locateXObjectInvocation bail entirely (ambiguous: more than one
@@ -489,7 +489,7 @@ describe('PdfStructureWriterService.buildFigureFromImage', () => {
    * leaving a real BDC/EMC+MCID sequence with no owning struct element
    * despite the reported failure, so it was moved to a preflight. Later
    * confirmed live as a real, not just theoretical, gap: 6 of
-   * Karsaklian_189165_9781606497623's own 156 real actualtext-missing-mcid-fix
+   * T1's own 156 real actualtext-missing-mcid-fix
    * candidates permanently declined on exactly this shape -- insertIntoKidsAfter/
    * insertIntoKidsBefore now promote a matching scalar /K to a real array
    * instead of declining (safe by construction: the scalar IS, by
@@ -622,7 +622,7 @@ describe('PdfStructureWriterService.buildFigureFromImage', () => {
 
   /**
    * Regression for a real failure cluster on a real document
-   * (Karsaklian_189165_9781606497623): an alt-text-decorative suggestion
+   * (T1): an alt-text-decorative suggestion
    * permanently failed to apply with the misleading error "No Figure
    * element at page 74, index 2" -- misleading because the true cause was
    * never in setAltText at all. ensureFigureForImages's own doc comment
@@ -650,7 +650,7 @@ describe('PdfStructureWriterService.buildFigureFromImage', () => {
       const pageKey = structParentsRaw instanceof PDFNumber ? structParentsRaw.asNumber() : 0;
 
       // Re-wrap the existing flat /Nums into an equivalent single-leaf
-      // hierarchical tree -- same real shape confirmed on Karsaklian_189165
+      // hierarchical tree -- same real shape confirmed on T1
       // (several /Limits-bounded leaves under a /Kids root), just with one
       // leaf instead of five, since this fixture only has one tagged page.
       const existingParentTreeRef = root.get(PDFName.of('ParentTree')) as PDFRef;
@@ -687,7 +687,7 @@ describe('PdfStructureWriterService.buildFigureFromImage', () => {
 
   /**
    * Regression for a second, real failure on the same document
-   * (Karsaklian_189165_9781606497623.pdf, page 74, 2026-11-09): once the
+   * (T1.pdf, page 74, 2026-11-09): once the
    * /Kids-tree issue above was fixed, an alt-text-decorative suggestion for
    * a DIFFERENT image on the same page still failed with "No Figure element
    * at page 74, index 2". Root cause this time: a struct element can occupy
@@ -747,13 +747,13 @@ describe('PdfStructureWriterService.buildFigureFromImage', () => {
   }, 30_000);
 });
 
-describe('PdfStructureWriterService.buildFigureFromImage -- anchor fallbacks (real investigation, Whiting/Zaidi jobs, 2026-11-20)', () => {
+describe('PdfStructureWriterService.buildFigureFromImage -- anchor fallbacks (real investigation, T3/X7 jobs, 2026-11-20)', () => {
   /**
    * Regression for a real failure cluster: the single nearest MCID to an
    * image's position can itself be orphaned -- opened in the content
    * stream but never linked into the structure tree -- even while OTHER
    * real tagged content sits a little farther away on the EXACT SAME
-   * page (confirmed live: Zaidi job, pages 41/87/177). Simulated here by
+   * page (confirmed live: X7 job, pages 41/87/177). Simulated here by
    * detaching one of two tagged paragraphs from its parent's /K (content-
    * stream MCID untouched, so findNearestMcidForPosition still finds it --
    * it's just unreachable from the struct tree) while leaving the farther
@@ -795,7 +795,7 @@ describe('PdfStructureWriterService.buildFigureFromImage -- anchor fallbacks (re
     // Detach the struct element owning that MCID from its parent's /K,
     // leaving the content-stream MCID/BDC span itself untouched -- exactly
     // the real orphaned shape, confirmed via direct struct-tree inspection
-    // on the real Zaidi PDF.
+    // on the real X7 PDF.
     const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot'))) as PDFDict;
     let orphanRef: PDFRef | null = null;
     let orphanParentRef: PDFRef | null = null;
@@ -855,7 +855,7 @@ describe('PdfStructureWriterService.buildFigureFromImage -- anchor fallbacks (re
   }, 30_000);
 
   /**
-   * Regression for a real failure (confirmed live: Whiting job, page 408 --
+   * Regression for a real failure (confirmed live: T3 job, page 408 --
    * a wholesale-untagged "plates" page with ZERO MCIDs anywhere in its own
    * content stream and no /StructParents entry at all). buildFigureFromImage
    * must fall back to the nearest OTHER page (here, the preceding one) that
@@ -876,7 +876,7 @@ describe('PdfStructureWriterService.buildFigureFromImage -- anchor fallbacks (re
     // (even untouched ones get an /Artifact-wrapped content rewrite and a
     // real /StructParents, per its own doc comment), so page 2's
     // /StructParents is deleted afterward to simulate a page the original
-    // tagging pass never reached AT ALL -- the real Whiting/Zaidi shape.
+    // tagging pass never reached AT ALL -- the real T3/X7 shape.
     const zones: OrderableZone[] = [
       { pageNumber: 1, bbox: { x: 0, y: 0, w: 400, h: 200 }, zoneType: 'paragraph' },
     ];

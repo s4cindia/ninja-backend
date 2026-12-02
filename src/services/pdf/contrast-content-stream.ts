@@ -77,7 +77,7 @@ export interface TextRunMatch {
    * No longer read by pdf-contrast-writer.service.ts's fixColorContrast:
    * even the run's own TRUE final color isn't always what unrelated LATER
    * content in the stream actually needs restored (confirmed live on
-   * Math_Weir_PDF.pdf -- see findPrecedingColor's own doc comment for the
+   * T2.pdf -- see findPrecedingColor's own doc comment for the
    * real incident and the fix, which derives the restore value directly
    * from the stream instead). Left in place, still computed and still
    * asserted by its own tests, since it's a real, separately-useful piece
@@ -171,7 +171,7 @@ const AMBIGUITY_PENALTY = 0.2;
 // SAME semantic unit as the best match, not a genuinely separate competing
 // candidate -- exempted from the proximity-ambiguity penalty above.
 //
-// Real incident, confirmed live on Math_Weir_PDF.pdf: statistical notation
+// Real incident, confirmed live on T2.pdf: statistical notation
 // like "H₀ true"/"B₁ (1 time/wk)" renders each subscript ("0"/"1") as its
 // own tiny run positioned just before the following word, close enough to
 // trigger AMBIGUITY_MARGIN even though there's no genuine ambiguity about
@@ -393,7 +393,7 @@ function findTextUnits(tokens: Token[]): TextUnit[] {
       // common case: color inherited from outside the run, so
       // spliceColorFix inserts right at run.start) spliced its insertion
       // BETWEEN the operands and their own operator, corrupting the
-      // positioning call. Confirmed live: a real Math_Kim page's second
+      // positioning call. Confirmed live: a real X2 page's second
       // line, positioned via a relative Td (not T*), silently failed to
       // move after a color-fix write -- pdf.js's error recovery meant a
       // completely different content stream elsewhere on the page (or
@@ -764,7 +764,7 @@ export function prepareClipExclusionCheck(
  * distance-based confidence/ambiguity model doesn't apply.
  *
  * Searches BOTH directions from `afterRun` within its enclosing text
- * object, not just forward. Real incident (Curiel_187961_CSHP.pdf, a
+ * object, not just forward. Real incident (X3.pdf, a
  * two-line wrapped list question): the audit's flagged position resolved
  * to the SECOND (wrapped-continuation) line, whose own true color already
  * passed after a backplate fix; the FIRST line -- the list marker plus
@@ -791,7 +791,7 @@ export function prepareClipExclusionCheck(
  * guessing wrong would silently treat a genuinely visible glyph as blank.
  * Same "bail rather than guess" discipline as the rest of this file.
  *
- * Real incident (Karsaklian_189165_9781606497623, page 155): InDesign's own
+ * Real incident (T1, page 155): InDesign's own
  * redundant per-glyph color-state emission means a bare `( )Tj` space
  * between two real words routinely carries its own (inherited, never
  * actually rendered-visibly) fill-color operand -- e.g. the same light gray
@@ -1018,7 +1018,7 @@ function parseFillColorOpToRgb(content: string, op: { start: number; end: number
  * reported/measured color (issue.contrastData.foreground, or
  * TextRunMatch.restoreColorOverride's "run's own true final color") is NOT
  * necessarily what unrelated LATER content in the stream needs restored.
- * Confirmed live on Math_Weir_PDF.pdf: a tiny "error" superscript
+ * Confirmed live on T2.pdf: a tiny "error" superscript
  * annotation's own original color was gray, uniquely, as a one-off local
  * style -- restoring to that gray after fixing it to black left gray as
  * the active fill color for several unrelated, ordinary body-text words
@@ -1032,7 +1032,7 @@ function parseFillColorOpToRgb(content: string, op: { start: number; end: number
  * MUST track `q`/`Q` scope, not just take the textually-nearest preceding
  * op: a naive linear scan (this function's original implementation) picks
  * up a color set *inside* an already-closed `q...Q` block as if it were
- * still ambient. Confirmed live on Math_Weir_PDF.pdf, round 2 of a real
+ * still ambient. Confirmed live on T2.pdf, round 2 of a real
  * Auto Mode run: pdf-contrast-backplate.ts's spliceBackplate deliberately
  * wraps its rectangle's `1 1 1 rg` (white) in its own `q...Q` so it can't
  * leak into surrounding text -- but a LATER cell's own recolor-fix restore,
@@ -1172,7 +1172,7 @@ const SAME_LINE_Y_TOLERANCE = 2;
  * single-color runs sitting close enough together that locateTextRun's own
  * proximity-ambiguity check correctly refuses to pick one.
  *
- * Confirmed live against Math_Kim's real remaining COLOR-CONTRAST issues:
+ * Confirmed live against X2's real remaining COLOR-CONTRAST issues:
  * both patterns are common (colored math answers/blanks embedded in
  * otherwise-black instructional text; small custom-font marker glyphs
  * clustered together) and account for the large majority of the issues

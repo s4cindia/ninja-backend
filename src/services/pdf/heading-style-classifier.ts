@@ -69,7 +69,7 @@ export interface HeadingStyleCandidate {
    *  order across the whole collection (not just same-page) -- real
    *  structural context for the AI classification call, not the isolated
    *  candidate text alone (see the design doc's own risk: an LLM reading
-   *  "Become a Marketing Negotiator" in isolation calls almost anything
+   *  "A Field Guide to Rivers" in isolation calls almost anything
    *  heading-shaped a heading; surrounding prose is the real discriminator). */
   precedingText: string;
   followingText: string;

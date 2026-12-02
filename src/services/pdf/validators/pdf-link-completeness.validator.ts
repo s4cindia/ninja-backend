@@ -11,7 +11,7 @@
  * annotations) and to the rest of this codebase, since nothing else scans
  * prose TEXT CONTENT for URL patterns.
  *
- * Real incident: Curiel_187961_CSHP.pdf has ZERO annotations of any kind
+ * Real incident: X3.pdf has ZERO annotations of any kind
  * anywhere in the document (confirmed via direct pikepdf inspection --
  * page.get('/Annots') is empty on every page) despite ~200 reference-list
  * citation URLs rendered as plain, unstyled prose text (near-black,
@@ -71,9 +71,9 @@ const MIN_LINK_TEXT_LENGTH = 10;
 // wired up yet (matching "Figure 2" to a specific numbered Figure struct
 // element wasn't investigated) -- they stay manual-review-only today.
 //
-// Prefix alternation widened beyond "see" (S4 QC, Karsaklian_189165,
-// 2026-11-20): the SAME document's own page 51 reads "...the five
-// negotiation dilemmas in Figure 5.1. Every negotiator...", referencing
+// Prefix alternation widened beyond "see" (S4 QC, T1,
+// 2026-11-20): the SAME document's own page 51 reads a sentence ending
+// "...in Figure 5.1. ...", referencing
 // the exact Figure 5.1 shown on the very next page -- a real,
 // undetected cross-reference, just phrased without "see". "in"/"shown
 // in"/"illustrated in" are the other common prose constructions for
@@ -92,9 +92,9 @@ const CROSS_REFERENCE_RE = /\b(?:see|shown in|illustrated in|in)\s+(chapter|sect
 
 // In-text citations -- "(Author, Year)", "(Author and Author2, Year)",
 // "(Author Year)" (no comma), optionally with a disambiguating suffix
-// letter ("2025b") and/or a trailing page locator ("(Kotler 1999, 13)") --
+// letter ("2025b") and/or a trailing page locator ("(Author 1999, 13)") --
 // confirmed real via direct inspection of
-// Karsaklian_189165_9781606497623.pdf's own body text: 20 real, single-
+// T1.pdf's own body text: 20 real, single-
 // text-item citations found across pages 46-149, EVERY one matching
 // EXACTLY ONE entry in this document's own reference list (pages 181-184,
 // each a raw /REF-tagged struct element -- see pdf-structure-writer.
@@ -120,7 +120,7 @@ const INDEX_RAW_TAGS = new Set(['IDX1', 'IDX1F', 'IDX2', 'IDX3']);
 
 // A trailing (or whole-line) comma-separated list of page numbers/ranges --
 // the shape every real index entry's own page-reference tail takes on
-// Karsaklian_189165_9781606497623.pdf (e.g. "Advertising, 1, 2, 5, 9, 11,
+// T1.pdf (e.g. "Advertising, 1, 2, 5, 9, 11,
 // 15, 19, 32," wrapping onto a continuation line "41, 64, 90, 111", or a
 // single-number tail like "strategy, 56"). Deliberately loose (this feeds
 // ONE aggregated, detect-only issue -- see INDEX-ENTRY-MISSING-PAGE-LINK's
@@ -258,7 +258,7 @@ class PdfLinkCompletenessValidator {
     // genuine line-wrap continuation and the START OF THE NEXT, UNRELATED
     // CITATION are geometrically indistinguishable -- both are a new line
     // starting at the same left margin. Confirmed live on
-    // Curiel_187961_CSHP.pdf: a geometry-based join produced garbage like
+    // X3.pdf: a geometry-based join produced garbage like
     // "https://doi.org/10.1093/bjsw/bcad186Canadian" (silently concatenating
     // one citation's URL with the NEXT citation's author name) and
     // "...Standards-for-Practice...v2-7.pdfBaker" -- actively wrong, not

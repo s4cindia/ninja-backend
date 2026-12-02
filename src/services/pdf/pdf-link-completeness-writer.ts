@@ -3,7 +3,7 @@
  *
  * pdf-link-completeness.validator.ts finds URL-shaped PLAIN TEXT with no
  * underlying Link annotation at all (see that file's own doc comment --
- * Curiel_187961_CSHP.pdf has zero /Annots anywhere, despite ~200 reference-
+ * X3.pdf has zero /Annots anywhere, despite ~200 reference-
  * list citation URLs rendered as ordinary prose). Fixing this means
  * creating a real /Link annotation plus a matching /Link structure element
  * around just the URL's own text -- but that text is already part of an
@@ -19,7 +19,7 @@
  * and you corrupt the REMAINING text too, not just fail to fix the link.
  *
  * CORRECTION (2026-11-06, after a full-document sweep against the real
- * Curiel_187961_CSHP.pdf's own 209 real LINK-MISSING-ANNOTATION issues --
+ * X3.pdf's own 209 real LINK-MISSING-ANNOTATION issues --
  * superseding an earlier, overconfident version of this comment that
  * generalized from only 3 hand-picked pages): the URL arrives as its own
  * CLEAN run of text-show operators -- no other prose sharing an operator
@@ -85,11 +85,11 @@ const TEXT_SHOW_OPS = new Set(['Tj', 'TJ', "'", '"']);
  * CORRECTION (2026-11-06): an earlier version of this comment claimed
  * treating each raw byte as its own Latin-1 character was "correct for the
  * simple/WinAnsi-encoded body text this targets" -- wrong, confirmed live:
- * Curiel_187961_CSHP.pdf's own embedded Type1 fonts encode typographic
+ * X3.pdf's own embedded Type1 fonts encode typographic
  * ligatures (fi, fl, ff, Th) as custom single-byte glyph codes (standard
  * PDF subsetting), which a raw-byte-as-Latin-1 assumption decodes as a
  * control character instead of the real 2-letter text -- confirmed as the
- * exact cause of 11/209 of Curiel's own real LINK-MISSING-ANNOTATION
+ * exact cause of 11/209 of X3's own real LINK-MISSING-ANNOTATION
  * issues being "not found at all" rather than correctly located (the URL
  * genuinely exists on the page; the decode of it was just wrong). See
  * decodeTextShowOperands's own GlyphTextResolver parameter for the fix.
@@ -334,7 +334,7 @@ const LINE_BREAK_OPS = new Set(['Td', 'TD', 'T*', 'Tm', 'BT', 'ET']);
 // decode can be resolved under the RIGHT font -- a document routinely
 // switches fonts mid-paragraph (e.g. Regular vs Italic for an inline
 // citation), and the two can use entirely different byte-code assignments
-// for the same ligature (confirmed live: Curiel_187961_CSHP.pdf's own
+// for the same ligature (confirmed live: X3.pdf's own
 // ACaslonPro-Regular and ACaslonPro-Italic subsets assign DIFFERENT byte
 // codes to the same "ff" ligature -- each subsetted font gets its own
 // independent encoding, so there is no fixed, reusable code->text table;
@@ -465,7 +465,7 @@ export function findEnclosingTagSpan(content: string, position: number): Enclosi
       // let a LATER, unrelated BDC (one that opens only after `position`,
       // and so cannot possibly enclose it) get mistaken for the target on
       // the next iteration. Real bug this guards against, caught against
-      // Curiel_187961_CSHP.pdf's own content stream: a naive version left
+      // X3.pdf's own content stream: a naive version left
       // target unset and kept scanning when stack was momentarily empty,
       // then latched onto the next real tag it saw opening further down the
       // page -- reporting an "enclosing" span whose own contentStart sat
@@ -498,7 +498,7 @@ export function findEnclosingTagSpan(content: string, position: number): Enclosi
  * shape this distinguishes: when a URL is the last citation's own last
  * piece of text inside a /P span, the only thing between the match's own
  * end and the enclosing EMC is the text object's own closing `ET` (every
- * real page in Curiel_187961_CSHP.pdf wraps its entire /P span's content in
+ * real page in X3.pdf wraps its entire /P span's content in
  * one BT...ET) -- real, necessary PDF syntax, but not content needing its
  * own struct-tree reattachment. A byte-presence check alone (mirroring
  * buildArtifactSplitEdits's own `seg.end < nextBoundary`) would reopen a
@@ -875,7 +875,7 @@ export function buildUrlSubstringSplice(
 // CANDIDATES for artifact-span splitting, where a raw, occasionally-wrong
 // ligature byte never changed the answer). Matching a citation's own author
 // surname against this document's real /REF entries needs the OPPOSITE
-// trade-off -- confirmed live on Karsaklian_189165_9781606497623.pdf's own
+// trade-off -- confirmed live on T1.pdf's own
 // real bibliography: "Hoffman, D., and T. Novak 2018" decodes as
 // "Ho\u001bman" (the "ff" ligature collapsed to a single raw byte) without a
 // resolver, which would silently break matching citation text "Hoffman" --

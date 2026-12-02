@@ -138,10 +138,10 @@ type CaptionAttachOutcome =
 // ever needs to know "is this an index-shaped custom tag at all".
 //
 // `[-_]?` between "IDX" and the digit -- confirmed real on
-// Zaidi_189320_9781685691233's own /RoleMap: its real index entries are
+// X7's own /RoleMap: its real index entries are
 // named /IDX-1, /IDX-2, /IDX-3 (374 elements total: 103+198+73), a hyphen
 // variant the original digit-immediately-after-IDX pattern (built against
-// Karsaklian_189165_9781606497623's own un-hyphenated /IDX1 convention)
+// T1's own un-hyphenated /IDX1 convention)
 // never matched -- ROLEMAP-INDEX-FLATTENED correctly DETECTED all 374 as
 // degenerate (pdf-rolemap-integrity.validator.ts's own INDEX_PATTERN,
 // /^IDX/i, is prefix-only and already tolerant of this), but
@@ -245,7 +245,7 @@ export class PdfStructureWriterService {
   /**
    * Reads /StructTreeRoot's own /RoleMap, if any: a dict of custom tag name
    * -> standard tag name (PDF32000-1:2008 §14.7.4.3). Confirmed live on a
-   * real Math_Weir_PDF.pdf incident: its headings are tagged with the
+   * real T2.pdf incident: its headings are tagged with the
    * publisher's own custom role names (/a, /b, /c, /cn, /ct, /cptitle,
    * /fmbmct -- 290 elements total), mapped to /H1-/H4 via a RoleMap --
    * fixHeadingHierarchy/fixMultipleH1 matched raw /S values only and so saw
@@ -373,7 +373,7 @@ export class PdfStructureWriterService {
    * an array, strictly more restrictive than necessary once those two
    * methods learned to promote a matching scalar (see their own doc
    * comments for the real, confirmed-live gap this closes: 6 of
-   * Karsaklian_189165_9781606497623's own 156 real actualtext-missing-
+   * T1's own 156 real actualtext-missing-
    * mcid-fix candidates permanently declined on exactly this shape).
    */
   private kContainsChild(k: PDFObject | undefined, targetRef: PDFRef): boolean {
@@ -405,7 +405,7 @@ export class PdfStructureWriterService {
    * preserves reading-order proximity to a specific existing sibling --
    * needed when a document's whole body sits under one flat root container
    * rather than nested per-page/per-section containers (Slice 2d finding,
-   * confirmed live: Math_Kim's /Document node has 2000+ direct children
+   * confirmed live: X2's /Document node has 2000+ direct children
    * spanning the entire book; appendToKids there would place new content
    * at the very end of the WHOLE DOCUMENT's reading order regardless of
    * which page it's actually on). Throws rather than guessing when afterRef
@@ -417,7 +417,7 @@ export class PdfStructureWriterService {
    * array with newRef appended -- exactly as safe as appendToKids already
    * does for its own "no array yet" case, since afterRef is, by
    * construction, this parent's one and only child. Previously declined
-   * outright; real, confirmed-live gap (6 of Karsaklian_189165_9781606497623's
+   * outright; real, confirmed-live gap (6 of T1's
    * own 156 real actualtext-missing-mcid-fix candidates, all this exact
    * shape) -- see kContainsChild's own doc comment.
    */
@@ -649,7 +649,7 @@ export class PdfStructureWriterService {
    * mutates, and one that can disagree with it (this codebase's own
    * pre-existing, documented architectural gap, issue #561).
    *
-   * Real incident, Math_Nikitopoulos_PDF.pdf (2026-09-25): 2 of 3 real
+   * Real incident, T5.pdf (2026-09-25): 2 of 3 real
    * MATTERHORN-15-002 tables (12x5 and 53x3) were routed to AI-guidance-only
    * because findRegularHeaderRowIndex said "not eligible", even though this
    * exact struct-tree check finds a clean, regular header row and the
@@ -833,7 +833,7 @@ export class PdfStructureWriterService {
    * regression -- but it does so by stripping /S from a node that still
    * owns a real MCID /ParentTree still points at, leaving that specific
    * piece of real content with NO owning struct element at all. Confirmed
-   * live on job oxs0RDh-mI5XfubDGuqpW (the Altman re-run after this
+   * live on job oxs0RDh-mI5XfubDGuqpW (the X13 re-run after this
    * method's first version shipped): 97 citation/cross-reference-link
    * fixes declined with "Enclosing struct element is no longer reachable
    * from the structure tree root after splicing" -- every one of them
@@ -1790,7 +1790,7 @@ export class PdfStructureWriterService {
    * structure (ISO 32000-1 Table 333).
    *
    * One level shallower than fixIndexStructure's /Index > /L > /LI > /LBody
-   * build, because -- confirmed real on Karsaklian_189165_9781606497623.pdf,
+   * build, because -- confirmed real on T1.pdf,
    * both of its real TOC pages -- a TOC row is already exactly ONE existing
    * struct element: its own /K already bundles title + dot-leader + label
    * MCIDs together (e.g. one /CFM element with /K [36,37,38] for a row
@@ -1906,7 +1906,7 @@ export class PdfStructureWriterService {
    * need, in exactly ONE traverseStructTree pass instead of one pass per
    * row, per gap-entry, and per /Link-wrapper walk-up.
    *
-   * Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf, 377 pages) had 81 of
+   * Real incident, 2026-11-28: T2 (T2.pdf, 377 pages) had 81 of
    * its pages misdetected as TOC pages (TocDetector false-positive, fixed
    * separately), and fixTocStructure's lack of any index meant each of
    * those pages' own TOC-row candidates re-walked the ENTIRE struct tree
@@ -2036,7 +2036,7 @@ export class PdfStructureWriterService {
       // comment), so once that /Link exists, it becomes the only element
       // whose own /K directly contains labelMcid; the row's real owner,
       // one level up, is never found at all. Confirmed real on
-      // Karsaklian_189165_9781606497623.pdf (job had already run a
+      // T1.pdf (job had already run a
       // TOC-LINK-MISSING round before this one): the row's /CFM element's
       // own /K is [36, 37, 38, ref(/Link)], and that /Link's own /K is
       // [89, ...] -- every single row on the page declined before this
@@ -2073,7 +2073,7 @@ export class PdfStructureWriterService {
       // way to tell them apart is whether something else on the page
       // actually, provably owns that gap.
       //
-      // Confirmed real on Karsaklian_189165_9781606497623.pdf's own page 9:
+      // Confirmed real on T1.pdf's own page 9:
       // the first figure row's gap is TWO elements' worth, not one -- the
       // page's own /FRMH heading (MCID 89) AND the "List of Figures" /H1A
       // sub-heading (MCID 90) both precede it. explainGapWithOtherElements
@@ -2505,7 +2505,7 @@ export class PdfStructureWriterService {
    * callers (resolveCitationDestination below) that are guessing at a
    * conventional custom-style NAME, not reading it back out of this
    * document's own /RoleMap dict the way fixDegenerateRoleMapEntry does.
-   * Confirmed real on Whiting_186772_E9778: its own bibliography uses the
+   * Confirmed real on T3: its own bibliography uses the
    * lowercase custom style "/ref" (454 occurrences, role-mapping to generic
    * /P) -- findRawTaggedElements(doc, structRoot, 'REF') found zero matches
    * on this document even though a real, usable reference list exists,
@@ -3275,7 +3275,7 @@ export class PdfStructureWriterService {
           continue;
         }
         // Try every nearby-text MCID candidate, nearest first, not just the
-        // single closest one (real investigation finding, Whiting/Zaidi
+        // single closest one (real investigation finding, T3/X7
         // jobs, 2026-11-20: the single nearest MCID can itself be orphaned
         // -- opened in the content stream but never linked into the
         // structure tree -- even while OTHER real tagged content sits a
@@ -3432,7 +3432,7 @@ export class PdfStructureWriterService {
           }
           // /A/BBox, matching the shape every correctly-tagged (InDesign-
           // native) /Figure in a real document already carries. Real
-          // incident (Karsaklian_189165_9781606497623.pdf, 2026-11-09): PAC
+          // incident (T1.pdf, 2026-11-09): PAC
           // flagged "'Figure' element on a single page with no bounding box"
           // for all 4 Figures this method had created -- it never wrote /A
           // at all, even though img.position already carries the exact
@@ -3593,7 +3593,7 @@ export class PdfStructureWriterService {
    * AFTER the document's own main flow container despite its own content
    * range falling entirely inside that container's span -- see
    * reading-order-float.ts's own header comment for the full real
-   * incident (Karsaklian_189165_9781606497623.pdf, S4 Carlisle manual QC
+   * incident (T1.pdf, S4 Carlisle manual QC
    * Round 2 item #2, informally described as "highlight tags... grouped
    * at the end of the document") and exact detection algorithm.
    *
@@ -3617,7 +3617,7 @@ export class PdfStructureWriterService {
    * matching every other insertIntoKidsAfter call site in this file.
    *
    * The /P update was missing from the first shipped version -- real,
-   * confirmed-live regression (Karsaklian_189165_9781606497623.pdf's own
+   * confirmed-live regression (T1.pdf's own
    * PAC re-run after this fix applied): veraPDF's "Structure element
    * refers to a different parent than the actual parent" checkpoint
    * flagged exactly the 49 relocated elements (Story/Figure/TX/H2/TXL),
@@ -3926,8 +3926,8 @@ export class PdfStructureWriterService {
    * content is Artifact, not a Figure with an empty description -- PAC
    * treats an explicitly-empty /Alt the same as a genuinely missing one.
    *
-   * Real incident (Karsaklian_189165_9781606497623.pdf, 2026-11-09): refs
-   * 4120/4121 (a BATNA/ZOPA negotiation-box background card graphic, built
+   * Real incident (T1.pdf, 2026-11-09): refs
+   * 4120/4121 (a definition-box background card graphic, built
    * by buildFigureFromImage, correctly classified decorative by Gemini --
    * the real informational text is separate, already-tagged vector text
    * layered on top) both flagged "Alternative text missing for Figure"
@@ -4353,7 +4353,7 @@ export class PdfStructureWriterService {
    * "success" without ever touching the table it was actually about.
    *
    * Does NOT assume row 0 is the real header row -- confirmed wrong on real
-   * Math_Kim data: many real tables have one or more LEADING rows that are
+   * X2 data: many real tables have one or more LEADING rows that are
    * a running page header or a table caption/title merged into a single
    * spanning cell (real content, e.g. "Table 3.1.1. Math Navigation Chart"),
    * pushing the genuine header row (e.g. "Steps" | "New Problem") down to
@@ -4363,7 +4363,7 @@ export class PdfStructureWriterService {
    * rows sharing that count) and promotes the first of the first
    * MAX_LEADING_ROWS_TO_SKIP rows whose own cell count matches it, instead
    * of unconditionally targeting row 0. Confirmed via direct measurement:
-   * this correctly locates a real header row for 65/101 (64%) of Math_Kim's
+   * this correctly locates a real header row for 65/101 (64%) of X2's
    * actual MATTERHORN-15-002 tables (was 0/101 when hardcoded to row 0).
    *
    * @param issues - MATTERHORN-15-002 AuditIssues (simple tables only)
@@ -4694,7 +4694,7 @@ export class PdfStructureWriterService {
         // TH-cell count exactly, is the same column-header row repeated
         // mid-table for long-table readability -- not a data row, and not
         // a two-level group/sub-column header block either. Confirmed real
-        // on Math_Weir_PDF.pdf: 3 of its 5 remaining TABLE-HEADER-MISSING-
+        // on T2.pdf: 3 of its 5 remaining TABLE-HEADER-MISSING-
         // SCOPE tables repeat their header row once (row 34) or twice
         // (rows 34 and 68) every ~34 data rows, accounting for 27 of the
         // 33 real missing-/Scope cells -- retagMultiLevelTableHeaders's
@@ -4713,7 +4713,7 @@ export class PdfStructureWriterService {
         // Row 0 a LONE spanning TH (a table title/caption, not a real
         // per-column header) immediately followed by a full-width TH row --
         // that second row is the actual column-header row, not row 0.
-        // Confirmed real on Whiting_186772 (4 tables, identical shape): row
+        // Confirmed real on T3 (4 tables, identical shape): row
         // 0 is always a single TH; row 1 is always 2 TH cells describing
         // the table's 2 data columns. Column 0 of row 1 is already covered
         // by the existing isHeaderCol check below regardless of this flag;
@@ -4812,7 +4812,7 @@ export class PdfStructureWriterService {
    * blocks with Headers/IDs association — Matterhorn 15-003's OTHER
    * accepted table organization, alongside plain Scope — closing the exact
    * gap fixTableHeaderScope's own "outside row 0/column 0" bail exists to
-   * document. Confirmed real on Math_Weir_PDF.pdf: every one of its 20
+   * document. Confirmed real on T2.pdf: every one of its 20
    * residual tables (215 TH cells) shares ONE recurring shape — a corner
    * plus a single group-header cell in one row, immediately followed by a
    * row-label cell plus N sub-column-header cells in the next row —
@@ -4840,7 +4840,7 @@ export class PdfStructureWriterService {
    * geometry instead (see mapSubColumnsToGroupsByGeometry); any other
    * shape (a partial mix, or spans that don't add up) is genuinely
    * ambiguous and the block is left entirely untouched rather than
-   * guessing. Confirmed real on Math_Weir_PDF.pdf: most blocks have
+   * guessing. Confirmed real on T2.pdf: most blocks have
    * exactly one group cell, which trivially "spans" every sub-column with
    * no ambiguity at all; table_p269_0 ("TABLE 16.4", 3 groups —
    * "Good"/"Average"/"Poor" — each covering an "Observed"/"Expected" pair,
@@ -4937,7 +4937,7 @@ export class PdfStructureWriterService {
    * Maps each real sub-column position (0-based) to the index (into
    * block.groupIndices) of the group cell that covers it. A single group
    * cell trivially covers every sub-column — the shape confirmed for most
-   * real blocks found on Math_Weir_PDF.pdf. Multiple group cells are
+   * real blocks found on T2.pdf. Multiple group cells are
    * mapped in one of two ways:
    *   1. Every group cell carries an explicit /ColSpan and those spans sum
    *      exactly to the sub-column count — used verbatim.
@@ -4949,7 +4949,7 @@ export class PdfStructureWriterService {
    *      groupCount === 0) with no positional evidence at all — a table
    *      with, say, 1 and 3 real sub-columns under two groups would also
    *      pass that check and get an incorrect 2-2 split reported as
-   *      success. Confirmed real on Math_Weir_PDF.pdf's table_p269_0: 3
+   *      success. Confirmed real on T2.pdf's table_p269_0: 3
    *      groups ("Good"/"Average"/"Poor"), 6 sub-columns ("Observed"/
    *      "Expected" ×3), no /ColSpan anywhere — the geometry path resolves
    *      it correctly using each header's own rendered X-position, not an
@@ -4999,7 +4999,7 @@ export class PdfStructureWriterService {
    * sub-column is assigned to whichever group header's own real X center is
    * CLOSEST (nearest-neighbor by absolute distance) — not "the nearest
    * group to its left," which was this method's first, incorrect attempt:
-   * confirmed real on Math_Weir_PDF.pdf's table_p269_0 that a group header
+   * confirmed real on T2.pdf's table_p269_0 that a group header
    * (e.g. "Average") is CENTERED over its own two sub-columns, so its own
    * anchor sits numerically BETWEEN its "Observed" and "Expected"
    * sub-headers, not to the left of both — a "nearest to the left" rule
@@ -5011,7 +5011,7 @@ export class PdfStructureWriterService {
    *
    * A GROUP-header cell with zero MCIDs (collectCellMcids finds no bound
    * content at all) is treated as a legitimate blank spacer, not missing
-   * evidence: confirmed real on the Whiting job's table_p87_0/table_p205_0
+   * evidence: confirmed real on the T3 job's table_p87_0/table_p205_0
    * (both genuine two-level headers per classifyHeaderBlock, each with
    * one or more group cells carrying no label at all — e.g. a lone
    * unlabeled column standing next to a real banner that covers the
@@ -5103,7 +5103,7 @@ export class PdfStructureWriterService {
    * Fills in a virtual X center for each BLANK group-header cell (zero
    * MCIDs — a legitimate spacer, not malformed structure: see
    * mapSubColumnsToGroupsByGeometry's own doc comment for the real
-   * Whiting-job shape this closes). Each blank group's purely structural
+   * T3-job shape this closes). Each blank group's purely structural
    * slot (its 0-based position among the other group cells) is mapped
    * proportionally onto the real sub-column centers' own index range, and
    * its virtual center is set to the actual real sub-column center AT
@@ -5131,7 +5131,7 @@ export class PdfStructureWriterService {
    * numbers, array entries, MCR dict /MCID values (resolving indirect
    * refs, mirroring structElemHasMcid's own resolution), AND, up to
    * `maxDepth` levels, a nested CHILD STRUCT ELEMENT's own /K. Confirmed
-   * real and necessary on Math_Weir_PDF.pdf's table_p269_0: a header TH
+   * real and necessary on T2.pdf's table_p269_0: a header TH
    * cell's own /K is not a bare MCID at all, but a ref to an InDesign
    * `/tsp` ("text span") struct element one level down, whose OWN /K is
    * the real MCID -- an earlier version of this method that only looked at
@@ -5367,14 +5367,14 @@ export class PdfStructureWriterService {
    * setting /K on the struct elements these refs point to; this method has
    * no opinion on that and doesn't need to look at it.
    *
-   * Live-confirmed shape (Math_Kim): /StructTreeRoot's /ParentTree is an
+   * Live-confirmed shape (X2): /StructTreeRoot's /ParentTree is an
    * INDIRECT dict with an inline /Nums number-tree array (flat
    * [key1, value1, key2, value2, ...], ascending by key). A page's own
    * /StructParents integer (read from the page dict here -- NEVER assumed
-   * to equal pageNumber - 1, even though that happens to hold on Math_Kim)
+   * to equal pageNumber - 1, even though that happens to hold on X2)
    * is the key. The matching value is itself an inline PDFArray of refs,
    * positionally indexed by MCID (value[3] = the struct element owning MCID
-   * 3 on that page) -- confirmed live against Math_Kim page 25's real
+   * 3 on that page) -- confirmed live against X2 page 25's real
    * 12-entry array, including duplicate refs where multiple MCIDs share one
    * owning element (e.g. several marked-content spans under one /Span).
    *
@@ -5415,7 +5415,7 @@ export class PdfStructureWriterService {
    * walks /Kids, at any depth, to the leaf whose /Limits covers the page's
    * key, and extendParentTree's own append/insert logic runs against that
    * leaf's /Nums exactly as it would against a flat root /Nums. Confirmed
-   * against a real document (Karsaklian_189165): 5 leaves, /Limits
+   * against a real document (T1): 5 leaves, /Limits
    * [0,31]/[32,63]/[64,95]/[96,127]/[128,177], 178 entries total -- fixing
    * 11 permanently-failed link-missing-annotation-fix suggestions that
    * previously declined outright (PR #551's original "real, separate work"
@@ -5483,7 +5483,7 @@ export class PdfStructureWriterService {
    *
    * A page can be missing /StructParents entirely -- not a malformed
    * document, just a page the original tagging pass never touched at all
-   * (real investigation finding, Whiting/Zaidi jobs, 2026-11-20: a wholesale-
+   * (real investigation finding, T3/X7 jobs, 2026-11-20: a wholesale-
    * untagged page, e.g. a late-inserted plates section, with zero MCIDs
    * anywhere in its own content stream). This used to throw unconditionally;
    * now it allocates a brand-new key (1 + the highest key used ANYWHERE in
@@ -5581,7 +5581,7 @@ export class PdfStructureWriterService {
    * a scan of the content stream's own text (pageContentMcids,
    * insertMarkedContentSpans's own default allocation) can then undercount
    * the real next-available MCID. Real incident
-   * (Karsaklian_189165_9781606497623.pdf, page 74, 2026-11-09):
+   * (T1.pdf, page 74, 2026-11-09):
    * buildFigureFromImage's content-stream-derived "next MCID" computed
    * 2557, but the page's real /ParentTree array already had 2559 entries
    * (slots 2557/2558 claimed by an earlier ACTUALTEXT-MISSING-MCID fix that
@@ -5777,7 +5777,7 @@ export class PdfStructureWriterService {
    * Slice 2d finding): naively appending to the trivial decorative box's
    * own parent (the box findTargetTable resolves the issue's element id
    * to) is WRONG for a document whose whole body sits under one flat root
-   * container -- confirmed live against Math_Kim: the trivial box's parent
+   * container -- confirmed live against X2: the trivial box's parent
    * is /Document with 2000+ direct children spanning the ENTIRE book, and
    * appendToKids always appends at the very END of that array. Blindly
    * appending there would place the new Table at the end of the WHOLE
@@ -6062,7 +6062,7 @@ export class PdfStructureWriterService {
           // /Table alongside the newly-inserted one means the walk now finds
           // TWO /Table elements where it used to find one, shifting every
           // LATER same-page /Table's FIFO position by one -- confirmed live
-          // against Math_Kim: the flagged issue stayed flagged (still paired
+          // against X2: the flagged issue stayed flagged (still paired
           // to the untouched old box) while an UNRELATED table on the same
           // page got its structural match corrupted to the new table's own
           // shape. Deleting removes the box from the walk's /Table count
@@ -6271,7 +6271,7 @@ export class PdfStructureWriterService {
    * box -- see pdf-table.validator.ts's isGenuinelyTabularDespiteTrivial
    * Match), and that distinction lives entirely in LAYOUT-analysis data
    * this writer has no access to. A structural-only sweep can't tell the
-   * two apart, and confirmed live against Math_Kim that it doesn't just
+   * two apart, and confirmed live against X2 that it doesn't just
    * "also fix" -001 boxes -- it actively regresses them: once the
    * underlying box is retagged away from /Table, pdf-table.validator.ts's
    * own tagged-PDF matching discards the now-unmatched LAYOUT candidate as
@@ -6296,7 +6296,7 @@ export class PdfStructureWriterService {
    * now collects every table-artifact-fix issue from the same approval
    * batch and calls this once with all of them, before any other fix in
    * that batch runs, rather than looping one issue per call (CodeRabbit/
-   * Codex finding on PR #547; confirmed live -- 6 of 49 real Math_Kim
+   * Codex finding on PR #547; confirmed live -- 6 of 49 real X2
    * cases failed under naive one-issue-at-a-time positional targeting).
    * The single-suggestion controller endpoint has no such batch to collect
    * (each HTTP request only knows about the one suggestion it's applying)
@@ -6309,7 +6309,7 @@ export class PdfStructureWriterService {
    *
    * Deletes the target element outright (via deleteElement) rather than
    * retagging it to /S /Artifact -- a real PAC/axesPAC report against a
-   * remediated Farrar 2E PDF found this fix's ORIGINAL design (rename to
+   * remediated T4 2E PDF found this fix's ORIGINAL design (rename to
    * Artifact, bound to the PDF 2.0 structure namespace via /NS so the
    * non-standard type would be spec-valid per ISO/TS 32005:2023) still
    * failing every time as "Non-standard structure type Artifact is neither
@@ -6322,7 +6322,7 @@ export class PdfStructureWriterService {
    * anyway). /Artifact was never meant to be a structure-tree element type
    * in the first place (PDF 1.7/ISO 32000-1: it's solely a content-stream
    * marked-content tag, a different mechanism); every target this fix has
-   * ever been confirmed to touch -- all 5 live Farrar cases, and every
+   * ever been confirmed to touch -- all 5 live T4 cases, and every
    * existing unit-test fixture for this method -- has a /K-less TD (no
    * MCID, no painted content at all under it, confirmed via a direct
    * raw-object scan of the real remediated file finding zero orphaned
@@ -6336,7 +6336,7 @@ export class PdfStructureWriterService {
    * file" semantics deleteElement already documents -- but their own /P
    * is explicitly cleared first (detachDirectChildrenParentPointers, same
    * call buildTableFromLayout's rollback path already makes), NOT left
-   * pointing at the now-removed table. A real, live incident on Farrar
+   * pointing at the now-removed table. A real, live incident on T4
    * (2026-11-04) found that skipping this step recreates the exact
    * "/TR's /P names a real but unreachable /Table" shape
    * reattachOrphanedTableAncestor exists to repair -- which then
@@ -6392,7 +6392,7 @@ export class PdfStructureWriterService {
         // This method's own safety assumption (see its doc comment) is that
         // every confirmed-decorative target has a /K-less TD -- no MCID, no
         // painted content at all. Verify that directly rather than trusting
-        // the AI/heuristic classification blindly: a real, live Farrar case
+        // the AI/heuristic classification blindly: a real, live T4 case
         // (table_p15_0, 2026-11-04) broke that assumption -- its TD carries
         // a real MCID (painted content) -- and deleting it anyway produced
         // an infinite cycle, NOT the clean one-time removal PR #761 assumed
@@ -6420,7 +6420,7 @@ export class PdfStructureWriterService {
         // this, a row still pointing at this now-unreachable table via /P
         // is exactly the shape reattachOrphanedTableAncestor looks for and
         // will faithfully splice back into the tree -- confirmed live on
-        // Farrar: markTableAsArtifact and reattachTableRow's orphan-repair
+        // T4: markTableAsArtifact and reattachTableRow's orphan-repair
         // path were deleting and resurrecting the same page-15 table every
         // other Auto Mode round forever, each one undoing the other.
         this.detachDirectChildrenParentPointers(doc, target.dict.get(PDFName.of('K')));
@@ -6470,7 +6470,7 @@ export class PdfStructureWriterService {
    * exceptional case where rendered glyphs don't match the semantic text,
    * e.g. an image of text -- not for ordinary tagged body/heading content).
    *
-   * Real incident (Karsaklian_189165_9781606497623.pdf, 2026-11-16): every
+   * Real incident (T1.pdf, 2026-11-16): every
    * one of 69 real, correctly-tagged headings on this file came back null
    * from extractTextFromStructElem alone -- not because the headings were
    * unusual, but because that method was never able to read ordinary
@@ -6585,7 +6585,7 @@ export class PdfStructureWriterService {
 
     // Resolves custom role-mapped heading tags too -- see buildRoleMap's own
     // doc comment (added for fixHeadingHierarchy/fixMultipleH1's identical
-    // real Math_Weir_PDF.pdf incident). Without this, a document whose FIRST
+    // real T2.pdf incident). Without this, a document whose FIRST
     // heading is deliberately left under its original role name (e.g.
     // fixMultipleH1 always keeps the first H1 that way) would silently open
     // its generated bookmark outline on the SECOND heading, never the true
@@ -6740,7 +6740,7 @@ export class PdfStructureWriterService {
    * any EXISTING bookmark whose current title matches pdf-bookmark.validator
    * .ts's own GENERIC_TITLE_RE (the same regex that validator uses to flag
    * BOOKMARK-GENERIC-TEXT) -- confirmed real via all 67 bookmarks on
-   * Karsaklian_189165_9781606497623.pdf, every single one literally
+   * T1.pdf, every single one literally
    * "Section — p.25" / "Section — p.26" / etc.
    *
    * Unlike generateBookmarksFromHeadings (which builds a BRAND NEW /Outlines
@@ -6774,7 +6774,7 @@ export class PdfStructureWriterService {
    * Real text comes from resolveRealHeadingInfo (ActualText/Alt, falling
    * back to a real pdfjs MCID->text lookup) -- see its own doc comment for
    * why pdf-lib's ActualText/Alt-only lookup alone resolved zero of 69 real
-   * headings on Karsaklian_189165_9781606497623.pdf, which is the actual
+   * headings on T1.pdf, which is the actual
    * reason this method could never recover any of that file's 67 generic
    * bookmarks before, regardless of how many shared a page.
    */
@@ -7327,7 +7327,7 @@ export class PdfStructureWriterService {
    * each segment out into its own fresh /Span, leaving the decorative
    * drawing between them exactly as Artifact as it already was.
    *
-   * Confirmed live on Farrar_2E_Comp_188910.pdf: 9 of 16 remaining
+   * Confirmed live on T4.pdf: 9 of 16 remaining
    * "complex" oversized-Artifact pages have real swallowed text (two-
    * column glossary tables, section running heads, body paragraphs) mixed
    * with decorative grid lines/shading -- the other 7 are pure decorative
@@ -7675,7 +7675,7 @@ export class PdfStructureWriterService {
   /**
    * ARTIFACT-HIDES-ACTUALTEXT-SIBLING fix: retags each real-content letter
    * InDesign's own export mis-marked as /Artifact -- confirmed real on
-   * Karsaklian_189165_9781606497623 (991 occurrences, 156 pages; see
+   * T1 (991 occurrences, 156 pages; see
    * findArtifactWrappedActualTextSiblings's own doc comment for the full
    * defect and its discriminating signal). Pure content-stream
    * reclassification: /Span <</ActualText>> is marked-content-level-only
@@ -7752,7 +7752,7 @@ export class PdfStructureWriterService {
         // whatever that CONFIRMED encoding defines for the code (real,
         // recurring pattern: byte 149/0x95 = U+2022 BULLET under
         // WinAnsiEncoding, confirmed on two different fonts in
-        // WPVP_180188_9798986469300_txt.pdf, 2026-11-10 -- but the SAME
+        // X6.pdf, 2026-11-10 -- but the SAME
         // byte means 'i-dieresis' under MacRomanEncoding and is unassigned
         // under StandardEncoding, per font-encodings.ts's own tables, so
         // this reads the font's OWN declared encoding rather than assuming
@@ -7985,7 +7985,7 @@ export class PdfStructureWriterService {
    * generalizes the "same immediate parent" check fixActualTextMissingMcid
    * used to require before anchoring to a resolved neighbor.
    *
-   * Real incident (DuBrin_FOB_8e.pdf, confirmed live 2026-11-21): all 121
+   * Real incident (X5.pdf, confirmed live 2026-11-21): all 121
    * ACTUALTEXT-MISSING-MCID declines on this document were the exact same
    * shape -- a run's left and right tagged neighbors were sibling /LI
    * elements under the SAME /L, not unrelated content. The original check
@@ -8056,7 +8056,7 @@ export class PdfStructureWriterService {
    * exactly: resolves each run's own nearest EXISTING tagged neighbors by
    * content-stream position, requires left/right agreement, anchors the
    * new struct element as a sibling via insertIntoKidsBefore/After.
-   * Confirmed live on Karsaklian_189165_9781606497623's own page 12: no
+   * Confirmed live on T1's own page 12: no
    * tagged content precedes the running header at all (it's the first
    * thing on the page), so every run anchors via its right-hand neighbor
    * (the page's first real body paragraph) -- the left-candidate branch
@@ -8229,7 +8229,7 @@ export class PdfStructureWriterService {
    * clearly decisive -- deliberately asymmetric margins (a relative AND an
    * absolute floor) so a near-tie still declines rather than flipping on
    * measurement noise. NOT yet validated against a real ambiguous
-   * /PlacedPDF case: the 5 known live failures on Farrar all have this
+   * /PlacedPDF case: the 5 known live failures on T4 all have this
    * decline for a reason unrelated to a close geometric call (no sample
    * with genuinely close-but-decisive on-page distances has been available
    * to calibrate the margin below against) -- this is a reasoned starting
@@ -8476,9 +8476,9 @@ export class PdfStructureWriterService {
    * avoid a strict validator looking up /Artifact in /Properties and
    * failing with "Undefined property").
    *
-   * Confirmed real on Math_Weir_PDF.pdf: 55 of 88 real COLOR-CONTRAST
+   * Confirmed real on T2.pdf: 55 of 88 real COLOR-CONTRAST
    * issues are print-production slug-line text — Illustrator/InDesign
-   * job-tracking codes like "E9472/Weir/F02.01/746848/mh-R1", embedded by
+   * job-tracking codes like "J0000/Author/F02.01/000000/xx-R1", embedded by
    * the layout tool and never meant to be seen by ANY reader, sighted or
    * assistive (one even sits INSIDE a real /Figure's own marked-content
    * span, alongside the Figure's genuine image content). Distinguished
@@ -8542,7 +8542,7 @@ export class PdfStructureWriterService {
 
     // A run sitting at the page's top level (or nested only inside other
     // /Artifact tags) can be wrapped in place -- no real content is being
-    // nested inside anything. Confirmed live on Math_Weir_PDF.pdf: this
+    // nested inside anything. Confirmed live on T2.pdf: this
     // path alone resolves 0/55 real cases (see relocateAndWrapInvisibleText's
     // own doc comment) -- every real invisible slug-line run sits inside a
     // real /Figure's own tagged content instead.
@@ -8568,7 +8568,7 @@ export class PdfStructureWriterService {
    * Simply inserting `/Artifact BMC…EMC` around the run without moving it
    * would still leave it byte-range-nested inside the enclosing real tag's
    * own BDC…EMC span, the exact shape 01-003 flags -- confirmed real and
-   * universal on Math_Weir_PDF.pdf: ALL 55 real invisible-slug-line-text
+   * universal on T2.pdf: ALL 55 real invisible-slug-line-text
    * issues sit inside a /Figure's own marked-content span (the Illustrator/
    * InDesign "Place" pipeline embeds print-production job-tracking text
    * alongside the Figure's real image content, under ONE shared MCID), so
@@ -8592,7 +8592,7 @@ export class PdfStructureWriterService {
    *    convention).
    * 2. Self-contained block -- the text object must contain no drawing/
    *    graphics-state operator of its own beyond text-showing/positioning
-   *    (analyzeTextObjectForRelocation) -- true for every real Math_Weir
+   *    (analyzeTextObjectForRelocation) -- true for every real T2
    *    case (a self-contained `BT…ET`, sometimes sharing an OUTER `q…Q`
    *    with unrelated sibling content like a decorative border stroke, but
    *    never containing one itself).
@@ -8650,7 +8650,7 @@ export class PdfStructureWriterService {
 
     // The text object's own q…Q may establish a CLIP (e.g. `x y w h re W n`)
     // that clips it out of view entirely -- confirmed real and live on
-    // Math_Weir_PDF.pdf: a run whose baseline sits just below its own clip
+    // T2.pdf: a run whose baseline sits just below its own clip
     // rectangle's bottom edge renders as fully invisible black ink in its
     // original position, but becomes plainly visible real text once
     // relocated without that clip (caught by this method's own verify step
@@ -8892,7 +8892,7 @@ export class PdfStructureWriterService {
    * is a SINGLE, self-contained text-showing glyph -- e.g. a lone italic
    * variable letter ("V", "d") typeset as its own inline /Figure rather
    * than real paragraph text (an InDesign "PlacedGraphic" convention for
-   * embedded math notation). Confirmed real and live on Math_Weir_PDF.pdf:
+   * embedded math notation). Confirmed real and live on T2.pdf:
    * 219 of 437 struct-tree-only missing-alt Figures (50.1%) are exactly
    * this shape -- always exactly one Tj/TJ call, always exactly one
    * printable-ASCII character once non-printable bytes are excluded.
@@ -8920,7 +8920,7 @@ export class PdfStructureWriterService {
    * shading (`sh`), or an inline image (`EI`) -- confirmed real and live:
    * page 1's cover-image Figure (MCID 0) has a real embedded image
    * (`/Im0 Do`) AND an UNRELATED, still-uncorrected invisible print-
-   * production slug line ("E9472/Weir/Front_cover_inside/746841/mh-R1")
+   * production slug line ("J0000/Author/Front_cover_inside/000001/xx-R1")
    * both inside the same marked-content span -- exactly one readable
    * text-show call, which would otherwise pass every check above and
    * silently become the COVER IMAGE's own alt text. A Figure containing a
@@ -8993,7 +8993,7 @@ export class PdfStructureWriterService {
     const trimmed = extracted.trim();
     // CodeRabbit finding on PR #587, confirmed real (though not a live
     // regression -- every one of the 219 real cases already validated
-    // against Math_Weir_PDF.pdf is exactly one character): this method's
+    // against T2.pdf is exactly one character): this method's
     // own name and doc comment promise a SINGLE glyph, but only checked
     // "non-empty," not "exactly one character" -- a 2+-character fragment
     // (a short run of body text this method has no way to distinguish from
@@ -9003,7 +9003,7 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * QC brief Theme B1a (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+   * QC brief Theme B1a (internal 2026-11-23 QC brief):
    * does this specific marked-content span contain a real, readable
    * Tj/TJ/'/" text-show op -- used by ai-analysis.service.ts's
    * figureHasOverlaidContent to detect a Figure whose own span wraps BOTH
@@ -9065,7 +9065,7 @@ export class PdfStructureWriterService {
    * marked-content span, for the ~50% of real missing-alt-text Figures that
    * are NOT extractSingleGlyphAltText's single-glyph shape but a genuine
    * multi-fragment inline math expression -- confirmed real on
-   * Math_Weir_PDF.pdf: subscripted/superscripted statistical notation built
+   * T2.pdf: subscripted/superscripted statistical notation built
    * from several small Tj/TJ runs, mixed with undecodable custom-symbol-
    * font operator glyphs (SymbolMT, subset-remapped to generic glyph IDs
    * like /g184 with no ToUnicode and no semantic glyph name -- confirmed
@@ -9336,9 +9336,9 @@ export class PdfStructureWriterService {
    * Resolves the ParentTree "page array" (the flat list of MCID -> real-
    * content-or-StructElem entries for one page) for a given page number,
    * handling BOTH shapes confirmed real across this codebase's own
-   * documents: a flat /Nums array on /ParentTree itself (Math_Kim), and a
+   * documents: a flat /Nums array on /ParentTree itself (X2), and a
    * hierarchical /Kids number tree with per-node /Limits ranges
-   * (Math_Weir_PDF.pdf) -- unlike resolveParentTreeNumsArray (used by
+   * (T2.pdf) -- unlike resolveParentTreeNumsArray (used by
    * extendParentTree to WRITE a new entry), which deliberately bails on the
    * hierarchical shape since no confirmed-real case needed writing into one
    * yet, this is READ-ONLY and a genuinely different, simpler need: locating
@@ -9401,13 +9401,13 @@ export class PdfStructureWriterService {
   /**
    * Reattaches a figure caption's /Story wrapper into the structure tree --
    * see pdf-figure-caption-tree.validator.ts's own header comment for the
-   * real defect this fixes (confirmed on Math_Weir_PDF.pdf: 66 of 75 real
+   * real defect this fixes (confirmed on T2.pdf: 66 of 75 real
    * /fc caption StructElems tagged in the content stream and correctly
    * cross-referenced in /ParentTree, but never linked into any parent's /K
    * array -- invisible to any top-down reader). Handles TWO confirmed-real
    * reading-order conventions, tried in this order:
    *
-   * 1. Caption FOLLOWS its figure by MCID (Math_Weir_PDF.pdf: 66/66 real
+   * 1. Caption FOLLOWS its figure by MCID (T2.pdf: 66/66 real
    *    cases share one exact shape, verified before writing this fix
    *    rather than assumed):
    *
@@ -9427,7 +9427,7 @@ export class PdfStructureWriterService {
    *    real case) to the grandparent.
    *
    * 2. Caption PRECEDES its figure(s) by MCID -- no /Figure appears before
-   *    it anywhere on the page (confirmed real on Whiting_186772_E9778: 42
+   *    it anywhere on the page (confirmed real on T3: 42
    *    captions, every one of them MCID-numbered before the figure(s) they
    *    caption). This is NOT just the first convention with the search
    *    direction flipped -- the correct target is a different parent
@@ -9538,12 +9538,12 @@ export class PdfStructureWriterService {
 
         // Four attempts, tried in this priority order, each against
         // whichever neighbor(s) exist. Priorities 1-2 are the two original,
-        // separately-verified conventions (Math_Weir_PDF.pdf's 66/66
-        // "caption follows a single-figure /Sect" cases; Whiting_186772_
-        // E9778's 42/42 "caption precedes a figure-group /Sect" cases) --
+        // separately-verified conventions (T2.pdf's 66/66
+        // "caption follows a single-figure /Sect" cases; T3_
+        // T3's 42/42 "caption precedes a figure-group /Sect" cases) --
         // this preserves their exact existing priority and mechanics for
         // every already-passing real case. Priority 3 is a NEW
-        // generalization confirmed real on 7 further Whiting_186772_E9778
+        // generalization confirmed real on 7 further T3
         // cases round 2026-11-22): a multi-figure group's own /Sect is
         // ALREADY correctly captioned by a DIFFERENT /fc elsewhere on the
         // page (visible as an extra, non-Figure child already present), so
@@ -9603,7 +9603,7 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * Convention #1 (Math_Weir_PDF.pdf: 66/66 real cases): candidateFigureRef's
+   * Convention #1 (T2.pdf: 66/66 real cases): candidateFigureRef's
    * own direct parent must be a /Sect wrapping ONLY that figure (bare /K),
    * and that /Sect's own /P must be a genuine multi-child array container.
    * The caption's /Story is spliced in as a sibling immediately after the
@@ -9709,7 +9709,7 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * Convention #2 (Whiting_186772_E9778, confirmed on 42 "caption precedes
+   * Convention #2 (T3, confirmed on 42 "caption precedes
    * its figure(s)" cases and 7 further "caption follows a multi-figure
    * group whose /Sect already has a DIFFERENT caption attached" cases):
    * candidateFigureRef's own direct parent must be a self-contained
@@ -9849,7 +9849,7 @@ export class PdfStructureWriterService {
    * ParentTree-cross-referenced but was never linked into any parent's /K
    * array -- the same disconnection SHAPE as reattachFigureCaption's own
    * /fc-caption case, but structurally simpler: no multi-level Sect/Story
-   * climb needed. Confirmed real on Math_Weir_PDF.pdf (round 7 PAC report,
+   * climb needed. Confirmed real on T2.pdf (round 7 PAC report,
    * pages 73/136/137): all 8 real cases sit inside an already-correct,
    * flat /fc caption /K array (bare MCID numbers interleaved with nested
    * /Span refs, in strict left-to-right reading order) with an exact
@@ -9996,7 +9996,7 @@ export class PdfStructureWriterService {
    * ref-identity shape, not insertIntoKidsAfterMcid's bare-number shape.
    *
    * Confirmed real via direct struct-tree inspection of
-   * Farrar_2E_Comp_188910.pdf's remediated output: 5 disconnected /TD
+   * T4.pdf's remediated output: 5 disconnected /TD
    * elements, each with a clean one-slot gap at its own MCID position.
    *
    * Finding the containing /TR is NOT a direct port of
@@ -10079,7 +10079,7 @@ export class PdfStructureWriterService {
             }
             // The cell<->row link is already correct; the row's OWN /P may
             // name a real /Table that's itself just unreachable -- a
-            // confirmed real shape on Farrar (PR #754's fast-follow, now
+            // confirmed real shape on T4 (PR #754's fast-follow, now
             // closed with real recon data -- see
             // reattachOrphanedTableAncestor's own doc comment). A /TR
             // carries no MCID of its own (same reason rowPageAndMcid exists
@@ -10133,7 +10133,7 @@ export class PdfStructureWriterService {
         // never reachable from /StructTreeRoot. Confirmed live: exactly this
         // shape produced 5 real "Cell's /P and that parent's own /K
         // reference each other, but the parent itself is not reachable"
-        // failures on Farrar, reported by the OTHER branch -- this one
+        // failures on T4, reported by the OTHER branch -- this one
         // never caught its own version of the same defect before writing.
         if (!this.isReachableFromRoot(doc, finalContainerRef)) {
           results.push({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Natural reattachment point (/TR) is itself not reachable from the structure tree root -- declining rather than reporting a false success' });
@@ -10206,7 +10206,7 @@ export class PdfStructureWriterService {
    * Reattaches an existing, fully-built /Table-family element that is
    * itself unreachable from /StructTreeRoot -- NOT creating a new wrapper,
    * splicing the real one back in. Confirmed real shape on
-   * Farrar_2E_Comp_188910.pdf (PR #754's own fast-follow, now completed
+   * T4.pdf (PR #754's own fast-follow, now completed
    * with real recon data): 5 /Table elements with NO /P at all (never
    * linked to anything), each correctly pointed at BY their own /TR (whose
    * own /P already names the table), but never listed back in the table's
@@ -10308,7 +10308,7 @@ export class PdfStructureWriterService {
     const tableKRaw = tableDict.get(PDFName.of('K'));
     const resolvedK = tableKRaw instanceof PDFRef ? doc.context.lookup(tableKRaw) : tableKRaw;
 
-    // Confirmed real shape on Farrar: a genuinely never-linked /Table's own
+    // Confirmed real shape on T4: a genuinely never-linked /Table's own
     // /K is MISSING entirely (tableDict.get('K') is undefined), not even
     // an empty array -- it was never given one in the first place, not
     // emptied. Create a fresh one rather than bailing out.
@@ -10403,7 +10403,7 @@ export class PdfStructureWriterService {
    * already correctly linked to their own /TR (reattachTableCell finds
    * nothing to fix there), but the /TR itself was never linked into its
    * /Table's own /K array. Confirmed real via direct struct-tree
-   * inspection of Farrar_2E_Comp_188910.pdf's remediated output: of 5
+   * inspection of T4.pdf's remediated output: of 5
    * orphaned /TR elements (one per orphaned /TD's own row), 4 are cleanly
    * the missing FIRST (header) row of an otherwise fully-connected,
    * reachable /Table -- this writer's own scope. The 5th (a table with no
@@ -10558,7 +10558,7 @@ export class PdfStructureWriterService {
 
         if (candidates.length === 0) {
           // Document-flow fallback: this row may never have been wrapped in
-          // a dedicated /Table at all. Confirmed real case: Farrar page 15
+          // a dedicated /Table at all. Confirmed real case: T4 page 15
           // has a single-cell "table" whose content-stream BDC tag name is
           // informally /Table (the same tag-name-isn't-authoritative
           // pattern this file's Matterhorn 01-004 fix already had to
@@ -10839,7 +10839,7 @@ export class PdfStructureWriterService {
    * '"') -- latent since this fixer only ever resolved Latin-1-range
    * letters before; surfaced once its own confirmed-encoding ToUnicode
    * fallback started resolving real, confirmed non-Latin-1 characters
-   * like bullet (WPVP_180188_9798986469300_txt.pdf, 2026-11-10).
+   * like bullet (X6.pdf, 2026-11-10).
    * charCodeAt-based iteration already yields correct UTF-16BE code units
    * for an astral (surrogate-pair) character too -- no extra handling
    * needed.
@@ -10901,7 +10901,7 @@ export class PdfStructureWriterService {
    * wrote a new key into whatever ONE leaf resolveParentTreeNumsArray
    * happened to resolve for pageNumber, producing a leaf whose own /Nums
    * violated its own /Limits -- reproduced against a synthetic multi-leaf
-   * tree mirroring Karsaklian_189165's real shape before this fix existed.
+   * tree mirroring T1's real shape before this fix existed.
    */
   private appendAnnotationParentTreeEntry(doc: PDFDocument, pageNumber: number, structElementRef: PDFRef): number {
     this.resolveParentTreeNumsArray(doc, pageNumber);
@@ -11088,10 +11088,10 @@ export class PdfStructureWriterService {
    * this). Each font's own map is built at most once per call to this
    * method (cached by tag name) -- cheap insurance against a page with
    * several LINK-MISSING-ANNOTATION issues re-parsing the SAME font's CMap
-   * once per issue (real shape: Curiel_187961_CSHP.pdf's own page 102 has
+   * once per issue (real shape: X3.pdf's own page 102 has
    * 6).
    *
-   * Real incident this exists to fix: Curiel_187961_CSHP.pdf's own
+   * Real incident this exists to fix: X3.pdf's own
    * embedded Type1 subset fonts (ACaslonPro Regular/Italic) encode
    * typographic ligatures (fi, fl, ff, Th) as custom single-byte glyph
    * codes -- standard PDF subsetting, confirmed live (and confirmed NOT a
@@ -11351,7 +11351,7 @@ export class PdfStructureWriterService {
     // Deliberately NOT cross-checking the enclosing struct element's own /S
     // against splice.enclosingTag (the content-stream's own cosmetic BDC
     // tag-name literal) -- tried first, then removed as a real false-
-    // positive source, confirmed live on 34/209 of Curiel_187961_CSHP.pdf's
+    // positive source, confirmed live on 34/209 of X3.pdf's
     // own real cases. renameElement (used by fixHeadingHierarchy/
     // fixMultipleH1 to correct a heading-level gap) only ever updates the
     // struct dict's own /S -- it never touches the content stream's BDC tag
@@ -11368,7 +11368,7 @@ export class PdfStructureWriterService {
     // element to splice into, independent of what its /S happens to say.
     const originalK = enclosingDict.get(PDFName.of('K'));
     // Paragraph-ceiling follow-on (2026-11-06): confirmed live on
-    // Curiel_187961_CSHP.pdf that all 209 real issues sit in only 28
+    // X3.pdf that all 209 real issues sit in only 28
     // unique paragraphs, so requiring /K to STILL be a bare scalar meant
     // only the first URL per paragraph could ever be fixed -- every other
     // URL in the same paragraph declined here once the first fix widened
@@ -11399,7 +11399,7 @@ export class PdfStructureWriterService {
           // /MCID n>>, PDF32000 14.7.4.4 -- carries the same MCID a bare
           // number would, just in the explicit form some authoring tools
           // (confirmed real: Adobe InDesign's own /Story -> /TX export,
-          // Karsaklian_189165's real MCID 1844) use for content whose own
+          // T1's real MCID 1844) use for content whose own
           // page can differ from the struct element's default /Pg.
           // Matching on /MCID alone, no extra /Pg cross-check, mirrors
           // this file's own established structElemHasMcid -- the page
@@ -11479,7 +11479,7 @@ export class PdfStructureWriterService {
       // QC F-21 (Matterhorn 28-008/28-009, PDF32000-1:2008 §12.5/§14.8.4.2):
       // any page getting its first-ever annotation needs /Tabs=/S too, or
       // keyboard/screen-reader tab order is undefined on it -- confirmed
-      // real on T2 (Math_Weir_PDF.pdf, 2026-11-27): every one of the link-
+      // real on T2 (T2.pdf, 2026-11-27): every one of the link-
       // creation fixes below used to leave this unset, so the very
       // annotation meant to resolve one Matterhorn checkpoint tripped
       // TAB-ORDER-NOT-STRUCTURE on re-audit. Shared by every caller of this
@@ -11551,7 +11551,7 @@ export class PdfStructureWriterService {
    * the content-stream search text and the Action's own URI target).
    *
    * Scoped to real, measured data: a full sweep of
-   * Curiel_187961_CSHP.pdf's own 209 real LINK-MISSING-ANNOTATION issues
+   * X3.pdf's own 209 real LINK-MISSING-ANNOTATION issues
    * found the URL arrives as a clean, findUrlOperatorRun-locatable run in
    * 135/209 (64.6%) of cases, and findUrlSubstringRun locates a run (with a
    * real, verified-exact splice) for the remaining 74/209 (35.4%) --
@@ -11702,7 +11702,7 @@ export class PdfStructureWriterService {
       // somewhere unrelated must not match. A bare .startsWith(needle)
       // isn't enough on its own, though: "chapter 1" is also a string-
       // prefix of "chapter 10", "chapter 11", etc. Confirmed real on
-      // Karsaklian_189165_9781606497623.pdf -- its own "CHAPTER 1" (page 21)
+      // T1.pdf -- its own "CHAPTER 1" (page 21)
       // and "CHAPTER 10" (page 143) headings both matched a "chapter 1"
       // reference, so it declined as ambiguous even though only one heading
       // was ever the real target. needleBoundaryRe requires the character
@@ -11735,7 +11735,7 @@ export class PdfStructureWriterService {
       });
 
       // Pass 2 (async): resolve each candidate's REAL text. Real incident
-      // (Whiting_186772_E9778, confirmed live): this branch used to call
+      // (T3, confirmed live): this branch used to call
       // extractTextFromStructElem alone, the same incomplete lookup
       // generateBookmarksFromHeadings' own doc comment documents as unable
       // to read ordinary rendered-glyph text (no /ActualText or /Alt on an
@@ -11744,8 +11744,8 @@ export class PdfStructureWriterService {
       // own pdfjs MCID->text fallback) is the same fix already proven for
       // bookmark generation/title-regeneration on this exact class of
       // document -- confirmed to genuinely turn declines into real matches
-      // on Karsaklian_189165_9781606497623.pdf (0/10 chapters resolved
-      // before this fix, 9/10 after). Whiting_186772_E9778's own 55
+      // on T1.pdf (0/10 chapters resolved
+      // before this fix, 9/10 after). T3's own 55
       // remaining "in chapter N" references are a SEPARATE, correctly-
       // declined case this fix does not touch: that document's real
       // chapters are headed "PART I" / "OBJECTIVES" etc., never literally
@@ -11897,7 +11897,7 @@ export class PdfStructureWriterService {
    * CITATION-MISSING-LINK fix -- builds a real internal link (the same
    * /Link annotation + structure element machinery as
    * fixLinkMissingAnnotation/fixCrossReferenceLink, via
-   * buildLinkAnnotationFix) for an in-text citation ("(Karsaklian 2017)")
+   * buildLinkAnnotationFix) for an in-text citation ("(Author 2017)")
    * ONLY when it matches EXACTLY ONE raw /REF-tagged (case-insensitive --
    * see findRawTaggedElementsCaseInsensitive's own doc comment)
    * bibliography entry, document-wide -- same "bail rather than guess"
@@ -11943,9 +11943,9 @@ export class PdfStructureWriterService {
    * entry's own leaf MCIDs, collectLeafMcids), and checks it against
    * referenceEntryMatches. Declines (returns null) whenever zero or more
    * than one /REF entry matches -- confirmed live on
-   * Karsaklian_189165_9781606497623.pdf's own real bibliography that EVERY
+   * T1.pdf's own real bibliography that EVERY
    * one of its 20 real citations matches exactly one entry this way (its
-   * own ~7 "Karsaklian" entries are disambiguated by year alone, no two
+   * own ~7 "T1" entries are disambiguated by year alone, no two
    * sharing one), but this method still treats a collision as a genuine
    * decline, not an assumption that can't happen on some OTHER document.
    */
@@ -11979,8 +11979,8 @@ export class PdfStructureWriterService {
     };
 
     // Counts MATCHING ENTRIES, not distinct pages -- two different /REF
-    // entries routinely sit on the SAME page (confirmed real: Karsaklian_
-    // 189165_9781606497623.pdf's own bibliography averages ~15 entries per
+    // entries routinely sit on the SAME page (confirmed real: T1
+    //'s own bibliography averages ~15 entries per
     // page), so an earlier version of this method that deduped on page
     // number alone would have treated "2 different entries both matched,
     // both happen to live on page 182" as a single, unambiguous match --
@@ -12028,7 +12028,7 @@ export class PdfStructureWriterService {
    * START with the author's last name immediately followed by a word
    * boundary (never a longer name that merely CONTAINS this one as a
    * substring) AND to contain that exact year with that exact suffix (or
-   * no suffix at all when the citation carried none -- a bare "(Karsaklian
+   * no suffix at all when the citation carried none -- a bare "(T1
    * 2025)" must not match a "2025b"/"2025a"-suffixed entry, since the
    * citation itself gave no way to pick which one is meant).
    */

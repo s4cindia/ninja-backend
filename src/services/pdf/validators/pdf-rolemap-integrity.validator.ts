@@ -5,7 +5,7 @@
  * element are not semantically appropriate for the structure element").
  * Confirmed real via a live S4 Carlisle manual QC report plus direct
  * inspection of the exact file they reviewed
- * (Karsaklian_189165_9781606497623.pdf, an "already-tagged" InDesign
+ * (T1.pdf, an "already-tagged" InDesign
  * export this platform's own auto-tag step explicitly skips, per
  * autoTagSkipReason: 'already-tagged'): the document's own /RoleMap maps
  * ~40 distinct custom paragraph-style names to plain /P, including ones

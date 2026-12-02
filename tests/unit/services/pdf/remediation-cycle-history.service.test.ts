@@ -97,7 +97,7 @@ describe('remediation-cycle-history.service', () => {
    * way the original issuesAutoFixed bug (PR #708) did.
    */
   describe('computeRemediationCounts', () => {
-    it('derives the cumulative total from the gap between the original issue count and the LATEST reaudit, not the last round\'s own resolvedCount (PR #708 regression: Math_Olszewski_PDF.pdf, 344/0/0 resolved across 3 rounds)', async () => {
+    it('derives the cumulative total from the gap between the original issue count and the LATEST reaudit, not the last round\'s own resolvedCount (PR #708 regression: X1.pdf, 344/0/0 resolved across 3 rounds)', async () => {
       mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
         { action: 'reaudit', status: 'completed', resolvedCount: 344, remainingCount: 947, regressionCount: 1 },
         { action: 'reaudit', status: 'completed', resolvedCount: 0, remainingCount: 948, regressionCount: 0 },

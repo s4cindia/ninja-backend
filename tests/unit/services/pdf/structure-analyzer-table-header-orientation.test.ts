@@ -4,7 +4,7 @@
  * dispatchIssue's rule-based table-header-fix gate).
  *
  * Built to fix a real gap: MATTERHORN-15-002's old rule-based auto-fix gate
- * (row-0 cell-count regularity) never passed on any of 101 real Math_Kim
+ * (row-0 cell-count regularity) never passed on any of 101 real X2
  * tables, and 58/101 are exactly 2 columns -- the classic key-value
  * (label|value) shape, where the real header is the first COLUMN. This
  * classifier reuses the same bold-formatting signal (cell.sourceItems[].font.isBold)

@@ -3,7 +3,7 @@
  * caption's /Story wrapper into the structure tree as a sibling immediately
  * after its figure's own single-child /Sect wrapper -- see
  * pdf-figure-caption-tree.validator.ts's own header comment for the real
- * defect this fixes (confirmed on Math_Weir_PDF.pdf: 66/66 real
+ * defect this fixes (confirmed on T2.pdf: 66/66 real
  * disconnected captions fixed and re-audit-confirmed).
  */
 import { describe, it, expect } from 'vitest';
@@ -228,7 +228,7 @@ describe('PdfStructureWriterService.reattachFigureCaption', () => {
 
   /**
    * Builds the "caption precedes its figure(s)" shape confirmed real on
-   * Whiting_186772_E9778 (42 real cases) and cross-validated against 8
+   * T3 (42 real cases) and cross-validated against 8
    * already-correctly-attached captions elsewhere in that same document:
    * mcid 0 = disconnected /fc (its /Story has NO /P yet), followed by one
    * or more /Figure children of a single self-contained figure-group
@@ -269,7 +269,7 @@ describe('PdfStructureWriterService.reattachFigureCaption', () => {
     return { doc, sectRef, storyRef, fcRef, figureRefs };
   }
 
-  describe('reattachFigureCaption -- caption precedes figure(s) (Whiting_186772_E9778 convention)', () => {
+  describe('reattachFigureCaption -- caption precedes figure(s) (T3 convention)', () => {
     it('reattaches the /Story as the LAST child of the figure group\'s own /Sect when the Sect wraps multiple /Figure siblings', async () => {
       const { doc, sectRef, storyRef } = await buildCaptionPrecedesFiguresDoc({ figureCount: 3 });
 
@@ -364,7 +364,7 @@ describe('PdfStructureWriterService.reattachFigureCaption', () => {
   });
 
   /**
-   * Confirmed real on Whiting_186772_E9778 (7 further cases, round
+   * Confirmed real on T3 (7 further cases, round
    * 2026-11-22): when BOTH a preceding AND a following figure exist on the
    * page, neither convention is tried in only one fixed direction any
    * more -- each is tried against whichever neighbor actually qualifies.
@@ -378,7 +378,7 @@ describe('PdfStructureWriterService.reattachFigureCaption', () => {
       // Preceding group A: 2 figures, ALREADY correctly captioned by a
       // different /fc (its Story is the group's 3rd child) -- the exact
       // shape that made convention #1/#2 correctly refuse this group on
-      // real Whiting pages (90, 275, 288, 300).
+      // real T3 pages (90, 275, 288, 300).
       const figA1 = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 0 }));
       const figA2 = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 1 }));
       const otherFcRef = doc.context.register(doc.context.obj({ S: PDFName.of('fc'), K: 2 }));
@@ -464,7 +464,7 @@ describe('PdfStructureWriterService.reattachFigureCaption', () => {
 
       // Preceding figure's own parent has TWO children, one of which is
       // neither /Figure nor /Story -- disqualifies both conventions for
-      // this direction (the exact shape confirmed real on Whiting page 178).
+      // this direction (the exact shape confirmed real on T3 page 178).
       const precedingFig = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 0 }));
       const otherChildRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: 99 }));
       const precedingSectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: [precedingFig, otherChildRef] }));

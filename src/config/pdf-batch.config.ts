@@ -21,7 +21,7 @@
  * PdfAltTextValidator (PR #686) runs an 8-way parallel image pool on top of
  * that -- so the tenant budget let two memory-heavy audits share one
  * process instead of serializing them. mediumMaxMb lowered to 150MB (a
- * document FMHE_PDF.pdf's size now correctly falls under "large"), and
+ * document X4.pdf's size now correctly falls under "large"), and
  * weightUnits.large raised to equal defaultBudgetUnits (10) so any
  * large-tier item's audit/remediation lease fully monopolizes its tenant's
  * budget -- no other item, regardless of size, is admitted alongside it

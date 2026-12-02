@@ -306,7 +306,7 @@ describe('PdfBatchController', () => {
      * when its own runRemediationPhase call returns -- including on a
      * budget_limit stop. A job can keep genuinely improving afterward via
      * POST /pdf/:jobId/auto-mode/start (confirmed live on
-     * Math_Olszewski_PDF.pdf), but nothing re-invokes runRemediationPhase,
+     * X1.pdf), but nothing re-invokes runRemediationPhase,
      * so the stored snapshot goes stale while the job keeps moving. This
      * endpoint now recomputes live from the same source of truth instead.
      */

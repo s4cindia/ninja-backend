@@ -183,7 +183,7 @@ describe('processPdfAccessibility — auto-tag / strip-and-retag wiring', () => 
   });
 
   /**
-   * Real incident (Math_Olszewski_PDF.pdf, 2026-10-21): the strip-and-retag
+   * Real incident (X1.pdf, 2026-10-21): the strip-and-retag
    * trigger for isEmptyShell/isHeadingShell used to require forceAutoTag,
    * which is only ever true for Comparison Study trials -- a regular
    * production job like this one (no forceAutoTag) never got a real retag

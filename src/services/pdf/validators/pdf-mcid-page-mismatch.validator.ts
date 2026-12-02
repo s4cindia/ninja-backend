@@ -1,7 +1,7 @@
 /**
  * PDF MCID Page-Mismatch Validator
  *
- * Confirmed real on a live PAC 2026 report (Karsaklian_189165_9781606497623.pdf,
+ * Confirmed real on a live PAC 2026 report (T1.pdf,
  * 2026-11-09): "Entry for given MCID missing" on page 54. See
  * mcid-page-mismatch.ts's own header comment for the full real-incident
  * reasoning and the exact shape this catches -- a struct element whose /K

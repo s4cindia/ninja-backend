@@ -23,7 +23,7 @@
  *    whatever color was ACTUALLY active immediately before the fix point
  *    (`findPrecedingColor`, scanning the whole stream) — NOT the run's own
  *    original/measured color (`contrastData.foreground`), which a real
- *    Math_Weir_PDF.pdf incident showed can be a local one-off unrelated
+ *    T2.pdf incident showed can be a local one-off unrelated
  *    content never relied on. Fill-color state persists across positioning
  *    ops, so without this, any sibling run later in the same text object
  *    that inherits color from before ours would pick up our correction too.
@@ -329,7 +329,7 @@ export function resolveColorSpaceKind(doc: PDFDocument, pageNumber: number, csNa
     // prefixed token value would otherwise silently miss every lookup here
     // and in resolveSourceColor below -- confirmed directly against a real
     // document's /Resources /ColorSpace dict while investigating
-    // WPVP_180188_9798986469300_txt.pdf's contrast-139, 2026-11-10.
+    // X6.pdf's contrast-139, 2026-11-10.
     const entry = colorSpaces.lookup(PDFName.of(csName.replace(/^\//, '')));
 
     // decodeText(), not asString()/toString() -- asString() returns the raw
@@ -453,7 +453,7 @@ function pdfNumberArray(dict: PDFDict, key: string): number[] | null {
  * evaluated directly per PDF32000-1:2008 §7.10.3's own formula -- no
  * interpreter needed. Type 4 (PostScript calculator) delegates to
  * postscript-function-evaluator.ts, confirmed via live incident tracing to
- * be the dominant real-world case (Math_Olszewski_PDF.pdf: 377 DeviceN
+ * be the dominant real-world case (X1.pdf: 377 DeviceN
  * colorspaces, every one of them Type 4). Type 0 (sampled) and Type 3
  * (stitching) are declined -- not observed in any real document yet,
  * explicitly deferred rather than guessed at.
@@ -693,7 +693,7 @@ export class PdfContrastWriterService {
     // low-contrast. pdfjs's own text-item merging coalesces adjacent
     // same-line Tj/TJ calls into ONE logical item for detection purposes,
     // regardless of internal content-stream color-operator boundaries
-    // between them -- confirmed live on Math_Weir_PDF.pdf: a "8 749 47"
+    // between them -- confirmed live on T2.pdf: a "8 749 47"
     // table cell (near-white "8" then genuinely low-contrast black
     // "749"/"47") is one pdfjs item, and the validator's own pixel
     // sampling across that whole item's bbox produces one meaningless
@@ -722,7 +722,7 @@ export class PdfContrastWriterService {
     // Temporary diagnostic (2026-11-07): only fires when the primary,
     // position-matched run already failed verification -- i.e. exactly the
     // case this file's own sibling-check mechanism exists to rescue.
-    // Real incident: issue contrast-1 on Karsaklian_189165_9781606497623
+    // Real incident: issue contrast-1 on T1
     // page 155 ("Po" + "ssible solutions" merged into one pdfjs item, the
     // matched run landing on the already-black "Po" prefix) failed outright
     // with no indication of whether this check ever ran or why it didn't
@@ -928,7 +928,7 @@ export class PdfContrastWriterService {
     // The color to restore after this fix is whatever was ACTUALLY active
     // immediately before it -- not this run's own reported/measured color
     // (cd.foreground) or even its own true final color
-    // (restoreColorOverride): a real incident on Math_Weir_PDF.pdf showed
+    // (restoreColorOverride): a real incident on T2.pdf showed
     // a run's own original color can be a local one-off that later,
     // unrelated content was never relying on. See findPrecedingColor's own
     // doc comment for the full reasoning.
@@ -1003,7 +1003,7 @@ export class PdfContrastWriterService {
     //    confidently sampled -- verification.uncertain).
     // 2. A perfectly measurable, FLAT background whose own luminance simply
     //    doesn't leave enough headroom for text-color recoloring alone to
-    //    reach the required ratio -- confirmed on real Math_Weir_PDF.pdf
+    //    reach the required ratio -- confirmed on real T2.pdf
     //    data (PR #575): a medium-gray background (e.g. #9b9c9f) caps pure
     //    black text's theoretical ratio around 7-8:1, and small-text anti-
     //    aliasing dilution (this file's own header doc comment) eats enough
@@ -1027,7 +1027,7 @@ export class PdfContrastWriterService {
     // message below (if execution falls through to it) can say so instead
     // of always blaming "escalating to #000000" even when a backplate was
     // ALSO tried and failed for its own, different reason -- a real,
-    // confirmed-misleading gap (WPVP_180188_9798986469300_txt.pdf,
+    // confirmed-misleading gap (X6.pdf,
     // contrast-138/139, 2026-11-10): every fall-through path below this
     // point left `verification` at its stale pre-backplate value, so the
     // reported ratio/color was always the extreme-escalation's own, never
@@ -1042,7 +1042,7 @@ export class PdfContrastWriterService {
       // cd.foreground. cd.foreground is the audit's own sampled estimate,
       // which can be flatly wrong for text whose real ink color visually
       // blends with its cell's fill (a validator "same-surface" sampling
-      // failure, not a real fg/bg pair): confirmed live on Math_Weir_PDF.pdf,
+      // failure, not a real fg/bg pair): confirmed live on T2.pdf,
       // where several stuck backplate cases are genuinely WHITE row-header
       // text on a gray cell (each has its own explicit white `k`/`g`/`rg`
       // op -- a real, decent-contrast design, not a defect) that the audit

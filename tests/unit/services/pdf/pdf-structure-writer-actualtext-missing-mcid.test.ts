@@ -1,7 +1,7 @@
 /**
  * Regression coverage for fixActualTextMissingMcid -- the ACTUAL fix for
  * the defect fixArtifactActualTextSibling (PR #780) turned out not to be.
- * Confirmed live on Karsaklian_189165_9781606497623 AFTER that earlier fix
+ * Confirmed live on T1 AFTER that earlier fix
  * shipped and deployed: a fresh PAC run on the remediated output still
  * reported "Text object not tagged" on the exact same running-header text,
  * because /Span <</ActualText>> with no real /MCID is just as invisible to
@@ -83,7 +83,7 @@ const DESCRIPTION_RUN =
   '/Span<</ActualText<FEFF006E>>> BDC \n(N)Tj\nEMC\n';
 
 describe('PdfStructureWriterService.fixActualTextMissingMcid', () => {
-  it('gives the real Karsaklian_189165 "Description" run a genuine struct element with 4 real MCIDs, anchored between its tagged neighbors', async () => {
+  it('gives the real T1 "Description" run a genuine struct element with 4 real MCIDs, anchored between its tagged neighbors', async () => {
     const content = `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n${DESCRIPTION_RUN}/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n`;
     const { doc, flowParentRef, leftRef, rightRef } = await buildDoc(content);
 
@@ -176,7 +176,7 @@ describe('PdfStructureWriterService.fixActualTextMissingMcid', () => {
   });
 
   /**
-   * Real, confirmed-live gap on Karsaklian_189165_9781606497623: the
+   * Real, confirmed-live gap on T1: the
    * running header's own nearest tagged neighbor is page 12's own first
    * real body paragraph, whose own parent (an InDesign /Story element)
    * has EXACTLY that one paragraph as its sole child -- a legitimate
@@ -185,7 +185,7 @@ describe('PdfStructureWriterService.fixActualTextMissingMcid', () => {
    * runs hit exactly this shape. Now promotes the scalar to a real array
    * instead.
    */
-  it('promotes the right-hand anchor\'s own parent\'s scalar (non-array) /K to a real array, matching the real Karsaklian_189165 page-12 shape (no content precedes the running header at all)', async () => {
+  it('promotes the right-hand anchor\'s own parent\'s scalar (non-array) /K to a real array, matching the real T1 page-12 shape (no content precedes the running header at all)', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     page.node.set(PDFName.of('StructParents'), doc.context.obj(0));
@@ -218,7 +218,7 @@ describe('PdfStructureWriterService.fixActualTextMissingMcid', () => {
   });
 
   /**
-   * Real, confirmed-live incident (DuBrin_FOB_8e.pdf, 2026-11-21): all 121
+   * Real, confirmed-live incident (X5.pdf, 2026-11-21): all 121
    * ACTUALTEXT-MISSING-MCID declines on this document were this exact
    * shape -- the run's left and right tagged neighbors are sibling /LI
    * elements under the SAME /L, not unrelated content. The old check only

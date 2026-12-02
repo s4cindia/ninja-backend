@@ -8,7 +8,7 @@
  * find the exact byte offset in the literal's RAW SOURCE to cut at --
  * not possible from decoded text alone once a single byte can expand to
  * MULTIPLE decoded characters (a ligature; see decodeTextShowOperands's
- * own GlyphTextResolver, confirmed live on Curiel_187961_CSHP.pdf's own
+ * own GlyphTextResolver, confirmed live on X3.pdf's own
  * embedded Type1 subset fonts). decodePdfStringLiteralBytes keeps each
  * output byte's own source span; resolveBytesToChars keeps each decoded
  * CHARACTER's own origin byte; findSafeCutPoint composes the two into the
@@ -81,7 +81,7 @@ describe('resolveBytesToChars', () => {
   });
 
   it('a resolver hit expanding to 2 characters produces two entries sharing the SAME byteIndex', () => {
-    // Real shape, Curiel_187961_CSHP.pdf page 31's own T1_0 font: byte 0x1E -> "fi".
+    // Real shape, X3.pdf page 31's own T1_0 font: byte 0x1E -> "fi".
     const bytes = decodePdfStringLiteralBytes('(de\x1eles)');
     const resolveGlyphText = (fontTag: string, byteCode: number): string | null =>
       fontTag === '/T1_0' && byteCode === 0x1e ? 'fi' : null;
@@ -103,7 +103,7 @@ describe('resolveBytesToChars', () => {
 });
 
 describe('findSafeCutPoint', () => {
-  // Real shape, Curiel_187961_CSHP.pdf page 31: "de" + ligature "fi" (byte
+  // Real shape, X3.pdf page 31: "de" + ligature "fi" (byte
   // 0x1E) + "les" -- the real "default/files" case this whole follow-on
   // exists for.
   const raw = '(de\x1eles)';

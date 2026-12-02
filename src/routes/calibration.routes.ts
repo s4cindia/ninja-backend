@@ -312,7 +312,7 @@ router.get('/corpus-docs', authenticate, async (req: Request, res: Response) => 
           // Only the real annotation run drives the queue row (status, Review/
           // Reopen target, polling). Without this, a later non-calibration run
           // (e.g. PIKE_PDF_SPIKE) becomes calibrationRuns[0] and shadows the
-          // CALIBRATION run, breaking the row — as it did for Acharya.
+          // CALIBRATION run, breaking the row — as it did for X12.
           where: { type: 'CALIBRATION' },
           orderBy: { runDate: 'desc' },
           take: 1,
@@ -324,7 +324,7 @@ router.get('/corpus-docs', authenticate, async (req: Request, res: Response) => 
     if (documents.length > take) {
       // Resume AFTER the last returned doc. Using the look-ahead sentinel's id
       // as the cursor would make the next page's `skip: 1` skip that doc — which
-      // dropped the page-boundary doc entirely (e.g. Acharya at rank 26 of 26).
+      // dropped the page-boundary doc entirely (e.g. X12 at rank 26 of 26).
       documents.pop();
       nextCursor = documents[documents.length - 1]?.id ?? null;
     }

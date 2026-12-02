@@ -535,7 +535,7 @@ describe('PdfReauditService', () => {
     });
 
     it('writes contrast re-verification progress into job.output.postRemediationProgress (real gap fixed 2026-11-13)', async () => {
-      // Real incident: NAEMT_EPC_German_187412_9781284284386_FULL_Interactiv.pdf
+      // Real incident: T6.pdf
       // (321 pages, 618 high-contrast issues) -- this call site never passed
       // the 9th runAuditFromBuffer argument at all, so contrast
       // re-verification reported zero progress to withAuditTimeout's
@@ -643,7 +643,7 @@ describe('PdfReauditService', () => {
     });
 
     /**
-     * Real incident (Whiting_186772, 2026-11-20): the fresh audit pass
+     * Real incident (T3, 2026-11-20): the fresh audit pass
      * failed twice, weeks apart, with pdfjs-dist's own raw "Invalid page
      * request." (PDFDocumentProxy.getPage rejecting an out-of-range page
      * number against its internal #pagesMapper), both times during a
@@ -689,7 +689,7 @@ describe('PdfReauditService', () => {
     });
 
     /**
-     * Real incident (DuBrin_FOB_8e.pdf and Whiting_186772, both
+     * Real incident (X5.pdf and T3, both
      * 2026-11-20): this exact failure recurred identically on the retry
      * both times -- revertUnpersistedApplies discards the failing buffer on
      * every failure, so every past occurrence destroyed its own evidence

@@ -122,7 +122,7 @@ describe('comparison-study.service', () => {
 
   describe('generateUploadUrl', () => {
     it('signs the URL for 30 minutes, not the old 5-minute window a large PDF upload could outrun', async () => {
-      await generateUploadUrl('Altman_PDF.pdf');
+      await generateUploadUrl('X13.pdf');
 
       expect(getSignedUrl).toHaveBeenCalledWith(
         expect.anything(),

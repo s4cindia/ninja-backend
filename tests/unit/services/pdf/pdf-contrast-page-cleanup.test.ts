@@ -1,5 +1,5 @@
 /**
- * Regression coverage for a real production incident: Math_Weir_PDF.pdf (377
+ * Regression coverage for a real production incident: T2.pdf (377
  * pages) OOM-killed the ECS task (exit 137, "OutOfMemoryError: container
  * killed due to memory usage") during PdfContrastValidator's per-page render
  * loop -- see maxContrastPages' doc comment in pdf.config.ts for the full

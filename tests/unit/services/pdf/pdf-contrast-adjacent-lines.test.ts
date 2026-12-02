@@ -3,7 +3,7 @@
  * vertically-adjacent DISTINCT lines (one ordinary line-height apart) must
  * both be independently sampled, not merged into one dedup bucket.
  *
- * Real incident, confirmed live on Curiel_187961_CSHP.pdf: a two-line
+ * Real incident, confirmed live on X3.pdf: a two-line
  * wrapped list item in a "Check Point" callout box. Line 1 ("What types of
  * abuse and neglect...") stayed at its original near-white-on-light-grey
  * color (measured ratio ~1.06 -- catastrophically failing WCAG 1.4.3's

@@ -292,7 +292,7 @@ class PdfComprehensiveParserService {
     // Image extraction runs alongside but doesn't emit its own progress.
     //
     // Diagnostic timing (2026-10-17): a real 2040-page/330MB document
-    // (FMHE_PDF.pdf) spent ~14m54s of its 15-minute audit budget entirely
+    // (X4.pdf) spent ~14m54s of its 15-minute audit budget entirely
     // inside this method, with only "Extracting..."/"Analyzing..."/"Parse
     // complete" as milestones -- no way to tell which of text extraction,
     // image extraction, structure analysis, or form-field extraction (the

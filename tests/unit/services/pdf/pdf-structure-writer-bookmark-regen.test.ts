@@ -1,6 +1,6 @@
 /**
  * Tests for PdfStructureWriterService.regenerateGenericBookmarkTitles --
- * confirmed real via all 67 bookmarks on Karsaklian_189165_9781606497623.pdf,
+ * confirmed real via all 67 bookmarks on T1.pdf,
  * every single one literally "Section — p.25" / "Section — p.26" /
  * etc. (a real em dash between the label and the page number -- a live
  * fresh-run check on 2026-11-13 found GENERIC_TITLE_RE matched 0 of 42 real

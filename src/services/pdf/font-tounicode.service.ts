@@ -87,7 +87,7 @@ class FontToUnicodeService {
    *
    * Real incident: pdfa11y's UA-10-002 ("/ToUnicode CMap exists but
    * doesn't cover every rendered code") fires for exactly this shape --
-   * confirmed live on Math_Weir_PDF.pdf, font 'BOXDSW+MathematicalPiLTStd-4'
+   * confirmed live on T2.pdf, font 'BOXDSW+MathematicalPiLTStd-4'
    * (page 295) has a code (0x61) its own CMap never mapped. An initial,
    * content-stream-usage-only version of this method (checked in, then
    * revised here) did NOT fix this real case: direct content-stream

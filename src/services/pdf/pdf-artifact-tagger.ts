@@ -4,7 +4,7 @@
  * Matterhorn 01-005 ("Content is neither marked as Artifact nor tagged as
  * real content", UA1:7.1-2, machine-testable) has never had validator
  * coverage in this codebase. Confirmed live on a real 377-page document
- * (Math_Weir_PDF via the real PAC/axesPAC desktop tool, not Ninja's own
+ * (T2 via the real PAC/axesPAC desktop tool, not Ninja's own
  * audit): ~24,000 vector-graphics path-paint sequences across every page
  * carry no marked-content tag at all — neither a real structure tag nor a
  * bare `/Artifact` — because the document arrived already tagged by its
@@ -81,7 +81,7 @@ export interface UntaggedPathRun {
    * could contain a genuine untagged vector chart, map, diagram, or logo,
    * and blindly artifacting one would hide real content from assistive
    * technology, which is worse than leaving it untagged. Every real
-   * instance confirmed on Math_Weir_PDF.pdf (crop marks, table row/header
+   * instance confirmed on T2.pdf (crop marks, table row/header
    * shading) uses only straight lines and rectangles; illustrative content
    * complex enough to matter overwhelmingly needs curves to render
    * anything but boxes. Callers use this to gate auto-apply eligibility —
@@ -297,7 +297,7 @@ export interface ArtifactNestingViolation {
 /**
  * Matterhorn 01-004 ("Tagged content is present inside content marked as
  * Artifact", UA1:7.1-1, machine-testable) — confirmed live via a real
- * PAC/axesPAC report on Farrar_2E_Comp_188910.pdf: 76 real structure
+ * PAC/axesPAC report on T4.pdf: 76 real structure
  * elements (Span/Figure/PlacedPDF/H6) nested inside an /Artifact span,
  * inherited untouched from the document's original (InDesign) producer.
  * Unlike findUntaggedPathRuns above, this never has to decide whether
@@ -336,7 +336,7 @@ export function findTaggedContentInsideArtifact(content: string): ArtifactNestin
       // own premise -- that real content is being hidden, and extracting it
       // would make it reachable -- doesn't hold for this shape; splitting
       // the Artifact around it frees nothing. Confirmed real and necessary
-      // (2026-11-27, Karsaklian_189165_9781606497623 pp71-93 odd/171-179):
+      // (2026-11-27, T1 pp71-93 odd/171-179):
       // InDesign's own fake-small-caps rendering nests several of these
       // ActualText-only spans inside one correctly-decorative running-head
       // /Artifact -- without this exclusion, splitting around them exposes
@@ -404,12 +404,12 @@ export function findTaggedContentInsideArtifact(content: string): ArtifactNestin
  * point have nothing but whitespace between them, the overwhelmingly
  * common real shape for a run of back-to-back real tags all sharing one
  * outer Artifact (e.g. 38 consecutive Spans confirmed real on one page of
- * Farrar_2E_Comp_188910.pdf) -- the pair is skipped rather than inserting
+ * T4.pdf) -- the pair is skipped rather than inserting
  * an empty open/close Artifact span with nothing meaningful between them.
  *
  * Both insertions carry a LEADING space -- confirmed real and necessary
  * live: `closeArtifactBefore` can land immediately after a bare keyword
- * operator (e.g. `BT`, confirmed on Farrar_2E_Comp_188910.pdf's page 68),
+ * operator (e.g. `BT`, confirmed on T4.pdf's page 68),
  * and unlike `/` (a real PDF delimiter, safe with no leading space before
  * the reopened `/Artifact`), plain letters are NOT self-delimiting --
  * `BT` immediately followed by an unspaced `EMC` tokenizes as the single
@@ -470,7 +470,7 @@ export interface OversizedArtifactSpan {
    * UntaggedPathRun.hasCurves above: real swallowed content needing a
    * geometry-only (no-text) judgment overwhelmingly needs curves to render
    * anything but a grid of straight ruling lines. Confirmed real on
-   * Karsaklian_189165_9781606497623.pdf's own 3 complex spans with zero
+   * T1.pdf's own 3 complex spans with zero
    * real text (pages 65, 83, 147): all three are dense data tables --
    * repeating `q cm m l S Q` straight-line grid rulings plus a single
    * filled header rect, zero curves -- not diagrams. See
@@ -482,7 +482,7 @@ export interface OversizedArtifactSpan {
 }
 
 // Real legitimate decorative spans (page numbers, running heads) confirmed
-// on Farrar_2E_Comp_188910.pdf top out around 2 ops; every confirmed real
+// on T4.pdf top out around 2 ops; every confirmed real
 // swallowing case on that same document (23 of 124 pages, scanned via
 // scripts/scan-artifact-swallowing-wide.ts) was 59-317 ops. 15 sits safely
 // between the two clusters.
@@ -500,7 +500,7 @@ const DEFAULT_SWALLOWED_CONTENT_OP_THRESHOLD = 15;
  * carries NO real tag at all, nested or otherwise; unlike
  * findUntaggedPathRuns (01-005), the content isn't bare -- it already has
  * an Artifact wrapper, just one whose own boundary is wrong. Confirmed live
- * on Farrar_2E_Comp_188910.pdf's page 12: a single `/Artifact BMC` opens
+ * on T4.pdf's page 12: a single `/Artifact BMC` opens
  * covering a legitimate page-number + running-head, but never closes where
  * it should -- it continues straight through two full real body paragraphs
  * and a heading, all genuinely never tagged, finally closing 1870+
@@ -711,7 +711,7 @@ export function extractArtifactTextRuns(content: string, rangeStart: number, ran
  * opening (page number, running head) and the real content it wrongly
  * swallows: the single largest consecutive baseline-Y drop (PDF Y-up --
  * moving down the page) among the span's own text runs. Confirmed shape on
- * Farrar_2E_Comp_188910.pdf page 12: one large drop from the running
+ * T4.pdf page 12: one large drop from the running
  * head's own baseline to the first real paragraph's baseline, with every
  * OTHER drop (line-to-line within a paragraph) consistently much smaller.
  * Only a starting hint for the AI-assisted confirmation step -- never
@@ -768,7 +768,7 @@ export interface ArtifactTextSegment {
  * to judge whether that graphics content is itself decorative or a real
  * chart/diagram, which is the one thing a geometry-only check can't safely
  * do (see ai-analysis.service.ts's own ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES
- * doc comment). Confirmed live on Farrar_2E_Comp_188910.pdf's two-column
+ * doc comment). Confirmed live on T4.pdf's two-column
  * glossary-table pages: draw a grid-line separator, print one term +
  * definition pair, draw the next separator, repeat -- each term/definition
  * pair comes back as its own segment, 1 to a few dozen per page.
@@ -858,7 +858,7 @@ export interface PlacedPdfSpan {
  * Finds every TOP-LEVEL `/PlacedPDF <properties> BDC … EMC` span -- Adobe
  * InDesign's own non-standard marked-content tag for vector art "placed"
  * into the layout from an external file (Illustrator logos, hand-drawn
- * elements, diagrams). Confirmed live on Farrar_2E_Comp_188910.pdf: 56 of
+ * elements, diagrams). Confirmed live on T4.pdf: 56 of
  * 124 pages, 77 top-level spans, and in EVERY instance the tag's own
  * `/MC0`-style properties reference resolves to `<< /Metadata ... >>` --
  * InDesign's own provenance metadata for the placed object, never an
@@ -1008,7 +1008,7 @@ export interface ArtifactActualTextSibling {
  * operator (`Tj`/`TJ`/`'`/`"`) -- AND sits in the SAME `BT…ET` block as at
  * least one `/Span <</ActualText …>>`-tagged sibling.
  *
- * Real defect confirmed on Karsaklian_189165_9781606497623
+ * Real defect confirmed on T1
  * (1183 occurrences, 156 pages, matching PAC's own reported 1133 "Text
  * object not tagged" errors closely): Adobe InDesign's export splits a
  * running-header word letter-by-letter, giving SOME letters
@@ -1162,7 +1162,7 @@ export function collectTopLevelMarkedContentSpans(content: string): TopLevelMark
       current.rawBytes += strOperands.map((o) => (o.t === 's' ? decodePdfStringLiteral(o.v) : decodeHexStringLiteral(o.v))).join('');
       // Re-sync to whatever font is ACTIVE NOW, not just whatever was active
       // when this span's own BDC/BMC opened -- real, confirmed incident
-      // (WPVP_180188_9798986469300_txt.pdf, 84 pages, 2026-11-10): a
+      // (X6.pdf, 84 pages, 2026-11-10): a
       // completely ordinary, spec-legal "open tag -> set font -> show text"
       // sequence (`/Artifact BMC` then `/TT0 1 Tf` then `TJ`) left
       // fontResourceName permanently null whenever the page's FIRST Tf
@@ -1230,7 +1230,7 @@ export interface ActualTextRunMissingMcid {
  * top-level spans that have NO real `/MCID` of their own -- real content
  * sitting in the content stream with no struct-tree reachability at all.
  *
- * Confirmed live on Karsaklian_189165_9781606497623 AFTER
+ * Confirmed live on T1 AFTER
  * findArtifactWrappedActualTextSiblings's own fix (PR #780) shipped: a
  * fresh PAC run on the remediated output still reported this exact same
  * running-header text as "Text object not tagged" -- see that function's

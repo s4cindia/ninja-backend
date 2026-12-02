@@ -134,15 +134,15 @@ describe('PDFStructureValidator', () => {
       expect(titleIssue?.wcagCriteria).toContain('2.4.2');
     });
 
-    // Real incident: Karsaklian_189165_9781606497623.pdf's /Info/Title was
-    // "9781606497623_PRINT.indd" -- the original InDesign export filename,
+    // Real incident: T1.pdf's /Info/Title was
+    // "9780306406157_PRINT.indd" -- the original InDesign export filename,
     // non-empty, so the bare "does a title exist" check alone never fired.
     it('should identify serious issue when the title is just a leaked InDesign export filename', async () => {
       const mockParsedPdf = createMockParsedPdf({
         isTagged: true,
         hasLanguage: true,
         hasTitle: true,
-        title: '9781606497623_PRINT.indd',
+        title: '9780306406157_PRINT.indd',
       });
 
       const mockStructure = createMockStructure({
@@ -161,7 +161,7 @@ describe('PDFStructureValidator', () => {
       const titleIssue = result.issues.find(i => i.code === 'WCAG-2.4.2');
       expect(titleIssue).toBeDefined();
       expect(titleIssue?.message).toContain('leaked filename');
-      expect(titleIssue?.message).toContain('9781606497623_PRINT.indd');
+      expect(titleIssue?.message).toContain('9780306406157_PRINT.indd');
     });
 
     it('should NOT flag a genuinely meaningful title as filename-like', async () => {
@@ -169,7 +169,7 @@ describe('PDFStructureValidator', () => {
         isTagged: true,
         hasLanguage: true,
         hasTitle: true,
-        title: 'Become a Marketing Negotiator',
+        title: 'A Field Guide to Rivers',
       });
 
       const mockStructure = createMockStructure({
@@ -563,7 +563,7 @@ describe('PDFStructureValidator', () => {
     const gridLine = '0 0 m\n100 0 l\nS\n';
     const straightLineGrid = (count: number): string => Array.from({ length: count }, () => gridLine).join('');
 
-    it('does not report a complex span with no real text and no curves at all (confirmed real: Karsaklian_189165_9781606497623.pdf\'s own table-grid pages)', async () => {
+    it('does not report a complex span with no real text and no curves at all (confirmed real: T1.pdf\'s own table-grid pages)', async () => {
       const content = `/Artifact BMC\n${straightLineGrid(17)}EMC\n`;
       const pdfLibDoc = await validateWithRealPage(content);
       const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc };
@@ -646,7 +646,7 @@ describe('PDFStructureValidator', () => {
       return doc;
     }
 
-    // Real shape confirmed live on Karsaklian_189165_9781606497623, page
+    // Real shape confirmed live on T1, page
     // 12: the running-header word "Description", "D"/"O" mis-marked
     // /Artifact, "ESCRIPTI"/"N" correctly tagged /Span <</ActualText>>.
     const DESCRIPTION_SHAPE =
@@ -858,7 +858,7 @@ describe('PDFStructureValidator', () => {
   });
 
   describe('structure-tree reference integrity (STRUCTURE-DANGLING-REFERENCE)', () => {
-    // Real incident this check closes a blind spot for: Math_Olszewski_PDF.pdf's
+    // Real incident this check closes a blind spot for: X1.pdf's
     // remediated output had 3 struct elements silently dropped by pdf-lib's own
     // loader, with the parent's /K array, /ParentTree's Nums entries, and a
     // surviving child's /P all left pointing at objects that no longer existed.
@@ -973,7 +973,7 @@ describe('PDFStructureValidator', () => {
   });
 
   describe('content-stream well-formedness (CONTENT-STREAM-MALFORMED-OPERATOR)', () => {
-    // Real incident this check closes a blind spot for: Math_Olszewski_PDF.pdf
+    // Real incident this check closes a blind spot for: X1.pdf
     // had a malformed /rg operator (wrong operand count) left behind by an
     // old, failed color-contrast fix -- nothing in this pipeline could see it,
     // it took PAC 2026's own strict parser to catch it.
@@ -1042,8 +1042,8 @@ describe('PDFStructureValidator', () => {
     });
 
     /**
-     * Real, confirmed-live incident (Whiting_186772, Zaidi_189320,
-     * DuBrin_FOB_8e, all 2026-11-21): a naive content.split(/\s+/) treats
+     * Real, confirmed-live incident (T3, X7,
+     * X5, all 2026-11-21): a naive content.split(/\s+/) treats
      * PDF32000 7.3.4.2's own string-literal line-continuation escape
      * (REVERSE SOLIDUS immediately followed by an end-of-line, which
      * renders as no character at all) as a token boundary, splitting an

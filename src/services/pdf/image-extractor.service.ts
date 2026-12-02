@@ -8,7 +8,7 @@ import { decodePageContent } from './pdf-content-stream-io';
 
 /**
  * A resolved PDF /ColorSpace, reduced to exactly the shapes confirmed
- * real against live Math_Kim image data (a 1,313-image survey): direct
+ * real against live X2 image data (a 1,313-image survey): direct
  * DeviceGray/RGB/CMYK, a single /Black-colorant Separation/DeviceN (a
  * common prepress convention for simulating plain black ink via a spot
  * color -- confirmed real: `/DeviceN [/Black] /DeviceCMYK ...`), and
@@ -264,7 +264,7 @@ function paethPredictor(a: number, b: number, c: number): number {
  * `invertSeparationTint` (default true, matching every pre-existing
  * caller): whether to apply the 'separation' case's own "full ink == black"
  * inversion at all. QC brief Theme B1b (docs/qc/2026-11-23-ninja-qc-
- * karsaklian-brief.md): a producer can set the image dict's own /Decode to
+ * T1-brief.md): a producer can set the image dict's own /Decode to
  * `[1 0]` for a single-component image, meaning it ALREADY encoded the
  * reversed range -- applying our own inversion on top would double-invert
  * and get it wrong the other way. Callers pass false when the source
@@ -308,7 +308,7 @@ export function convertSamplesToRgb(
       // black is the correct mapping, not an arbitrary guess -- this is
       // the standard prepress convention for simulating plain black text/
       // line art through a spot channel instead of DeviceGray.
-      // Exact-length check, not just a minimum (real bug, Karsaklian QC
+      // Exact-length check, not just a minimum (real bug, T1 QC
       // brief Theme B regression, 2026-11-24): a samples buffer LONGER
       // than pixelCount (e.g. a mis-decoded 3-channel buffer passed in by
       // a caller that expected 1) would silently pass the old `< pixelCount`
@@ -397,7 +397,7 @@ export interface ImageInfo {
    * Alt/ActualText in the PDF itself (a real, common authoring pattern:
    * composite/exploded diagrams painting several XObjects inside one
    * Figure's marked-content span). Confirmed real and live on
-   * Whiting_186772_E9778: 18 distinct Figures each shared by 2-40 images,
+   * T3: 18 distinct Figures each shared by 2-40 images,
    * including one case where an unrelated stock photo was swept into the
    * same span as a genuine anatomy diagram. pdf-alttext.validator.ts uses
    * this to process each such group once instead of once per image --
@@ -464,7 +464,7 @@ class ImageExtractorService {
     // Computed ONCE for the whole read-only extraction pass and reused by
     // every resolveFigureForImage call below -- see that method's own doc
     // comment on precomputedFigures for why this matters (a real ~18.5s cost
-    // on Math_Kim's 1313 real sub-images, confirmed via direct timing, from
+    // on X2's 1313 real sub-images, confirmed via direct timing, from
     // re-walking the entire struct tree once per image instead of once here).
     const precomputedFigures = pdfModifierService.getAllFigureElements(parsedPdf.pdfLibDoc);
 
@@ -634,7 +634,7 @@ class ImageExtractorService {
                   // issue.boundingBox, an unrelated crop) to the AI alt-text
                   // generator. Confirmed real-world symptom: a client manual
                   // QC report flagged "Duplicate figure tags and alt text" on
-                  // a live job (Karsaklian_189165_9781606497623.pdf); this
+                  // a live job (T1.pdf); this
                   // session's own investigation traced it to exactly this
                   // dict-order-vs-paint-order mismatch. `index` on the
                   // resulting ImageInfo now means "the Nth occurrence of THIS
@@ -763,7 +763,7 @@ class ImageExtractorService {
    * declares resources in a different order than it paints them).
    * Confirmed real-world symptom: a client manual QC report flagged
    * "Duplicate figure tags and alt text" on a live job
-   * (Karsaklian_189165_9781606497623.pdf).
+   * (T1.pdf).
    *
    * Walking the raw content-stream text directly instead sidesteps the
    * whole problem: the real name is right there in the very token this
@@ -1002,7 +1002,7 @@ class ImageExtractorService {
           // self-contained and decoded by sharp/the JPEG-SOI branch below
           // regardless of the PDF's own stated colorspace metadata, EXCEPT
           // for a DeviceN/Separation JPEG (QC brief Theme B1b,
-          // docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): its raw bytes
+          // the internal 2026-11-23 QC brief): its raw bytes
           // are ink amounts, not light amounts, so convertToBase64 still
           // needs colorSpaceInfo to know to invert them -- resolved for
           // both formats now, used conditionally below.
@@ -1059,8 +1059,7 @@ class ImageExtractorService {
     try {
       if (format === 'jpeg') {
         if (data[0] === 0xFF && data[1] === 0xD8) {
-          // QC brief Theme B1b (docs/qc/2026-11-23-ninja-qc-karsaklian-
-          // brief.md, F-13): a one-channel DeviceN/Separation /Black JPEG's
+          // QC brief Theme B1b (the internal 2026-11-23 QC brief, F-13): a one-channel DeviceN/Separation /Black JPEG's
           // own samples are ink amounts, not light amounts -- the raw bytes
           // show an inverted image to a vision model unless corrected.
           // Decodes via sharp first (JPEG is its own codec --
@@ -1071,7 +1070,7 @@ class ImageExtractorService {
           // image is still better than none at all.
           if (colorSpaceInfo?.kind === 'separation') {
             try {
-              // Real bug, found live on Karsaklian (QC brief Theme B
+              // Real bug, found live on T1 (QC brief Theme B
               // regression report, 2026-11-24): sharp's own raw() channel
               // count is NOT governed by the PDF's /ColorSpace -- a JPEG
               // codestream this producer emitted for a declared single-
@@ -1111,7 +1110,7 @@ class ImageExtractorService {
       }
 
       // Real /ColorSpace resolution + genuine stream decompression --
-      // confirmed live against Math_Kim (1,313-image survey) that the old
+      // confirmed live against X2 (1,313-image survey) that the old
       // code here always assumed 3-channel RGB raw samples regardless of
       // the image's real colorspace, AND fed still-Filter-encoded bytes
       // (never decompressed) straight into sharp's raw-pixel decoder --

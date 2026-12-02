@@ -120,7 +120,7 @@ describe('writePdfUaIdentifier / writeXmpStream', () => {
     expect(xmp).toContain('Adobe PDF Library 17.0');
   });
 
-  it('REGRESSION: does not append a new rdf:Description on a REPEAT call once one already declares the patched namespace -- real incident (Nikitopoulos trial, 2026-09-25): the same document accumulated 9 redundant <rdf:Description xmlns:pdfuaid=...> blocks across repeated Auto Mode rounds', async () => {
+  it('REGRESSION: does not append a new rdf:Description on a REPEAT call once one already declares the patched namespace -- real incident (T5 trial, 2026-09-25): the same document accumulated 9 redundant <rdf:Description xmlns:pdfuaid=...> blocks across repeated Auto Mode rounds', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);
     await setRawXmp(doc, MULTI_DESCRIPTION_XMP);
@@ -263,7 +263,7 @@ describe('writePdfUaIdentifier / writeXmpStream', () => {
   // CodeRabbit finding on this same PR, confirmed real: dc:title is
   // conventionally structured as <dc:title><rdf:Alt><rdf:li
   // xml:lang="x-default">...</rdf:li></rdf:Alt></dc:title> -- confirmed on
-  // the real Math_Nikitopoulos_PDF.pdf XMP -- not a plain string. The dedup
+  // the real T5.pdf XMP -- not a plain string. The dedup
   // fix's own `target[key] = value` would replace the whole rdf:Alt
   // structure with a bare string, silently dropping any OTHER language
   // alternative a real document might carry.
@@ -325,7 +325,7 @@ describe('writePdfUaIdentifier / writeXmpStream', () => {
     expect(xmp).toContain('2025-09-10T15:35:06+05:30');
   });
 
-  it('REGRESSION: falls back to the template (rather than silently no-op-ing) when the existing metadata is unparseable garbage -- root cause of a real bug (Nikitopoulos trial, 2026-09-24): writePdfUaIdentifier reported success on every one of 10 real Auto Mode rounds, but the on-disk XMP never changed', async () => {
+  it('REGRESSION: falls back to the template (rather than silently no-op-ing) when the existing metadata is unparseable garbage -- root cause of a real bug (T5 trial, 2026-09-24): writePdfUaIdentifier reported success on every one of 10 real Auto Mode rounds, but the on-disk XMP never changed', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);
     // fast-xml-parser does not throw on non-XML input -- it silently returns
@@ -371,7 +371,7 @@ describe('writePdfUaIdentifier / writeXmpStream', () => {
     expect(xmp).toContain('2025-09-10T15:35:06+05:30');
   });
 
-  // Real incident, Math_Nikitopoulos_PDF.pdf (2026-09-25): every call
+  // Real incident, T5.pdf (2026-09-25): every call
   // registers a brand-new /Metadata stream object and repoints the catalog
   // to it, but never removed the object it superseded. Across a real
   // document's full remediation history this left 10 separate /Type

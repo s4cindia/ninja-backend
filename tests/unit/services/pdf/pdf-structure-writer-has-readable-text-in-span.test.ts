@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B1a (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B1a (internal 2026-11-23 QC brief):
  * hasReadableTextInSpan -- a plain presence check used to detect a Figure
  * whose own span wraps both an embedded raster (Do) and literal text drawn
  * directly over it (the BATNA-box shape, F-09).

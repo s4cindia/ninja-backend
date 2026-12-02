@@ -8,7 +8,7 @@ import type { CanonicalZoneType } from '../zone-extractor/types';
 // Neither maps cleanly to the canonical types. Without normalization the
 // mAP route bucketed ground-truth zones under non-canonical keys (e.g. "LI"),
 // which have zero matching predictions, so AP=0 for every class. That is the
-// root cause of the 0.0% mAP on Boyd-Hamill and Flanagan (audit 2026-05-12).
+// root cause of the 0.0% mAP on X11 and Flanagan (audit 2026-05-12).
 //
 // This map intentionally lives in the metrics layer, not at the data-write
 // boundary: we want to keep raw operator input in the DB column (history)

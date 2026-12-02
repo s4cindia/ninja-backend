@@ -38,7 +38,7 @@ describe('normalizeOperatorLabel', () => {
     expect(normalizeOperatorLabel('formula')).toBe('formula');
   });
 
-  describe('Convention A: PDF-tag-name uppercase (Boyd-Hamill, Flanagan)', () => {
+  describe('Convention A: PDF-tag-name uppercase (X11, Flanagan)', () => {
     it('LI → list-item', () => {
       expect(normalizeOperatorLabel('LI')).toBe('list-item');
     });

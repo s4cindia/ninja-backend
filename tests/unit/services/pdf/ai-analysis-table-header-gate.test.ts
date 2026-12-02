@@ -72,7 +72,7 @@ function buildRowHeaderedTable(columnCount: number): TableInfo {
 
 /**
  * A table whose row 0 is a caption/title merged into a single cell (fewer
- * cells than columnCount, matching the real Math_Kim shape found live: e.g.
+ * cells than columnCount, matching the real X2 shape found live: e.g.
  * "Table 3.1.1. Math Navigation Chart..." occupying only one column
  * bucket), and whose row 1 is the genuine, fully-populated header row.
  */
@@ -208,7 +208,7 @@ describe('dispatchIssue: table-header-fix rule-based column-count gate', () => {
     // This is the key behavioral difference from the bold-only design: a
     // table whose row 0 is already fully-populated (matching columnCount)
     // is real, structural evidence on its own, independent of bold
-    // formatting -- real Math_Kim data has zero bold cells anywhere, so
+    // formatting -- real X2 data has zero bold cells anywhere, so
     // requiring bold here would make this whole path dead on real data.
     const tableById = new Map([['table_p1_0', buildTable(2)]]);
     const parsed = { isTagged: true, pages: [] } as unknown as PdfParseResult;
@@ -220,7 +220,7 @@ describe('dispatchIssue: table-header-fix rule-based column-count gate', () => {
     expect(res.applyMode).toBe('apply-to-pdf');
   });
 
-  it('applies the row-oriented fix for a table whose real header is at row 1, not row 0 (the real Math_Kim shape: a leading caption row)', async () => {
+  it('applies the row-oriented fix for a table whose real header is at row 1, not row 0 (the real X2 shape: a leading caption row)', async () => {
     const tableById = new Map([['table_p1_0', buildTableWithLeadingCaptionRow(2)]]);
     const parsed = { isTagged: true, pages: [] } as unknown as PdfParseResult;
 
@@ -310,7 +310,7 @@ describe('dispatchIssue: table-header-fix rule-based column-count gate', () => {
     expect(res.model).toBe('gemini');
   });
 
-  // Real incident, Math_Nikitopoulos_PDF.pdf (2026-09-25): 2 of 3 real
+  // Real incident, T5.pdf (2026-09-25): 2 of 3 real
   // MATTERHORN-15-002 tables were wrongly routed to AI-guidance-only
   // because findRegularHeaderRowIndex (TableInfo's own pdfjs/layout-derived
   // cell counts) disagreed with the real struct tree fixSimpleTableHeaders

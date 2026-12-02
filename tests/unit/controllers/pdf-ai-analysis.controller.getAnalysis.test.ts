@@ -48,7 +48,7 @@ function makeReq(jobOutput: Record<string, unknown> = {}): Request {
   return {
     params: {},
     user: { id: 'user-1', tenantId: 'tenant-1' },
-    job: { id: 'job-1', output: { fileName: 'Math_Weir_PDF.pdf', ...jobOutput } },
+    job: { id: 'job-1', output: { fileName: 'T2.pdf', ...jobOutput } },
   } as unknown as Request;
 }
 
@@ -70,7 +70,7 @@ describe('PdfAiAnalysisController.getAnalysis — hasRemediatedFile', () => {
     await pdfAiAnalysisController.getAnalysis(makeReq(), res, next);
 
     expect(next).not.toHaveBeenCalled();
-    expect(fileStorageService.remediatedFileExists).toHaveBeenCalledWith('job-1', 'Math_Weir_PDF.pdf');
+    expect(fileStorageService.remediatedFileExists).toHaveBeenCalledWith('job-1', 'T2.pdf');
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
       success: true,
       data: expect.objectContaining({ suggestions: [], hasRemediatedFile: true }),
@@ -99,7 +99,7 @@ describe('PdfAiAnalysisController.getAnalysis — hasRemediatedFile', () => {
   });
 });
 
-// QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): a
+// QC brief Theme B3 (internal 2026-11-23 QC brief): a
 // requiresManualReview row's own status is already 'applied' the instant
 // its short-alt baseline auto-applies -- status alone can't identify it as
 // still needing review.

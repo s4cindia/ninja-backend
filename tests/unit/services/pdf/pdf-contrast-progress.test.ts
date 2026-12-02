@@ -1,6 +1,6 @@
 /**
  * Regression coverage for a real production incident (2026-10-19):
- * FMHE_PDF.pdf's 2040-page Color Contrast pass ran for 17+ minutes with no
+ * X4.pdf's 2040-page Color Contrast pass ran for 17+ minutes with no
  * progress signal to the caller at all -- the only progress report
  * available was per-VALIDATOR (before/after the entire per-page loop),
  * never per-page within it. pdf-audit.service.ts's own audit-wide staleness

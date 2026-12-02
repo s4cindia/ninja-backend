@@ -10,7 +10,7 @@ import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehens
  * Regression coverage for ARTIFACT-HIDES-ACTUALTEXT-SIBLING's dispatch:
  * always routes to a deterministic, rule-based, apply-to-pdf fix -- the
  * real letter is read directly from the active font's own /ToUnicode
- * CMap (confirmed real on Karsaklian_189165_9781606497623, see
+ * CMap (confirmed real on T1, see
  * pdf-structure-writer.service.ts's own fixArtifactActualTextSibling),
  * no AI judgment call needed, same tier as artifact-unwrap-complex-fix.
  */

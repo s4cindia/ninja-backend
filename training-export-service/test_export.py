@@ -27,7 +27,7 @@ class TestMergeTableCells(unittest.TestCase):
         self.assertAlmostEqual(b['w'], 470); self.assertAlmostEqual(b['h'], 338)
 
     def test_cells_only_synthesise_one_table(self):
-        # Nikitopoulos / Patton style: a grid of adjacent cells, NO enclosing box.
+        # T5 / Patton style: a grid of adjacent cells, NO enclosing box.
         cells = [self._z(100 + c * 40, 200 + r * 12, 38, 10)
                  for r in range(4) for c in range(3)]
         merged = merge_table_cells_into_tables(cells)
@@ -244,7 +244,7 @@ class TestResolveClassIndex(unittest.TestCase):
             self.assertEqual(resolve_class_index(label), expected)
 
     def test_uppercase_pdf_tag_convention_resolves(self):
-        """PDF-tag-style uppercase labels used by Boyd-Hamill / Flanagan."""
+        """PDF-tag-style uppercase labels used by X11 / Flanagan."""
         self.assertEqual(resolve_class_index('LI'),   CLASS_MAP['li'])
         self.assertEqual(resolve_class_index('HDR'),  CLASS_MAP['header'])
         self.assertEqual(resolve_class_index('FTR'),  CLASS_MAP['footer'])
@@ -285,7 +285,7 @@ class TestArtifactClassIndices(unittest.TestCase):
 
     def test_uppercase_artifact_labels_filtered_after_resolve(self):
         # HDR/FTR resolve to header/footer indices, which the export loop
-        # treats as artefacts. This is the bug-fix path for Boyd-Hamill etc.
+        # treats as artefacts. This is the bug-fix path for X11 etc.
         self.assertIn(resolve_class_index('HDR'), ARTIFACT_CLASS_INDICES)
         self.assertIn(resolve_class_index('FTR'), ARTIFACT_CLASS_INDICES)
 
@@ -322,7 +322,7 @@ class TestPinnedPageSplit(unittest.TestCase):
         re-annotation never reshuffles pages and successive model runs stay
         directly comparable; and
     (2) spread every document's pages across train/val/test, so a formula style
-        concentrated in a single document (e.g. Nikitopoulos) is seen in training
+        concentrated in a single document (e.g. T5) is seen in training
         AND evaluated — the failure the doc-level split caused (v6 test formula
         ~0.004 → v7 0.737 once styles reached both train and test)."""
 
@@ -334,14 +334,14 @@ class TestPinnedPageSplit(unittest.TestCase):
         # Same (doc, page) -> same split on every call (no per-process salt).
         for p in (1, 7, 42, 999):
             self.assertEqual(
-                pinned_page_split('math-olszewski', p),
-                pinned_page_split('math-olszewski', p),
+                pinned_page_split('x1', p),
+                pinned_page_split('x1', p),
             )
 
     def test_document_pages_reach_all_splits(self):
         # A single document with enough pages contributes to train AND val AND
         # test — the core guarantee the doc-level split could not make.
-        seen = {pinned_page_split('nikitopoulos', p) for p in range(1, 200)}
+        seen = {pinned_page_split('T5', p) for p in range(1, 200)}
         self.assertEqual(seen, {'train', 'val', 'test'})
 
     def test_ratios_approximately_80_10_10(self):

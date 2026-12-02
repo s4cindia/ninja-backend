@@ -200,7 +200,7 @@ class PDFTableValidator {
    *    20 columns) rather than merely unusual.
    *
    * This is a heuristic, not a certainty — see TABLE_LIKELY_FORMULA_CODE's
-   * doc comment. Verified against real evidence (Math_Olszewski_PDF.pdf's
+   * doc comment. Verified against real evidence (X1.pdf's
    * 16 misclassified regions, all on pages with confirmed formula content,
    * all header-less); the aspect-ratio bound is intentionally conservative
    * (>=3) to avoid flagging ordinary small data tables that just happen to

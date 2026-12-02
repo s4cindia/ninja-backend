@@ -1,7 +1,7 @@
 /**
  * Regression coverage for images sharing one real /Figure struct element
  * (figureGroupKey -- see ImageInfo's own doc comment). Confirmed real and
- * live on Whiting_186772_E9778: 18 Figures each shared by 2-40 images,
+ * live on T3: 18 Figures each shared by 2-40 images,
  * including one group where an unrelated stock photo (a runner) was swept
  * into the same marked-content span as a genuine anatomy diagram. Before
  * this fix, N images sharing one Figure raised N independent issues, each

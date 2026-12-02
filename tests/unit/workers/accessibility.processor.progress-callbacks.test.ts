@@ -10,7 +10,7 @@
  * existed), taking down the API and every other in-flight job, not just
  * this one progress update.
  *
- * Confirmed live: Math_Weir_PDF.pdf (377 pages -- proportionally far more
+ * Confirmed live: T2.pdf (377 pages -- proportionally far more
  * onProgress/onValidatorComplete invocations than anything tested before)
  * reliably reproduced a full container restart mid-audit, recorded by
  * src/workers/index.ts's startup cleanup as "Server restarted while job was
@@ -235,7 +235,7 @@ describe('accessibility.processor progress callbacks — crash-safety', () => {
   });
 
   // Real incident (2026-10-19): PdfContrastValidator's internal per-page
-  // render+sample loop (2040 pages on FMHE_PDF.pdf) reported zero progress
+  // render+sample loop (2040 pages on X4.pdf) reported zero progress
   // to the caller for 17+ minutes -- only onValidatorComplete above fires,
   // and only once, after every page is done. pdf-audit.service.ts's own
   // audit-wide staleness timeout then killed the still-working job as a

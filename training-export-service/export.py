@@ -219,9 +219,9 @@ def pinned_page_split(
     """Deterministic, PINNED, page-level train/val/test assignment.
 
     Why page-level (not the doc-level `stratified_split` above): formula styles
-    are each concentrated in a SINGLE document (one Olszewski, one Nikitopoulos,
-    one Weir, ...), so any doc-level split sends a whole style to exactly one
-    split. When that split is test (e.g. Nikitopoulos), the model never trains on
+    are each concentrated in a SINGLE document (one X1, one T5,
+    one title, ...), so any doc-level split sends a whole style to exactly one
+    split. When that split is test (e.g. T5), the model never trains on
     the style and scores ~0 on it however well the data is annotated (observed in
     v6: val formula 0.27 but test formula 0.004). Splitting by PAGE puts ~80/10/10
     of EVERY document's pages into train/val/test, so every publisher/formula
@@ -265,7 +265,7 @@ def merge_table_cells_into_tables(
 
     - whole-table-box + cells → the cells overlap the whole box → one cluster →
       union = the whole-table box.
-    - cells only (e.g. Nikitopoulos, Patton) → the cells of a table are adjacent
+    - cells only (e.g. T5, Patton) → the cells of a table are adjacent
       → one cluster per table → union = a synthesised whole-table box.
 
     Two boxes join the same cluster when their rectangles, expanded by `gap`

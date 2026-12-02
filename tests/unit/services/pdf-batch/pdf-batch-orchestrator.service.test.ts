@@ -180,7 +180,7 @@ describe('PdfBatchOrchestratorService.processItem', () => {
     }));
     // Real incident (2026-10-19): this used to create the job already
     // 'PROCESSING' with a real startedAt, so cleanupStalePdfJobs's 20-minute
-    // staleness watchdog killed FMHE_PDF.pdf's audit job as "orphaned" after
+    // staleness watchdog killed X4.pdf's audit job as "orphaned" after
     // 20 minutes of pure QUEUED_FOR_BUDGET waiting (large items legitimately
     // monopolize the whole tenant budget for 30-90+ minutes, by design) --
     // it never did a single second of real work. 'QUEUED' (the schema's own
@@ -266,7 +266,7 @@ describe('PdfBatchOrchestratorService.processItem', () => {
     expect(mockReleaseLease).toHaveBeenCalledTimes(2);
   });
 
-  it('reports issuesAutoFixed as the cumulative total resolved across all rounds, not just the last round\'s own resolvedCount (real incident, 2026-10-20: Math_Olszewski_PDF.pdf)', async () => {
+  it('reports issuesAutoFixed as the cumulative total resolved across all rounds, not just the last round\'s own resolvedCount (real incident, 2026-10-20: X1.pdf)', async () => {
     // Real production history: round 1 resolved 344 (1291 -> 947, 1
     // regression -> 948 going into round 2), rounds 2 and 3 then resolved 0
     // more each (plateaued at 948 remaining) before stopping on
@@ -360,7 +360,7 @@ describe('PdfBatchOrchestratorService.processItem', () => {
     });
   });
 
-  it('strips NUL bytes from the audit report before persisting job.output (real incident, 2026-10-19: FMHE_PDF.pdf)', async () => {
+  it('strips NUL bytes from the audit report before persisting job.output (real incident, 2026-10-19: X4.pdf)', async () => {
     // pdfjs emits U+0000 for an unmapped glyph on STEM/CID-font PDFs (this
     // exact document had 2560 of 3457 fonts missing /ToUnicode) -- a raw NUL
     // byte anywhere in an issue's message/context string aborts the WHOLE

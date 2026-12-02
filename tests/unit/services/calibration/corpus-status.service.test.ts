@@ -116,7 +116,7 @@ describe('listCorpusStatus', () => {
     mDocFindMany.mockResolvedValue([
       {
         id: 'doc1',
-        filename: 'crossbills.pdf',
+        filename: 'x17.pdf',
         pageCount: 226,
         uploadedAt: new Date('2026-04-01'),
         statusNote: 'on track',
@@ -204,7 +204,7 @@ describe('listCorpusStatus', () => {
     mDocFindMany.mockResolvedValue([
       {
         id: 'doc1',
-        filename: 'aulakh.pdf',
+        filename: 'x10.pdf',
         pageCount: 295,
         uploadedAt: new Date('2026-03-01'),
         statusNote: null,
@@ -228,7 +228,7 @@ describe('listCorpusStatus', () => {
     mDocFindMany.mockResolvedValue([
       {
         id: 'doc1',
-        filename: 'aulakh.pdf',
+        filename: 'x10.pdf',
         pageCount: 295,
         uploadedAt: new Date('2026-03-01'),
         statusNote: null,

@@ -33,7 +33,7 @@ function contrastIssue(id: string, x: number, overrides: Partial<AuditIssue> = {
 
 describe('PdfAuditService.reconcileContrastFalsePositives', () => {
   it('drops a COLOR-CONTRAST finding when the matched run\'s own content-stream color already clears the required ratio', async () => {
-    // Real Math_Weir_PDF.pdf shape: the audit's blended/diluted cd.foreground
+    // Real T2.pdf shape: the audit's blended/diluted cd.foreground
     // (#707176) is wrong -- the run's OWN true color (white) already passes.
     const doc = await buildDoc('BT\n1 0 0 1 50 150 Tm\n1 1 1 rg\n(Whole) Tj\nET');
     const issue = contrastIssue('c1', 50);

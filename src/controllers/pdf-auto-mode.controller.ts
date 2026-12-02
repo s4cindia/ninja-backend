@@ -50,7 +50,7 @@ import { resolveProduceAccessibleEpub, parseEpubIsbnField } from '../services/ep
 import { requestEpubGenerationSafely } from '../services/epub-from-pdf/epub-generation.service';
 
 /**
- * Real incident (Whiting_186772, 2026-11-20): a round died mid-reaudit with
+ * Real incident (T3, 2026-11-20): a round died mid-reaudit with
  * no catchable exception (consistent with a hard container kill), leaving
  * the remediation-cycle lock held. autoStatus eventually self-healed to
  * 'stopped'/'error' via the periodic watchdog (reconcileAllOrphanedRuns),

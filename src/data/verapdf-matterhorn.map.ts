@@ -56,7 +56,7 @@ export const VERAPDF_MATTERHORN_MAP: ReadonlyMap<string, string> = new Map<strin
   ['1:7.21.7-1', '31-027'],     // font missing ToUnicode
 
   // VALIDATED against real veraPDF 1.30.2 MRR output, captured live against
-  // Math_Weir_PDF.pdf (132 real failing checks) and trimmed into
+  // T2.pdf (132 real failing checks) and trimmed into
   // tests/fixtures/pdf/verapdf-output/cp31-charset-incomplete.xml — see
   // that file's own note on provenance (derived from a real document's
   // real output, not a purpose-built minimal fixture PDF, since no ready
@@ -79,7 +79,7 @@ export const VERAPDF_MATTERHORN_MAP: ReadonlyMap<string, string> = new Map<strin
   // share the same section value, so it can't disambiguate them; the CP06
   // guess above was also wrong until checked against real output).
   //
-  // Real findings observed live against Math_Weir_PDF.pdf, deliberately
+  // Real findings observed live against T2.pdf, deliberately
   // NOT added below without more research (see this session's own
   // reconnaissance notes):
   //   - clause="7.3" testNumber="1" (real text: Figure tags need Alt/

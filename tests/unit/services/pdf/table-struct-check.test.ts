@@ -112,7 +112,7 @@ const MATRIX = [
 
 describe('findStructTables', () => {
   it('finds a /Table that is the single non-array /K child of a role-mapped wrapper, with its caption', async () => {
-    const { doc, tableRef } = await build({ rows: PROSE, caption: 'Table 4.1 Negotiation approaches' });
+    const { doc, tableRef } = await build({ rows: PROSE, caption: 'Table 4.1 River crossing approaches' });
     const tables = findStructTables(doc);
     expect(tables).toHaveLength(1);
     expect(tables[0].ref.objectNumber).toBe(tableRef.objectNumber);
@@ -120,7 +120,7 @@ describe('findStructTables', () => {
     expect(tables[0].legacyId).toBe('table_p1_0');
     expect(tables[0].thCount).toBe(0);
     expect(tables[0].summary).toBeNull();
-    expect(tables[0].caption).toBe('Table 4.1 Negotiation approaches');
+    expect(tables[0].caption).toBe('Table 4.1 River crossing approaches');
     expect(tables[0].rows.map((r) => r.map((c) => c.text))).toEqual(PROSE);
   });
 
@@ -225,9 +225,9 @@ describe('applyTableStructHeaders', () => {
 describe('table attributes and Summary', () => {
   it('writes Summary into the /Table-owner attribute and keeps an inline Layout attribute dict', async () => {
     const { doc, table, tableRef } = await build({ rows: PROSE, tableA: 'inline-layout' });
-    const r = applyTableStructSummary(doc, tableStructElementId(tableRef), 'Table 4.1 Negotiation approaches');
+    const r = applyTableStructSummary(doc, tableStructElementId(tableRef), 'Table 4.1 River crossing approaches');
     expect(r.success).toBe(true);
-    expect(getTableTextAttribute(doc, table, 'Summary')).toBe('Table 4.1 Negotiation approaches');
+    expect(getTableTextAttribute(doc, table, 'Summary')).toBe('Table 4.1 River crossing approaches');
     const owners = attributeDicts(doc, table).map((d) => d.get(PDFName.of('O'))?.toString());
     expect(owners).toEqual(['/Layout', '/Table']);
     expect(table.get(PDFName.of('Summary'))).toBeUndefined();
@@ -338,17 +338,17 @@ describe('suggestions (analyzeTableStructIssue)', () => {
 
   it('summary from the caption, with no AI call', async () => {
     const spy = vi.spyOn(geminiService, 'generateWithSchema');
-    const { doc, tableRef } = await build({ rows: PROSE, caption: 'Table 4.1 Negotiation approaches' });
+    const { doc, tableRef } = await build({ rows: PROSE, caption: 'Table 4.1 River crossing approaches' });
     const s = await svc.analyzeTableStructIssue(TABLE_STRUCT_SUMMARY_MISSING_CODE, issueFor(TABLE_STRUCT_SUMMARY_MISSING_CODE, tableRef), doc, 'summaries-to-pdf-headers-as-guidance');
-    expect(s).toMatchObject({ suggestionType: 'table-struct-summary-fix', value: 'Table 4.1 Negotiation approaches', applyMode: 'apply-to-pdf' });
+    expect(s).toMatchObject({ suggestionType: 'table-struct-summary-fix', value: 'Table 4.1 River crossing approaches', applyMode: 'apply-to-pdf' });
     expect(spy).not.toHaveBeenCalled();
   });
 
   it('no caption: an AI draft from the cell text, never auto-applied, flagged for review', async () => {
-    const spy = vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({ data: { summary: 'Negotiation approaches by year.', confidence: 0.8 }, attempts: 1 } as never);
+    const spy = vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({ data: { summary: 'River crossing approaches by year.', confidence: 0.8 }, attempts: 1 } as never);
     const { doc, tableRef } = await build({ rows: PROSE });
     const s = await svc.analyzeTableStructIssue(TABLE_STRUCT_SUMMARY_MISSING_CODE, issueFor(TABLE_STRUCT_SUMMARY_MISSING_CODE, tableRef), doc, 'apply-to-pdf');
-    expect(s).toMatchObject({ value: 'Negotiation approaches by year.', applyMode: 'guidance-only', requiresManualReview: true });
+    expect(s).toMatchObject({ value: 'River crossing approaches by year.', applyMode: 'guidance-only', requiresManualReview: true });
     expect(String(spy.mock.calls[0][0])).toContain('Integrative');
   });
 

@@ -8,7 +8,7 @@
 
 | Field | Value |
 |---|---|
-| File | Math_Olszewski_PDF.pdf (50-page-labeled math textbook, 20,958,075 bytes) |
+| File | X1.pdf (50-page-labeled math textbook, 20,958,075 bytes) |
 | Job ID | tqjs2HUHQio9ePjRr8VBp-reaudit |
 | Report ID | tqjs2HUHQio9ePjRr8VBp |
 | Tagger source | seam-c (Seam-C / YOLO auto-tag) |

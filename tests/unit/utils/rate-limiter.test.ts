@@ -250,7 +250,7 @@ describe('RedisRateLimiter', () => {
     await expect(acquirePromise).resolves.toBeUndefined();
   });
 
-  it('waits out the full remaining window when the limit is exceeded, instead of being cut short by the Redis-hang timeout (real incident, 2026-10-19: this let FMHE_PDF.pdf\'s 11991-issue AI analysis pass blow past the configured 60/min Gemini limit by nearly 2x, since every caller past the limit used to "time out" after 5s and proceed anyway)', async () => {
+  it('waits out the full remaining window when the limit is exceeded, instead of being cut short by the Redis-hang timeout (real incident, 2026-10-19: this let X4.pdf\'s 11991-issue AI analysis pass blow past the configured 60/min Gemini limit by nearly 2x, since every caller past the limit used to "time out" after 5s and proceed anyway)', async () => {
     fakeRedisClient = makeFakeRedis(async () => [[null, 61]]); // 1 over the limit of 60
     const limiter = new RedisRateLimiter({ name: 'Test', maxRequests: 60, windowMs: 60_000 });
 

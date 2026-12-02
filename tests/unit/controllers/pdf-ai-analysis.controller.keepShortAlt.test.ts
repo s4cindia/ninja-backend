@@ -1,6 +1,6 @@
 /**
  * PdfAiAnalysisController.keepShortAlt (QC brief Theme B3,
- * docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): the third of three ways
+ * the internal 2026-11-23 QC brief): the third of three ways
  * a human completes review of a requiresManualReview row -- a deliberate
  * "the auto-applied short alt is good enough" decision, DB-only (nothing
  * to re-apply).

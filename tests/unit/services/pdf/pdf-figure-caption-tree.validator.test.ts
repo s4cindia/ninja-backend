@@ -6,7 +6,7 @@
  * linked into any parent's /K array -- invisible to a top-down reader (a
  * screen reader, or a compliance checker) even though a bottom-up
  * MCID -> StructElem lookup resolves it fine. Confirmed real on
- * Math_Weir_PDF.pdf: 66 of 75 real captions were exactly this shape.
+ * T2.pdf: 66 of 75 real captions were exactly this shape.
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFDict } from 'pdf-lib';

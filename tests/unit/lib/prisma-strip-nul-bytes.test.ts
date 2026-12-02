@@ -3,7 +3,7 @@ import { stripNulBytes } from '../../../src/lib/prisma';
 
 describe('stripNulBytes', () => {
   it('real bug regression (2026-11-27): strips a literal NUL character out of a string -- Postgres rejects it outright (error 22P05), even though JSON.stringify never complains', () => {
-    expect(stripNulBytes('BECOMING\u0000A\u0000MARKETING\u0000NEGOTIATOR')).toBe('BECOMINGAMARKETINGNEGOTIATOR');
+    expect(stripNulBytes('A\u0000FIELD\u0000GUIDE\u0000TO\u0000RIVERS')).toBe('AFIELDGUIDETORIVERS');
   });
 
   it('leaves a string with no NUL byte completely untouched (same reference, not just equal)', () => {

@@ -3,7 +3,7 @@
  * Artifact-related defect this session found: a producer-authored top-level
  * /Artifact span whose own boundary is simply wrong, swallowing real
  * content that was never given its own tag at all (confirmed live on
- * Farrar_2E_Comp_188910.pdf page 12: a page-number + running-head Artifact
+ * T4.pdf page 12: a page-number + running-head Artifact
  * that never closes where it should, continuing through two full real
  * paragraphs). See pdf-artifact-tagger.ts's findOversizedArtifactSpans and
  * ai-analysis.service.ts's analyzeArtifactSwallowsContent for the

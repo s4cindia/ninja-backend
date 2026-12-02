@@ -5,7 +5,7 @@
  * extendParentTree (Slice 2c) to build a real Table/TR/TH/TD/Span struct-tree
  * skeleton around content that has no existing tagging of its own.
  *
- * Live-validated separately against real Math_Kim data (table_p27_0, a
+ * Live-validated separately against real X2 data (table_p27_0, a
  * 3x2/5-cell table): 7/7 inserted MCIDs' text confirmed exact via pdfjs's
  * own getTextContent({includeMarkedContent: true}), multi-span cells
  * confirmed working (2 real cells needed 2 spans each), placement fix
@@ -61,7 +61,7 @@ function issueFor(elementId: string): AuditIssue {
 /**
  * Builds a real page with real drawn text, plus a hand-built struct tree:
  * /StructTreeRoot -> /Document (with siblingsBefore, the trivial box, then
- * siblingsAfter) -- mirrors the real Math_Kim shape confirmed live (a flat
+ * siblingsAfter) -- mirrors the real X2 shape confirmed live (a flat
  * /Document root with many siblings), specifically to exercise
  * insertIntoKidsAfter's positional splice rather than a blind end-append.
  */
@@ -348,7 +348,7 @@ describe('PdfStructureWriterService.buildTableFromLayout', () => {
     // the old box tagged /Table alongside the new one would make the walk
     // find TWO /Table elements where it used to find one, shifting every
     // LATER same-page /Table's FIFO position by one (confirmed live against
-    // Math_Kim: the flagged issue stayed flagged, and an unrelated table on
+    // X2: the flagged issue stayed flagged, and an unrelated table on
     // the same page got its structural match corrupted to the new table's
     // shape).
     expect(after).toEqual(['P', 'P', 'Table', 'P', 'P']);
@@ -684,7 +684,7 @@ describe('PdfStructureWriterService.buildTableFromLayout', () => {
    *
    * The pure-container TR (no content of its own) is still neutered. The
    * content-bearing TD is now REHOMED, not neutered -- confirmed live on
-   * job oxs0RDh-mI5XfubDGuqpW (the Altman re-run after an earlier version
+   * job oxs0RDh-mI5XfubDGuqpW (the X13 re-run after an earlier version
    * of this fix that only neutered): 97 citation/cross-reference-link
    * fixes declined because their "enclosing" struct element, found via
    * /ParentTree, had been stripped to a bare, /S-less dict by the earlier

@@ -8,7 +8,7 @@ import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehens
  * Regression coverage for MATTERHORN-10-001's dispatch: pdfa11y's own
  * UA-10-002 ("/ToUnicode CMap exists but doesn't cover every rendered
  * code") is a genuinely different defect shape from FONT-TOUNICODE-MISSING
- * (no CMap at all) -- confirmed real on Math_Weir_PDF.pdf (font
+ * (no CMap at all) -- confirmed real on T2.pdf (font
  * 'BOXDSW+MathematicalPiLTStd-4'). Routes to fontToUnicodeService's own
  * append-only extendPartialToUnicode, never the wholesale-replace
  * synthesizeToUnicode FONT-TOUNICODE-MISSING uses.

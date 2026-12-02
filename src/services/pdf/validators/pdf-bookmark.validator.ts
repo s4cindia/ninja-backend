@@ -14,7 +14,7 @@ import { PDFOutlineItem } from '../pdf-parser.service';
 import { logger } from '../../../lib/logger';
 
 // Matches generic/auto-generated bookmark titles. The "p(age)?" branch is
-// confirmed real via Karsaklian_189165_9781606497623.pdf's actual bookmarks
+// confirmed real via T1.pdf's actual bookmarks
 // (67 of them, every single one literally "Section — p.25", "Section — p.26",
 // etc.) -- InDesign's own fallback when it can't resolve real heading text
 // for a bookmark. The original [\s\d.:-]* branch alone doesn't match these
@@ -46,7 +46,7 @@ const MIN_PAGES_FOR_COVERAGE = 20;
 const PAGES_PER_BOOKMARK = 15;
 // A document's bookmark outline starting beyond this page leaves a real,
 // navigable gap at the front of the document -- confirmed real via
-// Karsaklian_189165_9781606497623_R4_1.pdf: 67 real, correctly-nested,
+// T1_R4_1.pdf: 67 real, correctly-nested,
 // correctly-titled bookmarks (generateBookmarksFromHeadings + its own title
 // regeneration both working as intended), but the FIRST one targets page 25
 // -- pages 1-24 (title page, copyright, dedication, table of contents; all
@@ -108,7 +108,7 @@ class PdfBookmarkValidator {
         // pages -- correct for a genuinely whole-document concern like a
         // missing title, but this issue's own severity bucket can end up
         // holding ONLY this one issue once others in it are fixed (real
-        // Math_Weir_PDF.pdf incident: fixing HEADING-MULTIPLE-H1 left this
+        // T2.pdf incident: fixing HEADING-MULTIPLE-H1 left this
         // as the sole 'moderate' issue, and the fallback alone swung the
         // score 91 -> 53 despite the document becoming MORE accessible).
         pageNumber: 1,

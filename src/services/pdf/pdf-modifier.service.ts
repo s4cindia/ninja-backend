@@ -35,7 +35,7 @@ const MINIMAL_XMP_TEMPLATE = `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczk
  * verbatim between the `(`/`)` delimiters. That is only safe when the value
  * has no unescaped, unbalanced parens of its own. AI-generated free text
  * (alt text, ActualText, table summaries) routinely does -- confirmed as the
- * real root cause of a live incident: Math_Olszewski_PDF.pdf's remediated
+ * real root cause of a live incident: X1.pdf's remediated
  * output had a Figure's /Alt text containing a literal, unescaped "(" with
  * no matching close, producing a genuinely invalid PDF string. pdf-lib's own
  * loader choked on it on a LATER round's reload and silently dropped the
@@ -52,8 +52,8 @@ function escapePdfString(text: string): string {
  * Returns true if the string looks like a filename, UUID, or other non-meaningful title.
  * Used to decide whether to replace the existing title with a derived one.
  *
- * Real incident (Karsaklian_189165_9781606497623.pdf, 2026-11-09): /Info/
- * Title was "9781606497623_PRINT.indd" -- the original InDesign export
+ * Real incident (T1.pdf, 2026-11-09): /Info/
+ * Title was "9780306406157_PRINT.indd" -- the original InDesign export
  * filename, non-empty so the bare "does a title exist" check never fired,
  * and PAC flagged "Display of document title in window title" (Matterhorn
  * 06-001). The original extension list (pdf/docx?/txt/epub) only covered
@@ -67,7 +67,7 @@ export function isFilenameLike(title: string): boolean {
   if (/^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i.test(title)) return true;
   // Looks like a filename: contains extension, underscores/hyphens only, or is all digits
   if (/\.(pdf|docx?|txt|epub|indd|idml|ai|psd|eps|qxp)$/i.test(title)) return true;
-  // Short alphanumeric code (e.g. "9798765788493")
+  // Short alphanumeric code (e.g. "9791090636071")
   if (/^\d{10,}$/.test(title)) return true;
   return false;
 }
@@ -162,7 +162,7 @@ function findChildByNamespaceUri(node: Record<string, unknown>, nsUri: string): 
  * confirmed real: dc:title (deriveAndSetTitle's own call to writeXmpStream)
  * is conventionally structured as
  * `<dc:title><rdf:Alt><rdf:li xml:lang="x-default">...</rdf:li></rdf:Alt></dc:title>`,
- * not a plain string -- confirmed on the real Math_Nikitopoulos_PDF.pdf
+ * not a plain string -- confirmed on the real T5.pdf
  * XMP. Blindly doing `target[key] = value` would replace the whole rdf:Alt
  * structure with a bare string, silently dropping every OTHER language
  * alternative a real document might carry.
@@ -299,7 +299,7 @@ export class PdfModifierService {
    * object inside that container unparseable (seen live: a single genuinely
    * invalid PDFString -- see escapePdfString's own doc comment -- took 50
    * unrelated objects down with it, 3 of them structure elements, which is
-   * what made Math_Olszewski_PDF.pdf's remediated output fail PAC 2026
+   * what made X1.pdf's remediated output fail PAC 2026
    * outright: "Invalid kid in structure element"). Since every save here
    * uses useObjectStreams, and every later round reloads whatever this
    * method just wrote, that loss would otherwise propagate silently and
@@ -849,7 +849,7 @@ export class PdfModifierService {
    * common tagging form, and what buildFigureFromImage itself produces) was
    * NEVER found by the forward xObjectName lookup and instead silently
    * borrowed alt text from an unrelated Figure elsewhere in the document.
-   * Confirmed on real Math_Kim data: a real audit reported zero alt-text
+   * Confirmed on real X2 data: a real audit reported zero alt-text
    * issues even though setAltText itself failed to resolve 104/224 of the
    * document's real images -- the two paths were measuring different,
    * disagreeing notions of "does this image have a Figure".
@@ -895,7 +895,7 @@ export class PdfModifierService {
    * this shape) -- without it, every call re-walks the ENTIRE struct tree
    * from scratch just to re-derive the same figures list, which is safe but
    * needlessly expensive: confirmed via direct timing that this cost is
-   * real, not hypothetical -- extractImages() on Math_Kim's 1313 real
+   * real, not hypothetical -- extractImages() on X2's 1313 real
    * sub-images took ~18.5s wall-clock almost entirely attributable to this
    * traversal being repeated once per image instead of once per document.
    * Only safe to precompute for a read-only pass -- if anything mutates the
@@ -955,7 +955,7 @@ export class PdfModifierService {
    * Set alt text on a Figure element in the PDF structure tree.
    * Matches by imageId format "img_p{page}_{index}_{name}" from imageExtractorService.
    *
-   * Real incident, 2026-11-29: T3 (Whiting_186772, 408pp) lost ~100 of its
+   * Real incident, 2026-11-29: T3 (T3, 408pp) lost ~100 of its
    * 311 existing (publisher-authored) alt texts -- confirmed via
    * measure.py's source_alt_lost, which independently diffs the source PDF
    * against the output. Root cause: analyzeAltTextImprovement always asks
@@ -1269,7 +1269,7 @@ export class PdfModifierService {
    * second, third, etc. invocation's own, DIFFERENT enclosing Figure.
    * Confirmed real-world symptom of this exact conflation: a client manual
    * QC report flagged "Duplicate figure tags and alt text" on a live job
-   * (Karsaklian_189165_9781606497623.pdf) -- two genuinely different
+   * (T1.pdf) -- two genuinely different
    * invocations of one reused image resource, each with its own real
    * Figure/MCID, could never be told apart here. image-extractor.service.ts's
    * ImageInfo.index now carries this exact occurrence number end-to-end
@@ -2223,7 +2223,7 @@ export class PdfModifierService {
         // rawStream.contents are the ENCODED bytes, not the XML text. Reading
         // them directly as UTF-8 silently mangles a compressed stream into
         // garbage full of U+FFFD replacement characters -- confirmed live on
-        // a real document (Nikitopoulos trial): writePdfUaIdentifier reported
+        // a real document (T5 trial): writePdfUaIdentifier reported
         // success every one of 10 real Auto Mode rounds, but the on-disk XMP
         // never actually changed. fast-xml-parser does NOT throw on that
         // garbage (see the rdfRdf-not-found check below), so the old code
@@ -2281,7 +2281,7 @@ export class PdfModifierService {
           const namespaceUri = (prefix: string): string | undefined => XMP_NAMESPACE_URIS[prefix];
 
           if (Array.isArray(existingDesc)) {
-            // Real incident, Math_Nikitopoulos_PDF.pdf (2026-09-25): this
+            // Real incident, T5.pdf (2026-09-25): this
             // branch unconditionally appended a NEW <rdf:Description> on
             // EVERY call, even when one already declaring the target
             // namespace already existed -- across repeated Auto Mode
@@ -2384,7 +2384,7 @@ export class PdfModifierService {
     });
     doc.catalog.set(PDFName.of('Metadata'), doc.context.register(stream));
 
-    // Real incident, Math_Nikitopoulos_PDF.pdf (2026-09-25): every call
+    // Real incident, T5.pdf (2026-09-25): every call
     // registers a BRAND NEW indirect object and repoints the catalog to it,
     // but never removes the object it just superseded. Across repeated
     // rounds this leaves every PAST version of the /Metadata stream

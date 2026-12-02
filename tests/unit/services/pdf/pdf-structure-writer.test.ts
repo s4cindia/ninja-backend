@@ -301,7 +301,7 @@ describe('pdf-structure-writer.service — fixHeadingHierarchy never leaves a sk
 });
 
 /**
- * Live-confirmed bug (real Math_Weir_PDF.pdf, a 377-page textbook): its
+ * Live-confirmed bug (real T2.pdf, a 377-page textbook): its
  * headings are tagged with the publisher's own custom role names (/a, /b,
  * /c, /cn, /ct, /cptitle, /fmbmct -- 290 elements total across the real
  * document), mapped to /H1-/H4 via the structure tree's own /RoleMap
@@ -320,7 +320,7 @@ describe('pdf-structure-writer.service — RoleMap-resolved custom heading tags'
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);
 
-    // RoleMap: /cn -> H1, /c -> H4 (mirrors two of Math_Weir's real mappings).
+    // RoleMap: /cn -> H1, /c -> H4 (mirrors two of T2's real mappings).
     const roleMapRef = doc.context.register(
       doc.context.obj({ cn: PDFName.of('H1'), c: PDFName.of('H4'), Story: PDFName.of('Sect') })
     );
@@ -357,7 +357,7 @@ describe('pdf-structure-writer.service — RoleMap-resolved custom heading tags'
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);
 
-    // RoleMap: /cptitle -> H1 (Math_Weir's real chapter-title mapping).
+    // RoleMap: /cptitle -> H1 (T2's real chapter-title mapping).
     const roleMapRef = doc.context.register(doc.context.obj({ cptitle: PDFName.of('H1') }));
 
     const firstH1Ref = doc.context.register(doc.context.obj({ S: PDFName.of('cptitle'), K: 0 }));
@@ -417,7 +417,7 @@ describe('pdf-structure-writer.service — RoleMap-resolved custom heading tags'
 });
 
 /**
- * Real Math_Weir_PDF.pdf incident (fixing "Bookmark Missing" surfaced this):
+ * Real T2.pdf incident (fixing "Bookmark Missing" surfaced this):
  * generateBookmarksFromHeadings matched literal /H1-/H9 tags only, the exact
  * same RoleMap-blindness bug already fixed in fixHeadingHierarchy/
  * fixMultipleH1 earlier -- this function just wasn't touched at the time.

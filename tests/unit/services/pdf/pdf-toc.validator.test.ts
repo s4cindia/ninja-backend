@@ -2,7 +2,7 @@
  * Tests for PdfTocValidator -- S4 Carlisle manual QC, Round 2, item #4.
  *
  * Builds a small real pdf-lib document whose TOC page has the exact real
- * shape found on Karsaklian_189165_9781606497623.pdf: each row is three
+ * shape found on T1.pdf: each row is three
  * flat sibling /P bare-MCID spans (title, dot-leader, trailing page-number
  * label), tagged as plain /P (never /TOC/TOCI), with zero Link annotations
  * anywhere -- see toc-entry-extractor.ts and pdf-toc.validator.ts's own
@@ -19,7 +19,7 @@ import type { PdfParseResult, PdfPage, PdfLink } from '../../../../src/services/
 // numbering as meaningless (indistinguishable from no /PageLabels at all)
 // and returns undefined for it. Starting the document's real page-label
 // sequence at 11 (so page 2 -> "12", page 3 -> "13") keeps it genuinely
-// non-default, same as the real Karsaklian document's own roman-then-
+// non-default, same as the real T1 document's own roman-then-
 // restarted-decimal split.
 function tocPageContent(): string {
   return [
@@ -52,7 +52,7 @@ interface BuildOptions {
   withTocTag?: boolean;
   /** Add an extra raw /IDX1 struct element anchored to the TOC page -- the
    *  real back-of-book-index shape, pre-fixIndexStructure, confirmed live
-   *  on Karsaklian_189165_9781606497623.pdf's actual index pages. */
+   *  on T1.pdf's actual index pages. */
   withRawIdxTag?: boolean;
   /** Add an extra resolved /Index struct element anchored to the TOC page
    *  -- the post-fixIndexStructure shape. */
@@ -60,7 +60,7 @@ interface BuildOptions {
   /** Build a multi-page /Index subtree whose TOP element is anchored to
    *  page 3 (NOT the TOC page under test), with one /LBody CHILD of that
    *  Index element anchored to the TOC page itself -- the real shape
-   *  confirmed live on Karsaklian_189165_9781606497623.pdf: fixIndexStructure
+   *  confirmed live on T1.pdf: fixIndexStructure
    *  built one /Index tree spanning several pages as a single contiguous
    *  run, so only its topmost element carries the literal /Index tag; every
    *  other page that run covers is reached through ordinary /LBody/LI/L

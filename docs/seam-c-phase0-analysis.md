@@ -64,7 +64,7 @@ tag automatically.
 |----|----|----|
 | JISYS Instructions for Authors | real target (out-of-corpus) | dense multi-column journal |
 | Accessibility Sample (mixed content) | real target (out-of-corpus) | tables + captions + lists on 4 pages |
-| Math_Nikitopoulos | corpus | formula-heavy (hardest case for tagging) |
+| T5 | corpus | formula-heavy (hardest case for tagging) |
 | Farraye MarginalTerms | corpus | margin notes / sidebars |
 | SimonYoung Footnotes | corpus | footnote-heavy |
 
@@ -74,7 +74,7 @@ tag automatically.
 |----|---:|---:|----|
 | JISYS Instructions for Authors | 1 | 25 | — (list-items, headers, figure) |
 | Accessibility Sample (mixed content) | 4 | 78 | 2 tables, 3 captions |
-| Math_Nikitopoulos | 157 | 1,556 | **92 formulas**, 8 tables, 11 captions, 86 TOC |
+| T5 | 157 | 1,556 | **92 formulas**, 8 tables, 11 captions, 86 TOC |
 | Farraye MarginalTerms | 69 | 1,115 | 25 TOC, 16 captions, 5 tables |
 | SimonYoung Footnotes | 304 | 3,282 | **941 footnotes**, 43 TOC, 13 captions |
 

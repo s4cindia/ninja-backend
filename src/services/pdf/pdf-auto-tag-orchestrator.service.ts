@@ -21,7 +21,7 @@ import { aiConfig } from '../../config/ai.config';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 
-// Real incident (2026-10-24, FMHE_PDF.pdf / forceAutoTag): Seam C's own
+// Real incident (2026-10-24, X4.pdf / forceAutoTag): Seam C's own
 // detector call can legitimately take ~20 minutes on a large (2040-page)
 // document, during which nothing touches the Job row at all -- the
 // watchdog's PDF_JOB_STALE_TIMEOUT_MS (20 min default, src/workers/index.ts)
@@ -126,7 +126,7 @@ export async function autoTagIfNeeded(
 
   logger.info(`[PdfAutoTagOrchestrator] PDF isTagged=${isTagged} for job ${dbJobId}`);
 
-  // Real incident (Math_Olszewski_PDF.pdf, 2026-10-21): isTagged above is a
+  // Real incident (X1.pdf, 2026-10-21): isTagged above is a
   // pure /MarkInfo /Marked presence check -- a document can set that flag
   // while its structure tree is a complete empty shell (415 elements, 0
   // semantically typed) or has real content tags but zero headings. Before
@@ -284,7 +284,7 @@ export async function autoTagIfNeeded(
         const completeness = completenessMeta.structureTreeCompleteness as
           { isEmptyShell: boolean; isHeadingShell: boolean } | undefined;
 
-        // Real incident (Math_Olszewski_PDF.pdf, 2026-10-21): no longer
+        // Real incident (X1.pdf, 2026-10-21): no longer
         // gated behind forceAutoTag -- reachable on every upload now, not
         // just Comparison Study trials. Safe unconditionally because
         // prepareDocumentForRetag's own all-or-nothing bail plus this

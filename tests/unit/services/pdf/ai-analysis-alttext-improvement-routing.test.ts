@@ -5,7 +5,7 @@
  * model to say "the existing text is already fine"), and auto-applied that
  * forced rewrite under Full Auto Mode with no check for whether the
  * existing text was already real, publisher-authored content. Confirmed
- * via measure.py's source_alt_lost: ~100 of T3's (Whiting_186772) 311
+ * via measure.py's source_alt_lost: ~100 of T3's (T3) 311
  * existing alt texts were lost this way.
  *
  * Fix: only honor the caller's apply-to-pdf mode when the EXISTING alt text

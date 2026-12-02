@@ -91,7 +91,7 @@ describe('resolveSuggestionStatus', () => {
   });
 
   /**
-   * Real incident (Math_Olszewski_PDF.pdf, 2026-10-20): 'failed' (set by
+   * Real incident (X1.pdf, 2026-10-20): 'failed' (set by
    * applyApprovedSuggestions once a suggestion has failed MAX_APPLY_ATTEMPTS
    * times) must be preserved the same way 'applied' is -- without this, the
    * very next re-analysis pass would silently overwrite 'failed' back to
@@ -130,7 +130,7 @@ describe('resolveSuggestionStatus', () => {
     expect(resolveSuggestionStatus(existing, suggestion, 'MATTERHORN-13-001:img_p151_0_Im0', 'apply-to-pdf').status).toBe('pending');
   });
 
-  // QC brief Theme B (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+  // QC brief Theme B (internal 2026-11-23 QC brief):
   // appliedButUnresolved -- a row marked 'applied' whose identical finding a
   // genuinely FRESH, post-apply audit still detects.
   describe('appliedButUnresolved', () => {
@@ -297,7 +297,7 @@ describe('resolveCarriedAppliedAt', () => {
   });
 });
 
-// QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): same
+// QC brief Theme B3 (internal 2026-11-23 QC brief): same
 // bug class as PR #876's appliedButUnresolved carry-forward fix -- a
 // completed-review row's own status is already back to a normal terminal
 // value by the time a human finishes reviewing it, so without this it
@@ -396,7 +396,7 @@ describe('resolveCarriedManualReviewCompletedAt', () => {
   });
 });
 
-// Real, live-confirmed incident, 2026-11-05 (Farrar_2E_Comp_188910.pdf):
+// Real, live-confirmed incident, 2026-11-05 (T4.pdf):
 // 18-20 suggestions failed to apply EVERY single Auto Mode round, never
 // shrinking, across 10+ rounds -- MAX_APPLY_ATTEMPTS (2) never actually
 // engaged for any of them, because issue.id regenerates every round (a
@@ -436,7 +436,7 @@ describe('resolveCarriedFailedAttempts', () => {
 });
 
 // Real, confirmed gap found on the SAME class of bug resolveCarriedFailedAttempts
-// above fixes, for a different field (WPVP_180188_9798986469300_txt.pdf,
+// above fixes, for a different field (X6.pdf,
 // contrast-10/contrast-11, 2026-11-10): a 'failed' status preserved onto a
 // reassigned issue.id used to create a brand-new row with lastErrorReason
 // stuck at null, because the upsert's `create` branch never carried it

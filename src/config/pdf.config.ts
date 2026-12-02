@@ -1,6 +1,6 @@
 export const pdfConfig = {
   // Real incident (2026-09-25): a genuine production comparison-study PDF
-  // (BMW_188935_BMW E36.pdf, ~1.43GB) was rejected by the old 500MB default.
+  // (X8.pdf, ~1.43GB) was rejected by the old 500MB default.
   // Raised to 2GB per explicit decision to support real large-document
   // uploads. This meaningfully raises OOM risk for the ECS task -- pdf-lib
   // and pdfjs each hold their own full in-memory parse of the file
@@ -38,7 +38,7 @@ export const pdfConfig = {
   // even in a shared environment if audit latency on very long documents
   // becomes a problem in practice.
   //
-  // Confirmed live: a 377-page document (Math_Weir_PDF.pdf) OOM-killed the
+  // Confirmed live: a 377-page document (T2.pdf) OOM-killed the
   // ECS task (exit 137, "OutOfMemoryError: container killed due to memory
   // usage") during this exact per-page render loop, on a 4GB task -- fixed
   // primarily by bumping the task to 8GB and adding pdfjsPage.cleanup() per
@@ -51,7 +51,7 @@ export const pdfConfig = {
   maxContrastPages: parseInt(process.env.MAX_CONTRAST_PAGES || '0', 10),
   supportedVersions: ['1.0', '1.1', '1.2', '1.3', '1.4', '1.5', '1.6', '1.7', '2.0'],
   workerSrc: 'pdfjs-dist/build/pdf.worker.mjs',
-  // Real incident (2026-10-15): a real document (Math_Olszewski_PDF.pdf, a
+  // Real incident (2026-10-15): a real document (X1.pdf, a
   // PDF batch item) hung inside PdfComprehensiveParser.parse -- no further
   // log output, ever -- and sat there for ~24h with nothing to catch it,
   // permanently wedging a worker's concurrency slot (and, for a batch item,
@@ -70,7 +70,7 @@ export const pdfConfig = {
   // total silence between "Found N images" and the final auditTimeoutMs
   // timeout above, since there's no per-image logging and no error to
   // retry/catch on the happy path. For an image-heavy document (506 images
-  // on Math_Olszewski_PDF.pdf, 5934 on FMHE_PDF.pdf), real per-image Gemini
+  // on X1.pdf, 5934 on X4.pdf), real per-image Gemini
   // latency alone adds up past the 15-minute budget with nothing actually
   // broken. 8 is a conservative starting point -- high enough to cut
   // wall-clock time meaningfully, low enough to stay well under Gemini's
@@ -90,7 +90,7 @@ export const pdfConfig = {
   // this concurrency now parallelizes already OOM-killed a 4GB ECS task on
   // a 377-page document at concurrency 1 (see maxContrastPages' doc comment
   // above), so raise this only after load-testing at the real task memory
-  // limit against that document and the 2040-page FMHE_PDF.pdf case.
+  // limit against that document and the 2040-page X4.pdf case.
   contrastRenderConcurrency: parseInt(process.env.PDF_CONTRAST_RENDER_CONCURRENCY || '2', 10),
   // AiAnalysisService.applyApprovedSuggestions' page-grouped concurrency
   // for color-contrast-fix application (Phase 2 of the apply-loop
@@ -112,7 +112,7 @@ export const pdfConfig = {
   // contrastRenderConcurrency above), so no single lane looked like the
   // cause -- the risk is their AGGREGATE peak, concurrent with whatever
   // in-memory modifiedBuffer this same re-audit call is also holding. Real
-  // incidents (DuBrin_FOB_8e.pdf and Whiting_186772, both 2026-11-20): the
+  // incidents (X5.pdf and T3, both 2026-11-20): the
   // comprehensive re-audit pass died with no catchable exception and no
   // history log entry mid-flight (postRemediationProgress frozen at
   // altTextImageProgress 61/138, contrastPageProgress 198/544) -- the
@@ -125,19 +125,19 @@ export const pdfConfig = {
   // peak RSS during a comprehensive re-audit on one of the documents above.
   auditLaneConcurrency: parseInt(process.env.PDF_AUDIT_LANE_CONCURRENCY || '4', 10),
   chunkSize: 10,
-  // QC brief Theme B2 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+  // QC brief Theme B2 (internal 2026-11-23 QC brief):
   // buildFormulaTranscript's own only refusal is a Do/sh/EI operator in the
   // span -- a vector-drawn diagram (fill/line ops only, several text-run
   // labels) sails through it and gets misread as inline math notation (real
   // incident: Fig 7.1's axis labels "5"/"10" became "subscript"/
   // "superscript"). ai-analysis.service.ts's dispatch gates on these before
   // accepting a transcript. Calibrated against BOTH real titles, not
-  // guessed: Karsaklian_189165_9781606497623.pdf's 7 real vector diagrams
-  // (the ones this gate must refuse) have bbox widths 240-295pt; Math_Weir_
+  // guessed: T1.pdf's 7 real vector diagrams
+  // (the ones this gate must refuse) have bbox widths 240-295pt; T2_
   // PDF.pdf's 221 genuine inline-formula candidates (the ones this gate
   // must NOT refuse) have heights p50=32/p90=46/p99=66/max=74pt and widths
   // p50=110/p90=190/p99=256/max=373pt. The first version of this gate
-  // (24pt/200pt) was verified live to wrongly refuse 87.3% of Math_Weir's
+  // (24pt/200pt) was verified live to wrongly refuse 87.3% of T2's
   // genuine formulas -- height is the clean discriminator (diagrams start
   // at 96pt, formulas max at 74pt); width is weaker (the two populations'
   // tails overlap around 240-260pt) and kept only as a secondary guard.
@@ -148,7 +148,7 @@ export const pdfConfig = {
   // (getFormulaTranscriptShapeSignals' own yRange) -- one inline expression's
   // sub/superscripts stay within a small band of the main baseline; a
   // diagram's axis/quadrant labels, laid out across a real page area, do not.
-  // Confirmed against Math_Weir_PDF.pdf's real yRange distribution
+  // Confirmed against T2.pdf's real yRange distribution
   // (p50=1.42, p90=2.95, max=7.96pt) -- 20pt has wide headroom and needed
   // no adjustment.
   formulaTranscriptMaxYRangePt: parseInt(process.env.PDF_FORMULA_TRANSCRIPT_MAX_Y_RANGE_PT || '20', 10),

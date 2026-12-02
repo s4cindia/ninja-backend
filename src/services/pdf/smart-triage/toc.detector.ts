@@ -35,7 +35,7 @@ const TRAILING_NUM_RE = /\d{1,4}\s*$/;
 // A real TOC lives in the front matter (before the first real chapter/
 // destination) or, more rarely, in a clearly marked back-matter "Contents"
 // section -- never scattered through the body. Real incident, 2026-11-28:
-// T2 (Math_Weir_PDF.pdf, 377 pages) had 81 pages scattered throughout the
+// T2 (T2.pdf, 377 pages) had 81 pages scattered throughout the
 // book misdetected as TOC purely from dot-leader/page-ref content signals --
 // a maths/STEM book's dense numbered tables and reference lists trip the
 // same two signals a real TOC row does, with position only a soft 10%-

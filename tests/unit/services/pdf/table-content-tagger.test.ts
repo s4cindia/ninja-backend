@@ -293,7 +293,7 @@ describe('insertMarkedContentSpans', () => {
   });
 
   /**
-   * Regression for a real incident (Karsaklian_189165_9781606497623.pdf,
+   * Regression for a real incident (T1.pdf,
    * page 74, 2026-11-09): a struct element can occupy a /ParentTree slot
    * without ever writing a literal "/MCID n" BDC span into the content
    * stream (e.g. one registered directly by extendParentTree elsewhere), so

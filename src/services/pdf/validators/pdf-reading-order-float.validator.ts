@@ -2,7 +2,7 @@
  * PDF Reading-Order Float-Interruption Validator
  *
  * Confirmed real on a live S4 Carlisle manual QC report
- * (Karsaklian_189165_9781606497623.pdf, Round 2, item #2): "Highlight tags
+ * (T1.pdf, Round 2, item #2): "Highlight tags
  * were not associated with their respective content locations. Instead,
  * many highlight tags were found grouped at the end of the document." See
  * reading-order-float.ts's own header comment for the full real-incident

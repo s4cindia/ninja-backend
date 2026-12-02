@@ -4,7 +4,7 @@
  * See duplicate-figure-tiles.ts's own header comment for the full S4 QC
  * finding this addresses ("a single image was tagged with two separate
  * Figure tags and contained duplicate alternative text descriptions",
- * Karsaklian_189165_9781606497623.pdf Round 3, 2026-11-17).
+ * T1.pdf Round 3, 2026-11-17).
  *
  * Matterhorn 13-006 ("Graphics objects that possess semantic value only
  * within a group of graphics objects is tagged on its own") -- exactly

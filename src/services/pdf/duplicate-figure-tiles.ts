@@ -1,7 +1,7 @@
 /**
  * Duplicate Figure Tile Detection
  *
- * S4 QC Round 3 finding on Karsaklian_189165_9781606497623.pdf (2026-11-17):
+ * S4 QC Round 3 finding on T1.pdf (2026-11-17):
  * "In some instances, a single image was tagged with two separate Figure
  * tags and contained duplicate alternative text descriptions." PR #809
  * already fixed ONE mechanism behind this shape (a reused XObject

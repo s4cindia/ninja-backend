@@ -4,7 +4,7 @@
  * embedded mid-caption) that's genuinely tagged in the content stream and
  * correctly cross-referenced in /ParentTree, but never linked into any
  * parent's /K array. See pdf-inline-figure-tree.validator.ts's own header
- * comment for the real, confirmed shape on Math_Weir_PDF.pdf: 8 real cases,
+ * comment for the real, confirmed shape on T2.pdf: 8 real cases,
  * each sitting inside an already-correct, flat /fc caption /K array with an
  * exact one-slot gap at the disconnected Figure's own MCID position, where
  * the MCID immediately before and immediately after the gap both resolve

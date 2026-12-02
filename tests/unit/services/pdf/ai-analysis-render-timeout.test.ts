@@ -4,7 +4,7 @@ import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service'
 
 /**
  * Regression coverage for a real production incident (2026-10-19):
- * FMHE_PDF.pdf's AI analysis pass (11991 issues) stalled completely for 3+
+ * X4.pdf's AI analysis pass (11991 issues) stalled completely for 3+
  * hours with zero progress, zero errors, and zero log output. The
  * remediation-cycle lock's own heartbeat stayed alive throughout (so the
  * periodic orphan-reconciliation sweep never caught it), but the actual

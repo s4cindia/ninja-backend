@@ -174,8 +174,8 @@ const SIMPLE_TABLE_MAX_COLUMNS = 6;
 
 // Image types that always require a subject matter expert regardless of complexity
 const ALWAYS_MANUAL_IMAGE_TYPES = new Set(['equation', 'circuit']);
-// QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): real
-// bug found while reading this code, unrelated to Karsaklian specifically
+// QC brief Theme B3 (internal 2026-11-23 QC brief): real
+// bug found while reading this code, unrelated to T1 specifically
 // -- classifyImageType's own schema (below) never returns the literal
 // string 'chart', only 'bar-chart'/'line-chart'/'pie-chart'. The set below
 // used to contain 'chart', so no chart has EVER triggered manual review on
@@ -272,7 +272,7 @@ const TABLE_LAYOUT_CODES = new Set(['MATTERHORN-15-005', 'TABLE-LAYOUT-UNTAGGED'
 // MATTERHORN-15-001 from-scratch retagger, PR #552) now builds a real
 // Table/TR/TH/TD/Span skeleton around the actual grid content and wires it
 // into /ParentTree -- live-validated at 94.8% real success (110/116 real
-// Math_Kim cases, Slice 2e's broad-sample validation), zero corruption
+// X2 cases, Slice 2e's broad-sample validation), zero corruption
 // across 29 multi-table pages. Fully deterministic dispatch: the exact
 // cause is already known from the struct-tree walk (ground truth
 // established by PR #546), so every issue here gets a rule-based
@@ -381,10 +381,10 @@ export const CONTRAST_CODES = new Set(['COLOR-CONTRAST', 'CONTRAST-RATIO']);
 // general; it only recognizes ONE specific, mechanically-shaped case
 // confidently enough to auto-apply.
 //
-// Confirmed on Math_Weir_PDF.pdf: all 55 real no-contrastData issues on
+// Confirmed on T2.pdf: all 55 real no-contrastData issues on
 // this document are Illustrator/InDesign job-tracking slug lines --
 // <job>/<author>/<figure-or-section-id>/<numeric-asset-id>/<revision>,
-// e.g. "E9472/Weir/F02.01/746848/mh-R1" -- a standard prepress convention
+// e.g. "J0000/Author/F02.01/000000/xx-R1" -- a standard prepress convention
 // (this is a typesetting vendor's own codebase, per package.json's
 // "author": "S4Carlisle"; the shape is generic to the industry, not
 // specific to this one book). This regex requires the WHOLE string to be
@@ -487,25 +487,25 @@ const UNTAGGED_CONTENT_CODES = new Set(['UNTAGGED-CONTENT', 'MATTERHORN-01-005']
 // caption tagged in the content stream and correctly ParentTree-cross-
 // referenced, but never linked into any parent's /K array -- invisible to
 // a top-down reader. See that validator's header comment for the full
-// root cause (confirmed real: 66/75 real captions on Math_Weir_PDF.pdf).
+// root cause (confirmed real: 66/75 real captions on T2.pdf).
 const FIGURE_CAPTION_DISCONNECTED_CODES = new Set(['FIGURE-CAPTION-DISCONNECTED']);
 // Same disconnection shape as FIGURE_CAPTION_DISCONNECTED_CODES above, but
 // for a small inline /Figure (e.g. an inline math/symbol glyph embedded
 // mid-caption) rather than a whole /fc caption's own /Story wrapper -- see
 // pdf-inline-figure-tree.validator.ts's header comment for the real
-// 8-figure defect this catches on Math_Weir_PDF.pdf (round 7 PAC report).
+// 8-figure defect this catches on T2.pdf (round 7 PAC report).
 const INLINE_FIGURE_DISCONNECTED_CODES = new Set(['INLINE-FIGURE-DISCONNECTED']);
 // pdf-structure.validator.ts's validateTaggedContentInsideArtifact: real
 // structure elements (Span/Figure/PlacedPDF/etc.) nested inside an
 // /Artifact marked-content span, so a top-down reader credits them as
 // decoration rather than real tagged content. See that validator's header
 // comment for the real 76-element defect this catches on
-// Farrar_2E_Comp_188910.pdf.
+// T4.pdf.
 const TAGGED_CONTENT_INSIDE_ARTIFACT_CODES = new Set(['TAGGED-CONTENT-INSIDE-ARTIFACT']);
 // Same disconnection shape as FIGURE_CAPTION_DISCONNECTED_CODES/
 // INLINE_FIGURE_DISCONNECTED_CODES above, but for /TD and /TH table cells
 // -- see pdf-table-cell-tree.validator.ts's header comment for the real
-// 5-cell defect this catches on Farrar_2E_Comp_188910.pdf.
+// 5-cell defect this catches on T4.pdf.
 const TABLE_CELL_DISCONNECTED_CODES = new Set(['TABLE-CELL-DISCONNECTED']);
 // One level up from TABLE_CELL_DISCONNECTED_CODES: the /TR row itself,
 // not one of its /TD /TH cells, is what's missing from the structure tree
@@ -530,12 +530,12 @@ const ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES = new Set(['ARTIFACT-SWALLOWS-CONT
 // pdf-artifact-tagger.ts's own findArtifactWrappedActualTextSiblings for
 // the full defect. Deterministic: the real letter is read directly from
 // the active font's own /ToUnicode CMap (confirmed real on
-// Karsaklian_189165_9781606497623 -- every checked occurrence resolves
+// T1 -- every checked occurrence resolves
 // correctly), no AI judgment call needed, same tier as artifact-unwrap-
 // complex-fix below.
 const ARTIFACT_HIDES_ACTUALTEXT_SIBLING_CODES = new Set(['ARTIFACT-HIDES-ACTUALTEXT-SIBLING']);
 // The ACTUAL fix for the defect ARTIFACT_HIDES_ACTUALTEXT_SIBLING_CODES
-// targets -- confirmed live on Karsaklian_189165_9781606497623 AFTER that
+// targets -- confirmed live on T1 AFTER that
 // earlier fix shipped and deployed: a fresh PAC run on the remediated
 // output still reported "Text object not tagged" on the exact same
 // running-header text, because /Span <</ActualText>> with no real /MCID
@@ -643,7 +643,7 @@ export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'elemen
     // LINK_MISSING_ANNOTATION_CODES: same collision shape as contrast/
     // link/form-field above -- real data confirms a single page can carry
     // several independent LINK-MISSING-ANNOTATION issues (page 85 has 3,
-    // page 102 has 6, on the real Curiel_187961_CSHP.pdf), with no stable
+    // page 102 has 6, on the real X3.pdf), with no stable
     // `element` id to key on. Today's suggestion object happens to be
     // identical regardless of which issue it's for (no AI call, nothing
     // issue-specific embedded), so a shared page-level key would be
@@ -755,7 +755,7 @@ function approvedSortKey(fingerprint: string | null | undefined): [number, numbe
  * to prevent.
  *
  * `appliedButUnresolved` (QC brief Theme B, docs/qc/2026-11-23-ninja-qc-
- * karsaklian-brief.md): a row marked 'applied' whose underlying finding is
+ * T1-brief.md): a row marked 'applied' whose underlying finding is
  * UNCHANGED (same fingerprint/type/value) would normally just preserve
  * 'applied' above -- but if the CURRENT audit report being analyzed
  * (`reportAuditedAt`) was generated AFTER this row's own `appliedAt`, that
@@ -868,7 +868,7 @@ export function resolveSuggestionStatus(
 /**
  * How many failed apply attempts to carry into this round's upsert.
  *
- * Real, live-confirmed incident, 2026-11-05 (Farrar_2E_Comp_188910.pdf):
+ * Real, live-confirmed incident, 2026-11-05 (T4.pdf):
  * 18-20 suggestions failed to apply EVERY single Auto Mode round, never
  * shrinking, across 10+ rounds -- MAX_APPLY_ATTEMPTS (2) never actually
  * engaged for any of them. Root cause: issue.id is a per-audit sequential
@@ -895,7 +895,7 @@ export function resolveCarriedFailedAttempts(
 
 /**
  * Same carry-forward reasoning as resolveCarriedFailedAttempts above,
- * for lastErrorReason -- real, confirmed gap (WPVP_180188_9798986469300_
+ * for lastErrorReason -- real, confirmed gap (WPVP_180188_9791090636071_
  * txt.pdf, contrast-10/contrast-11, 2026-11-10): when a 'failed' status is
  * preserved onto an issue whose id was reassigned by an intervening
  * re-audit (resolveSuggestionStatus above), the upsert below can take its
@@ -935,7 +935,7 @@ export function resolveCarriedAppliedAt(
 }
 
 /**
- * QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): the
+ * QC brief Theme B3 (internal 2026-11-23 QC brief): the
  * exact same carry-forward shape as resolveCarriedAppliedAt above, for
  * manualReviewCompletedAt -- gated on resolveSuggestionStatus's own
  * `reviewCompleted` flag (fingerprint-only match), not `findingUnchanged`
@@ -952,7 +952,7 @@ export function resolveCarriedManualReviewCompletedAt(
 }
 
 /**
- * QC brief Theme A (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme A (internal 2026-11-23 QC brief):
  * clears any AiAnalysis row sitting at `issue.id` whose own issueFingerprint
  * doesn't match this issue's CURRENT fingerprint (or is null -- a
  * pre-migration row, which never matches any freshly computed one, same
@@ -1021,7 +1021,7 @@ export function boundingBoxOverlapFraction(
 }
 
 /**
- * QC brief Theme B1a (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md): does
+ * QC brief Theme B1a (internal 2026-11-23 QC brief): does
  * this Figure have real text/vector content overlaid on it that its own
  * embedded XObject raster alone would never show vision? Two independent
  * signals, confirmed against the real failures:
@@ -1039,15 +1039,14 @@ export function boundingBoxOverlapFraction(
  * Finds the Figure struct element by matching ITS OWN bbox against the
  * page's struct-tag inventory (extractStructureTagsForPage), NOT via
  * pdfModifierService.resolveFigureForImage -- confirmed via direct
- * pre-merge verification against the real Karsaklian file that
+ * pre-merge verification against the real T1 file that
  * resolveFigureForImage's own findFigureByImageMcid/findFigureByObjr
  * matching returns null for Fig 5.2 itself, the brief's own named
  * motivating example: its single bare MCID wraps the image's Do call AND
  * unrelated text together, a shape that resolver doesn't handle (it
  * expects a cleaner one-MCID-per-invocation mapping). The bbox match
  * below needs nothing from that resolver and correctly finds this exact
- * shape -- verified live: Fig 5.2's own span decodes to "BATNA Best
- * Alternative to a Negotiated Agreement RESERVATION PRICE...", the real
+ * shape -- verified live: Fig 5.2's own span decodes to the real
  * lost-definitions text (F-30).
  *
  * A missing boundingBox declines outright (never guesses from no geometry
@@ -1091,7 +1090,7 @@ export function figureHasOverlaidContent(
 }
 
 /**
- * QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+ * QC brief Theme B3 (internal 2026-11-23 QC brief):
  * the text of a 'Caption'-tagged sibling near this Figure's own bbox, if
  * one exists -- used by the short-alt-baseline rejection filter to decline
  * auto-applying a drafted alt text that just echoes the Figure's own
@@ -1274,7 +1273,7 @@ const ComplexArtifactFigureResult = z.object({
 });
 
 // Same MAX_TOKENS-truncation trap as FORMULA_ACTUALTEXT_SCHEMA above, confirmed
-// live against Math_Kim's real remaining TABLE-MISSING-SUMMARY tables:
+// live against X2's real remaining TABLE-MISSING-SUMMARY tables:
 // analyzeTableSummary's freeform-JSON prompt (no responseSchema, 512-token
 // budget) hit finishReason MAX_TOKENS on the model's markdown-fenced preamble
 // on 8/8 real sampled calls, every time completionTokens was ~18-21 but
@@ -1302,7 +1301,7 @@ const TableStructSummaryResult = TableSummaryResult.extend({
 });
 
 // Same MAX_TOKENS-truncation trap as the schemas above, confirmed live
-// against Math_Kim's real remaining alt-text issues: classifyImageType's
+// against X2's real remaining alt-text issues: classifyImageType's
 // freeform-JSON prompt (no responseSchema, only 128 tokens -- smaller than
 // either alt-text schema below) and analyzeAltText/analyzeAltTextImprovement's
 // own freeform prompts (512 tokens) hit finishReason MAX_TOKENS on the
@@ -1349,7 +1348,7 @@ const AltTextResult = z.object({
 }).refine(data => data.isDecorative || !!data.altText, {
   message: 'altText is required when isDecorative is false',
 });
-// QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+// QC brief Theme B3 (internal 2026-11-23 QC brief):
 // same shape as AltTextResult, just a higher cap -- a diagram/chart's
 // structural description (axes, quadrants, flow order, grid rows/columns)
 // genuinely needs more room than a generic photo description. Shares
@@ -1364,7 +1363,7 @@ const DiagramChartAltTextResult = z.object({
   message: 'altText is required when isDecorative is false',
 });
 
-// QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+// QC brief Theme B3 (internal 2026-11-23 QC brief):
 // a fresh, vision-grounded call for the auto-applied short-alt baseline on
 // a MANUAL_IF_COMPLEX_IMAGE_TYPES image (never tryGenerateFallbackAltText/
 // photoAltGenerator -- a general-purpose photo describer, not grounded
@@ -1441,7 +1440,7 @@ function hasGroundedWordOverlap(candidateAlt: string, groundingText: string): bo
 // For the ~50% of struct-tree-only missing-alt Figures that AREN'T
 // extractSingleGlyphAltText's single-glyph shape -- a genuine multi-
 // fragment inline math expression (see pdf-structure-writer.service.ts's
-// buildFormulaTranscript for the real Math_Weir_PDF.pdf shapes this
+// buildFormulaTranscript for the real T2.pdf shapes this
 // covers and why a rendering-accurate reconstruction isn't attempted).
 // Schema-constrained from the start (unlike the freeform prompts above
 // that each needed a separate MAX_TOKENS incident to fix) since this
@@ -1482,7 +1481,7 @@ const TextOnlyFigureAltTextResult = z.object({
 });
 
 // Same MAX_TOKENS-truncation trap as the schemas above, confirmed live
-// against Math_Kim's real remaining MATTERHORN-15-002/TABLE-ACCESSIBILITY
+// against X2's real remaining MATTERHORN-15-002/TABLE-ACCESSIBILITY
 // tables that fall through PR #560's rule-based orientation fix (ambiguous
 // orientation, no regular header row in the first few rows, or >6 columns):
 // analyzeTableHeaders' freeform-JSON prompt (no responseSchema, 512-token
@@ -1560,7 +1559,7 @@ const AltTextImprovementResult = z.object({
 // TABLE_LAYOUT_SCHEMA (see that pair's doc comment): all used a freeform-JSON
 // prompt (geminiService.generateText, no responseSchema, 256-1024-token
 // budget). Not live-measured individually (most have zero or near-zero real
-// issue volume in Math_Kim, unlike the table-header/layout fix), but fixed
+// issue volume in X2, unlike the table-header/layout fix), but fixed
 // proactively via the same proven pattern rather than left as known-remaining
 // instances of a bug already confirmed 5 times this session. Every field with
 // its own app-level fallback (a `data.x || ...` in the calling function) is
@@ -2607,7 +2606,7 @@ class AiAnalysisService {
       // (not the image-extraction path) carry a "figure_p{page}_mc{mcid}"
       // element id directly naming the Figure's own MCID -- try the
       // deterministic single-glyph extraction first, before the AI-vision
-      // path below. Confirmed real and live on Math_Weir_PDF.pdf: 219 of
+      // path below. Confirmed real and live on T2.pdf: 219 of
       // 437 missing-alt Figures (50.1%) are a lone inline math variable
       // ("V", "X", "d") typeset as its own Figure rather than a photo or
       // diagram -- an AI vision model has nothing meaningful to describe in
@@ -2826,7 +2825,7 @@ class AiAnalysisService {
       // 1. classifyTableHeaderOrientation: bold-formatting evidence.
       //    'column' -- a genuine key-value (label|value) table, real header
       //    is the LEFT COLUMN, not any row. Adds no measured value on
-      //    Math_Kim itself (zero bold text anywhere in its table cells) but
+      //    X2 itself (zero bold text anywhere in its table cells) but
       //    is a real, distinct, independently-tested shape other documents
       //    with real bold-styled headers can still benefit from.
       //    'ambiguous' -- BOTH a real row signal and a real column signal
@@ -2836,7 +2835,7 @@ class AiAnalysisService {
       //    row-only fix to a table that also needs its column tagged
       //    (CodeRabbit finding on PR #560, confirmed real).
       // 2. findRegularHeaderRowIndex: does SOME row within the first few (not
-      //    necessarily row 0) have exactly columnCount cells? Real Math_Kim
+      //    necessarily row 0) have exactly columnCount cells? Real X2
       //    data confirmed row 0 is often a running page header or a table
       //    caption merged into one spanning cell, pushing the genuine header
       //    row down to index 1-3 -- the OLD row-0-only regularity check never
@@ -2851,7 +2850,7 @@ class AiAnalysisService {
       //    -- tracked as issue #561, a real architectural gap rather than a
       //    quick fix: doing so properly means threading a specific row index
       //    all the way from suggestion generation through DB persistence to
-      //    apply time). Live-validated on all 65 of Math_Kim's real
+      //    apply time). Live-validated on all 65 of X2's real
       //    successfully-applied cases via a genuine re-audit round-trip --
       //    this mismatch did not manifest on any real case measured so far.
       //
@@ -2887,7 +2886,7 @@ class AiAnalysisService {
         // than the real struct tree fixSimpleTableHeaders actually mutates
         // at apply time, and one that can disagree with it (this
         // codebase's own pre-existing, documented architectural gap, issue
-        // #561). Real incident, Math_Nikitopoulos_PDF.pdf (2026-09-25): 2 of
+        // #561). Real incident, T5.pdf (2026-09-25): 2 of
         // 3 real MATTERHORN-15-002 tables (12x5 and 53x3) were wrongly
         // routed to AI-guidance-only here, even though the struct tree has
         // a clean, regular header row and the writer, called directly,
@@ -3170,7 +3169,7 @@ class AiAnalysisService {
       // a contrast-RATIO defect at all -- pdf-contrast.validator.ts never
       // populates contrastData for this detection path, since there's no
       // real foreground/background pair to report a ratio for. Confirmed
-      // real on Math_Weir_PDF.pdf: 55 of 88 real COLOR-CONTRAST issues are
+      // real on T2.pdf: 55 of 88 real COLOR-CONTRAST issues are
       // print-production slug-line text (Illustrator/InDesign job-tracking
       // codes), never meant to be seen by ANY reader.
       //
@@ -3196,7 +3195,7 @@ class AiAnalysisService {
         if (config.colorContrastMode === 'apply-to-pdf' && looksLikePrintProductionSlugLine(issue.context)) {
           return {
             suggestionType: 'invisible-text-artifact-fix',
-            guidance: 'This text matches a standard print-production slug-line shape (job/author/figure-id/asset-id/revision, e.g. "E9472/Weir/F02.01/746848/mh-R1") and has no ink color visually distinguishable from its background — marking it /Artifact excludes it from the accessible tree, matching what every reader already experiences.',
+            guidance: 'This text matches a standard print-production slug-line shape (job/author/figure-id/asset-id/revision, e.g. "J0000/Author/F02.01/000000/xx-R1") and has no ink color visually distinguishable from its background — marking it /Artifact excludes it from the accessible tree, matching what every reader already experiences.',
             confidence: 0.9,
             rationale: 'Text content matches the mechanical print-production slug-line shape exactly (5 slash-separated segments, no natural-language spacing) -- confidently distinguishable from a broken-font rendering failure, which would show real prose/sentence content instead',
             model: 'rule-based',
@@ -3376,7 +3375,7 @@ class AiAnalysisService {
       // to judge the drawing, only the text (see its own doc comment).
       // Route there whenever such text exists; a page whose complex spans
       // really are pure decorative graphics (confirmed live on
-      // Farrar_2E_Comp_188910.pdf: 7 of its 16 complex pages) has nothing
+      // T4.pdf: 7 of its 16 complex pages) has nothing
       // to free, so that case keeps declining to manual review below.
       if (issue.pageNumber && parsed.parsedPdf) {
         const content = decodePageContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber);
@@ -3445,7 +3444,7 @@ class AiAnalysisService {
     }
 
     if (LINK_MISSING_ANNOTATION_CODES.has(code)) {
-      // Real regression, 2026-11-27 (T2/Math_Weir_PDF.pdf): auto-applying
+      // Real regression, 2026-11-27 (T2/T2.pdf): auto-applying
       // this unconditionally creates a brand-new /Link annotation using
       // the pre-existing bare text (a raw URL, or generic prose) as its
       // own visible link text, which immediately re-trips
@@ -3696,7 +3695,7 @@ class AiAnalysisService {
   }
 
   /**
-   * QC brief Theme B3 (docs/qc/2026-11-23-ninja-qc-karsaklian-brief.md):
+   * QC brief Theme B3 (internal 2026-11-23 QC brief):
    * a fresh, vision-grounded draft for a MANUAL_IF_COMPLEX_IMAGE_TYPES
    * image's auto-applied short-alt baseline (and, for a diagram/chart, a
    * fuller structural long description for human review) -- deliberately
@@ -4035,7 +4034,7 @@ class AiAnalysisService {
    * shape doesn't apply, and an 8x11-point crop gives an AI vision model
    * almost nothing to work with (confirmed: this is exactly the population
    * that survived Auto Mode's existing image-based path untouched, round
-   * after round, on Math_Weir_PDF.pdf). Text-only instead of vision: feeds
+   * after round, on T2.pdf). Text-only instead of vision: feeds
    * buildFormulaTranscript's coarse position-annotated transcript to Gemini
    * as plain text, not an image -- cheaper, and sidesteps the tiny-glyph
    * legibility problem vision hits, at the honest cost of not knowing each
@@ -4201,7 +4200,7 @@ class AiAnalysisService {
     // for the model to say "the existing text is already fine, leave it."
     // Auto-applying that forced rewrite under Full Auto Mode silently
     // replaced genuine, often publisher-authored alt text -- confirmed via
-    // measure.py's source_alt_lost: ~100 of T3's (Whiting_186772) 311
+    // measure.py's source_alt_lost: ~100 of T3's (T3) 311
     // existing alt texts lost this way. Only auto-apply when the EXISTING
     // text is itself empty or a bare generic placeholder (isGenericOrPlaceholderAlt,
     // pdf-modifier.service.ts -- the same check setAltText itself now
@@ -5086,7 +5085,7 @@ class AiAnalysisService {
     // BOOKMARK-MISSING or BOOKMARK-INSUFFICIENT: suggest bookmarks from headings
     const allHeadings = parsed.pages.flatMap(p => p.headings);
 
-    // Real Math_Weir_PDF.pdf incident: pdf-structure-writer.service.ts's own
+    // Real T2.pdf incident: pdf-structure-writer.service.ts's own
     // generateBookmarksFromHeadings (a complete, deterministic, no-AI-call
     // writer that builds a full /Outlines tree from the REAL tagged
     // structure) already existed and was already wired on the apply side
@@ -5196,7 +5195,7 @@ class AiAnalysisService {
    * declined (zero AI calls) whenever CLUSTER_SIZE_DECLINE_THRESHOLD same-
    * font-size /P candidates existed document-wide, on the theory that a
    * large cluster means "a legitimate, deliberately repeated body-text
-   * style." Confirmed live-wrong on Karsaklian_189165_9781606497623.pdf
+   * style." Confirmed live-wrong on T1.pdf
    * (the real S4 Carlisle finding this whole classifier exists for, <H1>
    * content tagged <TPT>): its ~30 real, systematically mistagged section
    * headings form exactly this shape -- 12 at one font size, 18 at
@@ -5849,7 +5848,7 @@ class AiAnalysisService {
     }
   }
 
-  // Real incident (2026-10-19): FMHE_PDF.pdf's AI analysis pass (11991
+  // Real incident (2026-10-19): X4.pdf's AI analysis pass (11991
   // issues) stalled completely for 3+ hours with zero progress, zero
   // errors, and zero log output -- the remediation-cycle lock's own
   // heartbeat stayed alive (so the periodic orphan-reconciliation sweep
@@ -5994,7 +5993,7 @@ class AiAnalysisService {
         })
         .filter((i): i is { imageId: string; pageNumber: number; position: ImageInfo['position'] } => !!i);
 
-      // Diagnostic (2026-10-21, Math_Olszewski_PDF.pdf investigation): a real
+      // Diagnostic (2026-10-21, X1.pdf investigation): a real
       // run showed ~500 alt-text suggestions failing with "no Figure elements
       // in structure tree" and buildFigureFromImage's own failure warning
       // (below) never appearing at all -- meaning these imageIds never made
@@ -6022,7 +6021,7 @@ class AiAnalysisService {
         const failures = results.filter(r => !r.success);
         if (failures.length > 0) {
           logger.warn(`[AiAnalysis] buildFigureFromImage: ${failures.length}/${results.length} image(s) could not get a Figure built -- setAltText will fail honestly for these`);
-          // Diagnostic (2026-10-21, Math_Olszewski_PDF.pdf investigation):
+          // Diagnostic (2026-10-21, X1.pdf investigation):
           // the count alone doesn't say WHICH of buildFigureFromImage's own
           // failure branches is firing (no struct tree root, no readable
           // content stream, no unambiguous Do invocation, no nearby tagged
@@ -6056,7 +6055,7 @@ class AiAnalysisService {
    * applyApprovedSuggestions call, the rest of that type is skipped for the
    * remainder of THIS round (not retried, left 'approved' for the next
    * round/operator review) instead of attempting every remaining one at
-   * real per-attempt cost. Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf)
+   * real per-attempt cost. Real incident, 2026-11-28: T2 (T2.pdf)
    * had 81 TocDetector false-positive TOC pages (fixed separately) whose
    * toc-structure-fix suggestions ALL correctly declined, but each decline
    * still cost a real struct-tree-walk (fixed separately in
@@ -6284,7 +6283,7 @@ class AiAnalysisService {
     // batch. Looping one issue per call (as every other structure-writer
     // fix here does) would let an earlier same-page fix silently shift the
     // index every later same-page lookup resolves against -- confirmed
-    // live against Math_Kim (6 of 49 real cases failed this way). See
+    // live against X2 (6 of 49 real cases failed this way). See
     // markTableAsArtifact's own doc comment for why a whole-document sweep
     // isn't the fix instead (it would also touch MATTERHORN-15-001's boxes).
     const tableArtifactResultById = new Map(
@@ -6477,7 +6476,7 @@ class AiAnalysisService {
     // Set when each was first added (#747, #748) -- a real production bug,
     // not just a theoretical gap: both failed 100% of real apply attempts
     // with "No value and not a structure-writer type" (confirmed live on
-    // Farrar_2E_Comp_188910.pdf's own remediation-cycle-history: 347
+    // T4.pdf's own remediation-cycle-history: 347
     // placedpdf-retag-fix failures, 11/11 artifact-unwrap-complex-fix
     // failures in a single round), never once reaching the real writer
     // calls (fixArtifactSwallowsContentComplex / retagPlacedPdfAsFigure)
@@ -6486,7 +6485,7 @@ class AiAnalysisService {
     // 'toc-link-fix', and 'citation-link-fix' (PRs #821/#819/#818) -- all
     // three are rule-based/no-value dispatchIssue branches identical in
     // shape to the two above, and all three were likewise left out of this
-    // Set. Confirmed live on a fresh Karsaklian_189165_9781606497623.pdf
+    // Set. Confirmed live on a fresh T1.pdf
     // Apply Fixes run: every reading-order-float-fix and toc-link-fix
     // suggestion in the batch failed with this exact error, never reaching
     // fixReadingOrderFloatInterruption/fixTocEntryLink/fixCitationLink
@@ -6509,7 +6508,7 @@ class AiAnalysisService {
     let failed = 0;
     const errors: Array<{ issueId: string; suggestionType: string; reason: string }> = [];
 
-    // Real incident, 2026-11-28: T2 (Math_Weir_PDF.pdf, 377 pages) was
+    // Real incident, 2026-11-28: T2 (T2.pdf, 377 pages) was
     // killed by the ECS health check during cycle1_apply_fixes while a
     // SECOND worker reached Redis fine in the same window (CloudWatch-
     // confirmed) -- this worker's own event loop blocked, Redis wasn't
@@ -7432,7 +7431,7 @@ class AiAnalysisService {
    * MAX_APPLY_ATTEMPTS, marks it 'failed' -- terminal, so it stops being
    * picked up by actionableFound's pending/approved query and the loop can
    * actually converge instead of re-approving the same guaranteed failure
-   * every round (real incident, Math_Olszewski_PDF.pdf, 2026-10-20: the same
+   * every round (real incident, X1.pdf, 2026-10-20: the same
    * ~190 suggestion IDs failed with the identical error message in all 3
    * rounds). Below the cap, status is left untouched (still 'approved'), so
    * it gets one more real attempt next round.

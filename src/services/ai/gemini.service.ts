@@ -135,7 +135,7 @@ class GeminiService {
    * acquire() call here also cut short its legitimate post-check wait
    * (up to a full window, 60s) the moment the per-window count exceeded the
    * limit -- every subsequent caller that window "timed out" after 5s and
-   * proceeded anyway, letting a single large job (FMHE_PDF.pdf's
+   * proceeded anyway, letting a single large job (X4.pdf's
    * 11991-issue AI analysis pass) blow past the configured 60/min limit by
    * nearly 2x. The Redis round-trip is now bounded at its own source
    * instead, where it can't also clip a legitimate wait that was never the

@@ -59,7 +59,7 @@ describe('PdfRemediationController.getHandoffNote', () => {
   it('groups remaining issues by (code, disposition) separately -- the same code with two different dispositions stays two rows, not one merged count', async () => {
     vi.mocked(prisma.job.findFirst).mockResolvedValue({
       id: 'job-1',
-      input: { fileName: 'Karsaklian_189165_9781606497623.pdf' },
+      input: { fileName: 'T1.pdf' },
       output: {
         score: 97,
         combinedIssues: [

@@ -1,7 +1,7 @@
 /**
  * PDF Hyphenated Line Break Validator
  *
- * S4 QC "Hyphenated Words Not Merged Correctly" finding (DuBrin_FOB_8e.pdf,
+ * S4 QC "Hyphenated Words Not Merged Correctly" finding (X5.pdf,
  * 2026-11-20): a word split by ordinary line-wrap hyphenation ("exam-" /
  * "ple") is announced by a screen reader, and reported by an ActualText-
  * aware PDF/UA validator, as two separate fragments. See

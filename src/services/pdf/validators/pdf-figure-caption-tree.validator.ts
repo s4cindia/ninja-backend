@@ -1,7 +1,7 @@
 /**
  * PDF Figure-Caption Tree-Reachability Validator
  *
- * Confirmed real and live on Math_Weir_PDF.pdf via a fresh PAC/axesPAC
+ * Confirmed real and live on T2.pdf via a fresh PAC/axesPAC
  * report the user shared (page 40's "Text object not tagged" findings, all
  * pointing at fragments of the two figure captions on that page): 75 real
  * /fc ("figure caption," an InDesign paragraph style, role-mapped to /P)

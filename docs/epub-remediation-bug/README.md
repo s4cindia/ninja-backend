@@ -40,7 +40,7 @@ This folder contains all documentation and implementation prompts to fix a criti
 
 ### The Bug
 
-**Original EPUB:** 9781801611794.epub
+**Original EPUB:** 9780306406157.epub
 - **Issues Found:** 5 (4 serious, 1 minor)
 - **Files:** Chapter02, Chapter03, Chapter08, Chapter12, Ack.xhtml
 - **Audit Coverage:** 5 of 81 files (6%)
@@ -148,8 +148,8 @@ code docs/epub-remediation-bug/FRONTEND-IMPLEMENTATION-PROMPT.md
 #### 3. Prepare Test Data
 
 Ensure you have test EPUBs:
-- Original EPUB with 5 issues (9781801611794.epub)
-- Remediated EPUB with 1 remaining issue (9798894104539_EPUB-remediated.epub)
+- Original EPUB with 5 issues (9780306406157.epub)
+- Remediated EPUB with 1 remaining issue (9791090636071_EPUB-remediated.epub)
 - Test EPUBs with cover page issues for validation
 
 ---

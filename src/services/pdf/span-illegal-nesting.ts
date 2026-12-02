@@ -1,7 +1,7 @@
 /**
  * Span-As-Parent Illegal Nesting Detection
  *
- * S4 QC Round 3 finding on Karsaklian_189165_9781606497623.pdf (2026-11-17,
+ * S4 QC Round 3 finding on T1.pdf (2026-11-17,
  * "Not Resolved" since an earlier round): "child Span tags incorrectly
  * placed as parent elements." Per ISO 32000-1 Table 332 (the PDF/UA-1
  * structure-type categories) /Span is an INLINE-level element -- its legal

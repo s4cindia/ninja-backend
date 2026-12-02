@@ -3,7 +3,7 @@
  * MATTERHORN-15-001 from-scratch retagger, see the plan at
  * delegated-prancing-candy.md): extends a page's /ParentTree entry with new
  * MCID -> owning-struct-element mappings, matching the real number-tree
- * shape confirmed live against Math_Kim (flat [key, value, key, value, ...]
+ * shape confirmed live against X2 (flat [key, value, key, value, ...]
  * /Nums array, page /StructParents as key, an inline array of refs
  * positionally indexed by MCID as value).
  */
@@ -162,7 +162,7 @@ describe('PdfStructureWriterService.extendParentTree', () => {
   });
 
   /**
-   * Was: throws. Real investigation finding (Whiting/Zaidi jobs,
+   * Was: throws. Real investigation finding (T3/X7 jobs,
    * 2026-11-20): a page can be missing /StructParents entirely -- not a
    * malformed document, just a page the original tagging pass never
    * touched at all (e.g. a late-inserted plates section with zero MCIDs
@@ -195,8 +195,8 @@ describe('PdfStructureWriterService.extendParentTree', () => {
    * keys -- confirms the new key is max+1 (not 0, not colliding with an
    * existing page) and that the owning leaf's own /Limits upper bound is
    * widened by exactly 1 so the normal leaf lookup finds it immediately,
-   * matching the real shape confirmed live on both Whiting (leaf [480,582])
-   * and Zaidi (leaf [160,219]).
+   * matching the real shape confirmed live on both T3 (leaf [480,582])
+   * and X7 (leaf [160,219]).
    */
   it('allocates max-key-plus-one and widens the owning leaf\'s /Limits, for a hierarchical /Kids tree', async () => {
     const { doc, page } = await setup(); // no setStructParents call
@@ -253,7 +253,7 @@ describe('PdfStructureWriterService.extendParentTree', () => {
    * /Limits covers the page's key, not at the root. Originally a hard
    * decline (PR #551, "real, separate work"); extended to walk /Kids once
    * this hit 11 real permanently-failed link-missing-annotation-fix
-   * suggestions on a real document (Karsaklian_189165).
+   * suggestions on a real document (T1).
    */
   it('walks a single-level /Kids tree to the one leaf whose /Limits covers the page key, and appends into its /Nums', async () => {
     const { doc, page } = await setup();
@@ -275,7 +275,7 @@ describe('PdfStructureWriterService.extendParentTree', () => {
     expect(valueArr.asArray()).toEqual([elem0, elem1]);
   });
 
-  it('picks the correct leaf out of several siblings by /Limits, matching the real multi-leaf shape confirmed on Karsaklian_189165 (5 leaves, 178 entries)', async () => {
+  it('picks the correct leaf out of several siblings by /Limits, matching the real multi-leaf shape confirmed on T1 (5 leaves, 178 entries)', async () => {
     const { doc, page } = await setup();
     setStructParents(page, 40); // falls in leaf B's [32,63] range, not leaf A's [0,31]
     const leafAElem = buildStructElem(doc);

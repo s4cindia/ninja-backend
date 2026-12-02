@@ -3,7 +3,7 @@
  * reads alt text for a Figure whose entire content is a single, self-
  * contained inline math glyph (e.g. "V", "X") rather than a real photo or
  * diagram -- an InDesign "PlacedGraphic" convention for embedded math
- * notation. Confirmed real and live on Math_Weir_PDF.pdf: 219 of 437
+ * notation. Confirmed real and live on T2.pdf: 219 of 437
  * struct-tree-only missing-alt Figures (50.1%) are exactly this shape.
  */
 import { describe, it, expect } from 'vitest';
@@ -66,7 +66,7 @@ BT
 0 0 0 1 k
 /T1_0 1 Tf
 8 0 0 8 250.3725 347.1338 Tm
-[(E9472/W)30.1 (eir/F)45 (r)20.1 (ont_co)15 (v)25 (er_inside/7)95 (46841/mh-R1)]TJ
+[(J0000/A)30.1 (uthor/F)45 (r)20.1 (ont_co)15 (v)25 (er_inside/0)95 (00001/xx-R1)]TJ
 ET
 Q
 q
