@@ -56,7 +56,7 @@ describe('countNulBytes', () => {
   });
 
   it('counts multiple NUL bytes in a single string', () => {
-    expect(countNulBytes('BECOMING\u0000A\u0000MARKETING\u0000NEGOTIATOR')).toBe(3);
+    expect(countNulBytes('A\u0000FIELD\u0000GUIDE\u0000TO\u0000RIVERS')).toBe(4);
   });
 
   it('sums counts recursively across nested objects and arrays', () => {
