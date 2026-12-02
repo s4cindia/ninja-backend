@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { verifyContrastInRegion, verifyBackplateContrast } from '../../../../src/services/pdf/color-contrast-verification';
+import { verifyContrastInRegion, verifyBackplateContrast, verifyContrastInRegionImpl, verifyBackplateContrastImpl } from '../../../../src/services/pdf/color-contrast-verification';
 import { pdfAuditService } from '../../../../src/services/pdf/pdf-audit.service';
 
 // Toggled true only inside the destroySafely tests below; false (the
@@ -419,8 +419,17 @@ describe('PdfContrastValidator cross-page recurrence detection', () => {
 // try/catch, so a reject reaching the page-grouped Promise.all in
 // ai-analysis.service.ts has to be coming from somewhere a try/catch
 // doesn't cover -- a finally block's own throw is exactly that shape.
+// Call the *Impl functions directly, NOT the public verifyContrastInRegion/
+// verifyBackplateContrast -- those now dispatch to a real worker_threads
+// Worker (render-worker-pool.service.ts, item 4 of the 2026-12-02 build
+// sequence), which loads its own unmocked pdfjs-dist in a separate V8
+// isolate; this file's vi.mock('pdfjs-dist/legacy/build/pdf.mjs', ...)
+// above only ever affects THIS test process's own module registry, so it
+// can no longer reach a call that actually runs inside the worker. The
+// *Impl functions are the real logic the worker itself calls, in-process,
+// so they're the right target for testing destroySafely's behavior itself.
 describe('destroy() cannot override this module\'s own result (destroySafely)', () => {
-  it('verifyContrastInRegion still resolves with its real (successful) result when destroy() rejects', async () => {
+  it('verifyContrastInRegionImpl still resolves with its real (successful) result when destroy() rejects', async () => {
     destroyShouldReject = true;
     try {
       const src = await PDFDocument.create();
@@ -429,7 +438,7 @@ describe('destroy() cannot override this module\'s own result (destroySafely)', 
       page.drawText('Low contrast text', { x: 100, y: 450, size: 14, font, color: rgb(0, 0, 0) }); // true black
       const buffer = Buffer.from(await src.save());
 
-      const result = await verifyContrastInRegion(buffer, 1, { x: 100, y: 150, width: 106, height: 14 }, 4.5);
+      const result = await verifyContrastInRegionImpl(buffer, 1, { x: 100, y: 150, width: 106, height: 14 }, 4.5);
 
       expect(result).toBeTruthy();
       expect(result!.passes).toBe(true);
@@ -438,7 +447,7 @@ describe('destroy() cannot override this module\'s own result (destroySafely)', 
     }
   });
 
-  it('verifyContrastInRegion still resolves null (not a rejection) when the body ALSO fails and destroy() rejects', async () => {
+  it('verifyContrastInRegionImpl still resolves null (not a rejection) when the body ALSO fails and destroy() rejects', async () => {
     destroyShouldReject = true;
     try {
       const src = await PDFDocument.create();
@@ -449,7 +458,7 @@ describe('destroy() cannot override this module\'s own result (destroySafely)', 
       // the catch returns null, and destroy() STILL runs (and rejects) in
       // the finally right after -- exactly the combination that would
       // previously replace `null` with an unhandled rejection.
-      const result = await verifyContrastInRegion(buffer, 99, { x: 100, y: 150, width: 106, height: 14 }, 4.5);
+      const result = await verifyContrastInRegionImpl(buffer, 99, { x: 100, y: 150, width: 106, height: 14 }, 4.5);
 
       expect(result).toBeNull();
     } finally {
@@ -457,7 +466,7 @@ describe('destroy() cannot override this module\'s own result (destroySafely)', 
     }
   });
 
-  it('verifyBackplateContrast still resolves with its real result when destroy() rejects', async () => {
+  it('verifyBackplateContrastImpl still resolves with its real result when destroy() rejects', async () => {
     destroyShouldReject = true;
     try {
       const src = await PDFDocument.create();
@@ -466,7 +475,7 @@ describe('destroy() cannot override this module\'s own result (destroySafely)', 
       page.drawText('Text', { x: 100, y: 450, size: 14, font, color: rgb(1, 1, 1) }); // white on known-black backplate
       const buffer = Buffer.from(await src.save());
 
-      const result = await verifyBackplateContrast(buffer, 1, { x: 100, y: 150, width: 106, height: 14 }, 4.5, '#000000');
+      const result = await verifyBackplateContrastImpl(buffer, 1, { x: 100, y: 150, width: 106, height: 14 }, 4.5, '#000000');
 
       expect(result).toBeTruthy();
       expect(result!.passes).toBe(true);
