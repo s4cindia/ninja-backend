@@ -125,7 +125,7 @@ export const pdfConfig = {
   // peak RSS during a comprehensive re-audit on one of the documents above.
   auditLaneConcurrency: parseInt(process.env.PDF_AUDIT_LANE_CONCURRENCY || '4', 10),
   chunkSize: 10,
-  // QC brief Theme B2 (the 2026-11-23 QC brief (internal, not in this repo)):
+  // QC brief Theme B2 (internal 2026-11-23 QC brief):
   // buildFormulaTranscript's own only refusal is a Do/sh/EI operator in the
   // span -- a vector-drawn diagram (fill/line ops only, several text-run
   // labels) sails through it and gets misread as inline math notation (real

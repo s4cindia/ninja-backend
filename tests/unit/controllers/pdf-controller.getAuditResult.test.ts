@@ -165,7 +165,7 @@ describe('PdfController.getAuditResult', () => {
       expect(data.reviewBlocked).toBe(false);
     });
 
-    // QC brief Theme A (the 2026-11-23 QC brief (internal, not in this repo)):
+    // QC brief Theme A (internal 2026-11-23 QC brief):
     // the frontend pairs an AiAnalysis suggestion to its issue purely by
     // issueId, which churns across re-audits -- attaches each issue's own
     // stable fingerprint here so the frontend can pair by fingerprint

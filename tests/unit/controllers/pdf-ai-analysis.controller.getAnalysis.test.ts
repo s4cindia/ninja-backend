@@ -99,7 +99,7 @@ describe('PdfAiAnalysisController.getAnalysis — hasRemediatedFile', () => {
   });
 });
 
-// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)): a
+// QC brief Theme B3 (internal 2026-11-23 QC brief): a
 // requiresManualReview row's own status is already 'applied' the instant
 // its short-alt baseline auto-applies -- status alone can't identify it as
 // still needing review.

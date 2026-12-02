@@ -211,7 +211,7 @@ export class PdfAiAnalysisController {
       const fileName = (output.fileName as string | undefined) ?? 'document.pdf';
       const hasRemediatedFile = await fileStorageService.remediatedFileExists(jobId, fileName);
 
-      // QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+      // QC brief Theme B3 (internal 2026-11-23 QC brief):
       // a requiresManualReview row whose status is already 'applied' (its
       // short-alt baseline auto-applied) but no human has completed review
       // yet -- status alone can't identify "unresolved" here, see
@@ -919,7 +919,7 @@ export class PdfAiAnalysisController {
         data: { output: { ...currentOutput, remediatedFileUrl: savedPath } as Prisma.InputJsonObject },
       });
 
-      // QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+      // QC brief Theme B3 (internal 2026-11-23 QC brief):
       // "Approve & apply long description" is this SAME endpoint, called
       // with { value: <the edited long description>, manualReviewCompleted:
       // true } -- reuses this whole apply flow (load/modify/save PDF,
@@ -962,7 +962,7 @@ export class PdfAiAnalysisController {
   /**
    * POST /pdf/:jobId/ai-analysis/:issueId/keep-short-alt
    *
-   * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+   * QC brief Theme B3 (internal 2026-11-23 QC brief):
    * the third of three ways a human completes review of a
    * requiresManualReview row whose short alt already auto-applied
    * (draftComplexImageBaseline) -- a deliberate "this baseline is good

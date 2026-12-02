@@ -292,7 +292,7 @@ describe('describeAutoLoopStop', () => {
     expect(result.message).toContain('$0.42');
   });
 
-  // QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+  // QC brief Theme B3 (internal 2026-11-23 QC brief):
   // these requiresManualReview rows were never counted as actionable/stuck
   // work by the loop itself, so "converged" is still the right word -- the
   // message just also flags the still-waiting manual step.

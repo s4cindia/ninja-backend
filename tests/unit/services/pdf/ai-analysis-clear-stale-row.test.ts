@@ -1,5 +1,5 @@
 /**
- * QC brief Theme A (the 2026-11-23 QC brief (internal, not in this repo)):
+ * QC brief Theme A (internal 2026-11-23 QC brief):
  * clearStaleRowForReusedId. See its own doc comment in ai-analysis.service.ts
  * for the full real incident -- issue.id is a per-run sequential counter, so
  * a different finding can reuse the same id a stale "Applied" row already

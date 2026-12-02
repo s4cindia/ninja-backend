@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B1b (the 2026-11-23 QC brief (internal, not in this repo),
+ * QC brief Theme B1b (the internal 2026-11-23 QC brief,
  * F-13): convertToBase64's jpeg branch previously only checked the JPEG SOI
  * marker and returned the raw bytes -- a one-channel DeviceN/Separation
  * /Black JPEG's samples are ink amounts, not light amounts, so the raw

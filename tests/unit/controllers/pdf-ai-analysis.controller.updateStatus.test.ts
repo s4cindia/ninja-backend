@@ -93,7 +93,7 @@ describe('PdfAiAnalysisController.updateStatus', () => {
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
   });
 
-  // QC brief Theme B (the 2026-11-23 QC brief (internal, not in this repo)): an
+  // QC brief Theme B (internal 2026-11-23 QC brief): an
   // explicit human dismiss/reject ("Dismiss" in the UI maps to this same
   // 'rejected' status -- there's no separate action) is one of only two
   // things that clear appliedButUnresolved, the other being a later audit
@@ -123,7 +123,7 @@ describe('PdfAiAnalysisController.updateStatus', () => {
     expect(call.data).not.toHaveProperty('appliedButUnresolved');
   });
 
-  // QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+  // QC brief Theme B3 (internal 2026-11-23 QC brief):
   // rejecting a requiresManualReview row is one of the three ways a human
   // completes that review (accepts the gap) -- the other two are their own
   // dedicated actions ("Approve & apply long description",

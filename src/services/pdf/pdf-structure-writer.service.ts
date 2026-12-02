@@ -9003,7 +9003,7 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * QC brief Theme B1a (the 2026-11-23 QC brief (internal, not in this repo)):
+   * QC brief Theme B1a (internal 2026-11-23 QC brief):
    * does this specific marked-content span contain a real, readable
    * Tj/TJ/'/" text-show op -- used by ai-analysis.service.ts's
    * figureHasOverlaidContent to detect a Figure whose own span wraps BOTH

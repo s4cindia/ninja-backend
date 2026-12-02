@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+ * QC brief Theme B3 (internal 2026-11-23 QC brief):
  * (1) real bug fix -- MANUAL_IF_COMPLEX_IMAGE_TYPES used to check the
  * literal string 'chart', but classifyImageType's own schema only ever
  * returns 'bar-chart'/'line-chart'/'pie-chart' -- no chart has EVER

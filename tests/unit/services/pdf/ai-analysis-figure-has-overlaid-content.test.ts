@@ -1,5 +1,5 @@
 /**
- * QC brief Theme B1a (the 2026-11-23 QC brief (internal, not in this repo)):
+ * QC brief Theme B1a (internal 2026-11-23 QC brief):
  * figureHasOverlaidContent -- two independent signals, both sourced from
  * extractStructureTagsForPage's own page-level struct-tag inventory (a
  * module mock here).

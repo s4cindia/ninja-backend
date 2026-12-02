@@ -1002,7 +1002,7 @@ class ImageExtractorService {
           // self-contained and decoded by sharp/the JPEG-SOI branch below
           // regardless of the PDF's own stated colorspace metadata, EXCEPT
           // for a DeviceN/Separation JPEG (QC brief Theme B1b,
-          // the 2026-11-23 QC brief (internal, not in this repo)): its raw bytes
+          // the internal 2026-11-23 QC brief): its raw bytes
           // are ink amounts, not light amounts, so convertToBase64 still
           // needs colorSpaceInfo to know to invert them -- resolved for
           // both formats now, used conditionally below.
@@ -1059,7 +1059,7 @@ class ImageExtractorService {
     try {
       if (format === 'jpeg') {
         if (data[0] === 0xFF && data[1] === 0xD8) {
-          // QC brief Theme B1b (the 2026-11-23 QC brief (internal, not in this repo), F-13): a one-channel DeviceN/Separation /Black JPEG's
+          // QC brief Theme B1b (the internal 2026-11-23 QC brief, F-13): a one-channel DeviceN/Separation /Black JPEG's
           // own samples are ink amounts, not light amounts -- the raw bytes
           // show an inverted image to a vision model unless corrected.
           // Decodes via sharp first (JPEG is its own codec --

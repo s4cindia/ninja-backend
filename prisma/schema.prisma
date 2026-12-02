@@ -2476,7 +2476,7 @@ model AiAnalysis {
   /// suggestion -- a bare re-apply alone does NOT clear it; only the next
   /// audit's own comparison can.
   appliedButUnresolved Boolean  @default(false)
-  /// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+  /// QC brief Theme B3 (internal 2026-11-23 QC brief):
   /// set the moment a human completes review of a `requiresManualReview`
   /// row -- rejecting it (accepts the gap), "Approve & apply long
   /// description" (writes the long description as the real /Alt), or

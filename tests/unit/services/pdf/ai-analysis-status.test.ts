@@ -130,7 +130,7 @@ describe('resolveSuggestionStatus', () => {
     expect(resolveSuggestionStatus(existing, suggestion, 'MATTERHORN-13-001:img_p151_0_Im0', 'apply-to-pdf').status).toBe('pending');
   });
 
-  // QC brief Theme B (the 2026-11-23 QC brief (internal, not in this repo)):
+  // QC brief Theme B (internal 2026-11-23 QC brief):
   // appliedButUnresolved -- a row marked 'applied' whose identical finding a
   // genuinely FRESH, post-apply audit still detects.
   describe('appliedButUnresolved', () => {
@@ -297,7 +297,7 @@ describe('resolveCarriedAppliedAt', () => {
   });
 });
 
-// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)): same
+// QC brief Theme B3 (internal 2026-11-23 QC brief): same
 // bug class as PR #876's appliedButUnresolved carry-forward fix -- a
 // completed-review row's own status is already back to a normal terminal
 // value by the time a human finishes reviewing it, so without this it

@@ -1582,7 +1582,7 @@ class AutoRemediationLoopService {
           // Only worth the extra query for a genuine stall -- every other
           // stop reason's message is already specific enough without it.
           notifiableStopReason === 'stalled' ? this.getStuckCategorySummary(jobId) : Promise.resolve(undefined),
-          // QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+          // QC brief Theme B3 (internal 2026-11-23 QC brief):
           // only worth the query on a genuine convergence -- every other
           // stop reason's message doesn't claim "nothing left to fix", so
           // there's nothing to qualify.

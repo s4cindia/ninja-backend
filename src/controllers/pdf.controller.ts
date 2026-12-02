@@ -952,7 +952,7 @@ export class PdfController {
           }
         }
 
-        // Theme A, QC brief (the 2026-11-23 QC brief (internal, not in this repo)):
+        // Theme A, QC brief (internal 2026-11-23 QC brief):
         // the frontend pairs an AiAnalysis suggestion to its issue purely by
         // issueId (PdfAuditResultsPage.tsx), which churns across re-audits --
         // attaches each issue's own stable fingerprint here so the frontend

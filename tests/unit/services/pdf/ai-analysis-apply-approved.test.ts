@@ -1617,7 +1617,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     });
   });
 
-  // QC brief Theme B (the 2026-11-23 QC brief (internal, not in this repo)): a
+  // QC brief Theme B (internal 2026-11-23 QC brief): a
   // row already proven not to have resolved its own finding must not be
   // auto-re-applied forever by Auto Mode -- but a human explicitly clicking
   // Apply must still be able to.

@@ -174,7 +174,7 @@ const SIMPLE_TABLE_MAX_COLUMNS = 6;
 
 // Image types that always require a subject matter expert regardless of complexity
 const ALWAYS_MANUAL_IMAGE_TYPES = new Set(['equation', 'circuit']);
-// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)): real
+// QC brief Theme B3 (internal 2026-11-23 QC brief): real
 // bug found while reading this code, unrelated to T1 specifically
 // -- classifyImageType's own schema (below) never returns the literal
 // string 'chart', only 'bar-chart'/'line-chart'/'pie-chart'. The set below
@@ -935,7 +935,7 @@ export function resolveCarriedAppliedAt(
 }
 
 /**
- * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)): the
+ * QC brief Theme B3 (internal 2026-11-23 QC brief): the
  * exact same carry-forward shape as resolveCarriedAppliedAt above, for
  * manualReviewCompletedAt -- gated on resolveSuggestionStatus's own
  * `reviewCompleted` flag (fingerprint-only match), not `findingUnchanged`
@@ -952,7 +952,7 @@ export function resolveCarriedManualReviewCompletedAt(
 }
 
 /**
- * QC brief Theme A (the 2026-11-23 QC brief (internal, not in this repo)):
+ * QC brief Theme A (internal 2026-11-23 QC brief):
  * clears any AiAnalysis row sitting at `issue.id` whose own issueFingerprint
  * doesn't match this issue's CURRENT fingerprint (or is null -- a
  * pre-migration row, which never matches any freshly computed one, same
@@ -1021,7 +1021,7 @@ export function boundingBoxOverlapFraction(
 }
 
 /**
- * QC brief Theme B1a (the 2026-11-23 QC brief (internal, not in this repo)): does
+ * QC brief Theme B1a (internal 2026-11-23 QC brief): does
  * this Figure have real text/vector content overlaid on it that its own
  * embedded XObject raster alone would never show vision? Two independent
  * signals, confirmed against the real failures:
@@ -1090,7 +1090,7 @@ export function figureHasOverlaidContent(
 }
 
 /**
- * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+ * QC brief Theme B3 (internal 2026-11-23 QC brief):
  * the text of a 'Caption'-tagged sibling near this Figure's own bbox, if
  * one exists -- used by the short-alt-baseline rejection filter to decline
  * auto-applying a drafted alt text that just echoes the Figure's own
@@ -1348,7 +1348,7 @@ const AltTextResult = z.object({
 }).refine(data => data.isDecorative || !!data.altText, {
   message: 'altText is required when isDecorative is false',
 });
-// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+// QC brief Theme B3 (internal 2026-11-23 QC brief):
 // same shape as AltTextResult, just a higher cap -- a diagram/chart's
 // structural description (axes, quadrants, flow order, grid rows/columns)
 // genuinely needs more room than a generic photo description. Shares
@@ -1363,7 +1363,7 @@ const DiagramChartAltTextResult = z.object({
   message: 'altText is required when isDecorative is false',
 });
 
-// QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+// QC brief Theme B3 (internal 2026-11-23 QC brief):
 // a fresh, vision-grounded call for the auto-applied short-alt baseline on
 // a MANUAL_IF_COMPLEX_IMAGE_TYPES image (never tryGenerateFallbackAltText/
 // photoAltGenerator -- a general-purpose photo describer, not grounded
@@ -3695,7 +3695,7 @@ class AiAnalysisService {
   }
 
   /**
-   * QC brief Theme B3 (the 2026-11-23 QC brief (internal, not in this repo)):
+   * QC brief Theme B3 (internal 2026-11-23 QC brief):
    * a fresh, vision-grounded draft for a MANUAL_IF_COMPLEX_IMAGE_TYPES
    * image's auto-applied short-alt baseline (and, for a diagram/chart, a
    * fuller structural long description for human review) -- deliberately

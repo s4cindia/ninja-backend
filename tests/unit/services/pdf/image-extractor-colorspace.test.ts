@@ -61,7 +61,7 @@ describe('convertSamplesToRgb', () => {
     expect(Array.from(rgb!)).toEqual([255, 255, 255, 127, 127, 127, 0, 0, 0]);
   });
 
-  // QC brief Theme B1b (the 2026-11-23 QC brief (internal, not in this repo),
+  // QC brief Theme B1b (the internal 2026-11-23 QC brief,
   // F-13): a producer can set /Decode [1 0] on a single-component image,
   // meaning it already encoded the reversed range -- stacking our own
   // inversion on top would get it wrong the other way.

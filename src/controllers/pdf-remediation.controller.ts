@@ -1934,7 +1934,7 @@ export class PdfRemediationController {
         });
       }
 
-      // QC brief Theme B (the 2026-11-23 QC brief (internal, not in this repo)):
+      // QC brief Theme B (internal 2026-11-23 QC brief):
       // a row previously marked 'applied' whose identical finding was
       // re-detected on a later audit -- status has already been reset to
       // pending/approved (see resolveSuggestionStatus), so it would never
