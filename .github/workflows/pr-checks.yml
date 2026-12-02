@@ -29,6 +29,20 @@ jobs:
       - name: Run type check
         run: npx tsc --noEmit
 
+      # EPUBCheck for the EPUB-from-PDF writer's tests (epub-writer.test.ts
+      # fails in CI without it). Same version as the Docker image.
+      - name: Setup Java (EPUBCheck)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download EPUBCheck 5.1.0
+        run: |
+          curl -sSfL https://github.com/w3c/epubcheck/releases/download/v5.1.0/epubcheck-5.1.0.zip -o "$RUNNER_TEMP/epubcheck.zip"
+          unzip -q "$RUNNER_TEMP/epubcheck.zip" -d "$RUNNER_TEMP/epubcheck"
+          echo "EPUBCHECK_JAR=$RUNNER_TEMP/epubcheck/epubcheck-5.1.0/epubcheck.jar" >> "$GITHUB_ENV"
+
       - name: Run unit tests
         run: npm run test:unit
 

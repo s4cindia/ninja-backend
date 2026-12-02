@@ -72,7 +72,8 @@ describe('extractFigureImages', () => {
     expect(asset).toMatchObject({ method: 'extracted', mediaType: 'image/jpeg', width: 300, height: 200, href: 'images/img-0001.jpg' });
     expect((await sharp(asset.filePath).metadata()).format).toBe('jpeg');
     expect(asset.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(result.stats).toMatchObject({ requested: 1, extracted: 1, rendered: 0, missing: 0 });
+    expect(result.stats).toMatchObject({ requested: 1, extracted: 1, rendered: 0, missing: 0, renderScale: 2, jpegQuality: 85 });
+    expect(asset).toMatchObject({ jpegQuality: 85, renderScale: null });
     expect(result.issues).toEqual([]);
   });
 
@@ -83,7 +84,7 @@ describe('extractFigureImages', () => {
       tree: [fig(0)],
     });
     const asset = result.assets['img-0001'];
-    expect(asset).toMatchObject({ method: 'extracted', mediaType: 'image/png', width: 2, height: 2 });
+    expect(asset).toMatchObject({ method: 'extracted', mediaType: 'image/png', width: 2, height: 2, jpegQuality: null });
     expect(await pixel(asset.filePath, 0, 0)).toEqual([255, 0, 0]);
     expect(await pixel(asset.filePath, 1, 0)).toEqual([0, 255, 0]);
     expect(await pixel(asset.filePath, 0, 1)).toEqual([0, 0, 255]);
@@ -119,7 +120,7 @@ describe('extractFigureImages', () => {
       tree: [fig(0)],
     });
     const asset = result.assets['img-0001'];
-    expect(asset).toMatchObject({ method: 'rendered', mediaType: 'image/png' });
+    expect(asset).toMatchObject({ method: 'rendered', mediaType: 'image/png', renderScale: 2, jpegQuality: null });
     // 200 x 50 pt plus 2 pt padding each side, at 2x.
     expect(asset.width).toBeGreaterThanOrEqual(406);
     expect(asset.width).toBeLessThanOrEqual(410);
@@ -127,6 +128,18 @@ describe('extractFigureImages', () => {
     expect(asset.height).toBeLessThanOrEqual(110);
     const [r, g, b] = await pixel(asset.filePath, Math.floor(asset.width / 2), Math.floor(asset.height / 2));
     expect([r, g, b]).toEqual([0, 0, 255]);
+  });
+
+  it('renders at a higher configured scale for small labels', async () => {
+    const { result } = await convert({
+      pages: ['/Figure <</MCID 0>> BDC 0 0 1 rg 100 100 200 50 re f EMC\n'],
+      tree: [fig(0)],
+    }, { renderScale: 3 });
+    const asset = result.assets['img-0001'];
+    expect(asset).toMatchObject({ renderScale: 3 });
+    expect(asset.width).toBeGreaterThanOrEqual(610);
+    expect(asset.width).toBeLessThanOrEqual(614);
+    expect(result.stats.renderScale).toBe(3);
   });
 
   it('renders an image with a text label as one composite figure', async () => {

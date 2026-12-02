@@ -9,7 +9,8 @@
  *     Indexed, Separation, JPEG 2000 and soft masks all come out right),
  *     re-encoded as JPEG (an opaque photo-sized image) or PNG;
  *   - anything else (vector art, an image plus labels, several images): the
- *     figure's region of the page rendered at 2x (PNG, or JPEG when the PNG
+ *     figure's region of the page rendered at the configured scale
+ *     (EPUB_FIGURE_RENDER_SCALE, default 2x; PNG, or JPEG when the PNG
  *     would be large);
  *   - nothing painted at all: an error, since the figure can't be shown.
  *
@@ -34,6 +35,7 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 import type { Block, BookModel, ConversionIssue, ImageRef, IssueSeverity } from './book-model';
 import { ensureCanvasFontAliases } from '../../lib/canvas-font-aliases';
+import { epubFromPdfConfig } from '../../config/epub-from-pdf.config';
 import { yieldToEventLoop } from '../../utils/event-loop-lag';
 
 const PDFJS_ROOT = path.join(process.cwd(), 'node_modules', 'pdfjs-dist');
@@ -42,7 +44,6 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(path.join(PDFJS_ROOT, 'le
 /** pdfjs's data folders, as it wants them: forward slashes and a trailing slash, on Windows too. */
 const pdfjsDataDir = (name: string) => `${path.join(PDFJS_ROOT, name).split(path.sep).join('/')}/`;
 
-export const DEFAULT_RENDER_SCALE = 2;
 export const DEFAULT_MAX_LONG_SIDE = 2400;
 export const DEFAULT_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_RENDER_PIXELS = 16_000_000;
@@ -50,7 +51,6 @@ const MAX_RENDER_PIXELS = 16_000_000;
 const PHOTO_MIN_PIXELS = 40_000;
 /** A rendered PNG over this size is probably photographic: re-encoded as JPEG. */
 const RENDER_PNG_TO_JPEG_BYTES = 1_500_000;
-const JPEG_QUALITY = 85;
 /** Points of padding around a rendered figure's painted area. */
 const RENDER_PADDING = 2;
 const MAX_SAMPLES = 5;
@@ -67,11 +67,16 @@ export interface ImageAsset {
   sha256: string;
   /** extracted: the PDF's own raster; rendered: the figure's region of the page. */
   method: 'extracted' | 'rendered';
+  /** The JPEG quality the file was encoded at; null for PNG. */
+  jpegQuality: number | null;
+  /** For a render, the scale it was made at (after the size caps); null when extracted. */
+  renderScale: number | null;
   /** Absolute path of the file on disk. */
   filePath: string;
 }
 
 export interface ImageExtractionOptions {
+  /** Defaults to epubFromPdfConfig.figureRenderScale. */
   renderScale?: number;
   maxLongSide?: number;
   maxImageBytes?: number;
@@ -87,6 +92,9 @@ export interface ImageExtractionStats {
   downscaled: number;
   /** Bytes written (each distinct file once). */
   totalBytes: number;
+  /** The settings the run used. */
+  renderScale: number;
+  jpegQuality: number;
 }
 
 export interface ImageExtractionResult {
@@ -278,7 +286,7 @@ async function textByMcid(page: pdfjsLib.PDFPageProxy): Promise<Map<number, Rect
 
 // ─── Encoding ────────────────────────────────────────────────────────────
 
-interface Encoded { buffer: Buffer; mediaType: ImageAsset['mediaType']; width: number; height: number; downscaled: boolean }
+interface Encoded { buffer: Buffer; mediaType: ImageAsset['mediaType']; width: number; height: number; downscaled: boolean; renderScale: number | null }
 
 /** pdfjs ImageKind: 1 = 1-bit grayscale (packed, 1 is white), 2 = RGB, 3 = RGBA. */
 function rawPixels(img: PdfjsImage): { data: Buffer; channels: 1 | 3 | 4 } | null {
@@ -320,11 +328,11 @@ async function encode(
     let pipeline = input.clone();
     if (scale < 1) pipeline = pipeline.resize(w, h, { fit: 'fill' });
     pipeline = format === 'jpeg'
-      ? pipeline.flatten({ background: '#ffffff' }).jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
+      ? pipeline.flatten({ background: '#ffffff' }).jpeg({ quality: epubFromPdfConfig.figureJpegQuality, mozjpeg: true })
       : pipeline.png({ compressionLevel: 9, adaptiveFiltering: true });
     const buffer = await pipeline.toBuffer();
     if (buffer.length <= maxBytes || attempt >= 6 || Math.max(w, h) <= 64) {
-      return { buffer, mediaType: format === 'jpeg' ? 'image/jpeg' : 'image/png', width: w, height: h, downscaled: scale < 1 };
+      return { buffer, mediaType: format === 'jpeg' ? 'image/jpeg' : 'image/png', width: w, height: h, downscaled: scale < 1, renderScale: null };
     }
     scale *= 0.75;
   }
@@ -382,9 +390,10 @@ async function renderRegion(
   const png = await canvas.encode('png');
   const format = png.length > RENDER_PNG_TO_JPEG_BYTES ? 'jpeg' : 'png';
   if (format === 'png' && png.length <= opts.maxImageBytes) {
-    return { buffer: png, mediaType: 'image/png', width, height, downscaled: false };
+    return { buffer: png, mediaType: 'image/png', width, height, downscaled: scale < opts.renderScale, renderScale: scale };
   }
-  return encode(sharp(png), width, height, format, opts.maxLongSide, opts.maxImageBytes);
+  const encoded = await encode(sharp(png), width, height, format, opts.maxLongSide, opts.maxImageBytes);
+  return { ...encoded, downscaled: encoded.downscaled || scale < opts.renderScale, renderScale: scale * (encoded.width / width) };
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────
@@ -401,7 +410,7 @@ export async function extractFigureImages(
   options: ImageExtractionOptions = {},
 ): Promise<ImageExtractionResult> {
   const opts: Required<ImageExtractionOptions> = {
-    renderScale: options.renderScale ?? DEFAULT_RENDER_SCALE,
+    renderScale: options.renderScale ?? epubFromPdfConfig.figureRenderScale,
     maxLongSide: options.maxLongSide ?? DEFAULT_MAX_LONG_SIDE,
     maxImageBytes: options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
   };
@@ -412,7 +421,10 @@ export async function extractFigureImages(
     if (sample && i.samples.length < MAX_SAMPLES) i.samples.push(sample);
     issues.set(code, i);
   };
-  const stats: ImageExtractionStats = { requested: refs.length, extracted: 0, rendered: 0, missing: 0, deduplicated: 0, downscaled: 0, totalBytes: 0 };
+  const stats: ImageExtractionStats = {
+    requested: refs.length, extracted: 0, rendered: 0, missing: 0, deduplicated: 0, downscaled: 0, totalBytes: 0,
+    renderScale: opts.renderScale, jpegQuality: epubFromPdfConfig.figureJpegQuality,
+  };
   const assets: Record<string, ImageAsset> = {};
   const byHash = new Map<string, ImageAsset>();
   const missing = (ref: ImageRef, why: string) => {
@@ -514,6 +526,8 @@ export async function extractFigureImages(
             const asset: ImageAsset = {
               imageId: ref.id, href: `images/${fileName}`, mediaType: encoded.mediaType,
               width: encoded.width, height: encoded.height, bytes: encoded.buffer.length, sha256, method, filePath,
+              jpegQuality: encoded.mediaType === 'image/jpeg' ? epubFromPdfConfig.figureJpegQuality : null,
+              renderScale: method === 'rendered' ? encoded.renderScale : null,
             };
             assets[ref.id] = asset;
             byHash.set(sha256, asset);
