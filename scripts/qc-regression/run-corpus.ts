@@ -20,9 +20,14 @@
  *   npx tsx scripts/qc-regression/run-corpus.ts capture --run 1  --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts capture --run 2  --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts capture --run 1  --titles T6 --job-id <existingJobId>
- *     -- attach to a job this script already created (upload + initial
- *        audit + upload-time AI analysis already complete) instead of
- *        uploading fresh; single title only, capture only
+ *     -- attach to a job this script already created instead of uploading
+ *        fresh; single title only, capture only. Two reuse shapes (see
+ *        attachToExistingJob): a zero-round job (upload + initial audit +
+ *        upload-time AI analysis complete, Auto Mode never started) skips
+ *        upload and runs Auto Mode as normal; a job whose Auto Mode already
+ *        ran to a real stop server-side (e.g. this script's own process was
+ *        killed mid-run but the server-side loop kept going) skips upload
+ *        AND the Auto Mode run, going straight to download+measure.
  *   npx tsx scripts/qc-regression/run-corpus.ts finalize-baseline --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts check             --titles T1,T2
  *   npx tsx scripts/qc-regression/run-corpus.ts compare           --titles T1,T2 [--from 1 --to 2]
@@ -396,18 +401,28 @@ async function uploadAndStartJob(id: string, filePath: string): Promise<string> 
 }
 
 // Attaches to a job this script already created and fully analysed in an
-// EARLIER, since-interrupted invocation (2026-11-30, T6: the local process
-// was killed by a memory-pressure reaper right after upload, but the
-// server-side job kept running to completion independently -- upload +
-// initial audit + upload-time AI analysis all finished and were simply
-// never used). Re-uploading from scratch would redo and re-bill that
-// analysis pass for no reason. Requires the SAME two preconditions
-// uploadAndStartJob's own waits establish before calling /auto-mode/start --
-// initial audit COMPLETED and aiAnalysisProgress.completedAt set -- plus an
-// explicit check that nothing has touched the job since: a reused job must
-// have zero Auto Mode rounds and zero apply_fixes rounds, or a capture here
-// would silently layer a second run on top of whatever already happened.
-async function attachToExistingJob(id: string, jobId: string): Promise<string> {
+// EARLIER, since-interrupted invocation. Two distinct shapes, both found
+// live from the same underlying cause (a local run-corpus process killed
+// by a memory-pressure reaper, with the server-side job continuing
+// independently of this script's own polling):
+//  - Zero Auto Mode progress (2026-11-30, T6): the kill landed right after
+//    upload -- initial audit + upload-time AI analysis finished and were
+//    simply never used. Re-uploading from scratch would redo and re-bill
+//    that analysis pass for no reason.
+//  - Auto Mode already run to a real terminal stop (2026-12-01, T3 run2):
+//    the kill landed mid-run, but the server-side loop
+//    (auto-remediation-loop.service.ts) kept going on its own and finished
+//    a full, paid-for run before this script ever retried. Discarding that
+//    and starting over would double the AI spend and risk a non-matching
+//    "run2" result; reusing it (alreadyCompleted: true) skips both the
+//    upload AND calling /auto-mode/start again -- runOne reads the
+//    already-settled result directly instead of starting a second run.
+// Both preconditions below (initial audit COMPLETED, aiAnalysisProgress set)
+// are the same two uploadAndStartJob's own waits establish before calling
+// /auto-mode/start. A job that's neither fresh nor finished -- Auto Mode
+// genuinely mid-run right now -- is refused outright: attaching to it would
+// race whatever's already in flight.
+async function attachToExistingJob(id: string, jobId: string): Promise<{ jobId: string; alreadyCompleted: boolean }> {
   const job = await api('GET', `/jobs/${jobId}`);
   const status = job.data?.status;
   if (status !== 'COMPLETED') {
@@ -419,10 +434,21 @@ async function attachToExistingJob(id: string, jobId: string): Promise<string> {
   }
 
   const autoStatus = await api('GET', `/pdf/${jobId}/auto-mode/status`);
-  if (autoStatus.data.autoRoundsCompleted > 0 || autoStatus.data.autoCostSpentUsd > 0) {
+  const roundsRun = autoStatus.data.autoRoundsCompleted > 0 || autoStatus.data.autoCostSpentUsd > 0;
+
+  if (roundsRun && autoStatus.data.autoStatus === 'stopped') {
+    console.log(
+      `[${id}] reusing job ${jobId} -- Auto Mode already completed server-side ` +
+      `(${autoStatus.data.autoRoundsCompleted} round(s), $${autoStatus.data.autoCostSpentUsd}, ` +
+      `stopReason=${autoStatus.data.autoStopReason}) -- skipping upload and the Auto Mode run itself`
+    );
+    return { jobId, alreadyCompleted: true };
+  }
+  if (roundsRun) {
     throw new Error(
-      `[${id}] cannot reuse job ${jobId}: Auto Mode already has ${autoStatus.data.autoRoundsCompleted} round(s) ` +
-      `and $${autoStatus.data.autoCostSpentUsd} spent -- this is not a fresh, untouched job`
+      `[${id}] cannot reuse job ${jobId}: Auto Mode is mid-run (status=${autoStatus.data.autoStatus}), ` +
+      `${autoStatus.data.autoRoundsCompleted} round(s) and $${autoStatus.data.autoCostSpentUsd} spent -- ` +
+      `neither a fresh untouched job nor one that's actually finished`
     );
   }
 
@@ -435,7 +461,7 @@ async function attachToExistingJob(id: string, jobId: string): Promise<string> {
   }
 
   console.log(`[${id}] reusing job ${jobId} (initial audit + upload-time AI analysis already complete, 0 rounds run) -- skipping upload`);
-  return jobId;
+  return { jobId, alreadyCompleted: false };
 }
 
 async function runFullAutoMode(
@@ -678,18 +704,50 @@ async function runOne(id: string, entry: ManifestEntry, outDir: string, withAxes
   }
 
   let jobId: string;
+  let alreadyCompleted = false;
   if (existingJobId) {
-    jobId = await attachToExistingJob(id, existingJobId);
+    const attached = await attachToExistingJob(id, existingJobId);
+    jobId = attached.jobId;
+    alreadyCompleted = attached.alreadyCompleted;
   } else {
     console.log(`[${id}] (${entry.axis}) uploading and starting audit...`);
     jobId = await uploadAndStartJob(id, sourcePath);
   }
 
-  console.log(`[${id}] starting Full Auto Mode (job ${jobId})...`);
-  const { wallSeconds, aiCostUsd, rounds, stopReason, lastError, peakRssBytes: loopPeakRssBytes } = await runFullAutoMode(id, jobId);
-  console.log(`[${id}] settled: ${stopReason}, ${rounds} round(s), $${aiCostUsd.toFixed(2)}, ${wallSeconds.toFixed(0)}s wall time`);
-  if (loopPeakRssBytes !== null) {
-    console.log(`  [${id}] peak RSS during Auto Mode (from memory heartbeat, 15s polling): ${(loopPeakRssBytes / 1024 / 1024).toFixed(0)}MB`);
+  let wallSeconds: number;
+  let aiCostUsd: number;
+  let rounds: number;
+  let stopReason: string;
+  let lastError: { message: string; at: string } | null;
+  let loopPeakRssBytes: number | null;
+  if (alreadyCompleted) {
+    // Auto Mode already ran to a real terminal stop server-side before
+    // this invocation started (see attachToExistingJob) -- read the
+    // settled state directly. Calling /auto-mode/start here would kick off
+    // a SECOND, redundant paid run on top of the one already sitting on
+    // staging; polling would be pointless, since autoStatus is already
+    // 'stopped' and won't change.
+    const status = await api('GET', `/pdf/${jobId}/auto-mode/status`);
+    aiCostUsd = status.data.autoCostSpentUsd;
+    rounds = status.data.autoRoundsCompleted;
+    stopReason = status.data.autoStopReason;
+    lastError = status.data.autoLoopLastError ?? null;
+    loopPeakRssBytes = null; // no local poll loop ran, so no heartbeat samples were ever collected client-side
+    // autoStartedAt is the only timestamp the API exposes -- the real
+    // finish time was never observed locally (this script wasn't running),
+    // so this is an approximate upper bound only. wallSeconds isn't gated
+    // anywhere (round count and cost aren't either, per the 2026-12-02
+    // tolerance decision), so an approximation here is fine.
+    const startedAt = status.data.autoStartedAt ? new Date(status.data.autoStartedAt).getTime() : null;
+    wallSeconds = startedAt ? (Date.now() - startedAt) / 1000 : NaN;
+    console.log(`[${id}] recovered already-settled result: ${stopReason}, ${rounds} round(s), $${aiCostUsd.toFixed(2)} (wall time approximate -- not observed locally)`);
+  } else {
+    console.log(`[${id}] starting Full Auto Mode (job ${jobId})...`);
+    ({ wallSeconds, aiCostUsd, rounds, stopReason, lastError, peakRssBytes: loopPeakRssBytes } = await runFullAutoMode(id, jobId));
+    console.log(`[${id}] settled: ${stopReason}, ${rounds} round(s), $${aiCostUsd.toFixed(2)}, ${wallSeconds.toFixed(0)}s wall time`);
+    if (loopPeakRssBytes !== null) {
+      console.log(`  [${id}] peak RSS during Auto Mode (from memory heartbeat, 15s polling): ${(loopPeakRssBytes / 1024 / 1024).toFixed(0)}MB`);
+    }
   }
   if (stopReason === 'error' && lastError) {
     console.log(`  [${id}] lastError: ${lastError.message} (at ${lastError.at})`);
