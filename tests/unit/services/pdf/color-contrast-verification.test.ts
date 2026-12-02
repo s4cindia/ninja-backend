@@ -1,7 +1,45 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import type { PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { verifyContrastInRegion, verifyBackplateContrast } from '../../../../src/services/pdf/color-contrast-verification';
 import { pdfAuditService } from '../../../../src/services/pdf/pdf-audit.service';
+
+// Toggled true only inside the destroySafely tests below; false (the
+// default) for every other test in this file, which must keep exercising
+// the REAL pdfjs-dist getDocument/destroy exactly as before. A plain
+// vi.spyOn on the pdfjs-dist namespace doesn't work here -- "Cannot
+// redefine property: getDocument" (ESM module namespaces aren't
+// configurable) -- so this mocks the module itself, delegating to the
+// real implementation except for this one toggle.
+let destroyShouldReject = false;
+vi.mock('pdfjs-dist/legacy/build/pdf.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('pdfjs-dist/legacy/build/pdf.mjs')>();
+  return {
+    ...actual,
+    getDocument: (...args: Parameters<typeof actual.getDocument>) => {
+      const task = actual.getDocument(...args);
+      if (!destroyShouldReject) return task;
+      // A new plain object, not a mutation of `task` itself -- its
+      // `promise` property is a real pdfjs-dist internal (assigned once in
+      // its own constructor), not necessarily writable from outside, and
+      // verifyContrastInRegion/verifyBackplateContrast only ever read
+      // `.promise` off whatever getDocument returns, so this is a
+      // complete substitute for their purposes.
+      const wrappedPromise = task.promise.then((doc: PDFDocumentProxy) => {
+        const realDestroy = doc.destroy.bind(doc);
+        doc.destroy = () => {
+          // Real cleanup still runs (nothing leaks in this test run) --
+          // only the PROMISE this call's caller sees must reject, matching
+          // how a genuine destroy() failure would surface.
+          void realDestroy().catch(() => {});
+          return Promise.reject(new Error('synthetic destroy() failure'));
+        };
+        return doc;
+      });
+      return { ...task, promise: wrappedPromise };
+    },
+  };
+});
 
 async function buildPdf(color: number): Promise<Buffer> {
   const src = await PDFDocument.create();
@@ -369,5 +407,71 @@ describe('PdfContrastValidator cross-page recurrence detection', () => {
     // Page 4: the band has now recurred on 3 distinct prior pages --
     // excluded, correctly resolving to no issue at all (see comment above).
     expect(issuesByPage.has(4)).toBe(false);
+  });
+});
+
+// 2026-12-02: a throw from pdfjsDoc.destroy() inside a `finally` block
+// supersedes whatever the try/catch above it was about to return -- a
+// genuine success, OR the catch's own `return null` -- turning a
+// cleanup-only failure into this whole function silently REJECTING
+// instead of resolving. Found during the T3 run2 "Invalid page request"
+// investigation: every getPage call in this file already has its own
+// try/catch, so a reject reaching the page-grouped Promise.all in
+// ai-analysis.service.ts has to be coming from somewhere a try/catch
+// doesn't cover -- a finally block's own throw is exactly that shape.
+describe('destroy() cannot override this module\'s own result (destroySafely)', () => {
+  it('verifyContrastInRegion still resolves with its real (successful) result when destroy() rejects', async () => {
+    destroyShouldReject = true;
+    try {
+      const src = await PDFDocument.create();
+      const page = src.addPage([400, 600]);
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      page.drawText('Low contrast text', { x: 100, y: 450, size: 14, font, color: rgb(0, 0, 0) }); // true black
+      const buffer = Buffer.from(await src.save());
+
+      const result = await verifyContrastInRegion(buffer, 1, { x: 100, y: 150, width: 106, height: 14 }, 4.5);
+
+      expect(result).toBeTruthy();
+      expect(result!.passes).toBe(true);
+    } finally {
+      destroyShouldReject = false;
+    }
+  });
+
+  it('verifyContrastInRegion still resolves null (not a rejection) when the body ALSO fails and destroy() rejects', async () => {
+    destroyShouldReject = true;
+    try {
+      const src = await PDFDocument.create();
+      src.addPage([400, 600]);
+      const buffer = Buffer.from(await src.save());
+
+      // Page 99 doesn't exist -- pdfjsDoc.getPage(99) throws inside the try,
+      // the catch returns null, and destroy() STILL runs (and rejects) in
+      // the finally right after -- exactly the combination that would
+      // previously replace `null` with an unhandled rejection.
+      const result = await verifyContrastInRegion(buffer, 99, { x: 100, y: 150, width: 106, height: 14 }, 4.5);
+
+      expect(result).toBeNull();
+    } finally {
+      destroyShouldReject = false;
+    }
+  });
+
+  it('verifyBackplateContrast still resolves with its real result when destroy() rejects', async () => {
+    destroyShouldReject = true;
+    try {
+      const src = await PDFDocument.create();
+      const page = src.addPage([400, 600]);
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      page.drawText('Text', { x: 100, y: 450, size: 14, font, color: rgb(1, 1, 1) }); // white on known-black backplate
+      const buffer = Buffer.from(await src.save());
+
+      const result = await verifyBackplateContrast(buffer, 1, { x: 100, y: 150, width: 106, height: 14 }, 4.5, '#000000');
+
+      expect(result).toBeTruthy();
+      expect(result!.passes).toBe(true);
+    } finally {
+      destroyShouldReject = false;
+    }
   });
 });

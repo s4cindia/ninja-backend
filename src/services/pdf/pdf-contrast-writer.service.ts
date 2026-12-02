@@ -534,6 +534,64 @@ export function resolveSourceColor(
 }
 
 export class PdfContrastWriterService {
+  // Serializes the two pdf-lib operations that touch a document's own
+  // SHARED, MUTABLE `doc.context` object registry -- extractSinglePageBuffer's
+  // `copyPages` (reads/traverses it to clone one page) and writePageContent's
+  // `context.register`/`page.node.set` (mutates it) -- against every other
+  // such operation on the SAME `doc`, when applyPageConcurrency runs several
+  // DIFFERENT pages' color-contrast-fix concurrently (ai-analysis.service.ts).
+  // Root-caused 2026-12-01 (T3 run2's "Invalid page request" crash):
+  // extractSinglePageBuffer's own doc comment already reasoned that a fresh
+  // single-page copy has no state shared with `doc` -- true for the COPY's
+  // own result, but copyPages still has to READ `doc.context` to produce it,
+  // and pdf-lib was never built for that read to be safe while a SIBLING
+  // page's writePageContent concurrently registers a new object in that same
+  // context (page groups are disjoint in which /Contents stream they rewrite,
+  // but not in the shared context each one is registered into). A `doc`
+  // mid-mutation when copyPages starts walking it can hand back a malformed
+  // single-page buffer -- consistent with pdfjs then computing pagesNumber
+  // as something other than 1 for what should always be a valid one-page
+  // document, which is exactly the "Invalid page request" bounds check
+  // (pdf.mjs's WorkerTransport#getPage) this investigation traced the crash
+  // to. Keyed by `doc` (a WeakMap, not one instance-wide lock) so unrelated
+  // jobs processed concurrently by this same singleton service never block
+  // each other -- only operations on the SAME shared document ever queue.
+  // Deliberately does NOT cover verify()'s own pdfjs render/pixel-sampling
+  // (color-contrast-verification.ts): that runs against an already-extracted,
+  // standalone buffer with no remaining connection to `doc`, so it stays
+  // fully parallel across pages -- only the brief copy-or-write step itself
+  // is serialized, per the explicit choice to avoid a full-document snapshot
+  // per page group (too slow/memory-heavy on a large document).
+  private readonly docLocks = new WeakMap<PDFDocument, Promise<void>>();
+
+  /**
+   * Runs `fn` after every PRIOR `withDocLock` call for this same `doc` has
+   * finished (successfully or not) and before any LATER one starts -- see
+   * `docLocks`'s own doc comment for why this exists. A throwing `fn` is
+   * still awaited to completion and its rejection still propagates to this
+   * call's own caller as normal; the queue itself is never left stuck by it
+   * (the `finally` below always releases the next waiter).
+   */
+  private async withDocLock<T>(doc: PDFDocument, fn: () => Promise<T>): Promise<T> {
+    const previous = this.docLocks.get(doc) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    this.docLocks.set(doc, next);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /** writePageContent, serialized against this doc's own copyPages calls (see docLocks). */
+  private async writeContentLocked(doc: PDFDocument, pageNumber: number, content: string): Promise<void> {
+    await this.withDocLock(doc, async () => {
+      writePageContent(doc, pageNumber, content);
+    });
+  }
+
   /**
    * Rewrites the flagged text's fill color in the PDF content stream so it
    * clears the required WCAG contrast ratio, then verifies the real
@@ -833,18 +891,23 @@ export class PdfContrastWriterService {
    * treats a null verification result as "could not verify."
    */
   private async extractSinglePageBuffer(doc: PDFDocument, pageNumber: number): Promise<Buffer | null> {
-    try {
-      const singlePageDoc = await PDFDocument.create();
-      const [copiedPage] = await singlePageDoc.copyPages(doc, [pageNumber - 1]);
-      singlePageDoc.addPage(copiedPage);
-      return Buffer.from(await singlePageDoc.save({ useObjectStreams: false }));
-    } catch (err) {
-      logger.warn(
-        `[ContrastWriter] Failed to extract single-page buffer for page ${pageNumber} (non-fatal, treated as unverifiable): ` +
-        (err instanceof Error ? err.message : String(err))
-      );
-      return null;
-    }
+    // copyPages reads `doc.context` -- see docLocks's own doc comment for
+    // why that has to be serialized against writeContentLocked's writes on
+    // THIS SAME doc, even though the two pages involved are different.
+    return this.withDocLock(doc, async () => {
+      try {
+        const singlePageDoc = await PDFDocument.create();
+        const [copiedPage] = await singlePageDoc.copyPages(doc, [pageNumber - 1]);
+        singlePageDoc.addPage(copiedPage);
+        return Buffer.from(await singlePageDoc.save({ useObjectStreams: false }));
+      } catch (err) {
+        logger.warn(
+          `[ContrastWriter] Failed to extract single-page buffer for page ${pageNumber} (non-fatal, treated as unverifiable): ` +
+          (err instanceof Error ? err.message : String(err))
+        );
+        return null;
+      }
+    });
   }
 
   private async fixOneRun(
@@ -885,9 +948,9 @@ export class PdfContrastWriterService {
       };
     }
 
-    const applyColor = (hex: string): void => {
+    const applyColor = async (hex: string): Promise<void> => {
       const rewritten = spliceColorFix(content, match, match.internalFillColorOp, hexToUnitRgb(hex), originalRgb);
-      writePageContent(doc, pageNumber, rewritten);
+      await this.writeContentLocked(doc, pageNumber, rewritten);
     };
     const verify = async (): Promise<{ ratio: number; passes: boolean; uncertain: boolean; variance: number } | null> => {
       // Page-scoped, not doc.save() on the whole shared document -- see
@@ -899,7 +962,7 @@ export class PdfContrastWriterService {
     };
 
     let appliedColor = computeCompliantColor(cd.foreground, cd.background, cd.requiredRatio).color;
-    applyColor(appliedColor);
+    await applyColor(appliedColor);
     let verification = await verify();
 
     // `uncertain` gates success here exactly like `!passes` does — an
@@ -927,7 +990,7 @@ export class PdfContrastWriterService {
         `${verification ? ` (measured ${verification.ratio}:1${verification.uncertain ? ', uncertain background' : ''})` : ''} — escalating to an extreme color for page ${pageNumber}`
       );
       appliedColor = computeCompliantColor(cd.foreground, cd.background, EXTREME_TARGET_RATIO).color;
-      applyColor(appliedColor);
+      await applyColor(appliedColor);
       verification = await verify();
     }
 
@@ -1056,7 +1119,7 @@ export class PdfContrastWriterService {
       }
 
       if (spliced) {
-        writePageContent(doc, pageNumber, spliced);
+        await this.writeContentLocked(doc, pageNumber, spliced);
         // NOT verify() -- that calls verifyContrastInRegion with cd.background
         // as a hint, a value that no longer exists anywhere in the sampled
         // region now that the backplate covers it. verifyBackplateContrast
@@ -1097,7 +1160,7 @@ export class PdfContrastWriterService {
         // Backplate didn't verify either -- revert before falling through
         // to the unchanged failure path below (which itself reverts again,
         // harmlessly, from the same pristine `content`).
-        writePageContent(doc, pageNumber, content);
+        await this.writeContentLocked(doc, pageNumber, content);
         backplateFailureDetail = `also tried a backplate (${backplateColorHex}), which measured ` +
           `${backplateVerification?.ratio ?? 'unknown'}:1 (required ${cd.requiredRatio}:1)`;
       }
@@ -1114,7 +1177,7 @@ export class PdfContrastWriterService {
       // this same `doc` -- which it does whenever any OTHER fix in the
       // same batch succeeds -- would silently persist this "failed" color
       // change into the final output anyway.
-      writePageContent(doc, pageNumber, content);
+      await this.writeContentLocked(doc, pageNumber, content);
       // backplateFailureDetail (set above, if that tier was attempted at
       // all) always describes the LAST thing this method actually tried --
       // appending it keeps the message honest instead of implying the

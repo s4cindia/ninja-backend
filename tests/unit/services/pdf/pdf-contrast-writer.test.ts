@@ -1226,3 +1226,143 @@ ET
     expect(result.success).toBe(true);
   });
 });
+
+// 2026-12-02: root-caused from T3 run2's live "Invalid page request" crash
+// (see withDocLock's own doc comment) -- extractSinglePageBuffer's copyPages
+// READS the shared doc.context to clone one page while a DIFFERENT page
+// group's writePageContent concurrently MUTATES that same context, and
+// pdf-lib was never built for that to be safe. These tests force the
+// interleaving deterministically (a real async delay inside a spied
+// pdf-lib call) rather than relying on timing to occasionally reproduce it.
+describe('PdfContrastWriterService document-mutation mutex (withDocLock)', () => {
+  // Accesses the private withDocLock/writeContentLocked/extractSinglePageBuffer
+  // methods directly -- same established pattern as
+  // list-structure-legality.test.ts's dispatchIssue access -- since the
+  // mutex itself, not a full fixColorContrast call, is what's under test.
+  const service = pdfContrastWriterService as unknown as {
+    withDocLock<T>(doc: PDFDocument, fn: () => Promise<T>): Promise<T>;
+    writeContentLocked(doc: PDFDocument, pageNumber: number, content: string): Promise<void>;
+    extractSinglePageBuffer(doc: PDFDocument, pageNumber: number): Promise<Buffer | null>;
+  };
+
+  it('never runs two critical sections for the SAME doc concurrently, regardless of which one is slower', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([200, 200]);
+
+    let active = 0;
+    let sawOverlap = false;
+    const order: string[] = [];
+
+    const run = (label: string, delayMs: number) =>
+      service.withDocLock(doc, async () => {
+        active++;
+        if (active > 1) sawOverlap = true;
+        order.push(`${label}:enter`);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        order.push(`${label}:exit`);
+        active--;
+      });
+
+    // Started in this order but B would finish FIRST if they ran
+    // concurrently (50ms vs 10ms) -- proves this is a real queue, not just
+    // two independently-resolving promises that happen not to overlap.
+    await Promise.all([run('A', 50), run('B', 10)]);
+
+    expect(sawOverlap).toBe(false);
+    expect(order).toEqual(['A:enter', 'A:exit', 'B:enter', 'B:exit']);
+  });
+
+  it('does not serialize unrelated documents against each other (keyed by doc, not one instance-wide lock)', async () => {
+    const docA = await PDFDocument.create();
+    docA.addPage([200, 200]);
+    const docB = await PDFDocument.create();
+    docB.addPage([200, 200]);
+
+    let activeOnA = 0;
+    let bRanWhileAWasStillActive = false;
+
+    const slowOnA = service.withDocLock(docA, async () => {
+      activeOnA++;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      activeOnA--;
+    });
+    const fastOnB = (async () => {
+      // Give slowOnA a chance to actually start its critical section first.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return service.withDocLock(docB, async () => {
+        if (activeOnA > 0) bRanWhileAWasStillActive = true;
+      });
+    })();
+
+    await Promise.all([slowOnA, fastOnB]);
+    expect(bRanWhileAWasStillActive).toBe(true); // docB's own work was never blocked by docA's
+  });
+
+  it('releases the lock for the next waiter even when a critical section throws', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([200, 200]);
+
+    const failing = service.withDocLock(doc, async () => {
+      throw new Error('synthetic failure inside a critical section');
+    });
+    await expect(failing).rejects.toThrow('synthetic failure');
+
+    // If the queue were left stuck by the throw above, this would hang
+    // until the test's own timeout rather than resolving.
+    let secondRan = false;
+    await service.withDocLock(doc, async () => {
+      secondRan = true;
+    });
+    expect(secondRan).toBe(true);
+  });
+
+  it('never lets writeContentLocked (a sibling page write) run while extractSinglePageBuffer\'s copyPages is still mid-flight on the same doc', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([200, 200]);
+    doc.addPage([200, 200]);
+
+    let copyPagesInFlight = false;
+    let sawOverlap = false;
+
+    // extractSinglePageBuffer creates its OWN fresh single-page document and
+    // calls copyPages on THAT (copyPages(doc, [pageNumber - 1])), not on
+    // `doc` itself -- intercept PDFDocument.create to instrument the real
+    // call where it actually happens, using only pdf-lib's public API.
+    const realCreate = PDFDocument.create.bind(PDFDocument);
+    const createSpy = vi.spyOn(PDFDocument, 'create').mockImplementation(async () => {
+      const fresh = await realCreate();
+      const realCopyPages = fresh.copyPages.bind(fresh);
+      vi.spyOn(fresh, 'copyPages').mockImplementation(async (srcDoc: PDFDocument, indices: number[]) => {
+        copyPagesInFlight = true;
+        try {
+          // Real async gap -- without it, both operations would always
+          // land back-to-back on the same microtask turn regardless of
+          // whether a lock exists, and this test would pass for the wrong
+          // reason.
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return await realCopyPages(srcDoc, indices);
+        } finally {
+          copyPagesInFlight = false;
+        }
+      });
+      return fresh;
+    });
+
+    const realRegister = doc.context.register.bind(doc.context);
+    const registerSpy = vi.spyOn(doc.context, 'register').mockImplementation((obj: Parameters<typeof realRegister>[0]) => {
+      if (copyPagesInFlight) sawOverlap = true;
+      return realRegister(obj);
+    });
+
+    try {
+      await Promise.all([
+        service.extractSinglePageBuffer(doc, 1),
+        service.writeContentLocked(doc, 2, 'BT ET'),
+      ]);
+      expect(sawOverlap).toBe(false);
+    } finally {
+      createSpy.mockRestore();
+      registerSpy.mockRestore();
+    }
+  });
+});
