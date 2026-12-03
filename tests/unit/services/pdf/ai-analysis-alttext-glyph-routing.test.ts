@@ -69,7 +69,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
     const doc = await docWithPageContent(content);
     const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
 
-    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('alt-text-glyph');
@@ -92,7 +92,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
     const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
     const guidanceOnlyConfig: AiRemediationConfig = { ...CONFIG, altTextMode: 'guidance-only' };
 
-    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, guidanceOnlyConfig, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, guidanceOnlyConfig, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('alt-text-glyph');
@@ -105,7 +105,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
     const doc = await docWithPageContent(content);
     const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
 
-    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     // No image registered in imageById and no page to render from
     // pageRenderCache -- the existing fallback path correctly returns null
@@ -128,7 +128,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
     // validator.ts's own geometry resolution).
     const issue = { ...issueFor('figure_p1_mc0'), boundingBox: { x: 0, y: 0, width: 80, height: 15, pageWidth: 612, pageHeight: 792 } };
 
-    const res = await svc.dispatchIssue(issue, parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issue, parsed, CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(spy).toHaveBeenCalledTimes(1);
     expect(res).not.toBeNull();
@@ -150,7 +150,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
     } as never);
     const issue = { ...issueFor('figure_p1_mc0'), boundingBox: { x: 0, y: 0, width: 80, height: 15, pageWidth: 612, pageHeight: 792 } };
 
-    const res = await svc.dispatchIssue(issue, parsed, guidanceOnlyConfig, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issue, parsed, guidanceOnlyConfig, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res).not.toBeNull();
     expect(res.applyMode).toBe('guidance-only');
@@ -163,7 +163,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
     const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
     vi.spyOn(geminiService, 'generateWithSchema').mockRejectedValue(new Error('Exhausted 3 attempt(s): MAX_TOKENS'));
 
-    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     // Rule 2 (Theme C p90 Figure, 2026-11-25): this Figure has no image or
     // vector content at all (just the text), so even once the
@@ -182,7 +182,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
     const doc = await docWithPageContent(content);
     const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
 
-    const res = await svc.dispatchIssue(issueFor('img_p1_0_Im0'), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor('img_p1_0_Im0'), parsed, CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res).toBeNull();
   });
@@ -190,7 +190,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
   it('falls through to the image-based path when parsedPdf is unavailable', async () => {
     const parsed = { isTagged: true, pages: [] } as unknown as PdfParseResult;
 
-    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor('figure_p1_mc0'), parsed, CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res).toBeNull();
   });

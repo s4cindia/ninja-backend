@@ -103,7 +103,7 @@ describe('dispatchIssue: formula-transcript size/shape gate (Theme B2)', () => {
     } as never);
     const issue = figureIssue({ boundingBox: { x: 0, y: 0, width: 50, height: 15, pageWidth: 600, pageHeight: 800 } });
 
-    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('alt-text-formula-transcript');
@@ -113,7 +113,7 @@ describe('dispatchIssue: formula-transcript size/shape gate (Theme B2)', () => {
     vi.mocked(decodePageContent).mockReturnValue(INLINE_FORMULA_CONTENT);
     const issue = figureIssue({ boundingBox: { x: 0, y: 0, width: 400, height: 15, pageWidth: 600, pageHeight: 800 } });
 
-    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     // Falls through from the formula-transcript path (confirmed below: its
     // own AI call never fires) to Rule 2's grounded-text-only gate --
@@ -130,7 +130,7 @@ describe('dispatchIssue: formula-transcript size/shape gate (Theme B2)', () => {
     vi.mocked(decodePageContent).mockReturnValue(VECTOR_DIAGRAM_CONTENT);
     const issue = figureIssue({ boundingBox: { x: 0, y: 0, width: 50, height: 20, pageWidth: 600, pageHeight: 800 } });
 
-    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     // Same fall-through as above -- grounded in the region's own (short)
     // text via Rule 2, not the formula-transcript path.
@@ -143,7 +143,7 @@ describe('dispatchIssue: formula-transcript size/shape gate (Theme B2)', () => {
     vi.mocked(decodePageContent).mockReturnValue(INLINE_FORMULA_CONTENT);
     const issue = figureIssue(); // no boundingBox
 
-    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     // Same fall-through as the first test above (same content, no bbox at
     // all this time) -- declines the formula-transcript path specifically,

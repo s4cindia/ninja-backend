@@ -113,7 +113,7 @@ function buildParsed(): PdfParseResult {
 }
 
 async function dispatch(issue: AuditIssue) {
-  return svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf');
+  return svc.dispatchIssue(issue, buildParsed(), CONFIG, new Map(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 }
 
 describe('dispatchIssue: text-only Figure grounded alt text (Rule 2)', () => {

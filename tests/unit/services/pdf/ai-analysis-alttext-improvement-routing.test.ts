@@ -72,7 +72,7 @@ describe('dispatchIssue: alt-text-improvement (ALT-TEXT-QUALITY) routing', () =>
     } as never);
 
     const imageById = imageWith('img_p1_0_Im0', 'A publisher-written description of the chart');
-    const res = await svc.dispatchIssue(issueFor(), buildParsed(), CONFIG, imageById, new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('alt-text-improvement');
@@ -91,7 +91,7 @@ describe('dispatchIssue: alt-text-improvement (ALT-TEXT-QUALITY) routing', () =>
     } as never);
 
     const imageById = imageWith('img_p1_0_Im0', '');
-    const res = await svc.dispatchIssue(issueFor(), buildParsed(), CONFIG, imageById, new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res.applyMode).toBe('apply-to-pdf');
     expect(res.value).toBe('A real description');
@@ -105,7 +105,7 @@ describe('dispatchIssue: alt-text-improvement (ALT-TEXT-QUALITY) routing', () =>
     } as never);
 
     const imageById = imageWith('img_p1_0_Im0', 'Image');
-    const res = await svc.dispatchIssue(issueFor(), buildParsed(), CONFIG, imageById, new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res.applyMode).toBe('apply-to-pdf');
   });
@@ -119,7 +119,7 @@ describe('dispatchIssue: alt-text-improvement (ALT-TEXT-QUALITY) routing', () =>
 
     const guidanceOnlyConfig: AiRemediationConfig = { ...CONFIG, altTextMode: 'guidance-only' };
     const imageById = imageWith('img_p1_0_Im0', 'A publisher-written description');
-    const res = await svc.dispatchIssue(issueFor(), buildParsed(), guidanceOnlyConfig, imageById, new Map(), new Map());
+    const res = await svc.dispatchIssue(issueFor(), buildParsed(), guidanceOnlyConfig, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
 
     expect(res.applyMode).toBe('guidance-only');
   });

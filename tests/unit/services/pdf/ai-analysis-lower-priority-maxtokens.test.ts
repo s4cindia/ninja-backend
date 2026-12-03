@@ -290,12 +290,44 @@ describe('analyzeHeading', () => {
   });
 });
 
+// analyzeLanguage was refactored (item 5 follow-up, 2026-12-03): it no
+// longer samples text or calls Gemini itself -- it just turns an
+// already-resolved DocumentLanguageResolution (resolveEffectiveDocumentLanguage,
+// memoized once per round by analyzeJob) into a suggestion. The schema-
+// constrained Gemini call this describe block used to exercise now lives in
+// detectLanguageFromText, covered in its own describe block below.
 describe('analyzeLanguage', () => {
+  it('returns null when no resolution was ever found', () => {
+    const res = svc.analyzeLanguage('apply-to-pdf', undefined);
+    expect(res).toBeNull();
+  });
+
+  it('returns null when the catalog already declares a language -- LANGUAGE-MISSING should not have fired, but this never re-detects regardless', () => {
+    const res = svc.analyzeLanguage('apply-to-pdf', { languageCode: 'en-US', source: 'catalog' });
+    expect(res).toBeNull();
+  });
+
+  it('turns a detected resolution into a suggestion', () => {
+    const res = svc.analyzeLanguage('apply-to-pdf', { languageCode: 'fr-FR', source: 'detected', confidence: 0.95, rationale: 'French prose' });
+    expect(res.value).toBe('fr-FR');
+    expect(res.guidance).toBeUndefined();
+    expect(res.applyMode).toBe('apply-to-pdf');
+    expect(res.confidence).toBe(0.95);
+    expect(res.rationale).toBe('French prose');
+  });
+
+  it('sets guidance text only in guidance-only mode', () => {
+    const res = svc.analyzeLanguage('guidance-only', { languageCode: 'fr-FR', source: 'detected', confidence: 0.9, rationale: 'r' });
+    expect(res.guidance).toContain('fr-FR');
+  });
+});
+
+describe('detectLanguageFromText', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('returns null without calling Gemini when there is no sample text', async () => {
+  it('returns null without calling Gemini for empty/whitespace-only text', async () => {
     const spy = vi.spyOn(geminiService, 'generateWithSchema');
-    const res = await svc.analyzeLanguage(issue(), buildParsed({ pages: [buildPage({ content: [] })] }), 'apply-to-pdf');
+    const res = await svc.detectLanguageFromText('   ');
     expect(res).toBeNull();
     expect(spy).not.toHaveBeenCalled();
   });
@@ -303,25 +335,15 @@ describe('analyzeLanguage', () => {
   it('drafts a language code via schema-constrained decoding', async () => {
     mockSchemaResult({ languageCode: 'en-US', confidence: 0.95, rationale: 'English prose' });
 
-    const res = await svc.analyzeLanguage(issue(), buildParsed(), 'apply-to-pdf');
+    const res = await svc.detectLanguageFromText('Some English document text.');
 
-    expect(res.value).toBe('en-US');
-    expect(res.guidance).toBeUndefined();
-    expect(res.applyMode).toBe('apply-to-pdf');
+    expect(res.languageCode).toBe('en-US');
     expectSchemaConstrainedCall();
-  });
-
-  it('sets guidance text only in guidance-only mode', async () => {
-    mockSchemaResult({ languageCode: 'fr-FR', confidence: 0.9, rationale: 'r' });
-
-    const res = await svc.analyzeLanguage(issue(), buildParsed(), 'guidance-only');
-
-    expect(res.guidance).toContain('fr-FR');
   });
 
   it('returns null (not a rejected promise) when the model exhausts retries', async () => {
     vi.spyOn(geminiService, 'generateWithSchema').mockRejectedValue(new Error('Exhausted 3 attempt(s): MAX_TOKENS'));
-    await expect(svc.analyzeLanguage(issue(), buildParsed(), 'apply-to-pdf')).resolves.toBeNull();
+    await expect(svc.detectLanguageFromText('Some text.')).resolves.toBeNull();
   });
 });
 

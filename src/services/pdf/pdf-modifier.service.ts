@@ -969,6 +969,38 @@ export class PdfModifierService {
   }
 
   /**
+   * Effective /Lang for a Figure identified by `imageId` -- its own /Lang
+   * if present, else climbing its /P ancestor chain (bounded depth 32,
+   * mirroring resolveElementPageNumber's own bound in
+   * structure-tag-inventory.service.ts) until StructTreeRoot, returning the
+   * first one found. A figure in a differently-languaged pull-quote/caption
+   * block can legitimately override the document default -- PDF32000
+   * SS14.9.2's own inheritance model, never previously read anywhere in this
+   * codebase (only the document-level catalog /Lang was). Returns undefined
+   * when neither the Figure nor any ancestor declares one; callers fall
+   * back to the document's own effective language in that case.
+   */
+  resolveInheritedLang(doc: PDFDocument, imageId: string, precomputedFigures?: PDFDict[]): string | undefined {
+    const figure = this.resolveFigureForImage(doc, imageId, precomputedFigures);
+    if (!figure) return undefined;
+    let current: PDFDict | undefined = figure;
+    let depth = 0;
+    while (current && depth < 32) {
+      const lang = current.get(PDFName.of('Lang'));
+      if (lang instanceof PDFString) {
+        const decoded = lang.decodeText();
+        if (decoded) return decoded;
+      }
+      const parent = current.get(PDFName.of('P'));
+      current = parent instanceof PDFRef && doc.context.lookup(parent) instanceof PDFDict
+        ? (doc.context.lookup(parent) as PDFDict)
+        : undefined;
+      depth++;
+    }
+    return undefined;
+  }
+
+  /**
    * Set alt text on a Figure element in the PDF structure tree.
    * Matches by imageId format "img_p{page}_{index}_{name}" from imageExtractorService.
    *

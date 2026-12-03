@@ -142,7 +142,7 @@ describe('dispatchIssue -> draftComplexImageBaseline: crop vs. raw image selecti
 
     const imageById = new Map([['img_p1_0_Im0', buildImage()]]);
     await svc.dispatchIssue(
-      buildIssue(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'doc.pdf'
+      buildIssue(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'doc.pdf', async () => undefined
     );
 
     expect(visionSpy).toHaveBeenCalledTimes(1);
@@ -161,7 +161,7 @@ describe('dispatchIssue -> draftComplexImageBaseline: crop vs. raw image selecti
 
     const imageById = new Map([['img_p1_0_Im0', buildImage()]]);
     await svc.dispatchIssue(
-      buildIssue(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'doc.pdf'
+      buildIssue(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'doc.pdf', async () => undefined
     );
 
     expect(visionSpy).toHaveBeenCalledTimes(1);
