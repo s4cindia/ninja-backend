@@ -78,6 +78,8 @@ interface RunSnapshot {
   autoApplyStartedAt: Date | null;
   autoRoundsCompleted: number;
   autoCostSpentUsd: number;
+  /** jobRun only: set when a PDF batch item started this run (the batch owns its retries). */
+  batchItemId?: string | null;
 }
 
 const RUN_SELECT = {
@@ -114,14 +116,14 @@ async function readRun(kind: AutoRunKind, id: string): Promise<RunSnapshot | nul
     const row = await prisma.comparisonTrial.findUnique({ where: { id }, select: { ...RUN_SELECT, ninjaJobId: true } });
     return row ? { kind, ...row, jobId: row.ninjaJobId } : null;
   }
-  const row = await prisma.pdfAutoRemediationRun.findUnique({ where: { id }, select: { ...RUN_SELECT, jobId: true } });
+  const row = await prisma.pdfAutoRemediationRun.findUnique({ where: { id }, select: { ...RUN_SELECT, jobId: true, batchItemId: true } });
   return row ? { kind, ...row } : null;
 }
 
 async function findRuns(where: RunWhere): Promise<RunSnapshot[]> {
   const [trials, runs] = await Promise.all([
     prisma.comparisonTrial.findMany({ where: where as Prisma.ComparisonTrialWhereInput, select: { ...RUN_SELECT, ninjaJobId: true } }),
-    prisma.pdfAutoRemediationRun.findMany({ where: where as Prisma.PdfAutoRemediationRunWhereInput, select: { ...RUN_SELECT, jobId: true } }),
+    prisma.pdfAutoRemediationRun.findMany({ where: where as Prisma.PdfAutoRemediationRunWhereInput, select: { ...RUN_SELECT, jobId: true, batchItemId: true } }),
   ]);
   return [
     ...trials.map((t) => ({ kind: 'trial' as const, ...t, jobId: t.ninjaJobId })),
@@ -286,6 +288,13 @@ class AutoModeResumeService {
   }
 
   private async handleDueRun(run: RunSnapshot): Promise<void> {
+    if (run.batchItemId) {
+      // A batch-owned run is never auto-resumed: the batch retries it. The
+      // orchestrator normally cancels the resume itself, but that runs in the
+      // dying process and can fail; this is the backstop.
+      await this.cancelInterruptedRun(run.kind, run.id, 'interrupted');
+      return;
+    }
     if (run.autoStopRequested) {
       await this.cancelInterruptedRun(run.kind, run.id, 'manual_stop');
       return;
@@ -326,6 +335,7 @@ class AutoModeResumeService {
     if (!before?.jobId || before.autoStatus !== 'interrupted' || before.autoResumeCount !== expectedCount || !before.autoInterruptedAt) {
       return 'not_claimed';
     }
+    if (before.batchItemId) return 'not_claimed'; // batch-owned: the batch retries it, never an auto-resume
     const interruptedAt = before.autoInterruptedAt;
     const claimed = await updateRun(
       kind,

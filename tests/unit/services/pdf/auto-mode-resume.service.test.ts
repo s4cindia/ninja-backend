@@ -417,6 +417,34 @@ describe('duplicate enqueues', () => {
   });
 });
 
+describe('batch-owned runs (never auto-resumed)', () => {
+  it('the sweep cancels a batch-owned interrupted run the orchestrator failed to cancel, without enqueueing a resume', async () => {
+    store.pdfAutoRemediationRun.set('run-1', interruptedRun({ batchItemId: 'item-1' }));
+
+    await autoModeResumeService.sweepInterruptedRuns();
+
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(autoRemediationLoopService.startAutoLoop).not.toHaveBeenCalled();
+    expect(run()).toMatchObject({ autoStatus: 'stopped', autoStopReason: 'interrupted', autoResumeCount: 0 });
+  });
+
+  it('a resume job already queued for a batch-owned run does not claim it', async () => {
+    store.pdfAutoRemediationRun.set('run-1', interruptedRun({ batchItemId: 'item-1' }));
+
+    await expect(autoModeResumeService.claimAndResume('jobRun', 'run-1', 0)).resolves.toBe('not_claimed');
+    expect(autoRemediationLoopService.startAutoLoop).not.toHaveBeenCalled();
+    expect(run()).toMatchObject({ autoStatus: 'interrupted', autoResumeCount: 0 });
+  });
+
+  it('a run with no batch item is still resumed', async () => {
+    store.pdfAutoRemediationRun.set('run-1', interruptedRun({ batchItemId: null }));
+
+    await autoModeResumeService.sweepInterruptedRuns();
+
+    expect(mockQueueAdd).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('while this process is draining', () => {
   it('the sweep does nothing and a queued claim does not claim', async () => {
     store.pdfAutoRemediationRun.set('run-1', interruptedRun());
