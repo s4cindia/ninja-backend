@@ -76,6 +76,9 @@ describe('buildHeadingPlan: (a) Contents rows', () => {
     const fromLayout = { blocks, contentsRows: rows, contentsLastPage: 3, contentsFromLayout: true };
 
     expect(buildHeadingPlan(input({ ...fromLayout, taggedHeadings: tagged })).source).toBe('tagged-h1');
+    // The publisher's outline also outranks them: its entries point at the same chapter titles.
+    const outlineTop = RIVERS.map((n, i) => ({ title: `${n} of the World`, page: 5 + i * 4 }));
+    expect(buildHeadingPlan(input({ ...fromLayout, outlineTop })).source).toBe('outline');
     const plan = buildHeadingPlan(input(fromLayout));
     expect(plan.source).toBe('contents-layout');
     expect(plan.openers).toHaveLength(10);
