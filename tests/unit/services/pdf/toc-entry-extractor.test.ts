@@ -71,7 +71,7 @@ BT
 ( )Tj
 EMC
 5.19 0 Td
-[(I)18 (s M)12 (ar)6 (keting All A)12 (bout Cost E)]TJ
+[(A)18 (re R)12 (iv)6 (ers All A)12 (bout Rain E)]TJ
 ET
 EMC
 /P <</Lang (en-US)/MCID 46 >>BDC
@@ -148,7 +148,7 @@ describe('extractTocSpans', () => {
     // Both "Chapter 1" (before the nested Span) and the TJ array after it
     // must land in the SAME span's own text.
     expect(titleSpan!.text).toContain('Chapter 1');
-    expect(titleSpan!.text).toContain('Is Marketing All About Cost E');
+    expect(titleSpan!.text).toContain('Are Rivers All About Rain E');
   });
 
   it('decodes a dot-leader span as a long run of literal periods', () => {

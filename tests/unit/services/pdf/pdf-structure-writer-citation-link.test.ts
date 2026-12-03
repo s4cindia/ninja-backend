@@ -12,9 +12,10 @@
  *
  * Real document evidence this is built against
  * (T1.pdf): 20/20 real in-text citations each
- * matched exactly one /REF entry; one real case ("Hoffman, D., and T.
- * Novak 2018") decodes its own "ff" as a single raw ligature byte without a
- * font-aware decode, which would silently break author-name matching.
+ * matched exactly one /REF entry; one real entry's author name decoded its
+ * "ff" as a single raw ligature byte without a font-aware decode, which
+ * would silently break author-name matching. The fixtures below are
+ * synthetic ("Ruffin, D., and T. Marsh 2018") with the same ligature shape.
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFRef, PDFDict, PDFHexString, PDFArray } from 'pdf-lib';
@@ -208,16 +209,16 @@ describe('fixCitationLink', () => {
     expect(result.success).toBe(false);
   });
 
-  // Real, live-confirmed shape on T1.pdf's own
-  // bibliography: "Hoffman, D., and T. Novak 2018" decodes its own "ff" as a
+  // Synthetic entry with the ligature shape seen on T1.pdf's own
+  // bibliography: "Ruffin, D., and T. Marsh 2018" decodes its own "ff" as a
   // single raw ligature byte without font-aware resolution -- this would
-  // silently break matching citation text "Hoffman" against it. Exercises
+  // silently break matching citation text "Ruffin" against it. Exercises
   // the REAL fallback path (no /ActualText -- collectLeafMcids +
   // decodeMcidTextWithGlyphs over the /REF entry's own content-stream
   // bytes), not the cheap /ActualText shortcut the other tests above use.
   it('resolves a citation via the content-stream MCID fallback, resolving a ligature byte through the font\'s own /ToUnicode CMap', async () => {
-    const { doc } = await buildDoc('(Hoffman and Novak 2018)', [
-      { mcidContent: 'Ho\x01man, D., and T. Novak 2018. Consumer and Object Experience.' },
+    const { doc } = await buildDoc('(Ruffin and Marsh 2018)', [
+      { mcidContent: 'Ru\x01in, D., and T. Marsh 2018. Rivers and Their Floodplains.' },
     ]);
 
     const page2 = doc.getPage(1);
@@ -227,21 +228,21 @@ describe('fixCitationLink', () => {
     page2.node.set(PDFName.of('Resources'), doc.context.obj({ Font: { T1_1: fontRef } }));
 
     const result = pdfStructureWriterService.fixCitationLink(
-      doc, citationIssue(1, { authorText: 'Hoffman and Novak', year: '2018', fullText: '(Hoffman and Novak 2018)' })
+      doc, citationIssue(1, { authorText: 'Ruffin and Marsh', year: '2018', fullText: '(Ruffin and Marsh 2018)' })
     );
 
     expect(result.success).toBe(true);
   });
 
   it('declines (not a crash) when the content-stream MCID fallback has no resolvable font -- ligature stays undecoded and the match fails', async () => {
-    const { doc } = await buildDoc('(Hoffman and Novak 2018)', [
-      { mcidContent: 'Ho\x01man, D., and T. Novak 2018. Consumer and Object Experience.' },
+    const { doc } = await buildDoc('(Ruffin and Marsh 2018)', [
+      { mcidContent: 'Ru\x01in, D., and T. Marsh 2018. Rivers and Their Floodplains.' },
     ]);
     // No /ToUnicode registered -- the raw \x01 byte never resolves to "ff",
-    // so "Hoffman" never matches this entry's own undecoded text.
+    // so "Ruffin" never matches this entry's own undecoded text.
 
     const result = pdfStructureWriterService.fixCitationLink(
-      doc, citationIssue(1, { authorText: 'Hoffman and Novak', year: '2018', fullText: '(Hoffman and Novak 2018)' })
+      doc, citationIssue(1, { authorText: 'Ruffin and Marsh', year: '2018', fullText: '(Ruffin and Marsh 2018)' })
     );
 
     expect(result.success).toBe(false);
