@@ -72,6 +72,23 @@ export function isFilenameLike(title: string): boolean {
   return false;
 }
 
+/**
+ * isFilenameLike plus two rules that only make sense for a document title,
+ * so they are kept out of isGenericOrPlaceholderAlt (alt text such as
+ * "Barcode for ISBN 9780306406157" is real, authored alt text):
+ * - an ISBN-13 anywhere in it: a book title never contains its own ISBN, a
+ *   production file name usually does;
+ * - underscore-joined tokens with a long digit run and no spaces, e.g.
+ *   "Name_123456_Title" (QC finding F-01: the job file stem landed in the
+ *   title bar). Matches measure.py's own title_looks_like_filename rule.
+ */
+export function isFilenameLikeTitle(title: string): boolean {
+  if (isFilenameLike(title)) return true;
+  if (/(?:^|\D)97[89]\d{10}(?:\D|$)/.test(title)) return true;
+  if (!/\s/.test(title) && title.includes('_') && /\d{5,}/.test(title)) return true;
+  return false;
+}
+
 // Exact/whole-phrase match (with an optional trailing period) against bare
 // generic placeholder words -- same list and matching discipline as
 // pdf-alttext.validator.ts's own GENERIC_ALT_TEXT (duplicated rather than
@@ -2437,37 +2454,62 @@ export class PdfModifierService {
    *   - XMP dc:title
    * Covers Matterhorn 01-001, 01-002, 01-003, 01-004.
    *
-   * Title priority: existing meaningful title → first H1 text → filename stem.
+   * Title priority: existing meaningful title → the title page's title
+   * (title-page-text.ts, read by the caller, which has the pdfjs document)
+   * → first H1 text → filename stem. A stem that is itself filename-like
+   * ("Name_123456_<isbn>") is never set: the document is left as it is and
+   * the WCAG-2.4.2 guidance suggestion stays open for a person to resolve.
    */
-  async deriveAndSetTitle(doc: PDFDocument, fileNameStem: string): Promise<ModificationResult> {
-    try {
-      const existing = doc.getTitle();
-      const before = existing || 'Not set';
-
-      let derivedTitle: string;
-      if (existing && !isFilenameLike(existing)) {
-        // Existing title is already meaningful — still ensure DisplayDocTitle and dc:title are set
-        derivedTitle = existing;
-      } else {
-        // Try to extract first H1 text from structure tree
-        const h1Text = this.extractFirstH1Text(doc);
-        derivedTitle = h1Text ?? fileNameStem;
+  async deriveAndSetTitle(
+    doc: PDFDocument,
+    fileNameStem: string,
+    options: { titlePageTitle?: string | null } = {},
+  ): Promise<ModificationResult> {
+    const existing = doc.getTitle();
+    let derivedTitle: string;
+    if (existing && !isFilenameLikeTitle(existing)) {
+      // Existing title is already meaningful — still ensure DisplayDocTitle and dc:title are set
+      derivedTitle = existing;
+    } else {
+      const titlePage = options.titlePageTitle?.trim();
+      const h1 = this.extractFirstH1Text(doc)?.trim();
+      const found = (titlePage && !isFilenameLikeTitle(titlePage) ? titlePage : null) ?? (h1 && !isFilenameLikeTitle(h1) ? h1 : null);
+      const stem = fileNameStem.trim();
+      if (!found && (!stem || isFilenameLikeTitle(stem))) {
+        logger.info('[PdfModifier] No title page or H1, and the file name is not a title: title left unchanged');
+        return {
+          success: false,
+          description: 'No title source found; the file name is not a usable title, so the title was left unchanged',
+          before: existing || 'Not set',
+          after: existing || 'Not set',
+        };
       }
+      derivedTitle = found ?? stem;
+    }
+    return this.setDocumentTitle(doc, derivedTitle);
+  }
 
-      // Apply to all three locations
-      doc.setTitle(derivedTitle);
+  /**
+   * Sets the title in all three places a viewer or checker reads it: the
+   * Info dictionary, XMP dc:title, and DisplayDocTitle (so the title, not
+   * the file name, shows in the title bar).
+   */
+  async setDocumentTitle(doc: PDFDocument, title: string): Promise<ModificationResult> {
+    try {
+      const before = doc.getTitle() || 'Not set';
+      doc.setTitle(title);
       await this.setDisplayDocTitle(doc, true);
-      await this.writeXmpStream(doc, { 'dc:title': derivedTitle });
+      await this.writeXmpStream(doc, { 'dc:title': title });
 
-      logger.info(`[PdfModifier] Derived and set title: "${derivedTitle}"`);
+      logger.info(`[PdfModifier] Set document title: "${title}"`);
       return {
         success: true,
-        description: `Set document title to '${derivedTitle}'`,
+        description: `Set document title to '${title}'`,
         before,
-        after: derivedTitle,
+        after: title,
       };
     } catch (error) {
-      return { success: false, description: 'Failed to derive and set title', error: String(error) };
+      return { success: false, description: 'Failed to set document title', error: String(error) };
     }
   }
 

@@ -13,7 +13,7 @@ import { PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, type PDFDocument } from 
 import { AuditIssue, IssueSeverity } from '../../audit/base-audit.service';
 import { structureAnalyzerService, DocumentStructure } from '../structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../pdf-parser.service';
-import { isFilenameLike } from '../pdf-modifier.service';
+import { isFilenameLikeTitle } from '../pdf-modifier.service';
 import { decodePageContent } from '../pdf-content-stream-io';
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
@@ -369,7 +369,7 @@ class PDFStructureValidator {
     // already correctly derives and sets a real title once this issue code
     // reaches it -- the gap was purely detection, not the fix.
     const title = parsedPdf.structure.metadata.title;
-    if (!title || isFilenameLike(title)) {
+    if (!title || isFilenameLikeTitle(title)) {
       issues.push(this.createIssue({
         source: 'pdf-structure',
         severity: 'serious',
