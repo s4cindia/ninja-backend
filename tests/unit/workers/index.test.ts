@@ -9,131 +9,155 @@
  * PROCESSING/error:null indefinitely — no failure, no retry, no visibility.
  *
  * Three independent layers close that gap, each covered below:
- *  1. failActiveJobsBeforeShutdown() — runs on SIGTERM, before worker.close(),
- *     so a job that's actually mid-flight during a deploy fails fast and
- *     honestly instead of hanging.
- *  2. cleanupStaleActiveJobs() (exercised indirectly via the shared
- *     failAndCleanActiveJobs helper) — the pre-existing startup sweep,
- *     unchanged in behavior, still catches whatever a crash/OOM with no
- *     graceful SIGTERM leaves behind.
- *  3. cleanupStalePdfJobs() — periodic (watchdog-interval) DB-level sweep
+ *  1. The shutdown helpers (failActiveJobsBeforeShutdown and its auto-
+ *     remediation / EPUB build siblings) -- run on SIGTERM after the workers
+ *     are paused, and fail only the jobs THIS process is running (the
+ *     drain registry, workers/drain.ts), as the lock owner.
+ *  2. cleanupStaleActiveJobs() -- the startup sweep, unchanged, still catches
+ *     whatever a crash/OOM with no graceful SIGTERM leaves behind.
+ *  3. cleanupStalePdfJobs() -- periodic (watchdog-interval) DB-level sweep
  *     for anything layers 1 and 2 miss.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { EventEmitter } from 'events';
+import { UnrecoverableError, type Worker } from 'bullmq';
 
-const { mockJobUpdateMany } = vi.hoisted(() => ({
+const { mockJobUpdateMany, mockEpubBuildUpdateMany, mockForceStop } = vi.hoisted(() => ({
   mockJobUpdateMany: vi.fn(),
+  mockEpubBuildUpdateMany: vi.fn(),
+  mockForceStop: vi.fn(),
 }));
 
 vi.mock('../../../src/lib/prisma', () => ({
   default: {
     job: { updateMany: mockJobUpdateMany },
+    epubBuild: { updateMany: mockEpubBuildUpdateMany },
   },
 }));
 
-const { mockAreQueuesAvailable, mockGetAccessibilityQueue } = vi.hoisted(() => ({
-  mockAreQueuesAvailable: vi.fn(),
-  mockGetAccessibilityQueue: vi.fn(),
+vi.mock('../../../src/services/pdf/auto-remediation-loop.service', () => ({
+  autoRemediationLoopService: { forceStopForShutdown: mockForceStop },
 }));
+
+const { mockGetAccessibilityQueue } = vi.hoisted(() => ({ mockGetAccessibilityQueue: vi.fn() }));
 
 vi.mock('../../../src/queues', async () => {
   const actual = await vi.importActual<typeof import('../../../src/queues')>('../../../src/queues');
-  return {
-    ...actual,
-    areQueuesAvailable: mockAreQueuesAvailable,
-    getAccessibilityQueue: mockGetAccessibilityQueue,
-  };
+  return { ...actual, getAccessibilityQueue: mockGetAccessibilityQueue };
 });
 
-import { failActiveJobsBeforeShutdown, cleanupStalePdfJobs } from '../../../src/workers/index';
+import {
+  failActiveJobsBeforeShutdown, failActiveAutoRemediationBeforeShutdown, interruptActiveEpubBuildsBeforeShutdown,
+  cleanupStalePdfJobs,
+} from '../../../src/workers/index';
+import { trackActiveJobs, resetDrainForTests } from '../../../src/workers/drain';
+import { QUEUE_NAMES } from '../../../src/queues';
+
+/** A worker this process runs: emits 'active' / 'completed' like BullMQ's. */
+function localWorker(queueName: string) {
+  const worker = Object.assign(new EventEmitter(), { name: queueName });
+  trackActiveJobs(worker as unknown as Worker);
+  return worker;
+}
+function bullJob(id: string, data: Record<string, unknown>) {
+  return { id, data, token: `token-${id}`, moveToFailed: vi.fn().mockResolvedValue(undefined) };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  resetDrainForTests();
+  mockJobUpdateMany.mockResolvedValue({ count: 1 });
+  mockEpubBuildUpdateMany.mockResolvedValue({ count: 1 });
+});
 
 describe('failActiveJobsBeforeShutdown', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('fails the DB record for every currently-active accessibility job and removes it from BullMQ', async () => {
-    mockAreQueuesAvailable.mockReturnValue(true);
-    const mockRemove = vi.fn().mockResolvedValue(undefined);
-    const mockGetActive = vi.fn().mockResolvedValue([
-      { id: 'job-1', data: { options: { dbJobId: 'job-1' } }, remove: mockRemove },
-    ]);
-    mockGetAccessibilityQueue.mockReturnValue({ getActive: mockGetActive });
-    mockJobUpdateMany.mockResolvedValue({ count: 1 });
+  it('fails the accessibility jobs this process is running, with its own lock token, and their DB rows', async () => {
+    const worker = localWorker(QUEUE_NAMES.ACCESSIBILITY);
+    const job = bullJob('job-1', { options: { dbJobId: 'db-1' } });
+    worker.emit('active', job);
 
     await failActiveJobsBeforeShutdown();
 
-    expect(mockRemove).toHaveBeenCalledTimes(1);
+    expect(job.moveToFailed).toHaveBeenCalledWith(expect.any(UnrecoverableError), 'token-job-1', false);
     expect(mockJobUpdateMany).toHaveBeenCalledWith({
-      where: { id: 'job-1', status: 'PROCESSING' },
-      data: expect.objectContaining({
-        status: 'FAILED',
-        error: expect.stringContaining('Worker restarted (deploy)'),
-      }),
+      where: { id: 'db-1', status: 'PROCESSING' },
+      data: expect.objectContaining({ status: 'FAILED', error: expect.stringContaining('Worker restarted (deploy)') }),
     });
   });
 
-  it('falls back to the BullMQ job id when options.dbJobId is absent', async () => {
-    mockAreQueuesAvailable.mockReturnValue(true);
-    const mockGetActive = vi.fn().mockResolvedValue([
-      { id: 'fallback-id', data: {}, remove: vi.fn().mockResolvedValue(undefined) },
-    ]);
-    mockGetAccessibilityQueue.mockReturnValue({ getActive: mockGetActive });
-    mockJobUpdateMany.mockResolvedValue({ count: 1 });
+  it('never touches jobs other worker tasks are running (it does not read the queue-wide active list)', async () => {
+    localWorker(QUEUE_NAMES.ACCESSIBILITY);
+    mockGetAccessibilityQueue.mockReturnValue({ getActive: vi.fn().mockResolvedValue([bullJob('other-task-job', {})]) });
 
     await failActiveJobsBeforeShutdown();
-
-    expect(mockJobUpdateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: 'fallback-id', status: 'PROCESSING' } })
-    );
-  });
-
-  it('does nothing when there are no active jobs', async () => {
-    mockAreQueuesAvailable.mockReturnValue(true);
-    const mockGetActive = vi.fn().mockResolvedValue([]);
-    mockGetAccessibilityQueue.mockReturnValue({ getActive: mockGetActive });
-
-    await failActiveJobsBeforeShutdown();
-
-    expect(mockJobUpdateMany).not.toHaveBeenCalled();
-  });
-
-  it('leaves a job untouched when it is still locked by a different, live worker (real incident, 2026-10-24)', async () => {
-    // A brand-new task's startup sweep raced BullMQ's own stalled-job
-    // recovery, which had just handed this job to a DIFFERENT, live worker.
-    // Job.remove() throws in that case -- the DB record must NOT be marked
-    // FAILED out from under the worker actually processing it.
-    mockAreQueuesAvailable.mockReturnValue(true);
-    const mockRemove = vi.fn().mockRejectedValue(
-      new Error('Job job-2 could not be removed because it is locked by another worker')
-    );
-    const mockGetActive = vi.fn().mockResolvedValue([
-      { id: 'job-2', data: { options: { dbJobId: 'job-2' } }, remove: mockRemove },
-    ]);
-    mockGetAccessibilityQueue.mockReturnValue({ getActive: mockGetActive });
-
-    await failActiveJobsBeforeShutdown();
-
-    expect(mockRemove).toHaveBeenCalledTimes(1);
-    expect(mockJobUpdateMany).not.toHaveBeenCalled();
-  });
-
-  it('is a no-op when queues are unavailable (never throws, never touches Prisma)', async () => {
-    mockAreQueuesAvailable.mockReturnValue(false);
-
-    await expect(failActiveJobsBeforeShutdown()).resolves.toBeUndefined();
 
     expect(mockGetAccessibilityQueue).not.toHaveBeenCalled();
     expect(mockJobUpdateMany).not.toHaveBeenCalled();
   });
 
-  it('swallows errors from the queue instead of throwing (must not block shutdown)', async () => {
-    mockAreQueuesAvailable.mockReturnValue(true);
-    mockGetAccessibilityQueue.mockImplementation(() => {
-      throw new Error('Redis unreachable');
-    });
+  it('forgets jobs that already finished, and falls back to the queue job id without options.dbJobId', async () => {
+    const worker = localWorker(QUEUE_NAMES.ACCESSIBILITY);
+    const done = bullJob('done', {});
+    const running = bullJob('running', {});
+    worker.emit('active', done);
+    worker.emit('active', running);
+    worker.emit('completed', done);
+
+    await failActiveJobsBeforeShutdown();
+
+    expect(done.moveToFailed).not.toHaveBeenCalled();
+    expect(mockJobUpdateMany).toHaveBeenCalledTimes(1);
+    expect(mockJobUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'running', status: 'PROCESSING' } }));
+  });
+
+  it('never throws (must not block shutdown) when the queue or the database fails', async () => {
+    const worker = localWorker(QUEUE_NAMES.ACCESSIBILITY);
+    const job = bullJob('job-3', {});
+    job.moveToFailed.mockRejectedValue(new Error('Redis unreachable'));
+    worker.emit('active', job);
+    mockJobUpdateMany.mockRejectedValue(new Error('db down'));
 
     await expect(failActiveJobsBeforeShutdown()).resolves.toBeUndefined();
+  });
+});
+
+describe('failActiveAutoRemediationBeforeShutdown', () => {
+  it('force-stops only the runs this process is running', async () => {
+    const worker = localWorker(QUEUE_NAMES.AUTO_REMEDIATION);
+    const job = bullJob('run-1-1733200000000', { kind: 'jobRun', id: 'run-1' });
+    worker.emit('active', job);
+
+    await failActiveAutoRemediationBeforeShutdown();
+
+    expect(mockForceStop).toHaveBeenCalledTimes(1);
+    expect(mockForceStop).toHaveBeenCalledWith('jobRun', 'run-1');
+    expect(job.moveToFailed).toHaveBeenCalledWith(expect.any(UnrecoverableError), 'token-run-1-1733200000000', false);
+  });
+});
+
+describe('interruptActiveEpubBuildsBeforeShutdown', () => {
+  it('marks the EPUB builds this process is running FAILED / INTERRUPTED, so the next request starts fresh', async () => {
+    const worker = localWorker(QUEUE_NAMES.EPUB_BUILD);
+    const job = bullJob('epub-build-b1', { buildId: 'b1' });
+    worker.emit('active', job);
+
+    await interruptActiveEpubBuildsBeforeShutdown();
+
+    expect(mockEpubBuildUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'b1', status: { in: ['QUEUED', 'RUNNING'] } },
+      data: expect.objectContaining({ status: 'FAILED', errorCode: 'INTERRUPTED', finishedAt: expect.any(Date) }),
+    });
+    expect(job.moveToFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('does nothing without a local build, and never throws', async () => {
+    await interruptActiveEpubBuildsBeforeShutdown();
+    expect(mockEpubBuildUpdateMany).not.toHaveBeenCalled();
+
+    const worker = localWorker(QUEUE_NAMES.EPUB_BUILD);
+    worker.emit('active', bullJob('epub-build-b2', { buildId: 'b2' }));
+    mockEpubBuildUpdateMany.mockRejectedValue(new Error('db down'));
+    await expect(interruptActiveEpubBuildsBeforeShutdown()).resolves.toBeUndefined();
   });
 });
 

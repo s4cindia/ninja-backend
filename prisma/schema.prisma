@@ -1130,6 +1130,17 @@ model PdfAutoRemediationRun {
   /// escalating again.
   autoStallEscalated Boolean @default(false)
 
+  /// Auto-resume after a deploy or crash (graceful drain). Times this run has
+  /// been resumed; at most 3, a 4th interruption stops it with
+  /// autoStopReason 'interrupted_too_often'.
+  autoResumeCount       Int       @default(0)
+  /// When and where (round stage) the run was last interrupted; null if never.
+  autoInterruptedAt     DateTime?
+  autoInterruptedStage  String?
+  /// Start of the interrupted round's apply pass, so a resume can revert apply
+  /// rows whose PDF was never saved (pdfReauditService.revertUnpersistedApplies).
+  autoApplyStartedAt    DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
@@ -2862,6 +2873,17 @@ model ComparisonTrial {
   /// so it can be changed (or cleared back to null) mid-run and takes
   /// effect starting the next round.
   autoColorContrastMode String?
+
+  /// Auto-resume after a deploy or crash (graceful drain). Times this run has
+  /// been resumed; at most 3, a 4th interruption stops it with
+  /// autoStopReason 'interrupted_too_often'.
+  autoResumeCount       Int       @default(0)
+  /// When and where (round stage) the run was last interrupted; null if never.
+  autoInterruptedAt     DateTime?
+  autoInterruptedStage  String?
+  /// Start of the interrupted round's apply pass, so a resume can revert apply
+  /// rows whose PDF was never saved (pdfReauditService.revertUnpersistedApplies).
+  autoApplyStartedAt    DateTime?
 
   status    String   @default("registered") // registered -> ninja_complete -> pdfxt_logged -> validated -> reported
   createdAt DateTime @default(now())

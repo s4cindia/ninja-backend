@@ -1,6 +1,6 @@
 import { Job, Worker } from 'bullmq';
 import { createWorker } from './base.worker';
-import { QUEUE_NAMES, QUEUE_PREFIX, BatchJobData, BatchJobResult, BatchProcessingJobData, BatchProcessingJobResult, AutoRemediationJobData, AutoRemediationJobResult, PdfBatchItemJobData, PdfBatchItemJobResult, ACCESSIBILITY_LOCK_DURATION_MS, EpubBuildJobData, EpubBuildJobResult, JobData, JobResult, getBullMQConnection, getCitationQueue, getAccessibilityQueue, getAutoRemediationQueue, JOB_TYPES, areQueuesAvailable } from '../queues';
+import { QUEUE_NAMES, QUEUE_PREFIX, BatchJobData, BatchJobResult, BatchProcessingJobData, BatchProcessingJobResult, AutoRemediationJobData, AutoRemediationJobResult, PdfBatchItemJobData, PdfBatchItemJobResult, ACCESSIBILITY_LOCK_DURATION_MS, EpubBuildJobData, EpubBuildJobResult, JobData, JobResult, getBullMQConnection, getCitationQueue, getAccessibilityQueue, JOB_TYPES, areQueuesAvailable } from '../queues';
 import { autoRemediationLoopService } from '../services/pdf/auto-remediation-loop.service';
 import { concurrencyBudgetService } from '../services/pdf-batch/concurrency-budget.service';
 import { pdfBatchOrchestratorService } from '../services/pdf-batch/pdf-batch-orchestrator.service';
@@ -19,6 +19,7 @@ import { startCalibrationWorker } from './calibration.worker';
 import { isRedisConfigured } from '../lib/redis';
 import { logger } from '../lib/logger';
 import prisma from '../lib/prisma';
+import { trackActiveJobs, localActiveJobs, failLocalJob, pauseWorkersForDrain } from './drain';
 
 // Split into two independently start/stoppable groups for the web/worker
 // process split (PROCESS_ROLE): backgroundWorkers is every CPU/IO-heavy
@@ -288,70 +289,117 @@ async function cleanupStaleActiveJobs(): Promise<void> {
 }
 
 /**
- * Runs on SIGTERM, before worker.close(). Immediately fails any job the
- * accessibility worker currently has active, instead of leaving it to BullMQ's
- * passive lock expiry (up to lockDuration, 10 min) or the next process's
- * startup sweep.
+ * Runs on SIGTERM, after the workers are paused (no new jobs) and before they
+ * close. Fails the accessibility jobs (PDF/EPUB audits and EPUB re-audits)
+ * THIS process is running, instead of leaving them to BullMQ's passive lock
+ * expiry (up to lockDuration, 10 min) or the next process's startup sweep.
  *
  * Why this exists: ECS Fargate caps `stopTimeout` at 120s regardless of the
  * task definition value, but a real accessibility job can run 10-30+ minutes
- * (large PDFs). worker.close()'s default graceful drain — wait for the active
- * job to finish — can never complete inside that window, so ECS always
- * SIGKILLs the process mid-job. That abrupt kill left the job's BullMQ lock
- * to expire passively and its DB row stuck at PROCESSING/error:null
- * indefinitely (real incident, 2026-09-26: a 529-page file's Alt Text step
- * orphaned this way after a routine worker redeploy, with zero recovery in
- * 28+ minutes). Failing fast here trades "maybe the job finishes in the
- * shutdown window" (never true for these job sizes against a 120s cap) for a
- * clean, immediate, honest FAILED status the user can act on right away.
+ * (large PDFs), so it can never finish inside the shutdown window (real
+ * incident, 2026-09-26: a 529-page file's Alt Text step orphaned after a
+ * routine worker redeploy, with zero recovery in 28+ minutes). A clean,
+ * immediate FAILED status lets the user retry right away.
+ *
+ * Only this process's own jobs (the drain registry): `queue.getActive()` also
+ * lists jobs a healthy worker task is running, and those must not be touched.
+ * They are failed with this worker's own lock token (`job.remove()` refuses
+ * any locked job, our own included, so the earlier remove-based version
+ * failed nothing here).
  */
 export async function failActiveJobsBeforeShutdown(): Promise<void> {
-  if (!areQueuesAvailable()) return;
   try {
-    const queue = getAccessibilityQueue();
-    if (!queue) return;
-    const activeJobs = await queue.getActive();
-    await failAndCleanActiveJobs(
-      activeJobs,
-      'Worker restarted (deploy) while this job was processing — please retry',
-      '[Shutdown]'
-    );
+    const activeJobs = localActiveJobs(QUEUE_NAMES.ACCESSIBILITY);
+    if (activeJobs.length > 0) {
+      logger.info(`[Shutdown] Failing ${activeJobs.length} accessibility job(s) this worker is running`);
+    }
+    const reason = 'Worker restarted (deploy) while this job was processing — please retry';
+    for (const bullJob of activeJobs) {
+      await failLocalJob(bullJob, reason, '[Shutdown]');
+      const dbJobId = (bullJob.data?.options?.dbJobId as string | undefined) || bullJob.id;
+      if (!dbJobId) continue;
+      await prisma.job.updateMany({
+        where: { id: dbJobId, status: 'PROCESSING' },
+        data: { status: 'FAILED', completedAt: new Date(), error: reason },
+      }).catch((err) => logger.warn(`[Shutdown] Failed to update DB for job ${dbJobId}: ${err.message}`));
+    }
   } catch (err) {
     logger.warn(`[Shutdown] Failed to fail active jobs before shutdown (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
 /**
- * Runs on SIGTERM, before worker.close() -- direct structural mirror of
- * failActiveJobsBeforeShutdown above, for the auto-remediation queue.
+ * Runs on SIGTERM, before the workers close -- the auto-remediation mirror of
+ * failActiveJobsBeforeShutdown above, for the runs THIS process is running.
  *
- * Why a separate function rather than reusing failAndCleanActiveJobs: auto-
- * remediation's user-visible state lives on ComparisonTrial/
- * PdfAutoRemediationRun, not on a generic Job row, and BullMQ's own active-
- * job list is keyed by the per-dispatch id (`${trialId|runId}-${Date.now()}`,
- * see pdf-auto-mode.controller.ts), not the trial/run id itself -- so each
- * active job's `.data` (`{kind, id}`) is read instead of its BullMQ job id.
- * See auto-remediation-loop.service.ts's forceStopForShutdown for why this
- * doesn't wait for the remediation-cycle lock's own 20-minute staleness
- * window (real incident, 2026-10-14: a worker-service deploy killed an
- * in-flight round and nothing reconciled autoStatus for ~11 hours).
+ * Auto-remediation's user-visible state lives on ComparisonTrial/
+ * PdfAutoRemediationRun, keyed by each queue job's `.data` (`{kind, id}`),
+ * not its BullMQ id (`${trialId|runId}-${Date.now()}`, see
+ * pdf-auto-mode.controller.ts). See auto-remediation-loop.service.ts's
+ * forceStopForShutdown for why this doesn't wait for the remediation-cycle
+ * lock's 20-minute staleness window (real incident, 2026-10-14: a deploy
+ * killed an in-flight round and nothing reconciled autoStatus for ~11 hours).
+ *
+ * Previously this used `queue.getActive()`, which also force-stopped runs a
+ * healthy worker task was still running (staging runs two worker tasks).
  */
 export async function failActiveAutoRemediationBeforeShutdown(): Promise<void> {
-  if (!areQueuesAvailable()) return;
   try {
-    const queue = getAutoRemediationQueue();
-    if (!queue) return;
-    const activeJobs = await queue.getActive();
+    const activeJobs = localActiveJobs(QUEUE_NAMES.AUTO_REMEDIATION);
     if (activeJobs.length > 0) {
-      logger.info(`[Shutdown] Force-stopping ${activeJobs.length} active auto-remediation run(s)`);
+      logger.info(`[Shutdown] Force-stopping ${activeJobs.length} auto-remediation run(s) this worker is running`);
     }
     for (const bullJob of activeJobs) {
-      const { kind, id } = bullJob.data;
+      const { kind, id } = bullJob.data as AutoRemediationJobData;
       await autoRemediationLoopService.forceStopForShutdown(kind, id);
+      await failLocalJob(bullJob, 'Worker restarted (deploy) during this auto-remediation run', '[Shutdown]');
     }
   } catch (err) {
     logger.warn(`[Shutdown] Failed to fail active auto-remediation runs before shutdown (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/**
+ * Runs on SIGTERM, before the workers close. Marks the EPUB builds THIS
+ * process is running FAILED with errorCode INTERRUPTED, so the next request
+ * for that PDF starts a fresh build at once. Left RUNNING, the next request
+ * would have to wait out epubFromPdfConfig.buildAbandonAfterMinutes
+ * (epub-build.service.ts isAbandoned) before replacing it.
+ */
+export async function interruptActiveEpubBuildsBeforeShutdown(): Promise<void> {
+  try {
+    const activeJobs = localActiveJobs(QUEUE_NAMES.EPUB_BUILD);
+    for (const bullJob of activeJobs) {
+      const { buildId } = bullJob.data as EpubBuildJobData;
+      const result = await prisma.epubBuild.updateMany({
+        where: { id: buildId, status: { in: ['QUEUED', 'RUNNING'] } },
+        data: {
+          status: 'FAILED',
+          errorCode: 'INTERRUPTED',
+          errorMessage: 'The worker building this EPUB was stopped (e.g. a deploy); request the EPUB again to rebuild it.',
+          finishedAt: new Date(),
+        },
+      });
+      if (result.count > 0) logger.warn(`[Shutdown] EPUB build ${buildId} interrupted by worker shutdown`);
+      await failLocalJob(bullJob, 'Worker restarted (deploy) during this EPUB build', '[Shutdown]');
+    }
+  } catch (err) {
+    logger.warn(`[Shutdown] Failed to interrupt active EPUB builds before shutdown (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * First step of a graceful shutdown: every background worker stops taking new
+ * jobs (without waiting for its active ones) and the watchdog sweeps stop, so
+ * nothing new starts on a task that is about to exit.
+ */
+export async function pauseBackgroundWorkersForDrain(): Promise<void> {
+  if (watchdogInterval) {
+    clearInterval(watchdogInterval);
+    watchdogInterval = null;
+  }
+  await pauseWorkersForDrain(backgroundWorkers);
+  logger.info(`[Shutdown] ${backgroundWorkers.length} background worker(s) paused`);
 }
 
 /**
@@ -560,6 +608,8 @@ export function startBackgroundWorkers(): void {
   }
 
   if (backgroundWorkers.length > 0) {
+    // Per-process registry of running jobs, for the graceful drain (drain.ts).
+    backgroundWorkers.forEach(trackActiveJobs);
     logger.info(`✅ ${backgroundWorkers.length} background workers started`);
 
     // Clean up any stale active BullMQ jobs left by a previous server process.
@@ -622,13 +672,18 @@ export function startBackgroundWorkers(): void {
   }
 }
 
-export async function stopBackgroundWorkers(): Promise<void> {
+/**
+ * `force` (shutdown): close without waiting for active jobs. By then the
+ * shutdown has already failed or interrupted this process's long jobs, and
+ * waiting for them could only run into Fargate's 120 s SIGKILL.
+ */
+export async function stopBackgroundWorkers({ force = false }: { force?: boolean } = {}): Promise<void> {
   logger.info('🛑 Stopping background workers...');
   if (watchdogInterval) {
     clearInterval(watchdogInterval);
     watchdogInterval = null;
   }
-  await Promise.all(backgroundWorkers.map((worker) => worker.close()));
+  await Promise.all(backgroundWorkers.map((worker) => worker.close(force)));
   backgroundWorkers = [];
   logger.info('✅ All background workers stopped');
 }
