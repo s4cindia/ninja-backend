@@ -19,12 +19,12 @@ Titles are referred to by anonymous id only (T1–T6).
 | #965 | T2 | `outline_heading_mismatch` | 524 → 51 |  |
 | #965 | T3 | `h1` | 1 → 19 | Chapters from the source's tagged H1s |
 | #965 | T3 | `outline_heading_mismatch` | 690 → 219 |  |
-| #965 | T4 | `h1` | 1 → 7 | Chapters from the layout (9 planned; 2 not matched yet) |
-| #965 | T4 | `outline_heading_mismatch` | 250 → 238 |  |
+| #965 | T4 | `h1` | 1 → 8 | Chapters from the publisher's outline (12 bookmarks matched; 4 not found in the output yet) |
+| #965 | T4 | `outline_heading_mismatch` | 250 → 236 |  |
 | #965 | T5 | `h1` | 1 → 9 | Chapters from the layout (12 planned; 3 not matched yet) |
 | #965 | T5 | `outline_heading_mismatch` | 127 → 129 | Small rise; C3 rebuilds this outline |
-| #965 | T6 | `h1` | 1 → 79 | Chapters from the source's tagged H1s |
-| #965 | T6 | `outline_heading_mismatch` | 607 → 765 | Rise: the publisher's outline is kept and C3 does not rebuild it (open) |
+| #965 | T6 | `h1` | 1 → 17 | Parts from the publisher's outline; the source's H1s move to H2 |
+| #965 | T6 | `outline_heading_mismatch` | 607 → 581 | 746 headings against 179 bookmarks, so at least about 567 stay unmatched |
 
 #965 (Theme C2) values come from a local simulation: the plan built from each source, applied to both baseline
 captures and re-measured. `heading_level_skips` stays 0 on every title. The other levels

@@ -75,7 +75,66 @@ describe('buildHeadingPlan: (a) Contents rows', () => {
   });
 });
 
-describe('buildHeadingPlan: (b) the source\'s tagged H1s', () => {
+describe('buildHeadingPlan: (b) the publisher\'s outline', () => {
+  /** Four chapters, each a "CHAPTER n" label over its title, body below; also tagged with every title as H1. */
+  const titles = ['Rivers and Streams', 'Lakes and Ponds', 'Coasts and Deltas', 'Glaciers and Ice'];
+  const blocks: TextBlock[] = [];
+  const taggedHeadings: TaggedHeading[] = [];
+  titles.forEach((t, i) => {
+    const page = 3 + i * 4;
+    blocks.push({ page, text: `CHAPTER ${i + 1}`, size: 16 }, { page, text: t, size: 24 }, { page, text: 'Body text.', size: 10 });
+    blocks.push({ page: page + 1, text: `Measuring ${t}`, size: 16 }, { page: page + 1, text: 'Body text.', size: 10 });
+    taggedHeadings.push({ page, text: t, fontSize: 24, level: 1 }, { page: page + 1, text: `Measuring ${t}`, fontSize: 16, level: 1 });
+  });
+
+  it('uses the top-level bookmarks, matched to the heading text on their page, ahead of the tagged H1s', () => {
+    const outlineTop = [{ title: 'Cover', page: 1 }, ...titles.map((t, i) => ({ title: `Chapter ${i + 1}: ${t}`, page: 3 + i * 4 }))];
+    const plan = buildHeadingPlan(input({ blocks, taggedHeadings, outlineTop }));
+
+    expect(plan.source).toBe('outline');
+    expect(plan.openers.map((o) => o.page)).toEqual([3, 7, 11, 15]);
+    expect(plan.labels).toHaveLength(4);
+    // The tagged H1s that are not chapters stay below the chapter level.
+    expect(plannedLevel(plan, { page: 4, text: 'Measuring Rivers and Streams', fontSize: 16 })).toEqual({ kind: 'source', level: 2 });
+    expect(plannedLevel(plan, { page: 7, text: 'Lakes and Ponds', fontSize: 24 })?.kind).toBe('opener');
+  });
+
+  it('follows a bookmark titled with the label alone, or pointing at the page before, to the title', () => {
+    const outlineTop = titles.map((_, i) => ({ title: `Chapter ${i + 1}`, page: 3 + i * 4 - (i % 2) }));
+    const plan = buildHeadingPlan(input({ blocks, taggedHeadings, outlineTop }));
+
+    expect(plan.source).toBe('outline');
+    expect(plan.openers.map((o) => o.page)).toEqual([3, 7, 11, 15]);
+    expect(plan.labels.map((l) => l.page)).toEqual([3, 7, 11, 15]);
+  });
+
+  it("moves the source's own levels down one when the bookmarked openers sit above its H1s (parts over chapters)", () => {
+    const partBlocks: TextBlock[] = [];
+    const tagged: TaggedHeading[] = [];
+    ['Water', 'Ice', 'Air'].forEach((part, i) => {
+      const page = 2 + i * 10;
+      partBlocks.push({ page, text: `Part ${i + 1} ${part}`, size: 30 }, { page, text: 'Body text.', size: 10 });
+      tagged.push({ page: page + 1, text: `${part} chapter one`, fontSize: 24, level: 1 }, { page: page + 2, text: `${part} section`, fontSize: 16, level: 2 });
+    });
+    const plan = buildHeadingPlan(input({
+      blocks: partBlocks,
+      taggedHeadings: tagged,
+      outlineTop: ['Water', 'Ice', 'Air'].map((p, i) => ({ title: `Part ${i + 1} ${p}`, page: 2 + i * 10 })),
+    }));
+
+    expect(plan.source).toBe('outline');
+    expect(plannedLevel(plan, { page: 2, text: 'Part 1 Water', fontSize: 30 })?.kind).toBe('opener');
+    expect(plannedLevel(plan, { page: 3, text: 'Water chapter one', fontSize: 24 })).toEqual({ kind: 'source', level: 2 });
+    expect(plannedLevel(plan, { page: 4, text: 'Water section', fontSize: 16 })).toEqual({ kind: 'source', level: 3 });
+  });
+
+  it('falls back to the tagged H1s when too few bookmarks match heading text', () => {
+    const outlineTop = [{ title: 'Cover', page: 1 }, { title: 'Rivers and Streams', page: 3 }, { title: 'Index', page: 19 }];
+    expect(buildHeadingPlan(input({ blocks, taggedHeadings, outlineTop })).source).toBe('tagged-h1');
+  });
+});
+
+describe('buildHeadingPlan: (c) the source\'s tagged H1s', () => {
   it('uses tagged H1s as openers when there are no Contents rows, and a label hands the opener role to the title after it', () => {
     const { blocks, tagged } = tenChapterBook();
     const plan = buildHeadingPlan(input({ blocks, taggedHeadings: tagged }));
@@ -102,7 +161,7 @@ describe('buildHeadingPlan: (b) the source\'s tagged H1s', () => {
   });
 });
 
-describe('buildHeadingPlan: (c) the layout', () => {
+describe('buildHeadingPlan: (d) the layout', () => {
   it('uses the largest text at the top of a page, repeated on several pages, for an untagged source', () => {
     const blocks: TextBlock[] = [{ page: 1, text: 'A Field Guide to Rivers', size: 40 }];
     RIVERS.slice(0, 4).forEach((name, i) => {

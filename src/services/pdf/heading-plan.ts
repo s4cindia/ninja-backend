@@ -14,10 +14,13 @@
  * (heading-plan-writer.ts). It is a pure function of the original file, so
  * two builds give the same map.
  *
- * Chapter openers come from three sources, first that works wins:
+ * Chapter openers come from four sources, first that works wins:
  *   (a) the Contents page's rows, matched to large text after the Contents;
- *   (b) else the source's own tagged H1s;
- *   (c) else the layout: the largest text cluster at the top of a page,
+ *   (b) else the publisher's outline: its top-level bookmarks, each matched
+ *       to the heading text on the page it points at (the bookmarks
+ *       themselves are left as they are);
+ *   (c) else the source's own tagged H1s;
+ *   (d) else the layout: the largest text cluster at the top of a page,
  *       repeated on several pages.
  * A "CHAPTER 3" label directly above a chapter title becomes a P (F-04).
  * Openers are H1 (CHAPTER_LEVEL); every other heading is below it, its level
@@ -43,6 +46,7 @@ const OPENER_SIZE_FRACTION = 0.9;
 const MIN_CONTENTS_ROWS = 3;
 const MIN_CONTENTS_OPENERS = 2;
 const MIN_TAGGED_OPENERS = 2;
+const MIN_OUTLINE_OPENERS = 3;
 const MIN_LAYOUT_OPENERS = 3;
 /** Blocks from the top of a page considered for a layout opener (allows a
  *  running head or folio above it). */
@@ -61,7 +65,7 @@ export const CHAPTER_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NU
 /** The same label at the start of a longer text ("Chapter 3 Rivers", "3. Rivers"). */
 const LEADING_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NUMBER}|\\d{1,3})\\s*[.:\\u2014\\u2013-]?\\s+`, 'i');
 
-export type HeadingPlanSource = 'contents' | 'tagged-h1' | 'layout' | 'none';
+export type HeadingPlanSource = 'contents' | 'outline' | 'tagged-h1' | 'layout' | 'none';
 
 export interface PlanEntry {
   /** 1-based physical page. Pages never move during remediation. */
@@ -105,6 +109,12 @@ export interface TaggedHeading {
   level: number;
 }
 
+/** A top-level bookmark of the publisher's outline, resolved to its page. */
+export interface OutlineEntry {
+  title: string;
+  page: number;
+}
+
 export interface PlanInput {
   bodyFontSize: number;
   /** Every page's blocks, in page order then top to bottom. */
@@ -115,6 +125,8 @@ export interface PlanInput {
   contentsRows: string[];
   /** Last Contents page (0 when none): openers are looked for after it. */
   contentsLastPage: number;
+  /** The publisher's top-level bookmarks, in outline order (empty when none). */
+  outlineTop?: OutlineEntry[];
 }
 
 /** A chapter number or label fused onto the title in a key ("3rivers", "chapter3rivers"). */
@@ -215,7 +227,53 @@ function openersFromContents(input: PlanInput): OpenerResult | null {
   return { openers: chosen.map((m) => ({ page: m.b.page, text: m.b.text, size: m.b.size })), labels };
 }
 
-/** (b) The source's own H1s; a label heading hands the opener role to the heading after it. */
+/**
+ * (b) The publisher's top-level bookmarks. Each is matched to heading-sized
+ * text on the page it points at (or the next page, for a bookmark that
+ * points at the end of the page before); a bookmark titled with the chapter
+ * label alone hands the opener role to the title below the label.
+ */
+function openersFromOutline(input: PlanInput): OpenerResult | null {
+  const entries = input.outlineTop ?? [];
+  if (entries.length < MIN_OUTLINE_OPENERS || !(input.bodyFontSize > 0)) return null;
+  const minSize = input.bodyFontSize * HEADING_MIN_RATIO;
+  const byPage = new Map<number, Array<{ b: TextBlock; i: number }>>();
+  input.blocks.forEach((b, i) => {
+    if (!byPage.has(b.page)) byPage.set(b.page, []);
+    byPage.get(b.page)!.push({ b, i });
+  });
+  const openers: OpenerResult['openers'] = [];
+  const labels: OpenerResult['labels'] = [];
+  const seen = new Set<number>();
+  for (const entry of entries) {
+    const titleKey = strippedKey(entry.title);
+    if (titleKey.length < 3) continue;
+    for (const page of [entry.page, entry.page + 1]) {
+      const onPage = byPage.get(page) ?? [];
+      const k = onPage.findIndex(({ b }) => b.size >= minSize && keysMatch(strippedKey(b.text), titleKey));
+      if (k < 0) continue;
+      let hit = onPage[k];
+      if (CHAPTER_LABEL.test(hit.b.text)) {
+        const next = onPage[k + 1];
+        if (!next || next.b.size < minSize || CHAPTER_LABEL.test(next.b.text)) break;
+        labels.push({ page, text: hit.b.text });
+        hit = next;
+      } else {
+        const prev = input.blocks[hit.i - 1];
+        if (prev && prev.page === page && CHAPTER_LABEL.test(prev.text)) labels.push({ page, text: prev.text });
+      }
+      if (!seen.has(hit.i)) {
+        seen.add(hit.i);
+        openers.push({ page, text: hit.b.text, size: hit.b.size });
+      }
+      break;
+    }
+  }
+  if (openers.length < MIN_OUTLINE_OPENERS) return null;
+  return { openers, labels };
+}
+
+/** (c) The source's own H1s; a label heading hands the opener role to the heading after it. */
 function openersFromTaggedH1s(input: PlanInput): OpenerResult | null {
   const hs = input.taggedHeadings;
   const openerIdx = new Set<number>();
@@ -237,7 +295,7 @@ function openersFromTaggedH1s(input: PlanInput): OpenerResult | null {
   };
 }
 
-/** (c) The largest text cluster at the top of a page, on several pages. */
+/** (d) The largest text cluster at the top of a page, on several pages. */
 function openersFromLayout(input: PlanInput): OpenerResult | null {
   if (!(input.bodyFontSize > 0)) return null;
   const minSize = input.bodyFontSize * LAYOUT_OPENER_MIN_RATIO;
@@ -298,6 +356,7 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
   let source: HeadingPlanSource = 'none';
   let found: OpenerResult | null = openersFromContents(input);
   if (found) source = 'contents';
+  else if ((found = openersFromOutline(input))) source = 'outline';
   else if ((found = openersFromTaggedH1s(input))) source = 'tagged-h1';
   else if ((found = openersFromLayout(input))) source = 'layout';
   const openers = found?.openers ?? [];
@@ -306,10 +365,16 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
   const openerKeys = openers.map((o) => ({ page: o.page, key: headingKey(o.text) }));
   const labelKeys = labels.map((l) => ({ page: l.page, key: headingKey(l.text) }));
   const isIn = (list: PlanEntry[], page: number, key: string) => list.some((e) => e.page === page && keysMatch(e.key, key));
-  const others = input.taggedHeadings.filter((h) => {
+  const kept = input.taggedHeadings.filter((h) => {
     const key = headingKey(h.text);
     return key && !isIn(openerKeys, h.page, key) && !isIn(labelKeys, h.page, key);
   });
+  // The publisher's top-level bookmarks sit above the source's own H1s when
+  // those H1s are not the bookmarked chapters (parts over chapters): the
+  // source's levels then move down one, so its H1s become H2 rather than
+  // merging with its H2s.
+  const shift = source === 'outline' && kept.some((h) => h.level === 1) ? 1 : 0;
+  const others = kept.map((h) => (shift ? { ...h, level: Math.min(MAX_LEVEL, h.level + shift) } : h));
   const openerFontSize = round2(median(openers.map((o) => o.size).filter((s) => s > 0)));
 
   return {

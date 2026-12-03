@@ -10,7 +10,7 @@ import { collectHeadingStyleData } from './heading-style-classifier';
 import { groupLines, toTextRuns, CONTENTS_HEADING, type Line } from './title-page-text';
 import { decodePageContent } from './pdf-content-stream-io';
 import { extractTocRowCandidates } from './toc-entry-extractor';
-import type { PlanInput, TextBlock, TaggedHeading } from './heading-plan';
+import type { PlanInput, TextBlock, TaggedHeading, OutlineEntry } from './heading-plan';
 
 /** A Contents page is looked for in the front matter only. */
 const CONTENTS_SCAN_PAGES = 40;
@@ -91,6 +91,34 @@ function readContents(parsed: ParsedPDF, blocks: TextBlock[]): { rows: string[];
   return { rows, lastPage };
 }
 
+interface PdfjsOutlineItem { title?: string; dest?: string | unknown[] | null }
+
+/** The publisher's top-level bookmarks, resolved to 1-based pages; entries without a page are dropped. */
+async function readOutlineTop(parsed: ParsedPDF): Promise<OutlineEntry[]> {
+  const pdfjsDoc = parsed.pdfjsDoc;
+  let items: PdfjsOutlineItem[] = [];
+  try {
+    items = ((await pdfjsDoc.getOutline()) ?? []) as PdfjsOutlineItem[];
+  } catch (err) {
+    logger.debug(`[HeadingPlan] could not read the outline: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+  const out: OutlineEntry[] = [];
+  for (const item of items) {
+    try {
+      let dest = item.dest ?? null;
+      if (typeof dest === 'string') dest = (await pdfjsDoc.getDestination(dest)) as unknown[] | null;
+      if (!Array.isArray(dest) || dest.length === 0) continue;
+      const target = dest[0];
+      const index = typeof target === 'number' ? target : await pdfjsDoc.getPageIndex(target as never);
+      if (typeof index === 'number' && index >= 0) out.push({ title: item.title ?? '', page: index + 1 });
+    } catch (err) {
+      logger.debug(`[HeadingPlan] could not resolve a bookmark: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return out;
+}
+
 export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
   const { blocks, bodyFontSize } = await readPages(parsed);
   const contents = readContents(parsed, blocks);
@@ -101,5 +129,6 @@ export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
       .filter((h) => h.pageNumber !== undefined && h.text)
       .map((h) => ({ page: h.pageNumber!, text: h.text!, fontSize: h.fontSize, level: h.level }));
   }
-  return { bodyFontSize, blocks, taggedHeadings, contentsRows: contents.rows, contentsLastPage: contents.lastPage };
+  const outlineTop = await readOutlineTop(parsed);
+  return { bodyFontSize, blocks, taggedHeadings, contentsRows: contents.rows, contentsLastPage: contents.lastPage, outlineTop };
 }
