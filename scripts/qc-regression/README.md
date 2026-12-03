@@ -143,6 +143,33 @@ under the baseline's `skipped` instead of `tolerant`, and `check` lists it as
 not checked. A metric the baseline measured that comes back skipped fails
 `check` (the tree changed shape).
 
+
+## measure.py v0.6 -- outline vs headings (QC Theme C)
+
+| Metric | Counts | Gating |
+| --- | --- | --- |
+| `bookmarks_top_level` | outline items at the top level | structural (exact match) |
+| `outline_heading_mismatch` | bookmarks with no matching heading, plus headings with no matching bookmark | `REGRESSION_METRICS` |
+
+Each heading is expected to have one bookmark, nested the way the headings nest
+(under the nearest earlier heading of a lower level) and pointing at the
+heading's page. The two sequences of (depth, page) are compared by longest
+common subsequence, after trimming their common prefix and suffix; whatever is
+left out on either side counts. Titles aren't compared: heading text is
+font-encoded bytes to pikepdf. A heading tree whose outline was built from it
+scores 0; QC finding F-02's shape (every heading nested under one root entry)
+doesn't. A publisher outline over an untagged source scores high: there the
+number is informational, a floor for `check`, not a defect count.
+`details.outline_heading_mismatch` lists the unmatched entries (depth and page
+only, no text). Above `LCS_MAX_CELLS` the comparison is skipped: `null`, with
+the reason in details.
+
+Destinations are resolved from explicit page arrays, `/GoTo` actions and named
+destinations (`/Names /Dests` or `/Dests`).
+
+Baselines finalized at `f183c455` had these keys added by re-measuring their
+saved capture PDFs with v0.6 (no new staging run).
+
 ## `alt_cross_run_divergent` / `alt_missing_one_run` -- catching ungrounded fabrication
 
 Real bug, 2026-11-26: `draftComplexImageBaseline` (`ai-analysis.service.ts`)

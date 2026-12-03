@@ -164,5 +164,88 @@ class TopLevelFloatsFlatTreeTest(unittest.TestCase):
         self.assertIsInstance(m["top_level_floats"], int)
 
 
+def build_outline_pdf(path, headings, outline, pages=4, named=False):
+    """headings: [(level, page_index)] in tree order. outline: nested
+    [(page_index, [children...])] built as real outline items; with named,
+    every item points at a named destination instead of the page itself."""
+    pdf = pikepdf.new()
+    for _ in range(pages):
+        pdf.add_blank_page(page_size=(400, 600))
+    kids = [pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name("/H%d" % lv),
+                                         Pg=pdf.pages[pi].obj, K=Array([])))
+            for lv, pi in headings]
+    doc = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Document, K=Array(kids)))
+    pdf.Root.StructTreeRoot = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot, K=Array([doc])))
+    if named:
+        pdf.Root.Dests = pdf.make_indirect(Dictionary({
+            "/p%d" % i: Array([pdf.pages[i].obj, Name.Fit]) for i in range(pages)}))
+
+    def item(spec):
+        pi, children = spec
+        dest = Name("/p%d" % pi) if named else pi
+        it = pikepdf.OutlineItem("entry", dest)
+        it.children.extend(item(c) for c in children)
+        return it
+
+    with pdf.open_outline() as ol:
+        ol.root.extend(item(spec) for spec in outline)
+    pdf.save(path)
+
+
+class OutlineHeadingTest(unittest.TestCase):
+    def measure_outline(self, headings, outline, **kw):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = os.path.join(tmp, "outline.pdf")
+            build_outline_pdf(path, headings, outline, **kw)
+            m, det, _ = measure.measure(path)
+        return m, det
+
+    # Two chapters (H1), each with a section (H2), the second with a subsection.
+    HEADINGS = [(1, 0), (2, 1), (1, 2), (2, 2), (3, 3)]
+    MIRROR = [(0, [(1, [])]), (2, [(2, [(3, [])])])]
+
+    def test_outline_that_mirrors_the_headings_matches(self):
+        m, _ = self.measure_outline(self.HEADINGS, self.MIRROR)
+        self.assertEqual(m["bookmarks"], 5)
+        self.assertEqual(m["bookmarks_top_level"], 2)
+        self.assertEqual(m["outline_heading_mismatch"], 0)
+
+    def test_everything_nested_under_one_root_is_a_mismatch(self):
+        # The QC F-02 shape: the second chapter sits under the first.
+        m, det = self.measure_outline(self.HEADINGS, [(0, [(1, []), (2, [(2, [(3, [])])])])])
+        self.assertEqual(m["bookmarks_top_level"], 1)
+        self.assertEqual(m["outline_heading_mismatch"], 4)
+        self.assertEqual(len(det["outline_heading_mismatch"]["bookmarks_without_heading"]), 2)
+
+    def test_missing_bookmarks_count_once_each(self):
+        m, det = self.measure_outline(self.HEADINGS, [(0, []), (2, [])])
+        self.assertEqual(m["outline_heading_mismatch"], 3)
+        self.assertEqual(det["outline_heading_mismatch"]["bookmarks_without_heading"], [])
+
+    def test_bookmark_to_the_wrong_page_is_a_mismatch(self):
+        m, _ = self.measure_outline(self.HEADINGS, [(0, [(1, [])]), (3, [(2, [(3, [])])])])
+        self.assertEqual(m["outline_heading_mismatch"], 2)
+
+    def test_named_destinations_resolve(self):
+        m, _ = self.measure_outline(self.HEADINGS, self.MIRROR, named=True)
+        self.assertEqual(m["outline_heading_mismatch"], 0)
+
+    def test_heading_skip_nests_under_the_nearest_lower_level(self):
+        # H1, H3, H2: both nest directly under the H1.
+        self.assertEqual(measure.heading_outline([(1, 1), (3, 1), (2, 2)]), [(0, 1), (1, 1), (1, 2)])
+
+    def test_no_outline_and_no_headings(self):
+        m, _ = self.measure_outline([], [])
+        self.assertEqual((m["bookmarks"], m["bookmarks_top_level"], m["outline_heading_mismatch"]), (0, 0, 0))
+
+    def test_too_large_to_compare_is_skipped(self):
+        old = measure.LCS_MAX_CELLS
+        measure.LCS_MAX_CELLS = 1
+        try:
+            self.assertIsNone(measure.sequence_mismatch([(0, 1), (0, 2)], [(0, 3), (0, 4)]))
+        finally:
+            measure.LCS_MAX_CELLS = old
+
+
 if __name__ == "__main__":
     unittest.main()

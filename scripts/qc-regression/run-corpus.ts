@@ -125,6 +125,11 @@ const REGRESSION_METRICS = [
   'artifact_inside_tagged',
   'figures_labelled_table',
   'pdfx_claim',
+  // measure.py v0.6 (QC Theme C): bookmarks with no matching heading plus
+  // headings with no matching bookmark (same page, same nesting). Null --
+  // skipped -- when the outline and heading list are too long to compare.
+  // bookmarks_top_level stays structural (exact-match), not a direction.
+  'outline_heading_mismatch',
 ] as const;
 
 // Every other metric in measure.py's own output is informational (reported
