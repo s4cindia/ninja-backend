@@ -137,7 +137,9 @@ q 1 0 0 1 50 300 cm /Artifact BMC BT /F1 10 Tf 0 0 Td (river, 4) Tj ET EMC Q
 /Artifact BMC BT /F1 10 Tf 50 260 Td ( ) Tj ET EMC
 """)
             pdf.save(path)
+            pdf.close()
             m, det, _ = measure.measure(path)
+            gc.collect()  # release measure's handle before the directory is deleted (Windows)
         self.assertEqual(m["artifact_body_text_runs"], 2)
         self.assertEqual(m["artifact_body_text_pages"], 1)
         self.assertEqual(det["artifact_body_text_runs_pages"], [{"page": 1, "runs": 2}])
