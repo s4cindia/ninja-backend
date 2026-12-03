@@ -22,11 +22,20 @@ Titles are referred to by anonymous id only (T1–T6).
 | #965 | T4 | `h1` | 1 → 8 | Chapters from the publisher's outline (12 bookmarks matched; 4 not found in the output yet) |
 | #965 | T4 | `outline_heading_mismatch` | 250 → 236 |  |
 | #965 | T5 | `h1` | 1 → 9 | Chapters from the layout (12 planned; 3 not matched yet) |
-| #965 | T5 | `outline_heading_mismatch` | 127 → 129 | Small rise; C3 rebuilds this outline |
+| #965 | T5 | `outline_heading_mismatch` | 127 → 129 | Small rise; T5's outline is the publisher's, which C3 keeps |
 | #965 | T6 | `h1` | 1 → 17 | Parts from the publisher's outline; the source's H1s move to H2 |
 | #965 | T6 | `outline_heading_mismatch` | 607 → 581 | 746 headings against 179 bookmarks, so at least about 567 stay unmatched |
+| C3 | T1 | `outline_heading_mismatch` | 105 → 0 | Ninja's outline rebuilt from the corrected headings (after #965) |
+| C3 | T1 | `bookmarks` / `bookmarks_top_level` | 99 / 62 → 92 / 13 | One bookmark per heading; top level = chapters |
+| C3 | T2 | `outline_heading_mismatch` | 51 → 0 |  |
+| C3 | T2 | `bookmarks` / `bookmarks_top_level` | 292 / 49 → 275 / 30 |  |
+| C3 | T3 | `outline_heading_mismatch` | 219 → 0 |  |
+| C3 | T3 | `bookmarks` / `bookmarks_top_level` | 475 / 2 → 460 / 19 | ±2 with the heading count between runs |
+| C3 | T4–T6 | `bookmarks` | 99 / 120 / 179 unchanged | Publisher outlines are kept |
 
 #965 (Theme C2) values come from a local simulation: the plan built from each source, applied to both baseline
 captures and re-measured. `heading_level_skips` stays 0 on every title. The other levels
 (`h2`–`h6`) move as chapters return to H1 and sections follow; T3 and T6 can differ by ±2
 headings between runs, from which headings Gemini promotes, not from their levels.
+
+C3 values come from the same simulation, with the outline rebuild applied on top of the #965 outputs.

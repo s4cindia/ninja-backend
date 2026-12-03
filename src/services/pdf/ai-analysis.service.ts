@@ -28,7 +28,7 @@ import { PDFDict, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
 import { getHeadingPlan } from './heading-plan-store';
-import { applyHeadingPlan } from './heading-plan-writer';
+import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel } from './heading-plan';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
@@ -470,7 +470,9 @@ const LINK_CODES = new Set(['LINK-NOT-DESCRIPTIVE', 'LINK-URL-AS-TEXT', 'LINK-GE
 // struct_path, not that format) so both share one 'link-text' dispatch.
 const LINK_MISSING_DESCRIPTION_CODES = new Set(['MATTERHORN-28-004']);
 const FORM_CODES = new Set(['FORM-FIELD-NO-LABEL', 'FORM-FIELD-MISSING-TOOLTIP']);
-const BOOKMARK_CODES = new Set(['BOOKMARK-MISSING', 'BOOKMARK-INSUFFICIENT', 'BOOKMARK-GENERIC-TEXT']);
+// BOOKMARK-MISSING-FRONT-MATTER (QC Theme C3) takes the same 'bookmark-generate'
+// route: the generated outline covers front matter before the first heading.
+const BOOKMARK_CODES = new Set(['BOOKMARK-MISSING', 'BOOKMARK-INSUFFICIENT', 'BOOKMARK-GENERIC-TEXT', 'BOOKMARK-MISSING-FRONT-MATTER']);
 // See the "Heading-Style-Mismatch Classifier Design" doc
 // (https://claude.ai/artifact/4CwarLbLEjpTgALdFgnUBD) for why this previously
 // had no dispatch at all (pdf-heading-style-mismatch.validator.ts's own
@@ -7103,17 +7105,23 @@ class AiAnalysisService {
           // isolated parse is done on demand, same pattern as
           // parsedForImages above.
           let parsedForBookmarks: ParsedPDF | null = null;
-          try {
-            parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);
-            const result = await pdfStructureWriterService.generateBookmarksFromHeadings(doc, parsedForBookmarks);
-            modification = {
-              success: result.generated > 0,
-              description: `Generated ${result.generated} bookmark(s)`,
-              error: result.generated === 0 ? 'No headings found' : undefined,
-            };
-          } finally {
-            if (parsedForBookmarks) {
-              await pdfParserService.close(parsedForBookmarks).catch(() => {});
+          // QC Theme C3: a publisher's own outline is never replaced.
+          const planForOutline = await getHeadingPlan(jobId, fileName);
+          if (pdfStructureWriterService.isPublisherOutline(doc, planForOutline?.sourceHasOutline)) {
+            modification = { success: false, error: "The publisher's own outline is kept; it is not regenerated" };
+          } else {
+            try {
+              parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);
+              const result = await pdfStructureWriterService.generateBookmarksFromHeadings(doc, parsedForBookmarks);
+              modification = {
+                success: result.generated > 0,
+                description: `Generated ${result.generated} bookmark(s)`,
+                error: result.generated === 0 ? 'No headings found' : undefined,
+              };
+            } finally {
+              if (parsedForBookmarks) {
+                await pdfParserService.close(parsedForBookmarks).catch(() => {});
+              }
             }
           }
         } else if (suggestionType === 'bookmark-title-regenerate') {
@@ -7738,6 +7746,10 @@ class AiAnalysisService {
           logger.warn(`[AiAnalysis] applyHeadingPlan failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
         });
       }
+      // QC Theme C3: Ninja's own outline follows the corrected headings.
+      await rebuildOutlineFromHeadings(doc, plan, fileName).catch((err) => {
+        logger.warn(`[AiAnalysis] outline rebuild failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
     }
 
     const saveStartedAt = Date.now();

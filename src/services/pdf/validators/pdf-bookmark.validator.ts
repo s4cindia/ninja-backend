@@ -60,7 +60,7 @@ const PAGES_PER_BOOKMARK = 15;
 // vs. "Dedication" is publisher-specific and not safe to guess (same
 // "decline rather than guess" convention as cross-reference-link resolution
 // and the heading-style-mismatch classifier elsewhere in this codebase).
-const MAX_PAGES_BEFORE_FIRST_BOOKMARK = 10;
+export const MAX_PAGES_BEFORE_FIRST_BOOKMARK = 10;
 
 class PdfBookmarkValidator {
   name = 'PdfBookmarkValidator';

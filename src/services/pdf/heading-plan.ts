@@ -93,6 +93,10 @@ export interface HeadingPlan {
   /** Font size to level for headings not otherwise in the plan, largest size
    *  first. */
   sizeLevels: Array<{ fontSize: number; level: number }>;
+  /** Whether the original upload had its own outline (bookmarks). Ninja
+   *  leaves a publisher's outline alone and rebuilds only its own (QC Theme
+   *  C3). Absent on plans stored before this field existed. */
+  sourceHasOutline?: boolean;
 }
 
 /** A run of same-size lines on one page, top to bottom in page order. */
@@ -127,6 +131,8 @@ export interface PlanInput {
   contentsLastPage: number;
   /** The publisher's top-level bookmarks, in outline order (empty when none). */
   outlineTop?: OutlineEntry[];
+  /** Whether the source has an outline at all (even one whose entries do not resolve to pages). */
+  sourceHasOutline?: boolean;
 }
 
 /** A chapter number or label fused onto the title in a key ("3rivers", "chapter3rivers"). */
@@ -391,6 +397,7 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
       level: Math.min(MAX_LEVEL, Math.max(CHAPTER_LEVEL + 1, h.level)),
     })),
     sizeLevels: buildSizeLevels(input, others, openerFontSize),
+    sourceHasOutline: input.sourceHasOutline ?? (input.outlineTop?.length ?? 0) > 0,
   };
 }
 
