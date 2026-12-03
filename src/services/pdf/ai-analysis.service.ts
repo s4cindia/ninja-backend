@@ -23,6 +23,7 @@ import { getModelPricing } from '../../config/pricing.config';
 import { aiConfig } from '../../config/ai.config';
 import { pdfConfig } from '../../config/pdf.config';
 import { fileStorageService } from '../storage/file-storage.service';
+import { commitRemediatedSave, promotePendingRemediatedSave } from './remediated-save';
 import { PDFDict, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
@@ -6493,6 +6494,11 @@ class AiAnalysisService {
     const output = (job.output ?? {}) as Record<string, unknown>;
     const fileName = (output.fileName as string | undefined) ?? 'document.pdf';
 
+    // [atomic-save] A previous cycle may have committed its save (job.output)
+    // but died before promoting the staged file to the canonical key; finish
+    // that first so this cycle builds on the committed file. See remediated-save.ts.
+    await promotePendingRemediatedSave(jobId);
+    // [/atomic-save]
     let pdfBuffer = await fileStorageService.getRemediatedFile(jobId, fileName).catch(() => null);
     if (!pdfBuffer) {
       pdfBuffer = await fileStorageService.getFile(jobId, fileName);
@@ -7701,20 +7707,13 @@ class AiAnalysisService {
     const saveStartedAt = Date.now();
     const modifiedBuffer = await pdfModifierService.savePDF(doc);
     const saveMs = Date.now() - saveStartedAt;
-    const savedPath = await fileStorageService.saveRemediatedFile(jobId, fileName, modifiedBuffer);
-
-    // Re-fetch immediately before this write rather than reusing the job
-    // snapshot from the top of this method -- the apply loop above can run
-    // long enough for another writer to have touched job.output in the
-    // meantime, and reusing a stale snapshot here would silently clobber it
-    // (same reasoning as the re-fetch-before-write pattern used elsewhere
-    // for job.output persistence).
-    const latestJobForOutput = await prisma.job.findUnique({ where: { id: jobId } });
-    const currentOutput = (latestJobForOutput?.output ?? job.output ?? {}) as Record<string, unknown>;
-    await prisma.job.update({
-      where: { id: jobId },
-      data: { output: { ...currentOutput, remediatedFileUrl: savedPath, postRemediationStatus: 'pending' } as Prisma.InputJsonObject },
-    });
+    // [atomic-save] Stage to remediated/cycle-<n>/, commit with ONE job.output
+    // write (remediatedFileUrl + postRemediationStatus 'pending' +
+    // remediatedSave {cycleNumber}), then promote to the canonical key. The
+    // job.output write is the commit point; it re-fetches job.output right
+    // before writing, as the code this replaced did. See remediated-save.ts.
+    await commitRemediatedSave({ jobId, cycleNumber, fileName, buffer: modifiedBuffer, fallbackOutput: job.output });
+    // [/atomic-save]
 
     applyEventLoopDelay.disable();
     const maxEventLoopLagMs = Math.round(applyEventLoopDelay.max / 1e6);

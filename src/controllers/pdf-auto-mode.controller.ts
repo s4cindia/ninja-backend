@@ -120,6 +120,30 @@ function analysisInProgressError(aiAnalysisProgress: AiAnalysisProgress): AppErr
   );
 }
 
+/**
+ * autoStatus/autoStopReason as reported to clients. A run stopped at a
+ * worker-shutdown safe point is stored as autoStatus 'interrupted'
+ * (resumable; see auto-remediation-loop.service.ts) but reported as
+ * autoStatus 'stopped' with autoStopReason 'interrupted', so existing
+ * clients (which poll until autoStatus is no longer 'running' and know only
+ * 'running' | 'stopped') show it as stopped. autoInterruptedAt and
+ * autoInterruptedStage are added for clients that want the detail.
+ */
+export function reportedAutoStatus(row: {
+  autoStatus: string | null;
+  autoStopReason: string | null;
+  autoInterruptedAt?: Date | null;
+  autoInterruptedStage?: string | null;
+}): { autoStatus: string | null; autoStopReason: string | null; autoInterruptedAt: Date | null; autoInterruptedStage: string | null } {
+  const interrupted = row.autoStatus === 'interrupted';
+  return {
+    autoStatus: interrupted ? 'stopped' : row.autoStatus,
+    autoStopReason: interrupted ? 'interrupted' : row.autoStopReason,
+    autoInterruptedAt: interrupted ? row.autoInterruptedAt ?? null : null,
+    autoInterruptedStage: interrupted ? row.autoInterruptedStage ?? null : null,
+  };
+}
+
 export class PdfAutoModeController {
   /**
    * POST /pdf/:jobId/auto-mode/start
@@ -257,8 +281,7 @@ export class PdfAutoModeController {
           success: true,
           data: {
             mode: trial.mode,
-            autoStatus: trial.autoStatus,
-            autoStopReason: trial.autoStopReason,
+            ...reportedAutoStatus(trial),
             autoStartedAt: trial.autoStartedAt,
             autoRoundsCompleted: trial.autoRoundsCompleted,
             autoMaxRounds: trial.autoMaxRounds,
@@ -357,8 +380,7 @@ export class PdfAutoModeController {
         success: true,
         data: {
           mode: 'auto',
-          autoStatus: run.autoStatus,
-          autoStopReason: run.autoStopReason,
+          ...reportedAutoStatus(run),
           autoStartedAt: run.autoStartedAt,
           autoRoundsCompleted: run.autoRoundsCompleted,
           autoMaxRounds: run.autoMaxRounds,

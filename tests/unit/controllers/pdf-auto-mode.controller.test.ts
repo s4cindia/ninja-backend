@@ -415,6 +415,8 @@ describe('PdfAutoModeController', () => {
           mode: 'auto',
           autoStatus: 'running',
           autoStopReason: null,
+          autoInterruptedAt: null,
+          autoInterruptedStage: null,
           autoStartedAt: startedAt,
           autoRoundsCompleted: 3,
           autoMaxRounds: 10,
@@ -622,6 +624,8 @@ describe('PdfAutoModeController', () => {
           mode: 'auto',
           autoStatus: 'running',
           autoStopReason: null,
+          autoInterruptedAt: null,
+          autoInterruptedStage: null,
           autoStartedAt: startedAt,
           autoRoundsCompleted: 2,
           autoMaxRounds: 5,
@@ -672,6 +676,42 @@ describe('PdfAutoModeController', () => {
           data: expect.objectContaining({
             autoStopReason: 'error',
             autoLoopLastError: expect.objectContaining({ message: expect.stringContaining('invalid input syntax for type json') }),
+          }),
+        })
+      );
+    });
+
+    it('[drain] reports a run interrupted by a worker shutdown as stopped, reason interrupted, with where it stopped', async () => {
+      const interruptedAt = new Date('2026-12-03T10:00:00Z');
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue({
+        id: 'run-1',
+        autoStatus: 'interrupted',
+        autoStopReason: null,
+        autoInterruptedAt: interruptedAt,
+        autoInterruptedStage: 'reaudit',
+        autoRoundsCompleted: 2,
+        autoMaxRounds: 10,
+        autoCostSpentUsd: 0.3,
+        autoCostLimitUsd: 2,
+        autoColorContrastMode: null,
+        autoLinkTextMode: null,
+        autoBookmarkMode: null,
+        autoStallEscalated: false,
+      } as any);
+      const res = makeRes();
+
+      await pdfAutoModeController.getStatus(makeReq(), res, next);
+
+      // Not 'running', so no orphan reconcile (it must not flip 'interrupted' to 'stopped').
+      expect(autoRemediationLoopService.reconcileIfOrphanedJobRun).not.toHaveBeenCalled();
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            autoStatus: 'stopped',
+            autoStopReason: 'interrupted',
+            autoInterruptedAt: interruptedAt,
+            autoInterruptedStage: 'reaudit',
+            autoRoundsCompleted: 2,
           }),
         })
       );

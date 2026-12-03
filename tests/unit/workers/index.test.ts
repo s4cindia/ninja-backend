@@ -22,10 +22,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'events';
 import { UnrecoverableError, type Worker } from 'bullmq';
 
-const { mockJobUpdateMany, mockEpubBuildUpdateMany, mockForceStop } = vi.hoisted(() => ({
+const { mockJobUpdateMany, mockEpubBuildUpdateMany, mockForceStop, mockInterruptLocalRuns } = vi.hoisted(() => ({
   mockJobUpdateMany: vi.fn(),
   mockEpubBuildUpdateMany: vi.fn(),
   mockForceStop: vi.fn(),
+  mockInterruptLocalRuns: vi.fn(),
 }));
 
 vi.mock('../../../src/lib/prisma', () => ({
@@ -36,7 +37,7 @@ vi.mock('../../../src/lib/prisma', () => ({
 }));
 
 vi.mock('../../../src/services/pdf/auto-remediation-loop.service', () => ({
-  autoRemediationLoopService: { forceStopForShutdown: mockForceStop },
+  autoRemediationLoopService: { forceStopForShutdown: mockForceStop, interruptLocalRunsForShutdown: mockInterruptLocalRuns },
 }));
 
 const { mockGetAccessibilityQueue } = vi.hoisted(() => ({ mockGetAccessibilityQueue: vi.fn() }));
@@ -132,6 +133,30 @@ describe('failActiveAutoRemediationBeforeShutdown', () => {
     expect(mockForceStop).toHaveBeenCalledTimes(1);
     expect(mockForceStop).toHaveBeenCalledWith('jobRun', 'run-1');
     expect(job.moveToFailed).toHaveBeenCalledWith(expect.any(UnrecoverableError), 'token-run-1-1733200000000', false);
+  });
+
+  it('[drain] first waits, within the drain budget, for local runs to reach a safe point, then fails the queue jobs', async () => {
+    const order: string[] = [];
+    mockInterruptLocalRuns.mockImplementation(async () => { order.push('wait'); });
+    mockForceStop.mockImplementation(async () => { order.push('forceStop'); });
+    const worker = localWorker(QUEUE_NAMES.AUTO_REMEDIATION);
+    worker.emit('active', bullJob('run-2-1733200000001', { kind: 'jobRun', id: 'run-2' }));
+
+    await failActiveAutoRemediationBeforeShutdown();
+
+    expect(mockInterruptLocalRuns).toHaveBeenCalledWith(expect.any(Number));
+    expect(mockInterruptLocalRuns.mock.calls[0][0]).toBeLessThanOrEqual(90_000);
+    expect(order).toEqual(['wait', 'forceStop']);
+  });
+
+  it('[drain] a failure while waiting still fails the queue jobs', async () => {
+    mockInterruptLocalRuns.mockRejectedValue(new Error('db down'));
+    const worker = localWorker(QUEUE_NAMES.AUTO_REMEDIATION);
+    const job = bullJob('run-3-1733200000002', { kind: 'jobRun', id: 'run-3' });
+    worker.emit('active', job);
+
+    await expect(failActiveAutoRemediationBeforeShutdown()).resolves.toBeUndefined();
+    expect(job.moveToFailed).toHaveBeenCalledTimes(1);
   });
 });
 

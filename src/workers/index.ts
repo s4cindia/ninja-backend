@@ -19,7 +19,7 @@ import { startCalibrationWorker } from './calibration.worker';
 import { isRedisConfigured } from '../lib/redis';
 import { logger } from '../lib/logger';
 import prisma from '../lib/prisma';
-import { trackActiveJobs, localActiveJobs, failLocalJob, pauseWorkersForDrain } from './drain';
+import { trackActiveJobs, localActiveJobs, failLocalJob, pauseWorkersForDrain, drainTimeLeftMs } from './drain';
 
 // Split into two independently start/stoppable groups for the web/worker
 // process split (PROCESS_ROLE): backgroundWorkers is every CPU/IO-heavy
@@ -342,12 +342,23 @@ export async function failActiveJobsBeforeShutdown(): Promise<void> {
  *
  * Previously this used `queue.getActive()`, which also force-stopped runs a
  * healthy worker task was still running (staging runs two worker tasks).
+ *
+ * First waits, within what is left of the drain budget, for this process's
+ * Auto Mode runs (from any queue, including batch items) to reach a safe
+ * point: each is persisted autoStatus 'interrupted' (resumable) with its lock
+ * released, rather than force-stopped. forceStopForShutdown below then only
+ * touches a run still 'running' (one that never got as far as its lock).
  */
 export async function failActiveAutoRemediationBeforeShutdown(): Promise<void> {
   try {
+    await autoRemediationLoopService.interruptLocalRunsForShutdown(drainTimeLeftMs());
+  } catch (err) {
+    logger.warn(`[Shutdown] Waiting for Auto Mode safe points failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
     const activeJobs = localActiveJobs(QUEUE_NAMES.AUTO_REMEDIATION);
     if (activeJobs.length > 0) {
-      logger.info(`[Shutdown] Force-stopping ${activeJobs.length} auto-remediation run(s) this worker is running`);
+      logger.info(`[Shutdown] Failing ${activeJobs.length} auto-remediation queue job(s) this worker is running`);
     }
     for (const bullJob of activeJobs) {
       const { kind, id } = bullJob.data as AutoRemediationJobData;

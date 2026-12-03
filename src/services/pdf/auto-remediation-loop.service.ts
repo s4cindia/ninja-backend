@@ -29,6 +29,8 @@ import { remediationCycleLockService, STALE_LOCK_MS } from './remediation-cycle-
 import { remediationCycleHistoryService } from './remediation-cycle-history.service';
 import { fileStorageService } from '../storage/file-storage.service';
 import { notificationService } from '../notification/notification.service';
+import { drainSignal, drainTimeLeftMs, isDraining } from '../../workers/drain'; // [drain]
+import { promotePendingRemediatedSave } from './remediated-save'; // [atomic-save]
 import type { AuditIssue } from '../audit/base-audit.service';
 import { areQueuesAvailable, getAutoRemediationQueue } from '../../queues';
 import { getEffectiveAiRemediationConfig } from './ai-remediation-tenant-config.service';
@@ -244,6 +246,95 @@ function longestValidatorLane(timingByValidatorLaneMs: Record<string, number> | 
 
 export type AutoStopReason = 'converged' | 'round_limit' | 'budget_limit' | 'manual_stop' | 'stalled' | 'error';
 
+// ─── [drain] Safe points for a graceful worker shutdown ─────────────────────
+//
+// On SIGTERM (workers/drain.ts) a run stops at the next safe point and is
+// persisted autoStatus 'interrupted' -- resumable -- instead of 'stopped'.
+// autoInterruptedStage says what the resume (PR 4) has to do first:
+//   'starting' | 'before_round' | 'ai_analysis' | 'before_apply'
+//       nothing of the current round reached the PDF: start a fresh round;
+//   'apply_fixes'  (only when the drain budget ran out mid-apply)
+//       committed iff job.output.remediatedSave.savedAt >= autoApplyStartedAt;
+//       otherwise revert this pass's 'applied' rows
+//       (pdfReauditService.revertUnpersistedApplies(jobId, autoApplyStartedAt));
+//   'after_save' | 'reaudit'
+//       the round's save is committed (postRemediationStatus 'pending'):
+//       re-audit the saved file first.
+// The remediation-cycle lock is released when the run is persisted. Work
+// abandoned at 'ai_analysis'/'reaudit' (and, on budget expiry, 'apply_fixes')
+// may keep running in the dying process until it exits, which Fargate
+// guarantees within 120 s of SIGTERM -- so a resume must not start before
+// autoInterruptedAt + 120 s.
+
+export type AutoInterruptStage =
+  | 'starting' | 'before_round' | 'ai_analysis' | 'before_apply' | 'apply_fixes' | 'after_save' | 'reaudit';
+
+export interface AutoRemediationInterruption {
+  stage: AutoInterruptStage;
+  interruptedAt: Date;
+  /** When this round's apply pass started; null if it hadn't. */
+  applyStartedAt: Date | null;
+  roundsCompleted: number;
+  costSpentUsd: number;
+}
+
+/** Thrown at a safe point once the drain has started; startAutoLoop's catch turns it into 'interrupted'. */
+export class AutoLoopDrainInterrupt extends Error {
+  constructor(readonly stage: AutoInterruptStage) {
+    super(`Auto Mode interrupted by worker shutdown (${stage})`);
+    this.name = 'AutoLoopDrainInterrupt';
+  }
+}
+
+/** Shared between startAutoLoop, runRound, the memory heartbeat and the shutdown waiter. */
+interface AutoLoopStageRef {
+  current: string;
+  drainStage: AutoInterruptStage;
+  applyStartedAt: Date | null;
+}
+
+/** Throws AutoLoopDrainInterrupt at a safe point between steps. */
+function drainSafePoint(stage: AutoInterruptStage): void {
+  if (isDraining()) throw new AutoLoopDrainInterrupt(stage);
+}
+
+/**
+ * Awaits `work`, but gives up with AutoLoopDrainInterrupt as soon as the
+ * drain starts. Only for steps that are safe to abandon (they commit
+ * nothing the next round relies on): the AI analysis and the re-audit.
+ * The abandoned promise's rejection is swallowed, never unhandled.
+ */
+async function untilDrain<T>(work: Promise<T>, stage: AutoInterruptStage): Promise<T> {
+  work.catch(() => undefined);
+  const signal = drainSignal();
+  if (signal.aborted) throw new AutoLoopDrainInterrupt(stage);
+  let onAbort: () => void = () => undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new AutoLoopDrainInterrupt(stage));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  aborted.catch(() => undefined);
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+interface ActiveAutoLoop {
+  driver: AutoRemediationDriver;
+  jobId: string;
+  cycleNumber: number;
+  stageRef: AutoLoopStageRef;
+  heartbeat: ReturnType<typeof remediationCycleLockService.startHeartbeat>;
+  roundsCompleted: number;
+  costSpentUsd: number;
+  interruptPersisted: boolean;
+  done: Promise<void>;
+  resolveDone: () => void;
+}
+// ─── [/drain] ────────────────────────────────────────────────────────────────
+
 /**
  * Maps a terminal AutoStopReason to the operator notification it deserves.
  * 'converged' is a genuine success (nothing left to auto-fix); the two
@@ -389,6 +480,11 @@ export interface AutoRemediationDriver {
    *  remediation-cycle lock is released -- see startAutoLoop's own comment
    *  on why that ordering matters). */
   markStopped(stopReason: AutoStopReason, stoppedAt: Date): Promise<void>;
+  /** [drain] The ONE write for a run stopped at a drain safe point:
+   *  autoStatus 'interrupted' plus where it stopped, keeping its round/cost
+   *  counters. Only from 'running' (never overwrites a terminal state).
+   *  Returns whether it wrote. */
+  markInterrupted(info: AutoRemediationInterruption): Promise<boolean>;
   /** Called once, right before the loop would otherwise stop 'stalled', when
    *  resolveEscalateOnStall resolved true and this run hasn't escalated yet.
    *  Sets colorContrastMode/linkTextMode/bookmarkMode to 'apply-to-pdf' and records that
@@ -448,6 +544,11 @@ export class ComparisonTrialAutoRemediationDriver implements AutoRemediationDriv
         autoCostSpentUsd: 0,
         autoStartedAt: startedAt,
         autoStoppedAt: null,
+        // [drain] a fresh start is not a resume
+        autoInterruptedAt: null,
+        autoInterruptedStage: null,
+        autoApplyStartedAt: null,
+        autoResumeCount: 0,
       },
     });
   }
@@ -486,6 +587,22 @@ export class ComparisonTrialAutoRemediationDriver implements AutoRemediationDriv
       where: { id: this.trialId },
       data: { autoStatus: 'stopped', autoStopReason: stopReason, autoStopRequested: false, autoStoppedAt: stoppedAt },
     });
+  }
+
+  /** [drain] See AutoRemediationDriver.markInterrupted. */
+  async markInterrupted(info: AutoRemediationInterruption): Promise<boolean> {
+    const result = await prisma.comparisonTrial.updateMany({
+      where: { id: this.trialId, autoStatus: 'running' },
+      data: {
+        autoStatus: 'interrupted',
+        autoInterruptedAt: info.interruptedAt,
+        autoInterruptedStage: info.stage,
+        autoApplyStartedAt: info.applyStartedAt,
+        autoRoundsCompleted: info.roundsCompleted,
+        autoCostSpentUsd: info.costSpentUsd,
+      },
+    });
+    return result.count > 0;
   }
 
   /** Trials are the admin research-tooling path -- auto-escalate-on-stall is
@@ -553,6 +670,11 @@ export class JobAutoRemediationDriver implements AutoRemediationDriver {
         autoCostSpentUsd: 0,
         autoStartedAt: startedAt,
         autoStoppedAt: null,
+        // [drain] a fresh start is not a resume
+        autoInterruptedAt: null,
+        autoInterruptedStage: null,
+        autoApplyStartedAt: null,
+        autoResumeCount: 0,
         autoStallEscalated: false,
       },
     });
@@ -589,6 +711,22 @@ export class JobAutoRemediationDriver implements AutoRemediationDriver {
     });
   }
 
+  /** [drain] See AutoRemediationDriver.markInterrupted. */
+  async markInterrupted(info: AutoRemediationInterruption): Promise<boolean> {
+    const result = await prisma.pdfAutoRemediationRun.updateMany({
+      where: { id: this.runId, autoStatus: 'running' },
+      data: {
+        autoStatus: 'interrupted',
+        autoInterruptedAt: info.interruptedAt,
+        autoInterruptedStage: info.stage,
+        autoApplyStartedAt: info.applyStartedAt,
+        autoRoundsCompleted: info.roundsCompleted,
+        autoCostSpentUsd: info.costSpentUsd,
+      },
+    });
+    return result.count > 0;
+  }
+
   /** Forces colorContrastMode/linkTextMode/bookmarkMode to 'apply-to-pdf' for
    *  the rest of this run and records that escalation happened, so a second stall stops
    *  for real instead of escalating again. Unconditional -- the caller
@@ -616,6 +754,57 @@ export class JobAutoRemediationDriver implements AutoRemediationDriver {
 }
 
 class AutoRemediationLoopService {
+  // ─── [drain] ──────────────────────────────────────────────────────────────
+  /** Runs this process is executing, keyed by driver.describe(). */
+  private readonly activeLoops = new Map<string, ActiveAutoLoop>();
+
+  /** The run's ONE 'interrupted' write. Idempotent per run; never throws. */
+  private async persistInterruption(entry: ActiveAutoLoop, stage: AutoInterruptStage): Promise<void> {
+    if (entry.interruptPersisted) return;
+    entry.interruptPersisted = true;
+    const applyStarted = stage === 'apply_fixes' || stage === 'after_save' || stage === 'reaudit';
+    try {
+      const written = await entry.driver.markInterrupted({
+        stage,
+        interruptedAt: new Date(),
+        applyStartedAt: applyStarted ? entry.stageRef.applyStartedAt : null,
+        roundsCompleted: entry.roundsCompleted,
+        costSpentUsd: entry.costSpentUsd,
+      });
+      logger.warn(
+        `[AutoRemediationLoop] ${entry.driver.describe()} (job ${entry.jobId}): ` +
+          (written ? `interrupted by worker shutdown at '${stage}'` : `not 'running' any more, interruption at '${stage}' not recorded`),
+      );
+    } catch (err) {
+      logger.warn(
+        `[AutoRemediationLoop] Failed to record interruption of ${entry.driver.describe()} at '${stage}' (non-fatal -- reconciled later as an orphan): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /**
+   * Called on SIGTERM (workers/index.ts) after the drain has started. Waits,
+   * up to `budgetMs`, for this process's runs to stop at a safe point (each
+   * one persists itself 'interrupted' and releases its lock). A run still
+   * busy when the budget runs out (in practice: mid-apply) is persisted
+   * 'interrupted' at its current stage here, and its lock released.
+   */
+  async interruptLocalRunsForShutdown(budgetMs: number = drainTimeLeftMs()): Promise<void> {
+    const running = [...this.activeLoops.values()];
+    if (running.length === 0) return;
+    logger.info(`[AutoRemediationLoop] Waiting up to ${Math.round(budgetMs / 1000)} s for ${running.length} Auto Mode run(s) to reach a safe point`);
+    let timer: NodeJS.Timeout | undefined;
+    const budget = new Promise<void>((resolve) => { timer = setTimeout(resolve, budgetMs); });
+    await Promise.race([Promise.all(running.map((e) => e.done)), budget]);
+    clearTimeout(timer);
+    for (const entry of [...this.activeLoops.values()]) {
+      remediationCycleLockService.stopHeartbeat(entry.heartbeat);
+      await this.persistInterruption(entry, entry.stageRef.drainStage);
+      await remediationCycleLockService.releaseLock(entry.jobId, entry.cycleNumber);
+    }
+  }
+  // ─── [/drain] ─────────────────────────────────────────────────────────────
+
   /**
    * Reconciles a trial whose autoStatus is stuck at 'running' because the
    * process actually driving its loop died without reaching the `finally`
@@ -1089,6 +1278,7 @@ class AutoRemediationLoopService {
           continue;
         }
 
+        await promotePendingRemediatedSave(jobId); // [atomic-save] re-audit the committed file
         const buffer = await fileStorageService.getRemediatedFile(jobId, fileName);
         if (!buffer) {
           logger.warn(`[AutoRemediationLoop] Job ${jobId} stuck at postRemediationStatus 'pending' but its remediated file is missing from storage -- cannot reconcile, leaving as-is`);
@@ -1291,13 +1481,24 @@ class AutoRemediationLoopService {
     }
     const cycleNumber = lock.cycleNumber!;
     const heartbeat = remediationCycleLockService.startHeartbeat(jobId, cycleNumber);
-    const stageRef = { current: 'starting' };
+    const stageRef: AutoLoopStageRef = { current: 'starting', drainStage: 'starting', applyStartedAt: null };
     const memoryHeartbeat = this.startMemoryHeartbeat(jobId, stageRef);
     const loopStartedAt = new Date();
+    // [drain] Registered so a SIGTERM can wait for this run's next safe point.
+    let resolveDone: () => void = () => undefined;
+    const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+    const loopKey = driver.describe();
+    const loopEntry: ActiveAutoLoop = {
+      driver, jobId, cycleNumber, stageRef, heartbeat,
+      roundsCompleted: 0, costSpentUsd: 0, interruptPersisted: false, done, resolveDone,
+    };
+    let interruptedStage: AutoInterruptStage | null = null;
+    // [/drain]
 
     // Fresh run -- reset the counters even if a previous run left them
     // populated, so a restarted auto-mode session reports its own totals.
     await driver.resetForNewRun(loopStartedAt);
+    this.activeLoops.set(loopKey, loopEntry); // [drain]
 
     let stopReason: AutoStopReason = 'converged';
     let roundsCompleted = 0;
@@ -1322,7 +1523,13 @@ class AutoRemediationLoopService {
     let justEscalated = false;
 
     try {
+      // [atomic-save] Finish a previous run's committed-but-unpromoted save
+      // before this run's first analysis reads the remediated file.
+      await promotePendingRemediatedSave(jobId);
       while (true) {
+        // [drain] Safe point: before a round.
+        stageRef.drainStage = 'before_round';
+        drainSafePoint('before_round');
         const state = await driver.getRoundState();
         if (!state) {
           // Real incident (2026-10-17, PdfBatch): fired with zero rounds
@@ -1416,6 +1623,8 @@ class AutoRemediationLoopService {
         costSpentUsd += (stats?.gemini?.estimatedCostUsd ?? 0) + (stats?.claude?.estimatedCostUsd ?? 0);
 
         await driver.recordRoundProgress(roundsCompleted, costSpentUsd);
+        loopEntry.roundsCompleted = roundsCompleted; // [drain]
+        loopEntry.costSpentUsd = costSpentUsd; // [drain]
 
         // Keyed on resolvedCount minus regressionCount (re-audit-confirmed
         // NET progress), not the raw applied count or resolvedCount alone --
@@ -1469,22 +1678,27 @@ class AutoRemediationLoopService {
         }
       }
     } catch (err) {
-      stopReason = 'error';
-      // Real incident (2026-11-27): the ONLY place this exception's real
-      // text ever ended up was logger.error below (CloudWatch) -- nothing
-      // queryable through this API persisted it, so diagnosing a real
-      // crash always needed AWS log access. The first real stack frame
-      // (not the error's own message line, which stack[0] duplicates) is
-      // included because it pinpoints WHERE the exception originated --
-      // often enough on its own to root-cause without a stack trace at
-      // all, as this exact incident (a Postgres 22P05 from a NUL byte
-      // reaching job.output) confirmed.
-      const message = err instanceof Error ? err.message : String(err);
-      const firstStackFrame = err instanceof Error ? err.stack?.split('\n')[1]?.trim() : undefined;
-      stopErrorMessage = firstStackFrame ? `${message} | ${firstStackFrame}` : message;
-      logger.error(
-        `[AutoRemediationLoop] Job ${jobId} (${driver.describe()}) stopped on error after ${roundsCompleted} round(s): ${stopErrorMessage}`
-      );
+      // [drain] Stopped at a safe point by a worker shutdown: not an error.
+      if (err instanceof AutoLoopDrainInterrupt) {
+        interruptedStage = err.stage;
+      } else {
+        stopReason = 'error';
+        // Real incident (2026-11-27): the ONLY place this exception's real
+        // text ever ended up was logger.error below (CloudWatch) -- nothing
+        // queryable through this API persisted it, so diagnosing a real
+        // crash always needed AWS log access. The first real stack frame
+        // (not the error's own message line, which stack[0] duplicates) is
+        // included because it pinpoints WHERE the exception originated --
+        // often enough on its own to root-cause without a stack trace at
+        // all, as this exact incident (a Postgres 22P05 from a NUL byte
+        // reaching job.output) confirmed.
+        const message = err instanceof Error ? err.message : String(err);
+        const firstStackFrame = err instanceof Error ? err.stack?.split('\n')[1]?.trim() : undefined;
+        stopErrorMessage = firstStackFrame ? `${message} | ${firstStackFrame}` : message;
+        logger.error(
+          `[AutoRemediationLoop] Job ${jobId} (${driver.describe()}) stopped on error after ${roundsCompleted} round(s): ${stopErrorMessage}`
+        );
+      } // [/drain]
     } finally {
       remediationCycleLockService.stopHeartbeat(heartbeat);
       this.stopMemoryHeartbeat(memoryHeartbeat);
@@ -1506,11 +1720,26 @@ class AutoRemediationLoopService {
       // write does fail, the driver's own state is left at 'running' with a
       // now-free lock -- exactly the state reconcileIfOrphaned exists to
       // detect and correct later (Comparison Study only, for now).
+      // [drain] Interrupted at a safe point (or already recorded as
+      // interrupted by the shutdown waiter and then failing as the process
+      // tears down): persist 'interrupted', never a terminal stop.
+      const interrupted = interruptedStage !== null || (loopEntry.interruptPersisted && stopReason === 'error');
       try {
-        await driver.markStopped(stopReason, new Date());
+        if (interrupted) {
+          await this.persistInterruption(loopEntry, interruptedStage ?? stageRef.drainStage);
+        } else {
+          await driver.markStopped(stopReason, new Date());
+        }
       } finally {
         await remediationCycleLockService.releaseLock(jobId, cycleNumber);
+        this.activeLoops.delete(loopKey);
+        resolveDone();
       }
+      if (interrupted) {
+        await this.logInterruption(jobId, roundsCompleted + 1, 'force_stopped', 'shutdown',
+          `Interrupted by worker shutdown at '${interruptedStage ?? stageRef.drainStage}' after ${roundsCompleted} round(s)`);
+      }
+      // [/drain]
       // RemediationCycleEvent has no dedicated rounds/cost columns -- the
       // authoritative numbers live wherever the driver persists them (read
       // by GET /auto-mode/status for Comparison Study). This is just a
@@ -1524,7 +1753,7 @@ class AutoRemediationLoopService {
       // incident, 2026-11-27).
       const summaryErrorMessage = `${roundsCompleted} round(s), $${costSpentUsd.toFixed(4)} spent, stopped: ${stopReason}` +
         (stopErrorMessage ? ` -- ${stopErrorMessage}` : '');
-      await remediationCycleHistoryService.logEvent({
+      if (!interrupted) await remediationCycleHistoryService.logEvent({ // [drain] not over yet if interrupted
         jobId,
         cycleNumber,
         action: 'auto_loop_summary',
@@ -1540,7 +1769,7 @@ class AutoRemediationLoopService {
       // failed job shouldn't need CloudWatch access for either piece of
       // evidence. Only written on the 'error' path; a clean stop has
       // nothing worth persisting here.
-      if (stopReason === 'error') {
+      if (stopReason === 'error' && !interrupted) { // [drain]
         await prisma.job.findUnique({ where: { id: jobId } }).then(async (latestJob) => {
           const latestOutput = (latestJob?.output ?? {}) as Record<string, unknown>;
           await prisma.job.update({
@@ -1559,7 +1788,7 @@ class AutoRemediationLoopService {
         });
       }
       logger.info(
-        `[AutoRemediationLoop] Job ${jobId} (${driver.describe()}) finished: ${roundsCompleted} round(s), $${costSpentUsd.toFixed(4)} spent, stopped: ${stopReason}`
+        `[AutoRemediationLoop] Job ${jobId} (${driver.describe()}) finished: ${roundsCompleted} round(s), $${costSpentUsd.toFixed(4)} spent, stopped: ${interrupted ? 'interrupted' : stopReason}`
       );
 
       // Operator notification -- the whole point of autonomous rounds is
@@ -1571,7 +1800,7 @@ class AutoRemediationLoopService {
       // worth blocking or failing this method over a notification-write
       // hiccup, after the lock is already released and the real history
       // event already logged above.
-      if (stopReason !== 'manual_stop') {
+      if (stopReason !== 'manual_stop' && !interrupted) { // [drain] no notification: the run is resumable
         // Narrowed into its own const: `stopReason` is a mutable outer `let`,
         // so TS can't carry the `!== 'manual_stop'` narrowing through into
         // the .then() closure below on its own.
@@ -1674,11 +1903,13 @@ class AutoRemediationLoopService {
     altTextModeOverride: AltTextMode | undefined,
     linkTextModeOverride: LinkTextMode | undefined,
     bookmarkModeOverride: BookmarkMode | undefined,
-    stageRef: { current: string },
+    stageRef: AutoLoopStageRef,
     isFirstRound: boolean,
   ): Promise<{ actionableFound: number; applied: number; resolvedCount: number; regressionCount: number }> {
     const roundStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_ai_analysis`;
+    stageRef.drainStage = 'ai_analysis'; // [drain]
+    stageRef.applyStartedAt = null; // [drain]
     // Scoped to exactly this call -- independent of the separate continuous
     // job.output.memoryHeartbeat sampler, which only ever retains its
     // latest tick. See RemediationCycleEvent.maxEventLoopLagMs's own doc
@@ -1695,8 +1926,19 @@ class AutoRemediationLoopService {
     // run-corpus incident this closes the cost side of). Every later round
     // has a genuine reason to re-analyze (this round's own apply+reaudit
     // changed the issue set), so this is never even attempted past round 1.
-    const reused = isFirstRound ? await aiAnalysisService.tryReuseFreshAnalysis(jobId, tenantId, sessionOverrides) : null;
-    const analysis = reused ?? await aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
+    // [drain] Safe point: the analysis is abandoned if the drain starts (it
+    // commits nothing the next round relies on; a resume re-analyzes).
+    let analysis: Awaited<ReturnType<typeof aiAnalysisService.analyzeJob>>;
+    try {
+      analysis = await untilDrain((async () => {
+        const reused = isFirstRound ? await aiAnalysisService.tryReuseFreshAnalysis(jobId, tenantId, sessionOverrides) : null;
+        return reused ?? await aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
+      })(), 'ai_analysis');
+    } catch (err) {
+      aiAnalysisEventLoopDelay.disable();
+      throw err;
+    }
+    // [/drain]
     aiAnalysisEventLoopDelay.disable();
     const aiAnalysisMaxEventLoopLagMs = Math.round(aiAnalysisEventLoopDelay.max / 1e6);
     // This round's AI spend (Operational Reports Group 2 -- see
@@ -1890,8 +2132,15 @@ class AutoRemediationLoopService {
     // pdfReauditService.revertUnpersistedApplies's own doc comment for why
     // this timestamp is what lets the revert below scope itself to exactly
     // this apply pass's own rows.
+    // [drain] Safe point: before apply. The apply itself is never abandoned
+    // (it ends in the committed save; see remediated-save.ts).
+    stageRef.drainStage = 'before_apply';
+    drainSafePoint('before_apply');
+    // [/drain]
     const applyStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_apply_fixes`;
+    stageRef.drainStage = 'apply_fixes'; // [drain]
+    stageRef.applyStartedAt = applyStartedAt; // [drain]
     const result = await aiAnalysisService.applyApprovedSuggestions(jobId, cycleNumber, AUTO_MODE_ACTOR, 'auto_loop');
     // Captured now, before the reaudit call below, and used at every return
     // point in this function from here on -- `result.applied` is the only
@@ -1907,6 +2156,11 @@ class AutoRemediationLoopService {
     }
     const { modifiedBuffer, fileName } = result;
 
+    // [drain] Safe point: after the save (committed, postRemediationStatus 'pending').
+    stageRef.drainStage = 'after_save';
+    drainSafePoint('after_save');
+    // [/drain]
+
     const reauditStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_reaudit`;
     // Scoped to exactly this call -- see RemediationCycleEvent.
@@ -1916,10 +2170,14 @@ class AutoRemediationLoopService {
     const reauditEventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
     reauditEventLoopDelay.enable();
     let comparison: Awaited<ReturnType<typeof pdfReauditService.reauditAndCompare>>;
+    stageRef.drainStage = 'reaudit'; // [drain]
     try {
-      comparison = await pdfReauditService.reauditAndCompare(jobId, modifiedBuffer, fileName);
+      // [drain] Safe point: the re-audit is abandoned if the drain starts;
+      // the save stays committed with postRemediationStatus 'pending'.
+      comparison = await untilDrain(pdfReauditService.reauditAndCompare(jobId, modifiedBuffer, fileName), 'reaudit');
     } catch (err) {
       reauditEventLoopDelay.disable();
+      if (err instanceof AutoLoopDrainInterrupt) throw err; // [drain] not a re-audit failure: leave 'pending'
       // Real incident (2026-11-27, T2.pdf): a THROWN exception
       // here (distinct from the comparison.success: false RETURN case
       // handled by the write below) left postRemediationStatus stuck at
