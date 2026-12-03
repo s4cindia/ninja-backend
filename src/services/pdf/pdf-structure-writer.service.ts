@@ -1233,6 +1233,22 @@ export class PdfStructureWriterService {
    * locateXObjectInvocation elsewhere in this file.
    */
   resolveParagraphElementForMcid(doc: PDFDocument, pageNumber: number, mcid: number): PDFRef | null {
+    return this.resolveStructElementForMcid(doc, pageNumber, mcid, (role) => role === 'P')?.ref ?? null;
+  }
+
+  /**
+   * resolveParagraphElementForMcid for any role: the first element, in
+   * structure-tree order, whose RoleMap-resolved role passes `acceptRole`
+   * and whose own subtree reaches (page, mcid). Used by the heading plan
+   * (heading-plan-writer.ts) to find a heading or /P again from a pdfjs
+   * walk of the same bytes.
+   */
+  resolveStructElementForMcid(
+    doc: PDFDocument,
+    pageNumber: number,
+    mcid: number,
+    acceptRole: (role: string) => boolean,
+  ): { ref: PDFRef; role: string } | null {
     const structRoot = this.getStructTreeRoot(doc);
     if (!structRoot) return null;
     let page;
@@ -1244,16 +1260,16 @@ export class PdfStructureWriterService {
     const pageRef = page.ref;
     const roleMap = this.buildRoleMap(doc, structRoot);
 
-    let found: PDFRef | null = null;
+    let found: { ref: PDFRef; role: string } | null = null;
     this.traverseStructTree(doc, structRoot, (node, ref) => {
       if (found || !ref) return;
       const sTag = node.get(PDFName.of('S'));
       if (!sTag) return;
       const rawType = sTag.toString().replace(/^\//, '');
       const resolvedType = this.resolveRoleMapChain(roleMap, rawType);
-      if (resolvedType !== 'P') return;
+      if (!acceptRole(resolvedType)) return;
       if (this.subtreeContainsMcid(doc, node, pageRef, mcid, undefined)) {
-        found = ref;
+        found = { ref, role: resolvedType };
         return true;
       }
     });

@@ -75,6 +75,17 @@ export interface HeadingStyleCandidate {
   followingText: string;
 }
 
+/** An already-tagged /H1-/H6 element. pageNumber/mcid/text locate it again
+ *  in the structure tree and match it against the heading plan
+ *  (heading-plan.ts); optional only so older callers' literals still type. */
+export interface ExistingHeading {
+  fontSize: number;
+  level: number;
+  pageNumber?: number;
+  mcid?: number;
+  text?: string;
+}
+
 export interface HeadingStyleCollectionResult {
   /** Every /P candidate found, in document order -- not just the ones that
    *  cross the ratio/length thresholds. computeClusterSize/
@@ -98,7 +109,7 @@ export interface HeadingStyleCollectionResult {
    *  findClusterMatchedLevel to assign a promoted /P the level an existing
    *  heading already uses at that size, rather than only being able to
    *  confirm "some heading exists at this size" with no level attached. */
-  existingHeadings: Array<{ fontSize: number; level: number }>;
+  existingHeadings: ExistingHeading[];
   bodyMedianFontSize: number;
 }
 
@@ -157,7 +168,7 @@ export async function collectHeadingStyleData(parsedPdf: ParsedPDF): Promise<Hea
   if (!pdfjsDoc) return empty;
 
   const rawCandidates: Array<{ pageNumber: number; fontSize: number; charCount: number; text: string; mcid: number | null }> = [];
-  const existingHeadings: Array<{ fontSize: number; level: number }> = [];
+  const existingHeadings: ExistingHeading[] = [];
 
   for (let pageNum = 1; pageNum <= pdfjsDoc.numPages; pageNum++) {
     let structTree: StructNode | null = null;
@@ -214,7 +225,7 @@ function walkForCandidatesAndHeadings(
   textMap: ContentIdTextMap,
   pageNumber: number,
   outCandidates: Array<{ pageNumber: number; fontSize: number; charCount: number; text: string; mcid: number | null }>,
-  outHeadings: Array<{ fontSize: number; level: number }>,
+  outHeadings: ExistingHeading[],
 ): void {
   for (const child of node.children ?? []) {
     if (isStructContent(child)) continue;
@@ -231,7 +242,15 @@ function walkForCandidatesAndHeadings(
     if (headingMatch) {
       const agg: FontTextAggregate = { maxFont: 0, texts: [], firstContentId: null };
       collectContentIds(child, fontMap, textMap, agg);
-      if (agg.maxFont > 0) outHeadings.push({ fontSize: agg.maxFont, level: parseInt(headingMatch[1], 10) });
+      if (agg.maxFont > 0) {
+        outHeadings.push({
+          fontSize: agg.maxFont,
+          level: parseInt(headingMatch[1], 10),
+          pageNumber,
+          mcid: extractMcid(agg.firstContentId) ?? -1,
+          text: agg.texts.join('').trim().slice(0, 200),
+        });
+      }
       // A real heading CAN contain further structure in principle, but this
       // collection only needs its font size and level -- same "don't
       // recurse further" reasoning as the /P branch above.

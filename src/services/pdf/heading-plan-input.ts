@@ -1,0 +1,105 @@
+/**
+ * Reads what buildHeadingPlan (heading-plan.ts) needs from a parsed PDF: the
+ * text layer as same-size blocks per page, the source's own tagged headings,
+ * and the Contents rows. Called once per job, on the ORIGINAL upload.
+ */
+
+import type { ParsedPDF } from './pdf-parser.service';
+import { logger } from '../../lib/logger';
+import { collectHeadingStyleData } from './heading-style-classifier';
+import { groupLines, toTextRuns, CONTENTS_HEADING, type Line } from './title-page-text';
+import { decodePageContent } from './pdf-content-stream-io';
+import { extractTocRowCandidates } from './toc-entry-extractor';
+import type { PlanInput, TextBlock, TaggedHeading } from './heading-plan';
+
+/** A Contents page is looked for in the front matter only. */
+const CONTENTS_SCAN_PAGES = 40;
+/** A page continues the Contents while it yields at least this many rows. */
+const MIN_ROWS_PER_CONTENTS_PAGE = 2;
+const PAGE_BATCH_SIZE = 10;
+/** Consecutive same-size lines this close (in line heights) form one block. */
+const BLOCK_MAX_LINE_GAP = 1.8;
+const SAME_SIZE_PT = 0.3;
+
+/** Same-size consecutive lines on one page, joined into blocks. */
+export function linesToBlocks(page: number, lines: Line[]): TextBlock[] {
+  const blocks: Array<TextBlock & { lastY: number }> = [];
+  for (const line of lines) {
+    const last = blocks[blocks.length - 1];
+    if (last && Math.abs(last.size - line.size) <= SAME_SIZE_PT && last.lastY - line.y <= line.size * BLOCK_MAX_LINE_GAP) {
+      last.text = `${last.text} ${line.text}`;
+      last.lastY = line.y;
+    } else {
+      blocks.push({ page, text: line.text, size: line.size, lastY: line.y });
+    }
+  }
+  return blocks.map(({ page: p, text, size }) => ({ page: p, text, size }));
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((p, q) => p - q);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+async function readPages(parsed: ParsedPDF): Promise<{ blocks: TextBlock[]; bodyFontSize: number }> {
+  const pdfjsDoc = parsed.pdfjsDoc;
+  const sizes: number[] = [];
+  const blocks: TextBlock[] = [];
+  for (let start = 1; start <= pdfjsDoc.numPages; start += PAGE_BATCH_SIZE) {
+    const nums = Array.from({ length: Math.min(PAGE_BATCH_SIZE, pdfjsDoc.numPages - start + 1) }, (_, k) => start + k);
+    const pages = await Promise.all(nums.map(async (n) => {
+      let page: Awaited<ReturnType<typeof pdfjsDoc.getPage>> | undefined;
+      try {
+        page = await pdfjsDoc.getPage(n);
+        return { n, items: (await page.getTextContent()).items };
+      } catch (err) {
+        logger.debug(`[HeadingPlan] could not read page ${n}: ${err instanceof Error ? err.message : String(err)}`);
+        return { n, items: [] };
+      } finally {
+        page?.cleanup();
+      }
+    }));
+    for (const { n, items } of pages) {
+      const runs = toTextRuns(items);
+      for (const r of runs) sizes.push(r.size);
+      blocks.push(...linesToBlocks(n, groupLines(runs)));
+    }
+  }
+  return { blocks, bodyFontSize: median(sizes) };
+}
+
+/** Contents rows from the first page headed "Contents" and the pages after it that still read as rows. */
+function readContents(parsed: ParsedPDF, blocks: TextBlock[]): { rows: string[]; lastPage: number } {
+  const first = blocks.find((b) => b.page <= CONTENTS_SCAN_PAGES && CONTENTS_HEADING.test(b.text));
+  if (!first) return { rows: [], lastPage: 0 };
+  const rows: string[] = [];
+  let lastPage = first.page;
+  for (let page = first.page; page <= parsed.pdfjsDoc.numPages; page++) {
+    let found: string[] = [];
+    try {
+      const content = decodePageContent(parsed.pdfLibDoc, page);
+      found = content ? extractTocRowCandidates(content).map((r) => r.titleText) : [];
+    } catch (err) {
+      logger.debug(`[HeadingPlan] could not read Contents rows on page ${page}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (page > first.page && found.length < MIN_ROWS_PER_CONTENTS_PAGE) break;
+    rows.push(...found);
+    lastPage = page;
+  }
+  return { rows, lastPage };
+}
+
+export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
+  const { blocks, bodyFontSize } = await readPages(parsed);
+  const contents = readContents(parsed, blocks);
+  let taggedHeadings: TaggedHeading[] = [];
+  if (parsed.structure?.metadata?.isTagged) {
+    const { existingHeadings } = await collectHeadingStyleData(parsed);
+    taggedHeadings = existingHeadings
+      .filter((h) => h.pageNumber !== undefined && h.text)
+      .map((h) => ({ page: h.pageNumber!, text: h.text!, fontSize: h.fontSize, level: h.level }));
+  }
+  return { bodyFontSize, blocks, taggedHeadings, contentsRows: contents.rows, contentsLastPage: contents.lastPage };
+}

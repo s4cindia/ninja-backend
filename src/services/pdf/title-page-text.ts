@@ -38,7 +38,7 @@ const SUBTITLE_MAX_GAP_LINES = 3;
 const TITLE_MAX_LINE_GAP = 1.8;
 const MAX_TITLE_CHARS = 250;
 
-const CONTENTS_HEADING = /^\s*(table of )?contents\s*$/i;
+export const CONTENTS_HEADING = /^\s*(table of )?contents\s*$/i;
 /** An edition line ("Sixth Edition") is appended with a comma, not a colon. */
 /** A credit line: never part of the title, however large it is set. */
 const CREDIT_LINE = /^(by|edited by|written by|compiled by|translated by)\b/i;
@@ -53,7 +53,7 @@ export interface TextRun {
   hasEOL: boolean;
 }
 
-interface Line {
+export interface Line {
   text: string;
   y: number;
   size: number;

@@ -291,6 +291,11 @@ model Job {
   remediationCycleLockedAt DateTime?
   remediationCycleLockedBy String?
   remediationCycleSource   String?
+
+  // Document-level heading plan (src/services/pdf/heading-plan.ts): chapter
+  // openers, chapter-number labels and font-size levels, built once from
+  // the original upload and applied identically in every remediation round.
+  headingPlan Json?
   remediationCycleCounter  Int       @default(0)
 
   validationResults      ValidationResult[]
