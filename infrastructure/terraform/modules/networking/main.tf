@@ -290,3 +290,34 @@ resource "aws_security_group" "redis" {
     Name = "ninja-${var.environment}-redis-sg"
   }
 }
+
+# 443 ingress from the CloudFront edge network, in its own group: the
+# origin-facing prefix list counts each of its entries against the per-group
+# rule quota, so it can't share the 80 group (see aws_security_group.alb).
+resource "aws_security_group" "alb_https" {
+  count = var.alb_https_ingress_enabled ? 1 : 0
+
+  name_prefix = "ninja-${var.environment}-alb-https-sg-"
+  description = "HTTPS ingress to the ALB from the CloudFront edge network only."
+  vpc_id      = aws_vpc.this.id
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  tags = {
+    Name = "ninja-${var.environment}-alb-https-sg"
+  }
+}
+
+resource "aws_security_group_rule" "alb_https_from_cloudfront" {
+  count = var.alb_https_ingress_enabled ? 1 : 0
+
+  type              = "ingress"
+  from_port         = 443
+  to_port           = 443
+  protocol          = "tcp"
+  security_group_id = aws_security_group.alb_https[0].id
+  prefix_list_ids   = [data.aws_ec2_managed_prefix_list.cloudfront_origin_facing.id]
+  description       = "HTTPS from CloudFront edges only"
+}

@@ -25,3 +25,7 @@ output "rds_security_group_id" {
 output "redis_security_group_id" {
   value = aws_security_group.redis.id
 }
+
+output "alb_https_security_group_ids" {
+  value = aws_security_group.alb_https[*].id
+}

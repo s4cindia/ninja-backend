@@ -29,3 +29,9 @@ variable "app_port" {
   type        = number
   default     = 3000
 }
+
+variable "alb_https_ingress_enabled" {
+  description = "Create the ALB's 443-ingress security group (CloudFront edges only)."
+  type        = bool
+  default     = false
+}
