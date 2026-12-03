@@ -312,17 +312,6 @@ export class PdfContrastValidator {
   name = 'PdfContrastValidator';
   static readonly IS_IMPLEMENTED = true;
 
-  private issueCounter = 0;
-  // Cross-page recurrence tracking (see buildSignature/SUSPECT_PAGE_THRESHOLD
-  // above) -- signature -> number of DISTINCT prior pages it's been seen on.
-  // Reset per validate() call; incremented once per page (not per item) in
-  // scorePageContrast, after that page's items are fully processed. Read and
-  // written ONLY by scorePageContrast (Stage B, below), which runs
-  // sequentially in page order for exactly this reason -- see validate()'s
-  // own Stage A/B comment for why this field can't be touched by the
-  // parallel render pool (Stage A).
-  private backgroundSignatureCounts = new Map<string, number>();
-
   // Serializes copyPages-based single-page extraction (extractSinglePageBuffer
   // below) against every OTHER concurrent extraction on the SAME pdfLibDoc --
   // same reasoning and pattern as PdfContrastWriterService's own docLocks
@@ -390,8 +379,25 @@ export class PdfContrastValidator {
     const parsedPdf = parsed.parsedPdf;
 
     logger.info('[PdfContrastValidator] Starting contrast validation...');
-    this.issueCounter = 0;
-    this.backgroundSignatureCounts = new Map();
+    // Local to THIS validate() call (2026-12-03 follow-up to the #952
+    // acceptance finding documented in pdf-contrast-validator-concurrent-
+    // documents.test.ts): issueCounter used to be an instance field, reset
+    // here but otherwise shared -- two validate() calls racing on the same
+    // pdfContrastValidator singleton would pool their recurrence counts
+    // together. Not production-reachable (pdf-audit.service.ts always
+    // constructs a fresh instance per job), but with #952's render pool now
+    // live, making this state genuinely per-call removes the hazard
+    // structurally rather than resting on that call-site guarantee.
+    // backgroundSignatureCounts -- signature -> number of DISTINCT prior
+    // pages it's been seen on (see buildSignature/SUSPECT_PAGE_THRESHOLD
+    // above) -- incremented once per page (not per item) in
+    // scorePageContrast, after that page's items are fully processed. Read
+    // and written ONLY by scorePageContrast (Stage B, below), which runs
+    // sequentially in page order for exactly this reason -- see the Stage
+    // A/B comment below for why this state can't be touched by the
+    // parallel render pool (Stage A).
+    const issueCounterState = { value: 0 };
+    const backgroundSignatureCounts = new Map<string, number>();
 
     const issues: AuditIssue[] = [];
     const cap = pdfConfig.maxContrastPages;
@@ -437,9 +443,9 @@ export class PdfContrastValidator {
     // for the 17-minute incident above.
     //
     // Stage B (scorePageContrast) stays sequential, strictly in page order,
-    // because it reads and writes this.backgroundSignatureCounts -- a
-    // genuinely cross-page, order-dependent accumulator (see that field's
-    // own doc comment) that an unordered worker pool would corrupt: it
+    // because it reads and writes backgroundSignatureCounts above -- a
+    // genuinely cross-page, order-dependent accumulator (see its own
+    // declaration comment) that an unordered worker pool would corrupt: it
     // decides whether a repeated background color is excluded as a
     // page-template element based on how many DISTINCT EARLIER pages
     // already carried it, which only means something if pages are folded in
@@ -473,7 +479,7 @@ export class PdfContrastValidator {
         if (rendered === undefined) break; // not rendered yet -- wait for it
         if (rendered !== null) {
           try {
-            issues.push(...this.scorePageContrast(rendered));
+            issues.push(...this.scorePageContrast(rendered, issueCounterState, backgroundSignatureCounts));
           } catch (err) {
             logger.warn(
               `[PdfContrastValidator] Page ${rendered.page.pageNumber} failed to score (non-fatal): ` +
@@ -546,9 +552,15 @@ export class PdfContrastValidator {
    * backgroundSignatureCounts' own doc comment for why this is the one
    * piece of state in this validator that's genuinely cross-page and
    * order-dependent, so it can't be folded into Stage A's parallel render
-   * pool above.
+   * pool above. issueCounterState/backgroundSignatureCounts are owned by
+   * the CALLER's validate() invocation (local, not instance fields) --
+   * this method only ever mutates the ones it's handed.
    */
-  private scorePageContrast(rendered: ContrastPageRenderResult): AuditIssue[] {
+  private scorePageContrast(
+    rendered: ContrastPageRenderResult,
+    issueCounterState: { value: number },
+    backgroundSignatureCounts: Map<string, number>
+  ): AuditIssue[] {
     const { page, data, cw, ch, textItems, styles, artifactTextItemIndices, allItemBoxes, viewportTransform, contentStream } = rendered;
 
     const issues: AuditIssue[] = [];
@@ -680,7 +692,7 @@ export class PdfContrastValidator {
       const otherTextBoxes = allItemBoxes.filter(
         (b, i): b is { x: number; y: number; w: number; h: number } => b !== null && i !== textItemIndex
       );
-      const bgSample = this.sampleBackgroundRobust(data, canvasX, top, itemW, itemH, cw, ch, undefined, this.backgroundSignatureCounts, otherTextBoxes);
+      const bgSample = this.sampleBackgroundRobust(data, canvasX, top, itemW, itemH, cw, ch, undefined, backgroundSignatureCounts, otherTextBoxes);
       if (!bgSample) continue;
       const bgColor = bgSample.color;
       signaturesSeenThisPage.add(bgSample.signature);
@@ -729,7 +741,7 @@ export class PdfContrastValidator {
 
       if (noDetectableInk) {
         issues.push({
-          id: `contrast-${++this.issueCounter}`,
+          id: `contrast-${++issueCounterState.value}`,
           source: 'contrast-validator',
           severity: 'serious',
           code: 'COLOR-CONTRAST',
@@ -756,7 +768,7 @@ export class PdfContrastValidator {
       if (ratio < threshold) {
         const severity: AuditIssue['severity'] = ratio < 3.0 ? 'critical' : 'serious';
         issues.push({
-          id: `contrast-${++this.issueCounter}`,
+          id: `contrast-${++issueCounterState.value}`,
           source: 'contrast-validator',
           severity,
           code: 'COLOR-CONTRAST',
@@ -792,7 +804,7 @@ export class PdfContrastValidator {
     // fully processed (see the call site above): a signature only excludes
     // a candidate once it's recurred on prior pages, never the current one.
     for (const signature of signaturesSeenThisPage) {
-      this.backgroundSignatureCounts.set(signature, (this.backgroundSignatureCounts.get(signature) ?? 0) + 1);
+      backgroundSignatureCounts.set(signature, (backgroundSignatureCounts.get(signature) ?? 0) + 1);
     }
 
     return issues;
