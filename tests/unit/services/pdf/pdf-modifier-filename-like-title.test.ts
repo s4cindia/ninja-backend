@@ -10,7 +10,7 @@
  * title in window title" (Matterhorn 06-001).
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFBool, PDFRawStream } from 'pdf-lib';
 import { pdfModifierService, isFilenameLike } from '../../../../src/services/pdf/pdf-modifier.service';
 
 describe('isFilenameLike', () => {
@@ -32,6 +32,24 @@ describe('isFilenameLike', () => {
     expect(isFilenameLike('9791090636071')).toBe(true); // long digit-only code
   });
 
+  it('recognizes a job file stem: underscore-joined tokens with a long digit run (QC F-01)', () => {
+    expect(isFilenameLike('Name_123456_9780306406157')).toBe(true);
+    expect(isFilenameLike('Book_123456_draft')).toBe(true);
+    expect(isFilenameLike('Title_12345')).toBe(true);
+  });
+
+  it('recognizes an ISBN-13 inside a title string', () => {
+    expect(isFilenameLike('9780306406157 print')).toBe(true);
+    expect(isFilenameLike('Rivers-9791090636071')).toBe(true);
+  });
+
+  it('does not flag real titles that contain numbers or underscores', () => {
+    expect(isFilenameLike('1984')).toBe(false);
+    expect(isFilenameLike('Rivers of the World, 2nd Edition (2026)')).toBe(false);
+    expect(isFilenameLike('Field_Notes')).toBe(false);
+    expect(isFilenameLike('Population 12345 and Beyond')).toBe(false);
+  });
+
   it('does not flag a genuinely meaningful title', () => {
     expect(isFilenameLike('A Field Guide to Rivers')).toBe(false);
     expect(isFilenameLike('The Fundamentals of River Ecology')).toBe(false);
@@ -51,6 +69,42 @@ describe('deriveAndSetTitle', () => {
     // No H1 in this minimal test doc's structure tree -- falls through to the filename stem.
     expect(doc.getTitle()).toBe('fallback-filename-stem');
     expect(doc.getTitle()).not.toBe('9780306406157_PRINT.indd');
+  });
+
+  it('prefers the title page over the filename stem, and sets Info, XMP and DisplayDocTitle', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    doc.setTitle('Name_123456_9780306406157');
+
+    const result = await pdfModifierService.deriveAndSetTitle(doc, 'Name_123456_9780306406157', {
+      titlePageTitle: 'A Field Guide to Rivers: Crossings, Currents and Floods',
+    });
+
+    expect(result.success).toBe(true);
+    expect(doc.getTitle()).toBe('A Field Guide to Rivers: Crossings, Currents and Floods');
+    const prefs = doc.catalog.lookup(PDFName.of('ViewerPreferences'), PDFDict);
+    expect(prefs.get(PDFName.of('DisplayDocTitle'))).toBe(PDFBool.True);
+    const xmp = doc.context.lookup(doc.catalog.get(PDFName.of('Metadata'))!, PDFRawStream);
+    expect(Buffer.from(xmp.contents).toString('utf8')).toContain('A Field Guide to Rivers: Crossings, Currents and Floods');
+  });
+
+  it('ignores a title-page title that is itself a file name', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+
+    await pdfModifierService.deriveAndSetTitle(doc, 'stem', { titlePageTitle: 'Book_123456_draft' });
+
+    expect(doc.getTitle()).toBe('stem');
+  });
+
+  it('keeps an existing real title even when a title-page title is offered', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    doc.setTitle('River Ecology');
+
+    await pdfModifierService.deriveAndSetTitle(doc, 'stem', { titlePageTitle: 'Something Else' });
+
+    expect(doc.getTitle()).toBe('River Ecology');
   });
 
   it('keeps an already-meaningful existing title untouched', async () => {

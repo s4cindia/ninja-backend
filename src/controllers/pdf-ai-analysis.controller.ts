@@ -742,6 +742,10 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'list-nested-l-fix') {
         const r = repairNestedListsInItems(doc);
         modification = { success: r.success, description: r.description, error: r.error };
+      } else if (suggestionType === 'document-title-fix') {
+        modification = value
+          ? await pdfModifierService.setDocumentTitle(doc, value)
+          : { success: false, description: 'No title to set', error: 'document-title-fix has no value' };
       } else if (suggestionType === 'display-doc-title-fix') {
         modification = await pdfModifierService.setDisplayDocTitle(doc, true);
       } else if (suggestionType === 'font-tounicode-synthesis-fix') {

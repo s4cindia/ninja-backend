@@ -13,6 +13,7 @@ import { remediationCycleLockService } from '../../services/pdf/remediation-cycl
 import { pdfModifierService } from '../../services/pdf/pdf-modifier.service';
 import { pdfStructureWriterService } from '../../services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../services/pdf/pdf-parser.service';
+import { readTitlePageTitle } from '../../services/pdf/title-page-text';
 import { fileStorageService } from '../../services/storage/file-storage.service';
 import { aiConfig } from '../../config/ai.config';
 import { pdfConfig } from '../../config/pdf.config';
@@ -396,7 +397,8 @@ async function processPdfAccessibility(
 
       if (hasMissingTitle) {
         const fileNameStem = fileName.replace(/\.pdf$/i, '');
-        const result = await pdfModifierService.deriveAndSetTitle(autoFixDoc, fileNameStem);
+        const titlePageTitle = await readTitlePageTitle(auditBuffer, fileName);
+        const result = await pdfModifierService.deriveAndSetTitle(autoFixDoc, fileNameStem, { titlePageTitle });
         logger.info(`[PDF Worker] Auto-derived title for job ${dbJobId}: ${result.success}, value: ${result.after}`);
         if (result.success) autoFixApplied = true;
       }

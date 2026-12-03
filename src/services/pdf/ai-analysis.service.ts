@@ -25,6 +25,7 @@ import { pdfConfig } from '../../config/pdf.config';
 import { fileStorageService } from '../storage/file-storage.service';
 import { PDFDict, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt } from './pdf-modifier.service';
+import { findTitlePageTitle } from './title-page-text';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -464,6 +465,9 @@ const PDFUA_IDENTIFIER_CODES = new Set(['PDFUA-IDENTIFIER-MISSING', 'MATTERHORN-
 // marked as artifact"). See setDisplayDocTitle's own doc comment
 // (pdf-modifier.service.ts) for the full mislabeling history.
 const DISPLAY_DOC_TITLE_CODES = new Set(['MATTERHORN-07-001', 'MATTERHORN-07-002']);
+// Missing or filename-like document title (pdf-structure.validator.ts). QC
+// finding F-01: set once after the audit and never revisited in later rounds.
+const DOCUMENT_TITLE_CODES = new Set(['WCAG-2.4.2']);
 // pdf-font-tounicode.validator.ts's own real finding: a simple font
 // (Type1/TrueType/MMType1/Type3) actually used on some page carries no
 // /ToUnicode CMap at all -- Matterhorn CP10-001. One document-level issue
@@ -2586,6 +2590,38 @@ class AiAnalysisService {
 
   // ─── Dispatcher ─────────────────────────────────────────────────────────────
 
+  /**
+   * WCAG-2.4.2 (missing or filename-like title): the title page's title, else
+   * the first H1's text. Declines to guidance when neither exists, rather
+   * than setting another file name.
+   */
+  private async analyzeDocumentTitle(parsed: PdfParseResult): Promise<AiSuggestionResult> {
+    const fromTitlePage = parsed.parsedPdf?.pdfjsDoc ? await findTitlePageTitle(parsed.parsedPdf.pdfjsDoc) : null;
+    const fromH1 = !fromTitlePage && parsed.parsedPdf?.pdfLibDoc ? pdfModifierService.extractFirstH1Text(parsed.parsedPdf.pdfLibDoc) : null;
+    const title = fromTitlePage?.title ?? fromH1;
+    if (!title) {
+      return {
+        suggestionType: 'document-title-fix',
+        guidance: "No title page or first heading to take the title from. Set the book's title in Document Properties (and Initial View: Show Document Title).",
+        confidence: 0.5,
+        rationale: 'No title text found on the first pages or in a first H1',
+        model: 'rule-based',
+        applyMode: 'guidance-only',
+      };
+    }
+    return {
+      suggestionType: 'document-title-fix',
+      value: title,
+      guidance: 'The document title will be set (Info, XMP dc:title) and shown in the title bar.',
+      confidence: fromTitlePage ? 0.9 : 0.7,
+      rationale: fromTitlePage
+        ? `Largest text on page ${fromTitlePage.page} of the front matter (${fromTitlePage.ratio.toFixed(1)}x body size)`
+        : "The first H1's ActualText/Alt",
+      model: 'rule-based',
+      applyMode: 'apply-to-pdf',
+    };
+  }
+
   private async dispatchIssue(
     issue: AuditIssue,
     parsed: PdfParseResult,
@@ -3241,6 +3277,10 @@ class AiAnalysisService {
     if (HEADING_STYLE_MISMATCH_CODES.has(code)) {
       if (!parsed.parsedPdf) return null;
       return this.analyzeHeadingStyleMismatch(issue, parsed.parsedPdf, jobId, fileName);
+    }
+
+    if (DOCUMENT_TITLE_CODES.has(code)) {
+      return this.analyzeDocumentTitle(parsed);
     }
 
     if (DISPLAY_DOC_TITLE_CODES.has(code)) {
@@ -6502,7 +6542,7 @@ class AiAnalysisService {
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -7031,6 +7071,10 @@ class AiAnalysisService {
         } else if (suggestionType === 'list-nested-l-fix') {
           const r = repairNestedListsInItems(doc);
           modification = { success: r.success, description: r.description, error: r.error };
+        } else if (suggestionType === 'document-title-fix') {
+          modification = value
+            ? await pdfModifierService.setDocumentTitle(doc, value)
+            : { success: false, description: 'No title to set', error: 'document-title-fix has no value' };
         } else if (suggestionType === 'display-doc-title-fix') {
           modification = await pdfModifierService.setDisplayDocTitle(doc, true);
         } else if (suggestionType === 'font-tounicode-synthesis-fix') {
