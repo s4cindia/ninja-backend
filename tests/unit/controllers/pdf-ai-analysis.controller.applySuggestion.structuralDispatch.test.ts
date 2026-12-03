@@ -69,6 +69,7 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'already tagged',
   isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
+  PUBLISHER_OUTLINE_KEPT_REASON: "The publisher's own outline is kept (declining to overwrite automatically)",
 }));
 
 const { structResult } = vi.hoisted(() => ({

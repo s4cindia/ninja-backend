@@ -245,6 +245,9 @@ export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already insid
 const DECLINED_EXISTING_ALT_REASON_MARKER = 'declining to overwrite automatically';
 export const isDeclinedExistingOverwrite = (reason: string | undefined): boolean =>
   reason?.includes(DECLINED_EXISTING_ALT_REASON_MARKER) ?? false;
+/** QC Theme C3: bookmark-generate declined on a publisher's own outline. It
+ *  carries the marker above, so both apply paths end it not-applicable. */
+export const PUBLISHER_OUTLINE_KEPT_REASON = `The publisher's own outline is kept (${DECLINED_EXISTING_ALT_REASON_MARKER})`;
 
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
@@ -7115,7 +7118,7 @@ class AiAnalysisService {
           // decline text carries isDeclinedExistingOverwrite's marker, so the
           // issue ends not-applicable rather than failed or retried.
           if (publisherOutlineKept) {
-            modification = { success: false, error: "The publisher's own outline is kept (declining to overwrite automatically)" };
+            modification = { success: false, error: PUBLISHER_OUTLINE_KEPT_REASON };
           } else {
             try {
               parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);

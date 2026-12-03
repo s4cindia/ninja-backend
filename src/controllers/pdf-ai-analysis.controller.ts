@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -591,7 +591,7 @@ export class PdfAiAnalysisController {
         // QC Theme C3: a publisher's own outline is never replaced (same
         // decline as the bulk apply path; ends not-applicable below).
         if (pdfStructureWriterService.isPublisherOutline(doc, (await getHeadingPlan(jobId, fileName))?.sourceHasOutline)) {
-          modification = { success: false, error: "The publisher's own outline is kept (declining to overwrite automatically)" };
+          modification = { success: false, error: PUBLISHER_OUTLINE_KEPT_REASON };
         } else {
           try {
             parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);
