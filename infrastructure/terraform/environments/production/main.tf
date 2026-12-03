@@ -345,7 +345,9 @@ module "ecs_worker" {
   # configuration that just OOM-killed staging twice.
   cpu    = 4096
   memory = 16384
-  # Raised from 1 on 2026-10-19 to match staging's own scale-out, for the
+  # Task count: var.worker_desired_count, 1 until go-live (matches the live
+  # service), 2 at go-live in its own PR + apply. Why 2 at go-live: it was
+  # raised from 1 on 2026-10-19 to match staging's own scale-out, for the
   # same reasoning as the cpu/memory bump's own comment above: the
   # concurrency budget (PdfConcurrencyBudget, see pdf-batch.config.ts) is
   # scoped per-TENANT, not per-container, so a single worker task was a hard
@@ -357,7 +359,7 @@ module "ecs_worker" {
   # this file's own memory bump was a response to. This only adds a second
   # container for BullMQ to distribute work across; one tenant's own large
   # items still serialize against each other exactly as before.
-  desired_count  = 2
+  desired_count  = var.worker_desired_count
   s3_bucket_name = module.storage.bucket_name
   command        = local.app_command
   # Deliberately NOT including staging's YOLO_SERVICE_URL/YOLO_WARM_*_HOUR_IST
