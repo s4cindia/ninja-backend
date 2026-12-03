@@ -48,7 +48,7 @@ import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } 
 import { normalizeForComparison } from './validators/pdf-header-footer-content.validator';
 import { findStructureParentMismatches } from './structure-parent-mismatch';
 import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
-import { findTablesInParagraphs } from './table-in-paragraph';
+import { findTablesInParagraphs, type TableInParagraph } from './table-in-paragraph';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { extractTocRowCandidates, type TocRowCandidate } from './toc-entry-extractor';
 import { buildContentIdBBoxMap, type ContentIdMaps } from '../zone-extractor/tagged-pdf-extractor';
@@ -3888,20 +3888,42 @@ export class PdfStructureWriterService {
    *
    * A table without its own /Pg inherited the page from the wrapper, so
    * the wrapper's /Pg is copied onto it. An indirect /K array in the
-   * parent is updated in place.
+   * parent is updated in place (struct elements own their /K; a /K array
+   * shared between two elements would be malformed and is not handled).
+   *
+   * `precomputed` is the round's own findTablesInParagraphs result,
+   * computed once (a title can have 100+ of these, and a full tree walk per
+   * issue cost seconds a round). Its target is re-checked cheaply against
+   * the current tree -- the wrapper is still in its parent's /K and still
+   * holds exactly those tables -- and a target an earlier fix in the same
+   * round changed fails with the "Stale batch result:" prefix, like
+   * fixDuplicateFigureTiles. Without it (single-suggestion apply), the
+   * tree is walked fresh.
    */
-  fixTableInParagraph(doc: PDFDocument, issue: AuditIssue): FixResult {
+  fixTableInParagraph(doc: PDFDocument, issue: AuditIssue, precomputed?: TableInParagraph[]): FixResult {
     const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
     const match = issue.element ? /^table-in-paragraph_r(\d+)$/.exec(issue.element) : null;
     if (!match) return fail(`Unrecognized element id "${issue.element}"`);
     const objectNumber = parseInt(match[1], 10);
 
-    const target = findTablesInParagraphs(doc).find((v) => v.paragraphRef.objectNumber === objectNumber);
+    const target = (precomputed ?? findTablesInParagraphs(doc)).find((v) => v.paragraphRef.objectNumber === objectNumber);
     if (!target) return fail(`Could not re-confirm a table inside paragraph object ${objectNumber} -- may already be fixed, or the document changed`);
     if (!target.autoFixable) return fail('Not auto-fixable -- the paragraph has content of its own beside the table, carries its own attributes, or its parent cannot hold a table directly');
 
     const parent = doc.context.lookup(target.parentRef);
     if (!(parent instanceof PDFDict)) return fail("The paragraph's parent does not resolve to a dictionary");
+    if (precomputed) {
+      const refNumbers = (value: unknown): number[] => {
+        const resolved = value instanceof PDFRef ? doc.context.lookup(value) : value;
+        const items = resolved instanceof PDFArray ? resolved.asArray() : value === undefined ? [] : [value];
+        return items.map((item) => (item instanceof PDFRef ? item.objectNumber : -1));
+      };
+      const wrapperNow = doc.context.lookup(target.paragraphRef);
+      const stillThere = refNumbers(parent.get(PDFName.of('K'))).includes(objectNumber);
+      const sameTables = wrapperNow instanceof PDFDict &&
+        refNumbers(wrapperNow.get(PDFName.of('K'))).join(',') === target.tableRefs.map((r) => r.objectNumber).join(',');
+      if (!stillThere || !sameTables) return fail(`Stale batch result: paragraph object ${objectNumber} changed earlier in this round`);
+    }
 
     const k = parent.get(PDFName.of('K'));
     const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;

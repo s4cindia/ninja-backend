@@ -27,6 +27,9 @@
  *     that cannot hold a /Table, is flagged for manual review, never
  *     auto-fixed: splitting a paragraph's content is a judgment call.
  *
+ * Out of scope: a /Table reached through another element inside the /P
+ * (P > Span > Table, P > Sect > Table). Only a direct child is detected.
+ *
  * findTablesInParagraphs is the single source of truth, shared by
  * pdf-table-in-paragraph.validator.ts and
  * PdfStructureWriterService.fixTableInParagraph (re-run fresh at apply

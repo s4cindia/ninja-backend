@@ -33,6 +33,7 @@ import { plannedLevel } from './heading-plan';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
+import { findTablesInParagraphs } from './table-in-paragraph';
 import { createFloatInterruptionBatch, orderFloatSuggestionsByContent } from './reading-order-float-batch';
 import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
 import {
@@ -6743,6 +6744,9 @@ class AiAnalysisService {
       duplicateFigureTilesGroups = await findDuplicateFigureTiles(doc);
     }
 
+    // QC F-15: same once-per-round batch; fixTableInParagraph re-checks each target.
+    const tablesInParagraphs = approved.some(a => a.suggestionType === 'table-in-paragraph-fix') ? findTablesInParagraphs(doc) : [];
+
     const headerFooterVaryingIssues = approved.filter(a => a.suggestionType === 'header-footer-varying-artifact-fix');
     let headerFooterVaryingCandidates: VaryingHeaderFooterCandidate[] = [];
     if (headerFooterVaryingIssues.length > 0) {
@@ -7193,7 +7197,7 @@ class AiAnalysisService {
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'table-in-paragraph-fix') {
           // Struct-tree-only (QC F-15) -- see fixTableInParagraph's own doc comment.
-          const result = pdfStructureWriterService.fixTableInParagraph(doc, originalIssue);
+          const result = pdfStructureWriterService.fixTableInParagraph(doc, originalIssue, tablesInParagraphs);
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'span-illegal-nesting-fix') {
           // Struct-tree-only (dissolve Span, promote children, fix /P) --

@@ -176,6 +176,33 @@ describe('fixTableInParagraph', () => {
     expect(kidObjectNumbers(t.sect)).toEqual(before);
   });
 
+  it('applies a whole round from one precomputed batch', async () => {
+    const t = await build();
+    const wrapper2 = el(t.doc, 'P', t.sectRef);
+    const table2 = el(t.doc, 'Table', wrapper2.ref);
+    setKids(wrapper2.dict, [table2.ref]);
+    setKids(t.sect, [t.before, t.paragraph, t.after, wrapper2.ref]);
+    const batch = findTablesInParagraphs(t.doc);
+    expect(batch).toHaveLength(2);
+
+    expect(pdfStructureWriterService.fixTableInParagraph(t.doc, issueFor(t.paragraph), batch).success).toBe(true);
+    expect(pdfStructureWriterService.fixTableInParagraph(t.doc, issueFor(wrapper2.ref), batch).success).toBe(true);
+
+    expect(kidObjectNumbers(t.sect)).toEqual([t.before.objectNumber, t.table.objectNumber, t.after.objectNumber, table2.ref.objectNumber]);
+    expect(findTablesInParagraphs(t.doc)).toEqual([]);
+  });
+
+  it('reports a batch target changed earlier in the round as stale', async () => {
+    const t = await build();
+    const batch = findTablesInParagraphs(t.doc);
+    pdfStructureWriterService.fixTableInParagraph(t.doc, issueFor(t.paragraph));
+
+    const r = pdfStructureWriterService.fixTableInParagraph(t.doc, issueFor(t.paragraph), batch);
+
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^Stale batch result:/);
+  });
+
   it('declines a second apply once the table has been lifted', async () => {
     const t = await build();
     pdfStructureWriterService.fixTableInParagraph(t.doc, issueFor(t.paragraph));
