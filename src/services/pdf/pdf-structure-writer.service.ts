@@ -3924,6 +3924,9 @@ export class PdfStructureWriterService {
         refNumbers(wrapperNow.get(PDFName.of('K'))).join(',') === target.tableRefs.map((r) => r.objectNumber).join(',');
       if (!stillThere || !sameTables) return fail(`Stale batch result: paragraph object ${objectNumber} changed earlier in this round`);
     }
+    // Resolve every table before changing anything, so a decline never leaves a half-edited tree.
+    const tables = target.tableRefs.map((ref) => doc.context.lookup(ref));
+    if (!tables.every((t) => t instanceof PDFDict)) return fail('A table under the paragraph does not resolve to a dictionary');
 
     const k = parent.get(PDFName.of('K'));
     const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
@@ -3939,9 +3942,7 @@ export class PdfStructureWriterService {
     }
     const wrapper = doc.context.lookup(target.paragraphRef);
     const wrapperPg = wrapper instanceof PDFDict ? wrapper.get(PDFName.of('Pg')) : undefined;
-    for (const tableRef of target.tableRefs) {
-      const table = doc.context.lookup(tableRef);
-      if (!(table instanceof PDFDict)) continue;
+    for (const table of tables as PDFDict[]) {
       table.set(PDFName.of('P'), target.parentRef);
       if (wrapperPg !== undefined && table.get(PDFName.of('Pg')) === undefined) table.set(PDFName.of('Pg'), wrapperPg);
     }
@@ -3952,7 +3953,7 @@ export class PdfStructureWriterService {
       issueId: issue.id,
       success: true,
       before: `/Table nested inside /P (object ${objectNumber})`,
-      after: `Paragraph wrapper removed -- table directly under /${where}`,
+      after: `Paragraph wrapper removed (with its layout-only attributes) -- table directly under /${where}`,
     };
   }
 
