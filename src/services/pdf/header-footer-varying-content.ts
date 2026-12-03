@@ -59,6 +59,20 @@ export interface VaryingHeaderFooterCandidate {
   /** First MCID's own device-space anchor (bottom-left origin). */
   x: number;
   y: number;
+  /**
+   * True if this candidate's own struct element's /S tag -- resolved
+   * through /RoleMap when it's a custom tag -- is a heading (/H or
+   * /H1-/H9), OR if ANY ancestor on the path from StructTreeRoot down to
+   * this element resolves to a heading (e.g. this candidate is a bare-MCID
+   * /Span nested inside a real /H1). Added for the FIXED (single,
+   * unchanging-text) running-head detection pass in
+   * pdf-header-footer-content.validator.ts: that pass auto-applies (no
+   * human click required, unlike the per-chapter-varying pass below), so it
+   * needs to exclude a genuine heading occurrence of the same text (e.g. a
+   * chapter title repeated as its own page's real section heading, not just
+   * as decorative margin furniture) from being swept up and destroyed.
+   */
+  isHeadingOccurrence: boolean;
 }
 
 /** Minimal PDF literal-string (`(...)`) escape decoder -- same scope as pdf-header-footer-content.validator.ts's own (unexported) decodeLiteralString, duplicated per this codebase's established preference for isolated per-feature helpers. */
@@ -156,6 +170,36 @@ function getStructTreeRoot(doc: PDFDocument): PDFDict | undefined {
   return resolved instanceof PDFDict ? resolved : undefined;
 }
 
+const HEADING_ROLE_RE = /^\/H[1-9]?$/;
+
+/** StructTreeRoot's own /RoleMap (custom tag name -> standard type name, both as PDFName `.toString()` strings, e.g. "/ChapterTitle" -> "/H1"), or an empty map if absent. */
+function getRoleMap(doc: PDFDocument, structRoot: PDFDict): Map<string, string> {
+  const map = new Map<string, string>();
+  const raw = structRoot.get(PDFName.of('RoleMap'));
+  const resolved = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
+  if (resolved instanceof PDFDict) {
+    for (const [key, value] of resolved.entries()) {
+      const valResolved = value instanceof PDFRef ? doc.context.lookup(value) : value;
+      if (valResolved instanceof PDFName) {
+        map.set(key.toString(), valResolved.toString());
+      }
+    }
+  }
+  return map;
+}
+
+/** Resolves `raw` through `roleMap` (iteratively, cycle-guarded -- a custom tag can map to another custom tag before reaching a standard one) and reports whether the final, or any intermediate, resolution is a heading. */
+function resolvesToHeading(raw: string, roleMap: Map<string, string>): boolean {
+  let current = raw;
+  const seen = new Set<string>();
+  while (true) {
+    if (HEADING_ROLE_RE.test(current)) return true;
+    if (seen.has(current) || !roleMap.has(current)) return false;
+    seen.add(current);
+    current = roleMap.get(current)!;
+  }
+}
+
 /**
  * Real incident, 2026-11-28: T2 (377 pages) averaged ~38s per
  * header-footer-varying-artifact-fix apply call -- this function's own
@@ -173,6 +217,7 @@ export async function findVaryingHeaderFooterCandidates(doc: PDFDocument): Promi
   const structRoot = getStructTreeRoot(doc);
   if (!structRoot) return [];
 
+  const roleMap = getRoleMap(doc, structRoot);
   const pageByRef = new Map<string, number>();
   doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
 
@@ -207,10 +252,16 @@ export async function findVaryingHeaderFooterCandidates(doc: PDFDocument): Promi
     return out;
   }
 
-  async function visit(ref: PDFRef, dict: PDFDict): Promise<void> {
+  async function visit(ref: PDFRef, dict: PDFDict, ancestorIsHeading: boolean): Promise<void> {
     const key = ref.toString();
     if (visited.has(key)) return;
     visited.add(key);
+
+    const ownRoleTag = dict.get(PDFName.of('S'));
+    const ownRole = ownRoleTag ? ownRoleTag.toString() : null;
+    // Ancestor-or-own: a /Span nested inside a real /H1 is still a heading
+    // occurrence, even though the /Span's own /S is never itself H/H1-H9.
+    const isHeadingHere = ancestorIsHeading || (ownRole !== null && resolvesToHeading(ownRole, roleMap));
 
     const bareMcids = collectBareMcidsOnly(doc, dict);
     if (bareMcids) {
@@ -229,7 +280,7 @@ export async function findVaryingHeaderFooterCandidates(doc: PDFDocument): Promi
               const y = box.maxY; // device space is already bottom-left origin
               const region: 'header' | 'footer' | null = y >= headerBandStart ? 'header' : y <= footerBandEnd ? 'footer' : null;
               if (region) {
-                candidates.push({ ref, page, mcids: bareMcids, text, region, x: box.minX, y: box.maxY });
+                candidates.push({ ref, page, mcids: bareMcids, text, region, x: box.minX, y: box.maxY, isHeadingOccurrence: isHeadingHere });
               }
             }
           }
@@ -239,11 +290,11 @@ export async function findVaryingHeaderFooterCandidates(doc: PDFDocument): Promi
       return;
     }
 
-    for (const child of structChildren(dict)) await visit(child.ref, child.dict);
+    for (const child of structChildren(dict)) await visit(child.ref, child.dict, isHeadingHere);
   }
 
   for (const child of structChildren(structRoot)) {
-    await visit(child.ref, child.dict);
+    await visit(child.ref, child.dict, false);
   }
 
   return candidates;
