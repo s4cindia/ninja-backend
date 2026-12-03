@@ -346,6 +346,8 @@ const STRUCTURE_PARENT_MISMATCH_CODES = new Set(['STRUCTURE-ELEMENT-WRONG-PARENT
 // INTERRUPTION-MANUAL's and pdf-header-footer-content.validator.ts's own
 // established convention for this codebase's detect-only/manual-review codes.
 const SPAN_ILLEGAL_NESTING_CODES = new Set(['SPAN-ILLEGAL-NESTING']);
+// QC F-15: only the auto-fixable code; TABLE-IN-PARAGRAPH-MANUAL is not dispatched.
+const TABLE_IN_PARAGRAPH_CODES = new Set(['TABLE-IN-PARAGRAPH']);
 const DUPLICATE_FIGURE_TILES_CODES = new Set(['DUPLICATE-FIGURE-TILES']);
 // Purely mechanical, same posture as DUPLICATE_FIGURE_TILES_CODES above --
 // see pdf-hyphenated-line-break.validator.ts's own header comment.
@@ -3237,6 +3239,19 @@ class AiAnalysisService {
         guidance: 'This element\'s /P will be corrected to match its real, current parent in the structure tree.',
         confidence: 1.0,
         rationale: 'Mechanical structure-tree consistency fix -- no content judgment required',
+        model: 'rule-based',
+        applyMode: 'apply-to-pdf',
+      };
+    }
+
+    if (TABLE_IN_PARAGRAPH_CODES.has(code)) {
+      // QC F-15: mechanical struct-tree fix, re-confirmed fresh at apply time
+      // (findTablesInParagraphs) -- same treatment as span-illegal-nesting-fix below.
+      return {
+        suggestionType: 'table-in-paragraph-fix',
+        guidance: 'The paragraph wrapper around this table will be removed, and the table placed where it was, directly under its section.',
+        confidence: 1.0,
+        rationale: 'Mechanical struct-tree fix -- no content judgment required',
         model: 'rule-based',
         applyMode: 'apply-to-pdf',
       };
@@ -6856,7 +6871,7 @@ class AiAnalysisService {
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -7175,6 +7190,10 @@ class AiAnalysisService {
           // Struct-tree-only, single /P write -- see
           // fixStructureElementWrongParent's own doc comment.
           const result = pdfStructureWriterService.fixStructureElementWrongParent(doc, originalIssue);
+          modification = { success: result.success, description: result.after, error: result.error };
+        } else if (suggestionType === 'table-in-paragraph-fix') {
+          // Struct-tree-only (QC F-15) -- see fixTableInParagraph's own doc comment.
+          const result = pdfStructureWriterService.fixTableInParagraph(doc, originalIssue);
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'span-illegal-nesting-fix') {
           // Struct-tree-only (dissolve Span, promote children, fix /P) --

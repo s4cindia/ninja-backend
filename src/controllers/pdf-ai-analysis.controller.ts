@@ -648,6 +648,9 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'structure-parent-mismatch-fix') {
         const result = pdfStructureWriterService.fixStructureElementWrongParent(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
+      } else if (suggestionType === 'table-in-paragraph-fix') {
+        const result = pdfStructureWriterService.fixTableInParagraph(doc, originalIssue);
+        modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'span-illegal-nesting-fix') {
         const result = pdfStructureWriterService.fixSpanIllegalNesting(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };

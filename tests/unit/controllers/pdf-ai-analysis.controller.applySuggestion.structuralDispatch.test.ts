@@ -80,6 +80,7 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
   pdfStructureWriterService: {
     fixStructureElementWrongParent: vi.fn().mockReturnValue(structResult),
     fixSpanIllegalNesting: vi.fn().mockReturnValue(structResult),
+    fixTableInParagraph: vi.fn().mockReturnValue(structResult),
     fixDuplicateFigureTiles: vi.fn().mockReturnValue(structResult),
     fixHyphenatedLineBreak: vi.fn().mockReturnValue(structResult),
     fixDegenerateRoleMapEntry: vi.fn().mockReturnValue(structResult),
@@ -247,6 +248,14 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
 
     expect(next).not.toHaveBeenCalled();
     expect(pdfStructureWriterService.generateBookmarksFromHeadings).toHaveBeenCalledTimes(1);
+  });
+
+  it('dispatches table-in-paragraph-fix (QC F-15) without a value', async () => {
+    const { res, next } = await run('table-in-paragraph-fix', null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(pdfStructureWriterService.fixTableInParagraph).toHaveBeenCalledTimes(1);
+    expect(res.json).toHaveBeenCalled();
   });
 
   it('dispatches heading-promote-fix with the AI-inferred level parsed from value', async () => {
