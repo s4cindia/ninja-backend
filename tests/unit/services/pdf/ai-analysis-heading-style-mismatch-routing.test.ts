@@ -17,6 +17,10 @@
  * buffer, runs for real.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
+
+// The job's heading plan (QC Theme C2) is read from the database; no plan
+// unless a test sets one, so the legacy level logic below is unchanged.
+vi.mock('../../../../src/services/pdf/heading-plan-store', () => ({ getHeadingPlan: vi.fn(async () => null) }));
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
@@ -29,6 +33,8 @@ import { buildStructTreeFromZones } from '../../../../src/services/zone-extracto
 import type { OrderableZone } from '../../../../src/services/zone-extractor/seam-c/reading-order';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
 import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehensive-parser.service';
+import { getHeadingPlan } from '../../../../src/services/pdf/heading-plan-store';
+import { headingKey, type HeadingPlan } from '../../../../src/services/pdf/heading-plan';
 
 // dispatchIssue is private; exercise via cast, same pattern as every other
 // *-routing.test.ts in this suite.
@@ -449,5 +455,64 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
     // real, size-sensitive median rather than silently forcing H3.
     expect(res.value).toBe('1');
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('original file not found'));
+  });
+});
+
+describe("dispatchIssue: heading levels from the job's heading plan (QC Theme C2)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(getHeadingPlan).mockResolvedValue(null);
+  });
+
+  const plan = (over: Partial<HeadingPlan>): HeadingPlan => ({
+    version: 1, source: 'tagged-h1', chapterLevel: 1, bodyFontSize: 11, openerFontSize: 28,
+    openers: [], labels: [], sourceHeadings: [], sizeLevels: [], ...over,
+  });
+
+  it('promotes a chapter opener to H1 by rule, without asking the model', async () => {
+    const spy = vi.spyOn(geminiService, 'generateWithSchema');
+    vi.mocked(getHeadingPlan).mockResolvedValue(plan({ openers: [{ page: 1, key: headingKey('Executive Summary') }] }));
+
+    const { parsedPdf, buffer } = await buildTaggedDoc([{ text: 'Executive Summary', y: 740, size: 28 }, ...BODY_LINES]);
+    const { res } = await dispatchFirstIssue(parsedPdf, buffer);
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(res.suggestionType).toBe('heading-promote-fix');
+    expect(res.value).toBe('1');
+    expect(res.model).toBe('rule-based');
+  });
+
+  it('declines a chapter-number label: it is not a heading', async () => {
+    const spy = vi.spyOn(geminiService, 'generateWithSchema');
+    vi.mocked(getHeadingPlan).mockResolvedValue(plan({ labels: [{ page: 1, key: headingKey('CHAPTER 3') }] }));
+
+    const { parsedPdf, buffer } = await buildTaggedDoc([{ text: 'CHAPTER 3', y: 740, size: 28 }, ...BODY_LINES]);
+    const { res } = await dispatchFirstIssue(parsedPdf, buffer);
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(res).toBeNull();
+  });
+
+  it("takes a non-opener heading's level from the plan's size table, not from the current tree", async () => {
+    vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({
+      data: { isHeading: true, confidence: 0.9, rationale: 'A section title.' },
+      usage: { promptTokens: 20, completionTokens: 10 },
+      attempts: 1,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any);
+    vi.mocked(getHeadingPlan).mockResolvedValue(plan({ openerFontSize: 40, sizeLevels: [{ fontSize: 28, level: 3 }] }));
+
+    const { parsedPdf, buffer } = await buildTaggedDoc([{ text: 'Executive Summary', y: 740, size: 28 }, ...BODY_LINES]);
+    const { res } = await dispatchFirstIssue(parsedPdf, buffer);
+
+    expect(res.value).toBe('3');
+    expect(res.rationale).toContain("heading plan");
+  });
+
+  it('gives no fix for a HEADING-MULTIPLE-H1 left in an older audit report (chapters are not demoted)', async () => {
+    const issue = { id: 'x', source: 'pdf-structure', severity: 'moderate', code: 'HEADING-MULTIPLE-H1', message: '3 H1s', pageNumber: 1 };
+    const parsed = { isTagged: true, pages: [{}] } as unknown as PdfParseResult;
+    const res = await svc.dispatchIssue(issue, parsed, CONFIG, new Map(), new Map(), new Map(), new Map(), 'test-job', 'test-tenant', FIXTURE_FILE_NAME);
+    expect(res).toBeNull();
   });
 });

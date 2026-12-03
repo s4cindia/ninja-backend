@@ -27,6 +27,9 @@ import { commitRemediatedSave, promotePendingRemediatedSave } from './remediated
 import { PDFDict, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
+import { getHeadingPlan } from './heading-plan-store';
+import { applyHeadingPlan } from './heading-plan-writer';
+import { plannedLevel } from './heading-plan';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -488,6 +491,9 @@ const DISPLAY_DOC_TITLE_CODES = new Set(['MATTERHORN-07-001', 'MATTERHORN-07-002
 // Missing or filename-like document title (pdf-structure.validator.ts). QC
 // finding F-01: set once after the audit and never revisited in later rounds.
 const DOCUMENT_TITLE_CODES = new Set(['WCAG-2.4.2']);
+// Suggestion types that change heading levels: a round applying any of them
+// ends by re-applying the job's heading plan (QC Theme C2).
+const HEADING_PLAN_TRIGGER_TYPES = ['heading-fix', 'heading-promote-fix', 'heading-multiple-h1-fix'];
 // pdf-font-tounicode.validator.ts's own real finding: a simple font
 // (Type1/TrueType/MMType1/Type3) actually used on some page carries no
 // /ToUnicode CMap at all -- Matterhorn CP10-001. One document-level issue
@@ -3158,16 +3164,10 @@ class AiAnalysisService {
           applyMode: 'apply-to-pdf',
         };
       }
-      if (code === 'HEADING-MULTIPLE-H1' && parsed.isTagged) {
-        return {
-          suggestionType: 'heading-multiple-h1-fix',
-          guidance: 'All H1 headings after the first will be demoted to H2 in the PDF structure tree.',
-          confidence: 0.95,
-          rationale: 'PDF is tagged — duplicate H1s can be demoted algorithmically (rename /S on structure elements)',
-          model: 'rule-based',
-          applyMode: 'apply-to-pdf',
-        };
-      }
+      // One H1 per chapter (QC Theme C2): several H1s are no longer an
+      // issue, and the audit no longer reports them. An issue left over in
+      // an older audit report must not demote chapters, so it gets no fix.
+      if (code === 'HEADING-MULTIPLE-H1') return null;
       return this.analyzeHeading(issue, parsed);
     }
 
@@ -5568,6 +5568,28 @@ class AiAnalysisService {
 
     const confirmedElsewhere = hasConfirmedHeadingAtSameSize(existingHeadingFontSizes, candidate.fontSize);
 
+    // The job's heading plan (QC Theme C2) decides the level: built once from
+    // the original file, so the level no longer depends on which other
+    // promotions have landed. A chapter opener is promoted without asking
+    // the model; a "CHAPTER 3" label is not a heading at all.
+    const plan = await getHeadingPlan(jobId, fileName);
+    const planned = plan ? plannedLevel(plan, { page: candidate.pageNumber, text: candidate.textSample, fontSize: candidate.fontSize }) : null;
+    if (planned?.kind === 'label') {
+      logger.info(`[AiAnalysis] analyzeHeadingStyleMismatch: page ${candidate.pageNumber} is a chapter-number label in the heading plan -- declining`);
+      return null;
+    }
+    if (planned?.kind === 'opener') {
+      return {
+        suggestionType: 'heading-promote-fix',
+        value: String(planned.level),
+        guidance: `Promotes this /P to /H${planned.level} ("${candidate.textSample}"), a chapter opener in the document's heading plan.`,
+        confidence: 0.95,
+        rationale: `Chapter opener in the heading plan (source: ${plan!.source})`,
+        model: 'rule-based',
+        applyMode: 'apply-to-pdf',
+      };
+    }
+
     const prompt =
       'You are an accessibility expert reviewing a PDF paragraph that is styled visually like a heading ' +
       '(unusually large font, short text) but is tagged as ordinary body text (/P).\n\n' +
@@ -5620,18 +5642,20 @@ class AiAnalysisService {
       // document's own established hierarchy beats a fixed global ratio
       // band. Only falls back to the ratio cutoff when no existing heading
       // is close enough in size to judge from.
-      const clusterMatchedLevel = findClusterMatchedLevel(existingHeadings, candidate.fontSize);
+      const clusterMatchedLevel = planned ? null : findClusterMatchedLevel(existingHeadings, candidate.fontSize);
       const ratio = bodyMedianFontSize > 0 ? candidate.fontSize / bodyMedianFontSize : 0;
-      const level = clusterMatchedLevel ?? (ratio >= 2.2 ? 1 : ratio >= 1.8 ? 2 : 3);
+      const level = planned?.level ?? clusterMatchedLevel ?? (ratio >= 2.2 ? 1 : ratio >= 1.8 ? 2 : 3);
 
       const penaltyNotes = [
         confirmedElsewhere ? 'this exact font size is already used elsewhere for a confirmed real heading' : null,
         isLargeCluster ? `${clusterSize} other /P elements document-wide share this exact font size` : null,
       ].filter((n): n is string => n !== null);
 
-      const levelSourceNote = clusterMatchedLevel !== null
-        ? `level matched to an existing H${clusterMatchedLevel} at the same font size`
-        : `level from font-size ratio (no existing heading at this size)`;
+      const levelSourceNote = planned
+        ? `level from the document's heading plan (${planned.kind})`
+        : clusterMatchedLevel !== null
+          ? `level matched to an existing H${clusterMatchedLevel} at the same font size`
+          : `level from font-size ratio (no existing heading at this size)`;
 
       return {
         suggestionType: 'heading-promote-fix',
@@ -7702,6 +7726,18 @@ class AiAnalysisService {
         alreadyTaggedSkippedByType,
       });
       return { applied, failed, errors };
+    }
+
+    // QC Theme C2: a round that changed headings ends with the job's heading
+    // plan re-applied, so every round lands on the same levels whatever
+    // order this round's own fixes landed in.
+    if (HEADING_PLAN_TRIGGER_TYPES.some((t) => (suggestionTypeBreakdown[t]?.applied ?? 0) > 0)) {
+      const plan = await getHeadingPlan(jobId, fileName);
+      if (plan) {
+        await applyHeadingPlan(doc, plan, fileName).catch((err) => {
+          logger.warn(`[AiAnalysis] applyHeadingPlan failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
     }
 
     const saveStartedAt = Date.now();

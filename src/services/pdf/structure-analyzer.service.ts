@@ -616,16 +616,9 @@ class StructureAnalyzerService {
       });
     }
 
-    if (multipleH1) {
-      issues.push({
-        type: 'multiple-h1',
-        severity: 'minor',
-        description: `Document has ${h1Count} H1 headings. Consider using only one main heading.`,
-        location: 'Document',
-        pageNumber: 1,
-        wcagCriterion: '1.3.1',
-      });
-    }
+    // No "multiple H1s" issue: one H1 per chapter is the policy (QC Theme
+    // C2, heading-plan.ts), and neither PDF/UA-1 nor WCAG limits a document
+    // to one H1. multipleH1 is still reported as a fact in the result.
 
     let previousLevel = 0;
     for (let i = 0; i < headings.length; i++) {

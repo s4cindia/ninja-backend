@@ -13,3 +13,20 @@ Titles are referred to by anonymous id only (T1–T6).
 | #960 | T3 | `title_looks_like_filename` | 1 → 0 | Title read from the title page (Theme D1) |
 | #958 | T6 | `alt_cross_run_divergent` tolerance | wider → tighter | Alt-text drafts now carry a language instruction derived from the document's own detected language (no catalog `/Lang` on T6), with the response validated and redrafted/rejected if it comes back in the wrong language. Any prior divergence caused by a language mismatch between runs is closed structurally; the tolerance window (observed spread between baseline captures) should narrow accordingly once T6 is recaptured. An informal DB-free two-run check (not an official recapture) found 0 language rejections across 293 calls and 7 remaining divergent pairs on T6, consistent with ordinary AI wording variance rather than a language defect — see [[project_2026_12_02_build_sequence_contrast_automode]]. |
 | #958 | T6 | `alt_missing_one_run` | unchanged (not expected to move) | Same PR; this metric tracks drafting failures/rejections, not wording divergence, and isn't the target of the language fix. One case observed informally (1 of 293) — tracked separately per the README's own split, not expected to reach 0 from this fix alone. |
+| #965 | T1 | `h1` | 1 → 13 | Chapters from the Contents |
+| #965 | T1 | `outline_heading_mismatch` | 190 → 105 |  |
+| #965 | T2 | `h1` | 1 → 30 | Chapters from the source's tagged H1s |
+| #965 | T2 | `outline_heading_mismatch` | 524 → 51 |  |
+| #965 | T3 | `h1` | 1 → 19 | Chapters from the source's tagged H1s |
+| #965 | T3 | `outline_heading_mismatch` | 690 → 219 |  |
+| #965 | T4 | `h1` | 1 → 8 | Chapters from the publisher's outline (12 bookmarks matched; 4 not found in the output yet) |
+| #965 | T4 | `outline_heading_mismatch` | 250 → 236 |  |
+| #965 | T5 | `h1` | 1 → 9 | Chapters from the layout (12 planned; 3 not matched yet) |
+| #965 | T5 | `outline_heading_mismatch` | 127 → 129 | Small rise; C3 rebuilds this outline |
+| #965 | T6 | `h1` | 1 → 17 | Parts from the publisher's outline; the source's H1s move to H2 |
+| #965 | T6 | `outline_heading_mismatch` | 607 → 581 | 746 headings against 179 bookmarks, so at least about 567 stay unmatched |
+
+#965 (Theme C2) values come from a local simulation: the plan built from each source, applied to both baseline
+captures and re-measured. `heading_level_skips` stays 0 on every title. The other levels
+(`h2`–`h6`) move as chapters return to H1 and sections follow; T3 and T6 can differ by ±2
+headings between runs, from which headings Gemini promotes, not from their levels.

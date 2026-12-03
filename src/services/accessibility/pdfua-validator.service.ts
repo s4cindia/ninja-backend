@@ -259,7 +259,6 @@ class PdfUaValidatorService {
       const headings = structureResult.headings;
       const hasHeadingIssues = !headings.hasProperHierarchy;
       const skippedLevels = headings.skippedLevels.length > 0;
-      const multipleH1 = headings.multipleH1;
 
       if (hasHeadingIssues) {
         checkpoints.push({
@@ -267,11 +266,9 @@ class PdfUaValidatorService {
           category: 'Structure Tree',
           description: 'Proper tag nesting and hierarchy',
           status: 'fail',
-          details: multipleH1 
-            ? 'Multiple H1 headings found - should have single H1'
-            : skippedLevels 
-              ? `Skipped heading levels detected: ${headings.skippedLevels.map(s => `H${s.from} to H${s.to}`).join(', ')}`
-              : 'Heading hierarchy issues detected',
+          details: skippedLevels
+            ? `Skipped heading levels detected: ${headings.skippedLevels.map(s => `H${s.from} to H${s.to}`).join(', ')}`
+            : 'Heading hierarchy issues detected',
         });
       } else {
         checkpoints.push({
