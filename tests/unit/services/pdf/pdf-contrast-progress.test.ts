@@ -9,27 +9,36 @@
  * image-heavy documents -- see pdf-alttext.validator.test.ts's "onProgress
  * callback" suite for the sibling coverage this mirrors).
  *
- * Exercises the PUBLIC validate() method (not the private
- * renderPageForContrast -- see pdf-contrast-page-cleanup.test.ts for that)
- * against a fake pdfjsDoc whose getPage() always rejects. That's enough to
- * drive every page through validate()'s own Stage A render worker's
- * try/catch/finally without needing to mock canvas rendering at all -- the
- * progress-reporting logic under test lives entirely in that finally block,
- * before any real rendering would happen.
+ * Exercises the PUBLIC validate() method -- see pdf-contrast-page-cleanup.
+ * test.ts for renderPageForContrastFromBuffer's own cleanup-contract
+ * coverage. A mocked extractSinglePageBuffer (see below) drives every page
+ * through validate()'s own Stage A render worker's try/catch/finally
+ * without needing to mock canvas rendering, a worker thread, or pdfjs at
+ * all -- the progress-reporting logic under test lives entirely in that
+ * finally block, before any real rendering would happen.
  *
  * validate()'s Stage A render pool (see its own header comment) processes
  * pages through a small worker pool, not strictly one at a time, so these
  * tests assert on AGGREGATE call counts/final values reachable regardless
  * of exact completion order, rather than the precise per-page sequencing a
  * single-page-at-a-time loop would allow.
+ *
+ * Item 4 of the 2026-12-02 build sequence moved the actual per-page render
+ * off the main thread entirely (a worker_threads pool) -- extractSinglePageBuffer
+ * is now the first async operation Stage A's render worker calls per page,
+ * so that's the seam these tests inject a controllable failure (and, for
+ * the throttle test, a wall-clock-time side effect) into, in place of the
+ * old pdfjsDoc.getPage fake.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { pdfContrastValidator } from '../../../../src/services/pdf/validators/pdf-contrast.validator';
 import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehensive-parser.service';
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const validator = pdfContrastValidator as any;
+
 function buildFakeParsed(pageCount: number, options: { emptyContentPages?: number[] } = {}): {
   parsed: PdfParseResult;
-  getPage: ReturnType<typeof vi.fn>;
 } {
   const emptySet = new Set(options.emptyContentPages ?? []);
   const pages = Array.from({ length: pageCount }, (_, i) => ({
@@ -39,22 +48,29 @@ function buildFakeParsed(pageCount: number, options: { emptyContentPages?: numbe
     content: emptySet.has(i + 1) ? [] : [{}],
   })) as unknown as PdfParseResult['pages'];
 
-  const getPage = vi.fn().mockRejectedValue(new Error('no real pdfjs rendering in this test'));
+  // pdfLibDoc's own value is never read -- extractSinglePageBuffer is
+  // mocked per-test below, so this just needs to exist.
   const parsed = {
     pages,
-    parsedPdf: { pdfjsDoc: { getPage } },
+    parsedPdf: { pdfLibDoc: {} },
   } as unknown as PdfParseResult;
 
-  return { parsed, getPage };
+  return { parsed };
 }
 
 describe('PdfContrastValidator -- onProgress callback', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    // Default: every page fails to extract/render (the same "no real
+    // rendering in this test" outcome the old pdfjsDoc.getPage fake
+    // produced) -- null is the exact "can't render this page" signal
+    // validate()'s own render worker already treats as non-fatal.
+    vi.spyOn(validator, 'extractSinglePageBuffer').mockResolvedValue(null);
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it('always calls onProgress on the final page, even with zero elapsed time', async () => {
@@ -79,20 +95,19 @@ describe('PdfContrastValidator -- onProgress callback', () => {
   });
 
   it('calls onProgress once the 30s throttle window elapses mid-run, independent of the final-page flush', async () => {
-    const { parsed, getPage } = buildFakeParsed(3);
+    const { parsed } = buildFakeParsed(3);
     // Simulate real wall-clock time passing partway through the run, as a
-    // side effect of a (rejected) getPage call -- gated to fire only once
-    // so the result doesn't depend on which page's render happens to
-    // observe it first under Stage A's worker pool (unlike the old
-    // single-page-at-a-time loop, call order across pages is no longer
-    // guaranteed here).
+    // side effect of extraction failing -- gated to fire only once so the
+    // result doesn't depend on which page's render happens to observe it
+    // first under Stage A's worker pool (unlike the old single-page-at-a-
+    // time loop, call order across pages is no longer guaranteed here).
     let advanced = false;
-    getPage.mockImplementation(async () => {
+    vi.spyOn(validator, 'extractSinglePageBuffer').mockImplementation(async () => {
       if (!advanced) {
         advanced = true;
         vi.advanceTimersByTime(31_000);
       }
-      throw new Error('render failed');
+      return null;
     });
     const onProgress = vi.fn();
 

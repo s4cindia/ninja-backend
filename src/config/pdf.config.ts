@@ -152,4 +152,30 @@ export const pdfConfig = {
   // (p50=1.42, p90=2.95, max=7.96pt) -- 20pt has wide headroom and needed
   // no adjustment.
   formulaTranscriptMaxYRangePt: parseInt(process.env.PDF_FORMULA_TRANSCRIPT_MAX_Y_RANGE_PT || '20', 10),
+  // Item 4 of the 2026-12-02 build sequence (see
+  // project_t6_bullmq_redelivery_eventloop_lock memory): pdfjs-dist +
+  // @napi-rs/canvas page rendering is CPU-bound and doesn't reliably yield
+  // to the event loop mid-render -- confirmed live, PdfContrastValidator's
+  // own render loop alone hit 35-50s of max event-loop lag on real corpus
+  // titles. contrastRenderConcurrency/applyPageConcurrency above control
+  // how many renders are IN FLIGHT via pLimit, which only interleaves
+  // async/await points on the SAME event loop -- it does not move the
+  // actual synchronous render work off the main thread the way a real OS
+  // thread does, which is why event-loop lag persists even at
+  // concurrency 2. renderWorkerPoolSize is deliberately small and
+  // separate from those settings: it bounds real worker_threads (one
+  // genuine OS thread each), not in-flight promises. Starts conservative
+  // (CPU core count on an ECS Fargate task is finite, same reasoning as
+  // applyPageConcurrency's own doc comment) -- raise only after measuring
+  // real task CPU/memory headroom.
+  renderWorkerPoolSize: parseInt(process.env.PDF_RENDER_WORKER_POOL_SIZE || '2', 10),
+  // A worker is assumed hung (not just slow) past this and its pending
+  // call rejects so the caller isn't blocked forever -- the same
+  // discipline renderRegionToBase64's own withRenderTimeout already
+  // applies to a single pdfjs render task, extended to a whole
+  // worker-thread round trip (render + sample + message-passing
+  // overhead). 30s comfortably exceeds every real render time measured
+  // so far (worst observed: a single contrast-validator page render+
+  // sample well under this).
+  renderWorkerTimeoutMs: parseInt(process.env.PDF_RENDER_WORKER_TIMEOUT_MS || '30000', 10),
 };

@@ -21,6 +21,7 @@ import { createCanvas } from '@napi-rs/canvas';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { pdfContrastValidator, RgbColor, FLAT_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
 import { logger } from '../../lib/logger';
+import { colorContrastRenderWorkerPool } from './render-worker-pool.service';
 
 // A throw from pdfjsDoc.destroy() inside a `finally` block supersedes
 // whatever the try/catch above it was about to return -- including a
@@ -92,6 +93,20 @@ export interface ContrastVerificationResult {
  * #000000" with suspiciously low measured ratios despite pure black text.
  */
 export async function verifyContrastInRegion(
+  buffer: Buffer,
+  pageNumber: number,
+  boundingBox: { x: number; y: number; width: number; height: number },
+  requiredRatio: number,
+  expectedBackgroundHex?: string,
+  extraExcludeRects?: Array<{ x: number; y: number; width: number; height: number }>
+): Promise<ContrastVerificationResult | null> {
+  return colorContrastRenderWorkerPool.run<ContrastVerificationResult | null>('verifyContrastInRegion', [
+    buffer, pageNumber, boundingBox, requiredRatio, expectedBackgroundHex, extraExcludeRects,
+  ]);
+}
+
+/** The real implementation -- runs on a worker thread via color-contrast-render.worker.ts, never called directly from the main thread. See verifyContrastInRegion's own doc comment for what this does. */
+export async function verifyContrastInRegionImpl(
   buffer: Buffer,
   pageNumber: number,
   boundingBox: { x: number; y: number; width: number; height: number },
@@ -232,6 +247,15 @@ export async function verifyStillNoDetectableInk(
   pageNumber: number,
   boundingBox: { x: number; y: number; width: number; height: number }
 ): Promise<boolean | null> {
+  return colorContrastRenderWorkerPool.run<boolean | null>('verifyStillNoDetectableInk', [buffer, pageNumber, boundingBox]);
+}
+
+/** The real implementation -- runs on a worker thread via color-contrast-render.worker.ts, never called directly from the main thread. See verifyStillNoDetectableInk's own doc comment for what this does. */
+export async function verifyStillNoDetectableInkImpl(
+  buffer: Buffer,
+  pageNumber: number,
+  boundingBox: { x: number; y: number; width: number; height: number }
+): Promise<boolean | null> {
   let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
     pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
@@ -291,6 +315,19 @@ export async function verifyStillNoDetectableInk(
  * of a stale or wrong one to compare candidates against.
  */
 export async function verifyBackplateContrast(
+  buffer: Buffer,
+  pageNumber: number,
+  boundingBox: { x: number; y: number; width: number; height: number },
+  requiredRatio: number,
+  backplateColorHex: string
+): Promise<ContrastVerificationResult | null> {
+  return colorContrastRenderWorkerPool.run<ContrastVerificationResult | null>('verifyBackplateContrast', [
+    buffer, pageNumber, boundingBox, requiredRatio, backplateColorHex,
+  ]);
+}
+
+/** The real implementation -- runs on a worker thread via color-contrast-render.worker.ts, never called directly from the main thread. See verifyBackplateContrast's own doc comment for what this does. */
+export async function verifyBackplateContrastImpl(
   buffer: Buffer,
   pageNumber: number,
   boundingBox: { x: number; y: number; width: number; height: number },
