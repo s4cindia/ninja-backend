@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, StandardFonts, PDFName, PDFDict, PDFBool, PDFString, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import { buildStructTreeFromZones } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { buildStructTreeFromZones, groupUnzonedLines } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
 import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
@@ -163,13 +163,17 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
       z('section-header', 30, 20),                                    // real: bound to 'Chapter One'
       { pageNumber: 1, bbox: { x: 50, y: 500, w: 200, h: 40 }, zoneType: 'figure' }, // blank region
     ]);
-    expect(result.mcids).toBe(1); // only the section-header actually bound
+    // The section-header binds; the four body lines the zones miss become
+    // paragraphs of their own (30-40 pt apart at 12 pt: wider than normal
+    // spacing). Nothing binds the blank Figure zone.
+    expect(result.mcids).toBe(5);
+    expect(result.unzonedParagraphZones).toBe(4);
 
     const tagged = await doc.save();
     const { tree } = await serializeStructTreeAsync(tagged as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
     const topTags = (tree[0].children || []).map((c) => c.tag);
     expect(topTags).not.toContain('Figure');
-    expect(topTags).toEqual(['H1']);
+    expect(topTags).toEqual(['H1', 'P', 'P', 'P', 'P']);
   });
 
   it('demotes a Figure zone whose only content is an internal production stamp to Artifact, not a Figure', async () => {
@@ -286,7 +290,83 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   it('is a no-op for a PDF with no zones', async () => {
     const doc = await PDFDocument.load(await makeUntaggedPdf());
     const result = buildStructTreeFromZones(doc, []);
-    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {} });
+    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0 });
     expect(doc.catalog.get(PDFName.of('StructTreeRoot'))).toBeFalsy();
+  });
+});
+
+describe('groupUnzonedLines', () => {
+  const line = (x: number, y: number, size = 10) => ({ x, endX: x + 200, y, size });
+
+  it('joins lines at normal spacing in one column, including a paragraph’s indented first line', () => {
+    const paras = groupUnzonedLines([line(65, 500), line(50, 488), line(50, 476)]);
+    expect(paras.map((p) => p.length)).toEqual([3]);
+  });
+
+  it('starts a new paragraph at an indent, a larger gap, another column or a size change', () => {
+    const paras = groupUnzonedLines([
+      line(50, 500), line(50, 488),       // paragraph 1
+      line(65, 476),                      // indented: new paragraph
+      line(50, 464),                      // continues it (back from the indent)
+      line(50, 430),                      // 34 pt gap: new paragraph
+      line(260, 418),                     // another column: new paragraph
+      line(260, 400, 16),                 // bigger type: new paragraph
+    ]);
+    expect(paras.map((p) => p.length)).toEqual([2, 2, 1, 1, 1]);
+  });
+});
+
+describe('buildStructTreeFromZones: body text the detector left in no zone', () => {
+  async function pageWithOneTextObject(crop?: [number, number, number, number]): Promise<PDFDocument> {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([450, H]);
+    if (crop) page.setCropBox(...crop);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Section title', { x: 50, y: 520, size: 16, font });
+    const untagged = await PDFDocument.load(await doc.save());
+    // Append one text object holding a running head, a page number and two body lines.
+    const p = untagged.getPage(0);
+    const fontKey = (p.node.Resources()!.lookup(PDFName.of('Font'), PDFDict).keys()[0]).toString();
+    const extra = untagged.context.flateStream(
+      `BT ${fontKey} 10 Tf 1 0 0 1 50 585 Tm (Running head) Tj 0 -95 Td (Body one) Tj 0 -12 Td (Body two) Tj 150 -470 Td (7) Tj ET`,
+    );
+    const ref = untagged.context.register(extra);
+    const contents = p.node.lookup(PDFName.of('Contents'));
+    if (contents instanceof PDFArray) contents.push(ref);
+    else p.node.set(PDFName.of('Contents'), untagged.context.obj([p.node.get(PDFName.of('Contents')) as PDFRef, ref]));
+    return untagged;
+  }
+
+  function tagsInContent(doc: PDFDocument): string {
+    const c = doc.getPage(0).node.lookup(PDFName.of('Contents'));
+    const stream = c instanceof PDFArray ? doc.context.lookup(c.get(0)) : c;
+    return Buffer.from(decodePDFRawStream(stream as PDFRawStream).decode()).toString('latin1');
+  }
+
+  it('tags body lines as one paragraph and leaves the running head and page number as Artifacts', async () => {
+    const doc = await pageWithOneTextObject();
+    // Only the title has a zone (top-left y = 600 - 536).
+    const result = buildStructTreeFromZones(doc, [{ pageNumber: 1, bbox: { x: 40, y: 64, w: 300, h: 24 }, zoneType: 'section-header' }]);
+    expect(result.unzonedParagraphZones).toBe(1);
+    const content = tagsInContent(doc);
+    expect(content).toMatch(/\/Artifact BMC BT .*\(Running head\) Tj\s+EMC\s+\/P <<\/MCID \d+>> BDC 0 -95 Td \(Body one\) Tj 0 -12 Td \(Body two\) Tj\s+EMC\s+\/Artifact BMC 150 -470 Td \(7\) Tj ET\s+EMC/);
+
+    const { tree } = await serializeStructTreeAsync((await doc.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
+    expect((tree[0].children || []).map((c) => c.tag)).toEqual(['H1', 'P']);
+  });
+
+  it('judges the header/footer bands by the CropBox, not the MediaBox', async () => {
+    // Visible page y 100..500: the line at y=490 is in its top band (an Artifact),
+    // though it is mid-page by the MediaBox (600 tall).
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([450, H]);
+    page.setCropBox(0, 100, 450, 400);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Cropped running head', { x: 50, y: 490, size: 9, font });
+    page.drawText('Body text', { x: 50, y: 300, size: 10, font });
+    const loaded = await PDFDocument.load(await doc.save());
+    // Only the body line has a zone (band 290..310).
+    const result = buildStructTreeFromZones(loaded, [{ pageNumber: 1, bbox: { x: 40, y: 290, w: 300, h: 20 }, zoneType: 'paragraph' }]);
+    expect(result.unzonedParagraphZones).toBe(0);
   });
 });

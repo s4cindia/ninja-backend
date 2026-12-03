@@ -102,75 +102,72 @@ export function tokenize(s: string): Token[] {
 
 const num = (t: Token | undefined): number => (t && t.t === 'n' ? parseFloat(t.v) : 0);
 
+/** One text-show operator inside a text object, positioned in device space. */
+interface TextShow {
+  /** device-space anchor: the show's starting x and baseline y. */
+  x: number;
+  y: number;
+  /** device-space font size (Tf size scaled by the text matrix and CTM). */
+  size: number;
+  /** rough device-space end x (glyph count * half an em) -- for paragraph boxes only. */
+  endX: number;
+  /** marked-content depth inside this text object (source BDC/BMC); 0 = top level. */
+  depth: number;
+  /** offset where a new marked-content run may open before this show, or null
+   *  (no safe point: inside the source's own marked content, or first show). */
+  splitAt: number | null;
+}
+
+interface TextObject { start: number; end: number; shows: TextShow[]; }
+
+interface WalkUnit { start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject; }
+
+/** Rough glyph count of a show's string operand(s), for a paragraph-box width estimate. */
+function glyphCount(operands: Token[]): number {
+  let n = 0;
+  for (const o of operands) {
+    if (o.t === 's') n += o.v.length - 2 - (o.v.match(/\\./g)?.length ?? 0);
+    else if (o.t === 'h') {
+      const digits = o.v.replace(/[<>\s]/g, '').length;
+      n += digits % 4 === 0 ? digits / 4 : digits / 2;   // 2-byte (Identity) or 1-byte codes
+    }
+  }
+  return Math.max(0, n);
+}
+
 /**
- * Tag the text objects of a content stream with MCID marked content.
- * @param content decoded content stream text
- * @param bands   device-space vertical zone bands (bottom-left origin)
- * @param startMcid first MCID to allocate (unique per page)
+ * Walk a content stream once: every text object with its positioned shows, and
+ * every painted image/path, with source offsets. Axis-aligned CTM/text matrices
+ * (no rotation/skew), as before; Td/TD/T* now move by the text matrix's own
+ * scale, as the spec composes them (a scaled Tm followed by `0 -1.2 Td` moves
+ * 1.2 * scale, not 1.2).
  */
-export function tagContentStream(content: string, bands: ZoneBand[], startMcid = 0): TagResult {
-  const tokens = tokenize(content);
-
-  // Walk tokens; for each BT…ET object compute the baseline Y of its first shown
-  // text, and record the object's [start,end] offsets + assigned zone band.
-  interface Unit { start: number; end: number; band: ZoneBand | null; }
-  const units: Unit[] = [];
-
-  // graphics + text state (axis-aligned assumption: track x/y scale + translate)
+function walkContent(content: string, tokens: Token[]): WalkUnit[] {
   type Ctm = { a: number; d: number; e: number; f: number };
   let ctm: Ctm = { a: 1, d: 1, e: 0, f: 0 };
   const ctmStack: Ctm[] = [];
-  let inText = false;
-  let btStart = -1;
-  let tld = 0;               // text leading (TL)
-  let tmE = 0;               // text matrix e (x, text space)
-  let tmF = 0;               // text matrix f (baseline y, text space)
-  let firstX: number | null = null;
-  let firstY: number | null = null;
-  let pathStart: number | null = null;   // offset of the current path's first op
+  let obj: TextObject | null = null;
+  let tld = 0;                // text leading (TL)
+  let tmA = 1, tmD = 1;       // text line matrix scale
+  let tmE = 0, tmF = 0;       // text line matrix translation (text space)
+  let fontSize = 0;
+  let depth = 0;              // marked-content depth inside the current text object
+  let splitAt: number | null = null;
+  let pathStart: number | null = null;
+  const units: WalkUnit[] = [];
   const operands: Token[] = [];
 
-  const deviceX = (tE: number): number => ctm.a * tE + ctm.e;
-  const deviceY = (tF: number): number => ctm.d * tF + ctm.f;
-
-  // Full-bbox assignment: a text object's first-shown anchor (x, baseline y) must
-  // fall inside a zone's 2-D box; else the nearest zone within tolerance. The X test
-  // separates columns — baseline-Y alone can't tell a left-column line from a
-  // right-column line at the same height.
-  const NEAREST_TOL = 12;
-  const regionFor = (x: number, y: number): ZoneBand | null => {
-    for (const b of bands) {
-      if (x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
-    }
-    let best: ZoneBand | null = null;
-    let bestDist = Infinity;
-    for (const b of bands) {
-      const dx = x < b.xLeft ? b.xLeft - x : x > b.xRight ? x - b.xRight : 0;
-      const dy = y > b.yTop ? y - b.yTop : y < b.yBottom ? b.yBottom - y : 0;
-      const dist = Math.hypot(dx, dy);
-      if (dist < bestDist) { bestDist = dist; best = b; }
-    }
-    return bestDist <= NEAREST_TOL ? best : null;
-  };
-
-  // Images bind only to a FIGURE zone they sit inside; otherwise they're Artifacts.
-  const figureFor = (x: number, y: number): ZoneBand | null => {
-    for (const b of bands) {
-      if (b.tag === 'Figure' && !b.isArtifact &&
-          x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
-    }
-    return null;
-  };
+  const lineMove = (tx: number, ty: number): void => { tmE += tx * tmA; tmF += ty * tmD; };
 
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
     if (tk.t !== 'op') { operands.push(tk); continue; }
     const op = tk.v;
+    const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
       case 'q': ctmStack.push({ ...ctm }); break;
       case 'Q': { const p = ctmStack.pop(); if (p) ctm = { ...p }; break; }
       case 'cm': {
-        // a b c d e f cm — compose (axis-aligned)
         const a = num(operands[operands.length - 6]);
         const d = num(operands[operands.length - 3]);
         const e = num(operands[operands.length - 2]);
@@ -178,46 +175,62 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
         ctm = { a: ctm.a * a, d: ctm.d * d, e: ctm.a * e + ctm.e, f: ctm.d * f + ctm.f };
         break;
       }
-      case 'BT': inText = true; btStart = tk.start; tmE = 0; tmF = 0; firstX = null; firstY = null; break;
+      case 'BT':
+        obj = { start: tk.start, end: tk.end, shows: [] };
+        tmA = 1; tmD = 1; tmE = 0; tmF = 0; depth = 0; splitAt = null;
+        break;
+      case 'BDC': case 'BMC':
+        if (obj) { depth++; splitAt = null; }
+        break;
+      case 'EMC':
+        if (obj && depth > 0) { depth--; splitAt = depth === 0 ? nextStart : null; }
+        break;
+      case 'Tf': fontSize = num(operands[operands.length - 1]); break;
       case 'TL': tld = num(operands[operands.length - 1]); break;
       case 'Td': case 'TD': {
         const tx = num(operands[operands.length - 2]);
         const ty = num(operands[operands.length - 1]);
         if (op === 'TD') tld = -ty;
-        tmE += tx;
-        tmF += ty;
+        lineMove(tx, ty);
         break;
       }
       case 'Tm':                                                   // a b c d e f
+        tmA = num(operands[operands.length - 6]) || 1;
+        tmD = num(operands[operands.length - 3]) || 1;
         tmE = num(operands[operands.length - 2]);
         tmF = num(operands[operands.length - 1]);
         break;
-      case 'T*': tmF -= tld; break;
+      case 'T*': lineMove(0, -tld); break;
       case 'Tj': case 'TJ': case "'": case '"': {
-        if (op === "'" || op === '"') tmF -= tld;   // these move to the next line first
-        if (firstY === null) { firstX = deviceX(tmE); firstY = deviceY(tmF); }
-        break;
-      }
-      case 'ET': {
-        if (inText) {
-          const band = firstY === null ? null : regionFor(firstX as number, firstY);
-          units.push({ start: btStart, end: tk.end, band });
+        if (op === "'" || op === '"') lineMove(0, -tld);   // these move to the next line first
+        if (obj) {
+          const x = ctm.a * tmE + ctm.e;
+          const y = ctm.d * tmF + ctm.f;
+          const size = Math.abs(fontSize * tmD * ctm.d) || Math.abs(tmD * ctm.d);
+          obj.shows.push({ x, y, size, endX: x + glyphCount(operands) * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt });
+          if (depth === 0) splitAt = nextStart;
         }
-        inText = false; btStart = -1;
         break;
       }
+      case 'ET':
+        if (obj) {
+          obj.end = tk.end;
+          const first = obj.shows[0];
+          units.push({ start: obj.start, end: obj.end, kind: 'text', x: first?.x ?? NaN, y: first?.y ?? NaN, obj });
+        }
+        obj = null;
+        break;
 
       // ── non-text content must also be marked, or it fails PDF/UA 7.1-3 ──
       case 'Do': {
         // XObject paint. Position = the unit square [0,1]² transformed by the CTM.
-        const band = figureFor(ctm.e + ctm.a / 2, ctm.f + ctm.d / 2); // Figure or (null →) Artifact
         const start = operands.length ? operands[operands.length - 1].start : tk.start; // include the /Name
-        units.push({ start, end: tk.end, band });
+        units.push({ start, end: tk.end, kind: 'image', x: ctm.e + ctm.a / 2, y: ctm.f + ctm.d / 2 });
         break;
       }
       case 'sh': {                                         // shading fill → Artifact
         const start = operands.length ? operands[operands.length - 1].start : tk.start;
-        units.push({ start, end: tk.end, band: null });
+        units.push({ start, end: tk.end, kind: 'path', x: NaN, y: NaN });
         break;
       }
       case 'BI': {
@@ -228,8 +241,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
         const from = idm ? tk.end + idm.index + 2 : tk.end;
         const eim = /\sEI\b/.exec(content.slice(from));
         const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
-        const band = figureFor(ctm.e + ctm.a / 2, ctm.f + ctm.d / 2);
-        units.push({ start: tk.start, end: eiEnd, band });
+        units.push({ start: tk.start, end: eiEnd, kind: 'image', x: ctm.e + ctm.a / 2, y: ctm.f + ctm.d / 2 });
         while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;   // skip the binary
         break;
       }
@@ -237,7 +249,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
         if (pathStart === null) pathStart = operands.length ? operands[0].start : tk.start;
         break;
       case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
-        if (pathStart !== null) { units.push({ start: pathStart, end: tk.end, band: null }); pathStart = null; }
+        if (pathStart !== null) { units.push({ start: pathStart, end: tk.end, kind: 'path', x: NaN, y: NaN }); pathStart = null; }
         break;
       case 'n': pathStart = null; break;                   // path used for clipping — not painted content
 
@@ -245,44 +257,170 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
     }
     operands.length = 0;
   }
+  return units;
+}
 
-  // Merge consecutive same-zone units → one MCID per run. Build offset insertions.
-  interface Insertion { offset: number; text: string; }
+const NEAREST_TOL = 12;
+
+/** Full-bbox assignment: a point must fall inside a zone's 2-D box; else the
+ *  nearest zone within NEAREST_TOL. The X test separates columns -- baseline-Y
+ *  alone can't tell a left-column line from a right-column line at the same height. */
+function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
+  if (Number.isNaN(x) || Number.isNaN(y)) return null;
+  for (const b of bands) {
+    if (x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+  }
+  let best: ZoneBand | null = null;
+  let bestDist = Infinity;
+  for (const b of bands) {
+    const dx = x < b.xLeft ? b.xLeft - x : x > b.xRight ? x - b.xRight : 0;
+    const dy = y > b.yTop ? y - b.yTop : y < b.yBottom ? b.yBottom - y : 0;
+    const dist = Math.hypot(dx, dy);
+    if (dist < bestDist) { bestDist = dist; best = b; }
+  }
+  return bestDist <= NEAREST_TOL ? best : null;
+}
+
+/** Images bind only to a FIGURE zone they sit inside; otherwise they're Artifacts. */
+function figureFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
+  for (const b of bands) {
+    if (b.tag === 'Figure' && !b.isArtifact &&
+        x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+  }
+  return null;
+}
+
+/** Each show's zone; a show inside the source's own marked content keeps the
+ *  zone of the show before it (no safe split point there). */
+function showBands(bands: ZoneBand[], shows: TextShow[]): (ZoneBand | null)[] {
+  const out: (ZoneBand | null)[] = [];
+  for (let i = 0; i < shows.length; i++) {
+    const s = shows[i];
+    out.push(i > 0 && s.depth > 0 ? out[i - 1] : regionFor(bands, s.x, s.y));
+  }
+  return out;
+}
+
+export interface UnzonedTextLine {
+  /** device space: left x, rough right x, baseline y, font size. */
+  x: number;
+  endX: number;
+  y: number;
+  size: number;
+}
+
+/**
+ * Text that falls in no zone, as lines (consecutive unzoned shows on one
+ * baseline), in content order. tagContentStream would mark these /Artifact;
+ * struct-tree-builder turns the ones outside the page's header/footer bands
+ * into paragraph zones first, so body text the detector missed stays readable.
+ */
+export function findUnzonedTextLines(content: string, bands: ZoneBand[]): UnzonedTextLine[] {
+  const lines: UnzonedTextLine[] = [];
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    const zoned = showBands(bands, u.obj.shows);
+    let cur: UnzonedTextLine | null = null;
+    u.obj.shows.forEach((s, i) => {
+      if (zoned[i]) { cur = null; return; }
+      if (cur && Math.abs(s.y - cur.y) < 0.3 * Math.max(s.size, cur.size)) {
+        cur.x = Math.min(cur.x, s.x);
+        cur.endX = Math.max(cur.endX, s.endX);
+        cur.size = Math.max(cur.size, s.size);
+        return;
+      }
+      cur = { x: s.x, endX: s.endX, y: s.y, size: s.size };
+      lines.push(cur);
+    });
+  }
+  return lines;
+}
+
+/**
+ * Tag the content of a page with MCID marked content.
+ *
+ * Text is assigned to zones per text-show operator, not per text object: one
+ * BT…ET can hold a whole page of lines (LaTeX output often does), and judging
+ * them all by the first line put body text under a running head's Artifact,
+ * or under whatever zone the first line fell in. A text object whose shows
+ * fall in different zones is split into one marked-content run per zone, at
+ * points between shows; a run that starts or ends inside a text object stays
+ * inside it (properly nested within BT/ET, and never cutting through the
+ * source's own marked content). Whole text objects, images and paths in the
+ * same zone still merge into one run, as before.
+ *
+ * @param content decoded content stream text
+ * @param bands   device-space zone boxes (bottom-left origin)
+ * @param startMcid first MCID to allocate (unique per page)
+ */
+export function tagContentStream(content: string, bands: ZoneBand[], startMcid = 0): TagResult {
+  const tokens = tokenize(content);
+
+  interface Unit { start: number; end: number; band: ZoneBand | null; whole: boolean; }
+  const units: Unit[] = [];
+  for (const w of walkContent(content, tokens)) {
+    if (w.kind === 'image') { units.push({ start: w.start, end: w.end, band: figureFor(bands, w.x, w.y), whole: true }); continue; }
+    if (w.kind === 'path' || !w.obj || w.obj.shows.length === 0) { units.push({ start: w.start, end: w.end, band: null, whole: true }); continue; }
+
+    const shows = w.obj.shows;
+    const zoned = showBands(bands, shows);
+    const key = (b: ZoneBand | null): string => (b ? `${b.zoneIndex}` : 'none');
+    const segs: Unit[] = [];
+    let seg: Unit = { start: w.start, end: w.end, band: zoned[0], whole: false };
+    for (let i = 1; i < shows.length; i++) {
+      const at = shows[i].splitAt;
+      if (at === null || key(zoned[i]) === key(seg.band)) continue;
+      seg.end = at;
+      segs.push(seg);
+      seg = { start: at, end: w.end, band: zoned[i], whole: false };
+    }
+    segs.push(seg);
+    if (segs.length === 1) segs[0].whole = true;
+    units.push(...segs);
+  }
+
+  // Merge consecutive same-zone units → one MCID per run. Only whole objects
+  // merge: a run that opens or closes inside a text object must not reach
+  // past its BT/ET.
+  interface Insertion { offset: number; text: string; open: boolean; }
   const insertions: Insertion[] = [];
   const assignments: McidAssignment[] = [];
   let mcid = startMcid;
-  let run: { band: ZoneBand; startOffset: number; endOffset: number } | null = null;
+  let run: { band: ZoneBand; startOffset: number; endOffset: number; whole: boolean } | null = null;
 
   const closeRun = (): void => {
     if (!run) return;
     if (run.band.isArtifact) {
       // BMC (not BDC): a bare tag with no property list. `/Artifact BDC` makes a
       // validator look up /Artifact in /Properties → "Undefined property" (veraPDF).
-      insertions.push({ offset: run.startOffset, text: `/Artifact BMC ` });
+      insertions.push({ offset: run.startOffset, text: `/Artifact BMC `, open: true });
     } else {
-      insertions.push({ offset: run.startOffset, text: `/${run.band.tag} <</MCID ${mcid}>> BDC ` });
+      insertions.push({ offset: run.startOffset, text: `/${run.band.tag} <</MCID ${mcid}>> BDC `, open: true });
       assignments.push({ mcid, zoneIndex: run.band.zoneIndex });
       mcid++;
     }
-    insertions.push({ offset: run.endOffset, text: ` EMC ` });
+    insertions.push({ offset: run.endOffset, text: ` EMC `, open: false });
     run = null;
   };
 
   // Text in no zone is still marked /Artifact — untagged content fails PDF/UA.
+  // (struct-tree-builder first turns unzoned body text into paragraph zones.)
   const ARTIFACT: ZoneBand = { zoneIndex: -1, tag: 'Artifact', isArtifact: true, yTop: 0, yBottom: 0, xLeft: 0, xRight: 0 };
   for (const u of units) {
     const band = u.band ?? ARTIFACT;
-    if (run && run.band.zoneIndex === band.zoneIndex && !!run.band.isArtifact === !!band.isArtifact) {
+    if (run && run.whole && u.whole && run.band.zoneIndex === band.zoneIndex && !!run.band.isArtifact === !!band.isArtifact) {
       run.endOffset = u.end;                 // extend current run
     } else {
       closeRun();
-      run = { band, startOffset: u.start, endOffset: u.end };
+      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole };
     }
   }
   closeRun();
 
-  // Apply insertions right-to-left so offsets stay valid.
-  insertions.sort((a, b) => b.offset - a.offset);
+  // Apply insertions right-to-left so offsets stay valid. Where one run closes
+  // and the next opens at the same offset, the close must come first in the
+  // output, so the open is inserted first (each insert lands before the last).
+  insertions.sort((a, b) => b.offset - a.offset || Number(b.open) - Number(a.open));
   let out = content;
   for (const ins of insertions) out = out.slice(0, ins.offset) + ins.text + out.slice(ins.offset);
 

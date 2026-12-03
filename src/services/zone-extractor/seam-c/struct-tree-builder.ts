@@ -4,7 +4,7 @@ import {
 } from 'pdf-lib';
 import { synthesizeReadingOrder, type OrderableZone } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
-import { tagContentStream, type ZoneBand } from './content-stream';
+import { tagContentStream, findUnzonedTextLines, type ZoneBand, type UnzonedTextLine } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
@@ -33,6 +33,89 @@ export interface BuildResult {
    * over-reports zones that never actually made it into the struct tree.
    */
   droppedZoneCounts: Record<string, number>;
+  /** Paragraph zones made for body text the detector left in no zone
+   *  (paragraphZonesForUnzonedText); not part of droppedZoneCounts. */
+  unzonedParagraphZones: number;
+}
+
+/** Top/bottom fraction of the visible page (CropBox) where text in no zone
+ *  stays an Artifact: running heads and page numbers. Same band as the QC
+ *  corpus's measure.py MARGIN_BAND. */
+export const UNZONED_MARGIN_BAND = 0.10;
+
+/**
+ * Groups unzoned body lines (content order) into paragraphs. A line continues
+ * the current paragraph when it sits at normal line spacing below the last
+ * line (same baseline also continues it), in the same column (left edges within
+ * 0.6 em; a paragraph's second line may sit up to 3 em left of an indented
+ * first line), at about the same size. A larger gap, an indent, another
+ * column or a size change starts a new paragraph.
+ */
+export function groupUnzonedLines(lines: UnzonedTextLine[]): UnzonedTextLine[][] {
+  const paragraphs: UnzonedTextLine[][] = [];
+  let cur: UnzonedTextLine[] | null = null;
+  for (const line of lines) {
+    const prev = cur?.[cur.length - 1];
+    if (cur && prev) {
+      const em = Math.max(prev.size, line.size);
+      const gap = prev.y - line.y;
+      const sameSize = Math.abs(prev.size - line.size) <= 0.2 * em;
+      const sameBaseline = Math.abs(gap) < 0.3 * em;
+      const normalSpacing = gap > 0 && gap <= 1.6 * em;
+      const dx = line.x - prev.x;
+      const sameColumn =
+        Math.abs(dx) <= 0.6 * em ||
+        (cur.length === 1 && dx < 0 && -dx <= 3 * em);   // back from an indented first line
+      if (sameSize && (sameBaseline || (normalSpacing && sameColumn))) {
+        cur.push(line);
+        continue;
+      }
+    }
+    cur = [line];
+    paragraphs.push(cur);
+  }
+  return paragraphs;
+}
+
+/**
+ * Paragraph zones for body text the detector left in no zone. Without them,
+ * tagContentStream marks that text /Artifact, hiding it from assistive
+ * technology (QC corpus: 3,317 body text runs on 129 of 159 pages of one
+ * title). Text in no zone inside the header/footer bands (UNZONED_MARGIN_BAND
+ * of the CropBox, or outside the CropBox) is left alone and stays an
+ * Artifact. The zones go through reading order and hierarchy like detected ones.
+ */
+export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[]): OrderableZone[] {
+  const byPage = new Map<number, OrderableZone[]>();
+  zones.forEach((z) => {
+    const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
+  });
+  const out: OrderableZone[] = [];
+  doc.getPages().forEach((page, pageIdx) => {
+    const pageNumber = pageIdx + 1;
+    const content = pageContent(doc, page.node);
+    if (!content) return;
+    const H = page.getHeight();
+    const bands: ZoneBand[] = (byPage.get(pageNumber) ?? []).map((z, i) => ({
+      zoneIndex: i, tag: 'P',
+      yTop: H - z.bbox.y, yBottom: H - (z.bbox.y + z.bbox.h), xLeft: z.bbox.x, xRight: z.bbox.x + z.bbox.w,
+    }));
+    const crop = page.getCropBox();
+    const inBody = (l: UnzonedTextLine): boolean => {
+      if (l.x < crop.x || l.x > crop.x + crop.width) return false;
+      const rel = (l.y - crop.y) / crop.height;
+      return rel >= UNZONED_MARGIN_BAND && rel <= 1 - UNZONED_MARGIN_BAND;
+    };
+    const lines = findUnzonedTextLines(content, bands).filter(inBody);
+    for (const para of groupUnzonedLines(lines)) {
+      const left = Math.min(...para.map((l) => l.x)) - 1;
+      const right = Math.max(...para.map((l) => l.endX)) + 1;
+      const top = Math.max(...para.map((l) => l.y + 0.8 * l.size));
+      const bottom = Math.min(...para.map((l) => l.y - 0.25 * l.size));
+      out.push({ pageNumber, zoneType: 'paragraph', bbox: { x: left, y: H - top, w: right - left, h: top - bottom } });
+    }
+  });
+  return out;
 }
 
 /**
@@ -105,7 +188,7 @@ export function buildStructTreeFromZones(
   zones: OrderableZone[],
   lang = 'en-US',
 ): BuildResult {
-  if (zones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {} };
+  if (zones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0 };
 
   // Seam C only tags GENUINELY untagged PDFs. Running on a doc that already has a
   // /StructTreeRoot (and existing MCID marked content) would create duplicate /
@@ -115,7 +198,10 @@ export function buildStructTreeFromZones(
     throw new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot');
   }
 
-  const ordered = synthesizeReadingOrder(zones);
+  const unzoned = paragraphZonesForUnzonedText(doc, zones);
+  const unzonedSet = new Set<OrderableZone>(unzoned);
+  const allZones = [...zones, ...unzoned];
+  const ordered = synthesizeReadingOrder(allZones);
   const tagged = tagOrderedZones(ordered);
   const forest = assembleHierarchy(tagged);
 
@@ -133,7 +219,7 @@ export function buildStructTreeFromZones(
   const parentTree = new Map<number, PDFRef[]>();     // pageIdx → [elemRef by mcid]
 
   const zonesByPage = new Map<number, OrderableZone[]>();
-  for (const z of zones) {
+  for (const z of allZones) {
     const arr = zonesByPage.get(z.pageNumber); if (arr) arr.push(z); else zonesByPage.set(z.pageNumber, [z]);
   }
 
@@ -289,7 +375,7 @@ export function buildStructTreeFromZones(
         const meta = zoneMeta.get(node.zone)!;
         const hasContent = (zoneMcids.get(meta.index)?.mcids.length ?? 0) > 0;
         if (!hasContent) {
-          droppedZoneCounts[node.zone.zoneType] = (droppedZoneCounts[node.zone.zoneType] ?? 0) + 1;
+          if (!unzonedSet.has(node.zone)) droppedZoneCounts[node.zone.zoneType] = (droppedZoneCounts[node.zone.zoneType] ?? 0) + 1;
           // No marked content (a text run, image Do, or inline image -- see
           // content-stream.ts) actually falls inside this zone's bbox on the
           // page. Creating a StructElem here would leave an orphan with no
@@ -407,5 +493,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length };
 }

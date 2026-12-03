@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { tokenize, tagContentStream, type ZoneBand } from '../../../../../src/services/zone-extractor/seam-c/content-stream';
+import { tokenize, tagContentStream, findUnzonedTextLines, type ZoneBand } from '../../../../../src/services/zone-extractor/seam-c/content-stream';
 
 // The exact shape pdf-lib emits (verified via PoC): each drawText → q BT … Tm … Tj … ET Q
 const twoLineStream = `q
@@ -154,5 +154,65 @@ describe('tagContentStream', () => {
     expect(assignments).toEqual([{ mcid: 0, zoneIndex: 2 }]); // whole BI…EI bound to the figure
     expect(content).toContain('/Figure <</MCID 0>> BDC');
     expect(content).toContain('EI'); // the inline image is preserved, binary skipped
+  });
+});
+
+describe('tagContentStream: zones per text-show, not per text object', () => {
+  const header: ZoneBand = { zoneIndex: 0, tag: 'Artifact', isArtifact: true, yTop: 590, yBottom: 570, xLeft: 40, xRight: 400 };
+  const body: ZoneBand = { zoneIndex: 1, tag: 'P', yTop: 540, yBottom: 480, xLeft: 40, xRight: 400 };
+  // One text object: a running head, then two body lines (LaTeX-style).
+  const oneObject = 'BT /F1 10 Tf 1 0 0 1 50 580 Tm (Running head) Tj 0 -50 Td (Body line one) Tj 0 -12 Td (Body line two) Tj ET';
+
+  it('splits a text object whose first line is a running head: only that line becomes the Artifact', () => {
+    const { content, assignments } = tagContentStream(oneObject, [header, body]);
+    expect(assignments).toEqual([{ mcid: 0, zoneIndex: 1 }]);
+    // Both runs sit inside the one BT/ET, the Artifact closing before the P opens.
+    expect(content).toMatch(/^\/Artifact BMC BT .*\(Running head\) Tj\s+EMC\s+\/P <<\/MCID 0>> BDC 0 -50 Td \(Body line one\) Tj 0 -12 Td \(Body line two\) Tj ET\s+EMC\s*$/);
+    const opens = (content.match(/BDC|BMC/g) ?? []).length;
+    const closes = (content.match(/\bEMC\b/g) ?? []).length;
+    expect(opens).toBe(closes);
+  });
+
+  it('keeps a text object whole when all its shows are in one zone', () => {
+    const { content } = tagContentStream('BT 1 0 0 1 50 530 Tm (a) Tj 0 -12 Td (b) Tj ET', [body]);
+    expect(content).toBe('/P <<\/MCID 0>> BDC BT 1 0 0 1 50 530 Tm (a) Tj 0 -12 Td (b) Tj ET EMC ');
+  });
+
+  it("never splits inside the source's own marked content", () => {
+    const src = 'BT 1 0 0 1 50 580 Tm /Span <</Lang (en)>> BDC (head) Tj 0 -50 Td (body) Tj EMC ET';
+    const { content } = tagContentStream(src, [header, body]);
+    expect(content).toBe(`/Artifact BMC ${src} EMC `);
+  });
+
+  it('does not merge a split segment with the next text object, even in the same zone', () => {
+    const src = `${oneObject}\nBT 1 0 0 1 50 500 Tm (Next object) Tj ET`;
+    const { assignments, content } = tagContentStream(src, [header, body]);
+    expect(assignments).toEqual([{ mcid: 0, zoneIndex: 1 }, { mcid: 1, zoneIndex: 1 }]);
+    // The second run opens at the second BT, not inside the first object.
+    expect(content).toContain('ET EMC \n/P <<\/MCID 1>> BDC BT');
+  });
+
+  it('still merges whole text objects in the same zone into one run', () => {
+    const src = 'BT 1 0 0 1 50 530 Tm (a) Tj ET\nBT 1 0 0 1 50 510 Tm (b) Tj ET';
+    const { assignments } = tagContentStream(src, [body]);
+    expect(assignments).toEqual([{ mcid: 0, zoneIndex: 1 }]);
+  });
+
+  it('moves Td by the text matrix scale', () => {
+    // 10x Tm, then 0 -6 Td: the second line is 60 pt lower (y=520 → 460), outside body.
+    const src = 'BT 10 0 0 10 50 520 Tm (a) Tj 0 -6 Td (b) Tj ET';
+    const { assignments, content } = tagContentStream(src, [body]);
+    expect(assignments).toEqual([{ mcid: 0, zoneIndex: 1 }]);
+    expect(content).toMatch(/\(a\) Tj\s+EMC \/Artifact BMC 0 -6 Td \(b\) Tj ET EMC/);
+  });
+});
+
+describe('findUnzonedTextLines', () => {
+  it('returns the text in no zone as lines, joining shows on one baseline', () => {
+    const body: ZoneBand = { zoneIndex: 0, tag: 'P', yTop: 540, yBottom: 520, xLeft: 40, xRight: 400 };
+    const src = 'BT /F1 10 Tf 1 0 0 1 50 530 Tm (zoned) Tj 0 -100 Td (left) Tj 40 0 Td (right) Tj 0 -12 Td (below) Tj ET';
+    const lines = findUnzonedTextLines(src, [body]);
+    expect(lines.map((l) => [Math.round(l.x), Math.round(l.y), l.size])).toEqual([[50, 430, 10], [90, 418, 10]]);
+    expect(lines[0].endX).toBeGreaterThan(90);
   });
 });
