@@ -59,6 +59,9 @@ describe('event-loop-lag', () => {
     expect(blocking.maxEventLoopLagMs).toBeGreaterThanOrEqual(BLOCK_MIN_LAG_MS);
     expect(blocking.durationMs).toBeGreaterThanOrEqual(BLOCK_MS);
     expect(quiet.maxEventLoopLagMs).toBeLessThan(QUIET_MAX_LAG_MS);
+    // The loose bound above only guards against a stuck monitor; this is what
+    // shows the measure tells a quiet stage from a blocking one.
+    expect(quiet.maxEventLoopLagMs).toBeLessThan(blocking.maxEventLoopLagMs);
   });
 
   it('catches a block at the very start of a stage and at its very end', TIMING, async () => {
