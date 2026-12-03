@@ -23,14 +23,17 @@ ACE requires Electron, which needs GUI dependencies (X11, GTK3, Xvfb, etc.) that
 ┌─────────────────────────────────────────────────────────────────┐
 │                     AWS Infrastructure                          │
 │                                                                 │
-│  ┌─────────────┐    ┌─────────────┐    ┌──────────────────┐   │
-│  │   Ninja     │    │    ALB      │    │   ECS Fargate    │   │
-│  │  Backend    │───▶│  /ace/*     │───▶│  ACE Container   │   │
-│  │  (Replit)   │    │             │    │                  │   │
-│  └─────────────┘    └─────────────┘    └──────────────────┘   │
+│  ┌─────────────┐    ┌─────────────────┐    ┌──────────────┐   │
+│  │   Ninja     │    │  Cloud Map DNS  │    │ ECS Fargate  │   │
+│  │  Backend    │───▶│ ace.ninja.local │───▶│ ACE Container│   │
+│  │ (web+worker)│    │   (private)     │    │   :3001      │   │
+│  └─────────────┘    └─────────────────┘    └──────────────┘   │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
+
+Since 2026-12-03 the backend (web and worker) calls Ace directly over private DNS
+(ECS service discovery). Ace is no longer behind the staging load balancer.
 
 ---
 
@@ -110,40 +113,19 @@ ACE requires Electron, which needs GUI dependencies (X11, GTK3, Xvfb, etc.) that
 | Subnet 1 | `subnet-01bad88711821802f` (s4c-nonprod-web-subnet-1a) |
 | Subnet 2 | `subnet-03e459cac90b9742f` (s4c-nonprod-web-subnet-1b) |
 
-### 3.2 Application Load Balancer
+### 3.2 Service Discovery (Cloud Map)
 
 | Setting | Value |
 |---------|-------|
-| Name | `ninja-alb-staging` |
-| ALB ARN | `arn:aws:elasticloadbalancing:ap-south-1:223643972423:loadbalancer/app/ninja-alb-staging/806020821d0ea50b` |
-| DNS Name | `ninja-alb-staging-823993315.ap-south-1.elb.amazonaws.com` |
-| Scheme | Internet-facing |
-| Type | Application |
+| Namespace | `ninja.local` (private DNS, shared with zone-detector and docling) |
+| Namespace ID | `ns-awshfqmojlrmsi2i` |
+| Service | `ace` (`srv-yrivj2llwq266lxf`) |
+| Record | A, TTL 10 s, multivalue |
+| Health | ECS-managed (`FailureThreshold=1`): tasks are registered and removed by ECS |
+| Address | `http://ace.ninja.local:3001` |
 
-### 3.3 Listener Rule
-
-| Setting | Value |
-|---------|-------|
-| Listener | HTTP:80 |
-| Listener ARN | `arn:aws:elasticloadbalancing:ap-south-1:223643972423:listener/app/ninja-alb-staging/806020821d0ea50b/15b20dfb32b99467` |
-| Rule Priority | 10 |
-| Path Pattern | `/ace/*` |
-| Action | Forward to `ace-microservice-tg` |
-
-### 3.4 Target Group
-
-| Setting | Value |
-|---------|-------|
-| Name | `ace-microservice-tg` |
-| Target Group ARN | `arn:aws:elasticloadbalancing:ap-south-1:223643972423:targetgroup/ace-microservice-tg/db15602418ae8c85` |
-| Target Type | IP addresses |
-| Protocol:Port | HTTP:3001 |
-| VPC | `vpc-0a4f4778427f942c1` |
-| Health Check Path | `/health` |
-| Health Check Protocol | HTTP |
-| Health Check Interval | 30 seconds |
-| Healthy Threshold | 5 |
-| Unhealthy Threshold | 2 |
+The ECS service `ace-microservice-service` has this registry attached and no load balancer.
+The previous `/ace/*` route on `ninja-alb-staging` and its target group were removed.
 
 ### 3.5 Security Groups
 
@@ -160,7 +142,7 @@ ACE requires Electron, which needs GUI dependencies (X11, GTK3, Xvfb, etc.) that
 
 | Type | Protocol | Port | Source | Description |
 |------|----------|------|--------|-------------|
-| Custom TCP | TCP | 3001 | `sg-02a33930002dfae4b` (ninja-alb-sg) | ALB to ECS |
+| Custom TCP | TCP | 3001 | `sg-0a63cb6753472167f` (backend web + worker tasks) | ninja backend to ACE (service discovery) |
 
 **Outbound Rules:**
 
@@ -195,10 +177,12 @@ aws logs filter-log-events \
 
 ## 5. API Endpoints
 
+These addresses resolve only inside the VPC (from backend tasks).
+
 ### 5.1 Health Check
 
 ```
-GET http://ninja-alb-staging-823993315.ap-south-1.elb.amazonaws.com/ace/health
+GET http://ace.ninja.local:3001/health
 ```
 
 **Response:**
@@ -213,7 +197,7 @@ GET http://ninja-alb-staging-823993315.ap-south-1.elb.amazonaws.com/ace/health
 ### 5.2 EPUB Audit
 
 ```
-POST http://ninja-alb-staging-823993315.ap-south-1.elb.amazonaws.com/ace/audit
+POST http://ace.ninja.local:3001/audit
 Content-Type: multipart/form-data
 
 Body: epub (file)
@@ -265,11 +249,12 @@ Body: epub (file)
 
 ### 6.1 Environment Variable
 
-Add to Ninja backend (Replit Secrets):
+Set by the staging deploy workflows (`deploy-backend-staging.yml`, `deploy-backend-worker-staging.yml`)
+from the repository secret `ACE_SERVICE_URL`, for both web and worker:
 
 | Key | Value |
 |-----|-------|
-| `ACE_SERVICE_URL` | `http://ninja-alb-staging-823993315.ap-south-1.elb.amazonaws.com/ace` |
+| `ACE_SERVICE_URL` | `http://ace.ninja.local:3001` |
 
 ### 6.2 Integration Files
 
@@ -324,18 +309,17 @@ aws logs create-log-group --log-group-name /ecs/ace-microservice --region ap-sou
 # 4. Register task definition
 aws ecs register-task-definition --cli-input-json file://ace-task-definition.json --region ap-south-1
 
-# 5. Create target group
-aws elbv2 create-target-group --name ace-microservice-tg --protocol HTTP --port 3001 --vpc-id vpc-0a4f4778427f942c1 --target-type ip --health-check-path /health --region ap-south-1
+# 5. Create the service-discovery record (namespace ninja.local already exists)
+aws servicediscovery create-service --name ace --namespace-id ns-awshfqmojlrmsi2i --dns-config 'RoutingPolicy=MULTIVALUE,DnsRecords=[{Type=A,TTL=10}]' --health-check-custom-config FailureThreshold=1 --region ap-south-1
 
-# 6. Create ALB listener rule
-aws elbv2 create-rule --listener-arn <LISTENER_ARN> --priority 10 --conditions Field=path-pattern,Values='/ace/*' --actions Type=forward,TargetGroupArn=<TARGET_GROUP_ARN> --region ap-south-1
+# 6. (No load balancer: the ECS service in step 8 registers with the record above)
 
 # 7. Create security group and rules
 aws ec2 create-security-group --group-name ace-ecs-sg --description "Security group for ACE microservice" --vpc-id vpc-0a4f4778427f942c1 --region ap-south-1
-aws ec2 authorize-security-group-ingress --group-id <SG_ID> --protocol tcp --port 3001 --source-group sg-02a33930002dfae4b --region ap-south-1
+aws ec2 authorize-security-group-ingress --group-id <SG_ID> --protocol tcp --port 3001 --source-group sg-0a63cb6753472167f --region ap-south-1
 
 # 8. Create ECS service
-aws ecs create-service --cluster ninja-cluster --service-name ace-microservice-service --task-definition ace-microservice-task:1 --desired-count 1 --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[subnet-01bad88711821802f,subnet-03e459cac90b9742f],securityGroups=[<SG_ID>],assignPublicIp=ENABLED}" --load-balancers "targetGroupArn=<TG_ARN>,containerName=ace-microservice,containerPort=3001" --region ap-south-1
+aws ecs create-service --cluster ninja-cluster --service-name ace-microservice-service --task-definition ace-microservice-task:1 --desired-count 1 --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[subnet-01bad88711821802f,subnet-03e459cac90b9742f],securityGroups=[<SG_ID>],assignPublicIp=ENABLED}" --service-registries registryArn=<SERVICE_DISCOVERY_ARN> --region ap-south-1
 ```
 
 ### 7.2 Update Deployment
@@ -366,8 +350,9 @@ aws ecs describe-services --cluster ninja-cluster --services ace-microservice-se
 # View running tasks
 aws ecs list-tasks --cluster ninja-cluster --service-name ace-microservice-service --region ap-south-1
 
-# Check target health
-aws elbv2 describe-target-health --target-group-arn arn:aws:elasticloadbalancing:ap-south-1:223643972423:targetgroup/ace-microservice-tg/db15602418ae8c85 --region ap-south-1
+# Check the service-discovery registration and task health
+aws ecs describe-services --cluster ninja-cluster --services ace-microservice-service --region ap-south-1 --query 'services[0].serviceRegistries'
+aws ecs describe-tasks --cluster ninja-cluster --tasks <TASK_ARN> --region ap-south-1 --query 'tasks[0].[lastStatus,healthStatus]'
 
 # View recent logs
 aws logs tail /ecs/ace-microservice --region ap-south-1 --since 30m --format short
@@ -380,7 +365,7 @@ aws logs tail /ecs/ace-microservice --region ap-south-1 --since 30m --format sho
 | Service not starting | `aws ecs describe-services --cluster ninja-cluster --services ace-microservice-service --region ap-south-1` |
 | Task failures | `aws ecs describe-tasks --cluster ninja-cluster --tasks <TASK_ARN> --region ap-south-1` |
 | Container errors | `aws logs tail /ecs/ace-microservice --region ap-south-1 --since 1h` |
-| Health check failing | `curl http://ninja-alb-staging-823993315.ap-south-1.elb.amazonaws.com/ace/health` |
+| Health check failing | From a backend task (same subnets and security group): `wget -qO- http://ace.ninja.local:3001/health` |
 
 ---
 
@@ -419,7 +404,7 @@ The Dockerfile installs the following for Electron/ACE:
 | Resource | Configuration | Estimated Monthly Cost |
 |----------|--------------|------------------------|
 | ECS Fargate | 1 vCPU, 2GB RAM, ~720 hrs | ~$30-40 |
-| ALB | Shared with ninja-backend | Included |
+| Cloud Map | 1 DNS service in existing namespace | < $1 |
 | ECR | < 5GB storage | < $1 |
 | CloudWatch Logs | < 5GB/month | < $3 |
 | **Total** | | **~$35-45/month** |
@@ -428,7 +413,7 @@ The Dockerfile installs the following for Electron/ACE:
 
 ## 10. Security Considerations
 
-1. **Network Isolation**: ACE service only accepts traffic from ALB security group
+1. **Network Isolation**: ACE service only accepts traffic from the backend (web and worker) security group, over private DNS
 2. **No Public IP Required**: Service runs in private subnets (though currently ENABLED for ECS)
 3. **No Secrets**: Service has no database or sensitive credentials
 4. **File Handling**: Uploaded EPUBs are processed and deleted immediately
@@ -444,9 +429,8 @@ The Dockerfile installs the following for Electron/ACE:
 | ECS Cluster | `ninja-cluster` | Container orchestration |
 | ECS Service | `ace-microservice-service` | Container management |
 | Task Definition | `ace-microservice-task:1` | Container configuration |
-| Target Group | `ace-microservice-tg` | ALB routing target |
+| Service discovery | `ace.ninja.local` (Cloud Map, `ninja.local`) | Private DNS, backend to ACE |
 | Security Group | `ace-ecs-sg` (sg-0684f9110f1ec8645) | Network access control |
-| ALB Rule | Priority 10, /ace/* | Path-based routing |
 | Log Group | `/ecs/ace-microservice` | Application logs |
 
 ---
