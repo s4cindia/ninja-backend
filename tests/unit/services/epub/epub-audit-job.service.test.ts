@@ -205,7 +205,8 @@ describe('runEpubAuditForJob: progress while a long audit runs', () => {
 
       expect(oldest).toBeLessThanOrEqual(EPUB_AUDIT_HEARTBEAT_MS);
       expect(oldest).toBeLessThan(WATCHDOG_MS);
-      expect(onHeartbeat).toHaveBeenCalledTimes(92); // 46 min / 30 s: the queue lock is renewed throughout too
+      // One beat per interval for the whole wait: the queue lock is renewed throughout too.
+      expect(onHeartbeat).toHaveBeenCalledTimes(Math.floor((46 * 60 * 1000) / EPUB_AUDIT_HEARTBEAT_MS));
     } finally {
       vi.mocked(prisma.job.update).mockImplementation(originalUpdate as never);
       vi.useRealTimers();

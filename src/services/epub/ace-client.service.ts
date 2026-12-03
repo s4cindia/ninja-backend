@@ -215,7 +215,11 @@ export async function runAce(
         `keeping the normal ${Math.round(timeoutMs / 1000)} s limit (the Ace service may allow longer)`,
     );
   }
-  logger.info(`[ACE Client] Starting audit for ${fileName} (${epubBuffer.length} bytes, limit ${Math.round(timeoutMs / 1000)} s)`);
+  // The threshold is logged so a mismatch with the Ace service's own ACE_LARGE_EPUB_BYTES shows in the logs.
+  logger.info(
+    `[ACE Client] Starting audit for ${fileName} (${epubBuffer.length} bytes, limit ${Math.round(timeoutMs / 1000)} s; ` +
+      `large over ${ACE_LARGE_EPUB_BYTES} bytes)`,
+  );
   try {
     const { status, body } = await postEpub(`${aceServiceUrl}/audit`, epubBuffer, fileName, timeoutMs);
     let parsed: AceMicroserviceResponse | undefined;
