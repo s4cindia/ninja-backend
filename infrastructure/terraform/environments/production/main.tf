@@ -357,7 +357,9 @@ module "ecs_worker" {
   # this file's own memory bump was a response to. This only adds a second
   # container for BullMQ to distribute work across; one tenant's own large
   # items still serialize against each other exactly as before.
-  desired_count  = 2
+  # Now var.worker_desired_count: default 1 matches the live service (it runs
+  # 1 task until go-live); set it to 2 at go-live, in its own PR + apply.
+  desired_count  = var.worker_desired_count
   s3_bucket_name = module.storage.bucket_name
   command        = local.app_command
   # Deliberately NOT including staging's YOLO_SERVICE_URL/YOLO_WARM_*_HOUR_IST
