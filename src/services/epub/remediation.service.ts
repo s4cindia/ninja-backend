@@ -759,7 +759,11 @@ class RemediationService {
   async reauditEpub(
     jobId: string,
     file: { buffer: Buffer; originalname: string },
-    options: { reauditJobId?: string } = {},
+    /**
+     * allowLongAce: the caller heartbeats the re-audit job (the worker path),
+     * so a large EPUB may get Ace's large-file limit (ace-client.service.ts).
+     */
+    options: { reauditJobId?: string; allowLongAce?: boolean } = {},
   ): Promise<{
     originalIssues: number;
     newIssues: number;
@@ -825,7 +829,8 @@ class RemediationService {
     const newAuditResult = await epubAuditService.runAudit(
       file.buffer,
       reauditJobId,
-      file.originalname
+      file.originalname,
+      { allowLongAce: options.allowLongAce === true },
     );
 
     logger.info(`[Re-audit] New audit found ${newAuditResult.combinedIssues.length} issues`);

@@ -11,7 +11,10 @@ const cfg = vi.hoisted(() => ({ aceServiceUrl: '' as string | undefined }));
 vi.mock('../../../../src/config', () => ({ config: cfg }));
 vi.mock('../../../../src/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
-import { runAce, callAceMicroservice, ACE_CLIENT_TIMEOUT_MS } from '../../../../src/services/epub/ace-client.service';
+import {
+  runAce, callAceMicroservice, aceClientTimeoutMs, ACE_CLIENT_TIMEOUT_MS, ACE_CLIENT_LARGE_TIMEOUT_MS, ACE_LARGE_EPUB_BYTES,
+} from '../../../../src/services/epub/ace-client.service';
+import { logger } from '../../../../src/lib/logger';
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void;
 let handler: Handler;
@@ -104,6 +107,39 @@ describe('runAce', () => {
   it('reports not-configured without calling anything', async () => {
     cfg.aceServiceUrl = undefined;
     expect(await runAce(EPUB, 'book.epub')).toEqual({ status: 'not-run', reason: 'not-configured', message: expect.any(String), durationMs: 0 });
+  });
+});
+
+describe('size-based limit', () => {
+  const MB = 1024 * 1024;
+
+  it('pairs with the Ace service: 25 MB threshold, 46 minutes (its 45 plus the same margin) for large EPUBs', () => {
+    expect(ACE_LARGE_EPUB_BYTES).toBe(25 * MB);
+    expect(ACE_CLIENT_LARGE_TIMEOUT_MS).toBe(46 * 60 * 1000);
+  });
+
+  it('gives the large limit only to a large EPUB on a path that allows it', () => {
+    expect(aceClientTimeoutMs(1 * MB, true)).toBe(ACE_CLIENT_TIMEOUT_MS);
+    expect(aceClientTimeoutMs(25 * MB, true)).toBe(ACE_CLIENT_TIMEOUT_MS);
+    expect(aceClientTimeoutMs(25 * MB + 1, true)).toBe(ACE_CLIENT_LARGE_TIMEOUT_MS);
+    expect(aceClientTimeoutMs(55 * MB, false)).toBe(ACE_CLIENT_TIMEOUT_MS);
+    expect(aceClientTimeoutMs(55 * MB)).toBe(ACE_CLIENT_TIMEOUT_MS);
+  });
+
+  it('uses and logs the chosen limit; a large EPUB without a heartbeat keeps the normal one, with a warning', async () => {
+    handler = json(200, { success: true, data: { score: 90, violations: [], metadata: {}, outlines: {} } });
+    const large = Buffer.alloc(ACE_LARGE_EPUB_BYTES + 1);
+
+    vi.mocked(logger.info).mockClear();
+    vi.mocked(logger.warn).mockClear();
+    expect((await runAce(large, 'large.epub', { allowLargeLimit: true })).status).toBe('ran');
+    expect(vi.mocked(logger.info).mock.calls.map(([m]) => String(m))).toContainEqual(expect.stringContaining('limit 2760 s'));
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    vi.mocked(logger.info).mockClear();
+    expect((await runAce(large, 'large.epub')).status).toBe('ran');
+    expect(vi.mocked(logger.info).mock.calls.map(([m]) => String(m))).toContainEqual(expect.stringContaining('limit 660 s'));
+    expect(vi.mocked(logger.warn).mock.calls.map(([m]) => String(m))).toContainEqual(expect.stringContaining('without a job heartbeat'));
   });
 });
 

@@ -641,7 +641,8 @@ async function processEpubAccessibility(
   const options = (job.data.options ?? {}) as { dbJobId?: string; auditType?: string };
   const dbJobId = options.dbJobId || job.id || job.name;
 
-  // While EPUBCheck and Ace run (up to ~11 min for Ace alone), renew this
+  // While EPUBCheck and Ace run (up to ~11 min for Ace alone, ~46 min for an
+  // EPUB over ACE_LARGE_EPUB_BYTES -- see ace-client.service.ts), renew this
   // job's lock explicitly on every heartbeat, so a stalled-job check never
   // hands it to another worker, and keep its BullMQ progress moving.
   const startedAt = Date.now();
