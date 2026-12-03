@@ -313,10 +313,12 @@ export interface TocLayoutRun {
 const SAME_BASELINE = 1 / 3;
 /** How far (pt) a line's start may differ and still count as the same indent. */
 const SAME_INDENT_PT = 2;
+/** A line belongs with the next one only within normal line spacing (in font sizes); a running head sits further above. */
+const MAX_ROW_GAP = 1.8;
 /** A trailing run of dot leaders and then a page label, inside one run. */
 const LEADER_THEN_LABEL_RE = /^(.*?)\s*[.·•…]{2,}\s*((?:[ivxlcdm]{1,8}|\d{1,4}))$/i;
 
-interface LayoutLine { runs: TocLayoutRun[]; x: number; size: number }
+interface LayoutLine { runs: TocLayoutRun[]; x: number; y: number; size: number }
 
 function toLayoutLines(runs: readonly TocLayoutRun[]): LayoutLine[] {
   const lines: Array<{ runs: TocLayoutRun[]; y: number; size: number }> = [];
@@ -332,7 +334,7 @@ function toLayoutLines(runs: readonly TocLayoutRun[]): LayoutLine[] {
   }
   return lines.map((l) => {
     const sorted = l.runs.sort((p, q) => p.x - q.x);
-    return { runs: sorted, x: sorted[0].x, size: l.size };
+    return { runs: sorted, x: sorted[0].x, y: l.y, size: l.size };
   });
 }
 
@@ -370,6 +372,8 @@ function titleBeforeLabel(line: LayoutLine): string | null {
  *   - a line without a label, followed by a labelled line indented further,
  *     is an entry heading its own sub-entries (a chapter listed without a
  *     page number, its sections below it) and is a row of its own;
+ *   - both of those need the next line within normal line spacing, so a
+ *     running head above the first row is never joined to it;
  *   - anything else (the page heading, a running head) is skipped.
  */
 export function extractTocRowsFromLayout(runs: readonly TocLayoutRun[], isPageHeading: (text: string) => boolean = () => false): string[] {
@@ -386,7 +390,7 @@ export function extractTocRowsFromLayout(runs: readonly TocLayoutRun[], isPageHe
     }
     const text = joinRuns(line.runs);
     const next = lines[i + 1];
-    if (!next || titles[i + 1] === null || isPageHeading(text)) {
+    if (!next || titles[i + 1] === null || isPageHeading(text) || line.y - next.y > line.size * MAX_ROW_GAP) {
       carried = [];
       return;
     }

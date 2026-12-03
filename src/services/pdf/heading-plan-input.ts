@@ -95,7 +95,10 @@ function readContents(parsed: ParsedPDF, blocks: TextBlock[], runsByPage: Map<nu
     } catch (err) {
       logger.debug(`[HeadingPlan] could not read Contents rows on page ${page}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (page === first.page && found.length === 0) fromLayout = true;
+    if (page === first.page && found.length === 0) {
+      fromLayout = true;
+      logger.debug(`[HeadingPlan] Contents on page ${page} has no marked-content rows; reading it from text-layer geometry`);
+    }
     if (fromLayout) found = extractTocRowsFromLayout(runsByPage.get(page) ?? [], (t) => CONTENTS_HEADING.test(t));
     if (page > first.page && found.length < MIN_ROWS_PER_CONTENTS_PAGE) break;
     rows.push(...found);
