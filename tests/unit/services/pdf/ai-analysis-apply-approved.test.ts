@@ -41,7 +41,7 @@ import prisma from '../../../../src/lib/prisma';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
-import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { remediationCycleHistoryService } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { logger } from '../../../../src/lib/logger';
@@ -100,6 +100,8 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
     vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
     vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+    // The module is auto-mocked; this predicate needs its real behavior.
+    vi.mocked(isDecorativeFigureHasText).mockImplementation((e) => e?.startsWith('Figure has text of its own') ?? false);
     vi.mocked(pdfStructureWriterService.retagDecorativeFigureAsArtifact).mockReturnValue(
       { issueId: 'issue-1', success: false, before: 'unknown', after: 'unknown', error: reason } as any,
     );

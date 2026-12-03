@@ -213,7 +213,7 @@ describe('dispatchIssue: a decorative verdict on an image Figure with its own te
 
   it('grounds alt text in the labels drawn inside the Figure instead of hiding them', async () => {
     vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
-    vi.spyOn(pdfStructureWriterService, 'figureOwnTextForImage').mockReturnValue('Source Tributary Main channel Delta');
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: 'Source Tributary Main channel Delta' });
 
     const res = await run(imageIssue());
 
@@ -224,10 +224,22 @@ describe('dispatchIssue: a decorative verdict on an image Figure with its own te
 
   it('keeps the decorative verdict when the Figure has no text of its own', async () => {
     vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
-    vi.spyOn(pdfStructureWriterService, 'figureOwnTextForImage').mockReturnValue('');
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: false, text: '' });
 
     const res = await run(imageIssue());
 
     expect(res!.suggestionType).toBe('alt-text-decorative');
+    expect(res!.applyMode).toBe('apply-to-pdf');
+  });
+
+  it('asks for alt text (guidance-only) when the Figure has text that cannot be read automatically', async () => {
+    vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: '' });
+
+    const res = await run(imageIssue());
+
+    expect(res!.suggestionType).toBe('alt-text-decorative');
+    expect(res!.applyMode).toBe('guidance-only');
+    expect(res!.guidance).toContain('write alt text');
   });
 });

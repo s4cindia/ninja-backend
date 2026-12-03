@@ -176,6 +176,8 @@ export const NINJA_OUTLINE_MARK = PDFName.of('NinjaGenerated');
  *  marked content carries text. Callers check it so they don't fall back to
  *  an empty /Alt, which hides the same text just as an Artifact would. */
 export const DECORATIVE_FIGURE_HAS_TEXT = 'Figure has text of its own';
+export const isDecorativeFigureHasText = (error: string | undefined): boolean =>
+  error?.startsWith(DECORATIVE_FIGURE_HAS_TEXT) ?? false;
 /** Title of the bookmark that covers front matter before the first heading,
  *  when the document has no real title of its own. */
 const FRONT_MATTER_TITLE = 'Front Matter';
@@ -4101,26 +4103,6 @@ export class PdfStructureWriterService {
    * page may already assume this array's current length as its own append
    * position, the same contiguity invariant extendParentTree enforces).
    */
-  /**
-   * Readable text drawn inside the marked content of the Figure that holds
-   * this image (extractReadableTextInSpan, fragments space-joined),
-   * whitespace collapsed; '' when there is none, it can't be decoded, or the
-   * Figure can't be resolved. Grounds alt text when a "decorative" verdict,
-   * made from the image alone, would otherwise hide labels drawn over it.
-   * Undecodable text still blocks retagDecorativeFigureAsArtifact itself.
-   */
-  figureOwnTextForImage(doc: PDFDocument, imageId: string): string {
-    const pageMatch = imageId.match(/^img_p(\d+)_/);
-    if (!pageMatch) return '';
-    const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId);
-    if (!figureDict) return '';
-    const mcids = this.collectLeafMcids(doc, figureDict);
-    if (mcids.length === 0) return '';
-    const content = decodePageContent(doc, parseInt(pageMatch[1], 10));
-    if (content === null) return '';
-    return mcids.map((m) => this.extractReadableTextInSpan(content, m)).join(' ').replace(/\s+/g, ' ').trim();
-  }
-
   retagDecorativeFigureAsArtifact(doc: PDFDocument, issueId: string, imageId: string): FixResult {
     const structRoot = this.getStructTreeRoot(doc);
     if (!structRoot) {
@@ -4237,6 +4219,31 @@ export class PdfStructureWriterService {
       success: true,
       before: 'Figure with an empty /Alt (decorative, PAC flags empty as missing)',
       after: `Retagged as /Artifact (MCID ${mcid} removed from the structure tree and /ParentTree)`,
+    };
+  }
+
+  /**
+   * Text drawn inside the marked content of the Figure that holds this image.
+   * `hasText`: any non-blank text show (extractMcidText -- the same test
+   * retagDecorativeFigureAsArtifact refuses on, so it counts text that can't
+   * be decoded). `text`: the readable part (extractReadableTextInSpan,
+   * fragments space-joined, whitespace collapsed), '' when none decodes.
+   * Lets the suggestion step keep a "decorative" verdict, made from the image
+   * alone, from hiding labels drawn over it.
+   */
+  figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string } {
+    const none = { hasText: false, text: '' };
+    const pageMatch = imageId.match(/^img_p(\d+)_/);
+    if (!pageMatch) return none;
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId);
+    if (!figureDict) return none;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    if (mcids.length === 0) return none;
+    const content = decodePageContent(doc, parseInt(pageMatch[1], 10));
+    if (content === null) return none;
+    return {
+      hasText: mcids.some((m) => extractMcidText(content, m).trim().length > 0),
+      text: mcids.map((m) => this.extractReadableTextInSpan(content, m)).join(' ').replace(/\s+/g, ' ').trim(),
     };
   }
 

@@ -13,7 +13,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFString, PDFNumber, PDFNull } from 'pdf-lib';
-import { pdfStructureWriterService, DECORATIVE_FIGURE_HAS_TEXT } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
@@ -1039,7 +1039,7 @@ describe('PdfStructureWriterService.retagDecorativeFigureAsArtifact', () => {
         { imageId, pageNumber: 1, position: { x: 50, y: 100, width: 100, height: 80 } },
       ]);
       expect(built[0].success).toBe(true);
-      expect(pdfStructureWriterService.figureOwnTextForImage(doc, imageId)).toBe('');
+      expect(pdfStructureWriterService.figureOwnText(doc, imageId)).toEqual({ hasText: false, text: '' });
 
       // Draw two labels inside the Figure's own marked content, after the image.
       const withLabels = decodeContent(doc).replace(
@@ -1049,11 +1049,11 @@ describe('PdfStructureWriterService.retagDecorativeFigureAsArtifact', () => {
       expect(withLabels).not.toBe(decodeContent(doc));
       writePageContent(doc, 1, withLabels);
 
-      expect(pdfStructureWriterService.figureOwnTextForImage(doc, imageId)).toBe('Source Delta');
+      expect(pdfStructureWriterService.figureOwnText(doc, imageId)).toEqual({ hasText: true, text: 'Source Delta' });
 
       const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', imageId);
       expect(result.success).toBe(false);
-      expect(result.error?.startsWith(DECORATIVE_FIGURE_HAS_TEXT)).toBe(true);
+      expect(isDecorativeFigureHasText(result.error)).toBe(true);
       expect(decodeContent(doc)).toBe(withLabels);
       expect(decodeContent(doc)).toMatch(/\/Figure\s*<<[^>]*MCID/);
     } finally {

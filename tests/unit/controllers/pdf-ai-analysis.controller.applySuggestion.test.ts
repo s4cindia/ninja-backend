@@ -46,7 +46,7 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     fixHeadingHierarchy: vi.fn(),
     retagDecorativeFigureAsArtifact: vi.fn(),
   },
-  DECORATIVE_FIGURE_HAS_TEXT: 'Figure has text of its own',
+  isDecorativeFigureHasText: (e: string | undefined) => e?.startsWith('Figure has text of its own') ?? false,
 }));
 vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   aiAnalysisService: {

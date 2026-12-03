@@ -31,7 +31,7 @@ import { getHeadingPlan } from './heading-plan-store';
 import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel } from './heading-plan';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
-import { pdfStructureWriterService, type FixResult, DECORATIVE_FIGURE_HAS_TEXT } from './pdf-structure-writer.service';
+import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { createFloatInterruptionBatch, orderFloatSuggestionsByContent } from './reading-order-float-batch';
@@ -2768,19 +2768,6 @@ class AiAnalysisService {
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const targetLanguage = languageInstruction(effectiveLanguage) ? effectiveLanguage : undefined;
 
-      // pdf-figure-structtree.validator.ts's own struct-tree-walk issues
-      // (not the image-extraction path) carry a "figure_p{page}_mc{mcid}"
-      // element id directly naming the Figure's own MCID -- try the
-      // deterministic single-glyph extraction first, before the AI-vision
-      // path below. Confirmed real and live on T2.pdf: 219 of
-      // 437 missing-alt Figures (50.1%) are a lone inline math variable
-      // ("V", "X", "d") typeset as its own Figure rather than a photo or
-      // diagram -- an AI vision model has nothing meaningful to describe in
-      // an 8x11-point crop of a single letter, which is exactly why these
-      // survive Auto Mode's existing image-based path untouched round after
-      // round. See extractSingleGlyphAltText's own doc comment for the full
-      // reasoning, including why it separately refuses a Figure that also
-      // contains a real embedded image (Do/sh/EI) sharing the same span.
       // Alt text grounded in a figure's own text: used as-is when short,
       // else AI-drafted with analyzeTextOnlyFigureAltText's word-overlap
       // guard, falling back to the text itself.
@@ -2810,6 +2797,19 @@ class AiAnalysisService {
         return suggestion ?? literalFallback();
       };
 
+      // pdf-figure-structtree.validator.ts's own struct-tree-walk issues
+      // (not the image-extraction path) carry a "figure_p{page}_mc{mcid}"
+      // element id directly naming the Figure's own MCID -- try the
+      // deterministic single-glyph extraction first, before the AI-vision
+      // path below. Confirmed real and live on T2.pdf: 219 of
+      // 437 missing-alt Figures (50.1%) are a lone inline math variable
+      // ("V", "X", "d") typeset as its own Figure rather than a photo or
+      // diagram -- an AI vision model has nothing meaningful to describe in
+      // an 8x11-point crop of a single letter, which is exactly why these
+      // survive Auto Mode's existing image-based path untouched round after
+      // round. See extractSingleGlyphAltText's own doc comment for the full
+      // reasoning, including why it separately refuses a Figure that also
+      // contains a real embedded image (Do/sh/EI) sharing the same span.
       const figureMc = issue.element ? /^figure_p(\d+)_mc(\d+)$/.exec(issue.element) : null;
       if (figureMc && parsed.parsedPdf) {
         const mcid = parseInt(figureMc[2], 10);
@@ -2946,9 +2946,18 @@ class AiAnalysisService {
       // Artifact, or clearing its /Alt, would hide that text (QC T2
       // p230-232), so ground the alt text in it instead.
       if (visionSuggestion?.suggestionType === 'alt-text-decorative' && issue.element && parsed.parsedPdf) {
-        const ownText = pdfStructureWriterService.figureOwnTextForImage(parsed.parsedPdf.pdfLibDoc, issue.element);
-        if (ownText.length > 0) {
-          return groundedTextAlt(ownText, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+        const own = pdfStructureWriterService.figureOwnText(parsed.parsedPdf.pdfLibDoc, issue.element);
+        if (own.text.length > 0) {
+          return groundedTextAlt(own.text, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+        }
+        if (own.hasText) {
+          // Text that can't be decoded: the retag would refuse it anyway, so
+          // don't offer "decorative" -- ask for alt text instead.
+          return {
+            ...visionSuggestion,
+            applyMode: 'guidance-only',
+            guidance: 'The image looks decorative, but this figure also has text drawn with it that could not be read automatically -- write alt text covering that text rather than marking the figure decorative.',
+          };
         }
       }
       return visionSuggestion;
@@ -7485,14 +7494,16 @@ class AiAnalysisService {
           // failure (matches applySuggestion's own identical fallback) is
           // safe.
           const retag = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, issueId, elementId);
-          modification = retag.success
-            ? { success: true, description: retag.after }
+          if (retag.success) {
+            modification = { success: true, description: retag.after };
+          } else if (isDecorativeFigureHasText(retag.error)) {
             // The Figure has text of its own: an empty /Alt would hide it
             // just as an Artifact would -- leave it for real alt text.
-            : retag.error?.startsWith(DECORATIVE_FIGURE_HAS_TEXT)
-              ? { success: false, error: retag.error }
-              // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
-              : await pdfModifierService.setAltText(doc, elementId, '');
+            modification = { success: false, error: retag.error };
+          } else {
+            // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
+            modification = await pdfModifierService.setAltText(doc, elementId, '');
+          }
         } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
           // allowReplaceExisting only for the two types where a non-empty
           // existing /Alt is expected and safe to overwrite: improvement
