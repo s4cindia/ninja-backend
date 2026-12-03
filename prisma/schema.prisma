@@ -3290,6 +3290,15 @@ model RemediationCycleEvent {
   /// as declinedExistingContentByType -- neither applied nor failed, not
   /// zero-filled. Only ever populated on 'apply_fixes'.
   alreadyTaggedSkippedByType Json?
+  /// suggestionTypes whose applied count was identical and non-zero for
+  /// STUCK_SUGGESTION_TYPE_ROUND_LIMIT consecutive apply_fixes rounds as of
+  /// this event (see remediation-cycle-history.service.ts's
+  /// computeStuckSuggestionTypes) -- a type-level signal, distinct from
+  /// appliedButUnresolved's per-row/per-fingerprint one, for a fix that
+  /// keeps reapplying to a fresh set of items each round without ever
+  /// resolving any of them. Only ever populated on 'apply_fixes', and only
+  /// when non-empty.
+  stuckSuggestionTypes      Json?
 
   @@index([jobId, cycleNumber])
 }

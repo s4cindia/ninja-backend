@@ -19,7 +19,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
 }));
 
 import prisma from '../../../../src/lib/prisma';
-import { remediationCycleHistoryService, computeRemediationCounts } from '../../../../src/services/pdf/remediation-cycle-history.service';
+import { remediationCycleHistoryService, computeRemediationCounts, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
 
 const mockPrisma = prisma as unknown as {
   remediationCycleEvent: {
@@ -134,6 +134,125 @@ describe('remediation-cycle-history.service', () => {
       const result = await computeRemediationCounts('job-1', 1291);
 
       expect(result).toEqual({ issuesAutoFixed: 1079, issuesGuidanceOnly: 212 });
+    });
+  });
+
+  /**
+   * Real T4 QC-regression shape: placedpdf-retag-fix applied the
+   * exact same non-zero count every round from round 4 onward through the
+   * end of both an 8-round and a 10-round run of the same source document,
+   * never resolving, while color-contrast-fix's own real (if diminishing)
+   * net progress kept the existing round-level stall check from tripping.
+   */
+  describe('computeStuckSuggestionTypes', () => {
+    const applyEvent = (overrides: Partial<{ action: string; status: string; suggestionTypeBreakdown: Record<string, { applied: number; failed: number }> }>) => ({
+      action: 'apply_fixes',
+      status: 'completed',
+      suggestionTypeBreakdown: {},
+      ...overrides,
+    });
+
+    it('flags a type whose applied count repeats, unchanged and non-zero, for the last 3 persisted rounds', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1');
+
+      expect(result).toEqual(['placedpdf-retag-fix']);
+    });
+
+    it('does not flag a type whose count changed across the 3 rounds', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: { 'color-contrast-fix': { applied: 20, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'color-contrast-fix': { applied: 17, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'color-contrast-fix': { applied: 14, failed: 0 } } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1');
+
+      expect(result).toEqual([]);
+    });
+
+    it('does not flag a type whose repeated count is zero', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: { 'table-header-fix': { applied: 0, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'table-header-fix': { applied: 0, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'table-header-fix': { applied: 0, failed: 0 } } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1');
+
+      expect(result).toEqual([]);
+    });
+
+    it('returns empty when fewer than 3 apply_fixes rounds have completed', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1');
+
+      expect(result).toEqual([]);
+    });
+
+    it('ignores non-apply_fixes/non-completed events when finding the last 3 rounds', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+        { action: 'ai_analysis', status: 'completed', suggestionTypeBreakdown: null },
+        applyEvent({ action: 'apply_fixes', status: 'failed', suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 99, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1');
+
+      expect(result).toEqual(['placedpdf-retag-fix']);
+    });
+
+    it('flags only the genuinely-stuck type when a second type is still making real progress in the same rounds', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: {
+          'placedpdf-retag-fix': { applied: 17, failed: 0 },
+          'color-contrast-fix': { applied: 20, failed: 0 },
+        } }),
+        applyEvent({ suggestionTypeBreakdown: {
+          'placedpdf-retag-fix': { applied: 17, failed: 0 },
+          'color-contrast-fix': { applied: 17, failed: 0 },
+        } }),
+        applyEvent({ suggestionTypeBreakdown: {
+          'placedpdf-retag-fix': { applied: 17, failed: 0 },
+          'color-contrast-fix': { applied: 14, failed: 0 },
+        } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1');
+
+      expect(result).toEqual(['placedpdf-retag-fix']);
+    });
+
+    it('with a currentBreakdown given, only needs 2 PERSISTED prior rounds plus the in-memory current one', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1', { 'placedpdf-retag-fix': { applied: 17, failed: 0 } });
+
+      expect(result).toEqual(['placedpdf-retag-fix']);
+    });
+
+    it('with a currentBreakdown given, does not flag when only 1 PERSISTED prior round exists', async () => {
+      mockPrisma.remediationCycleEvent.findMany.mockResolvedValue([
+        applyEvent({ suggestionTypeBreakdown: { 'placedpdf-retag-fix': { applied: 17, failed: 0 } } }),
+      ]);
+
+      const result = await computeStuckSuggestionTypes('job-1', { 'placedpdf-retag-fix': { applied: 17, failed: 0 } });
+
+      expect(result).toEqual([]);
     });
   });
 });
