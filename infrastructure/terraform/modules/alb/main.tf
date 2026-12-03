@@ -14,8 +14,10 @@ resource "aws_lb" "this" {
   name               = "ninja-${var.environment}-alb"
   internal           = false
   load_balancer_type = "application"
-  security_groups    = [var.security_group_id]
-  subnets            = var.public_subnet_ids
+  # A second group carries the 443 ingress: a prefix-list rule counts every list entry
+  # against the per-group rule quota, so 80 and 443 can't share one group.
+  security_groups = concat([var.security_group_id], var.additional_security_group_ids)
+  subnets         = var.public_subnet_ids
 
   tags = {
     Name = "ninja-${var.environment}-alb"
@@ -49,8 +51,58 @@ resource "aws_lb_listener" "http" {
   port              = 80
   protocol          = "HTTP"
 
+  # "forward": everything to web (today). "deny": 403 unless a listener rule
+  # matches (production keeps its /ace/* rule here until service discovery).
+  dynamic "default_action" {
+    for_each = var.http_default_action == "forward" ? [1] : []
+    content {
+      type             = "forward"
+      target_group_arn = aws_lb_target_group.web.arn
+    }
+  }
+
+  dynamic "default_action" {
+    for_each = var.http_default_action == "deny" ? [1] : []
+    content {
+      type = "fixed-response"
+      fixed_response {
+        content_type = "text/plain"
+        message_body = "Forbidden"
+        status_code  = "403"
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.http_default_action == "forward" || var.https_listener_enabled
+      error_message = "Port 80 can only stop forwarding to web once the HTTPS listener exists (https_listener_enabled)."
+    }
+  }
+}
+
+# Origin HTTPS: CloudFront -> ALB over TLS, with an ACM certificate (in the
+# ALB's region) for the origin hostname. Created only when enabled; the
+# count keys on the flag, not the certificate, because the certificate may
+# come from a sensitive value (an SSM parameter) that can't drive a count.
+resource "aws_lb_listener" "https" {
+  count = var.https_listener_enabled ? 1 : 0
+
+  load_balancer_arn = aws_lb.this.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.https_certificate_arn
+
   default_action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.web.arn
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.https_certificate_arn != null
+      error_message = "The HTTPS listener needs https_certificate_arn."
+    }
   }
 }

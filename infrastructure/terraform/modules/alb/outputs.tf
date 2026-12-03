@@ -20,3 +20,7 @@ output "http_listener_arn" {
 output "web_target_group_arn" {
   value = aws_lb_target_group.web.arn
 }
+
+output "https_listener_arn" {
+  value = one(aws_lb_listener.https[*].arn)
+}

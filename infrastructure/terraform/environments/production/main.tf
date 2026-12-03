@@ -28,6 +28,8 @@ module "networking" {
   public_subnet_cidrs  = ["10.102.0.0/24", "10.102.1.0/24"]
   private_subnet_cidrs = ["10.102.10.0/24", "10.102.11.0/24"]
   app_port             = 3000
+
+  alb_https_ingress_enabled = local.api_origin_https_listener
 }
 
 # --- Phase 3: data stores + secrets ---
@@ -195,6 +197,11 @@ module "alb" {
   security_group_id = module.networking.alb_security_group_id
   app_port          = 3000
   health_check_path = "/health"
+
+  additional_security_group_ids = module.networking.alb_https_security_group_ids
+  https_listener_enabled        = local.api_origin_https_listener
+  https_certificate_arn         = local.api_origin_https_listener ? data.aws_ssm_parameter.api_origin_certificate_arn[0].value : null
+  http_default_action           = local.alb_http_default_deny ? "deny" : "forward"
 }
 
 # --- Phase 5: S3 storage, IAM roles, ECS cluster + web/worker services ---
@@ -379,6 +386,9 @@ module "cloudfront" {
 
   environment  = "production"
   alb_dns_name = module.alb.alb_dns_name
+
+  origin_protocol_policy = local.api_origin_https_only ? "https-only" : "http-only"
+  origin_domain_name     = local.api_origin_hostname
 }
 
 # --- Phase 9: frontend static hosting (S3 + CloudFront) ---
@@ -581,4 +591,56 @@ module "ecs_ace" {
   s3_bucket_name   = module.storage.bucket_name
   attach_to_alb    = true
   target_group_arn = aws_lb_target_group.ace.arn
+}
+
+# --- Origin HTTPS rollout (CloudFront -> ALB over TLS) ---
+# One step per PR + apply; each is rolled back by reverting it. Order is
+# enforced by preconditions (here and in the alb/cloudfront modules).
+#   Step 1: api_origin_https_listener = true + api_origin_hostname -> 443
+#           listener + 443 ingress group. No traffic moves. The listener's
+#           certificate ARN (ISSUED, ap-south-1) is read from the SSM
+#           parameter below, so no account-specific ARN is committed; create
+#           it before applying step 1:
+#             aws ssm put-parameter --region ap-south-1 --type String \
+#               --name /ninja/production/api-origin/certificate-arn \
+#               --value <certificate ARN>
+#   Step 2: api_origin_https_only = true -> CloudFront uses the hostname over
+#           https-only (Host header no longer forwarded).
+#   Step 3: alb_http_default_deny = true -> port 80 answers 403 except /ace/*
+#           (internal Ace route, until service discovery replaces it).
+locals {
+  api_origin_https_listener = true
+  api_origin_hostname       = "api-origin.ninja.s4carlisle.com"
+  api_origin_https_only     = false
+  alb_http_default_deny     = false
+}
+
+data "aws_ssm_parameter" "api_origin_certificate_arn" {
+  count = local.api_origin_https_listener ? 1 : 0
+  name  = "/ninja/production/api-origin/certificate-arn"
+}
+
+output "api_origin_rollout" {
+  value = {
+    https_listener = module.alb.https_listener_arn != null
+    https_only     = local.api_origin_https_only
+    http_deny      = local.alb_http_default_deny
+  }
+
+  precondition {
+    condition     = local.api_origin_https_listener == (local.api_origin_hostname != null)
+    error_message = "Step 1 sets api_origin_https_listener and api_origin_hostname together."
+  }
+  precondition {
+    condition     = !local.api_origin_https_listener || can(regex("^arn:aws:acm:ap-south-1:[0-9]{12}:certificate/[0-9a-f-]+$", data.aws_ssm_parameter.api_origin_certificate_arn[0].value))
+    error_message = "SSM /ninja/production/api-origin/certificate-arn must hold an ACM certificate ARN in ap-south-1."
+  }
+  precondition {
+    condition     = !local.api_origin_https_only || local.api_origin_https_listener
+    error_message = "Step 2 (https-only) needs step 1 (certificate + 443 listener)."
+  }
+  precondition {
+    condition     = !local.alb_http_default_deny || local.api_origin_https_only
+    error_message = "Step 3 (port 80 deny) needs step 2: CloudFront must already use HTTPS."
+  }
 }
