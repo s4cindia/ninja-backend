@@ -291,6 +291,13 @@ interface AutoLoopStageRef {
   current: string;
   drainStage: AutoInterruptStage;
   applyStartedAt: Date | null;
+  /** This round's finished AI analysis spend, not yet added to the run's
+   *  costSpentUsd (the loop adds it only after runRound returns). An
+   *  interruption bills it: the budget is the cost guard. */
+  unbilledAnalysisCostUsd: number;
+  /** The analysis abandoned at 'ai_analysis': resolves to its spend if it
+   *  finishes in this (dying) process, null if it fails. */
+  abandonedAnalysisSpend: Promise<number | null> | null;
 }
 
 /** Throws AutoLoopDrainInterrupt at a safe point between steps. */
@@ -330,6 +337,8 @@ interface ActiveAutoLoop {
   roundsCompleted: number;
   costSpentUsd: number;
   interruptPersisted: boolean;
+  /** autoInterruptedAt of this process's interrupt write, if it wrote. */
+  interruptRecordedAt: Date | null;
   done: Promise<void>;
   resolveDone: () => void;
 }
@@ -485,6 +494,11 @@ export interface AutoRemediationDriver {
    *  counters. Only from 'running' (never overwrites a terminal state).
    *  Returns whether it wrote. */
   markInterrupted(info: AutoRemediationInterruption): Promise<boolean>;
+  /** [drain] Adds the spend of an analysis abandoned at 'ai_analysis' that
+   *  finished afterwards in the dying process, to the interruption recorded
+   *  at `interruptedAt` only (atomic increment; no-op once the run has been
+   *  resumed, restarted or stopped). Returns whether it wrote. */
+  addAbandonedAnalysisSpend(costUsd: number, interruptedAt: Date): Promise<boolean>;
   /** Called once, right before the loop would otherwise stop 'stalled', when
    *  resolveEscalateOnStall resolved true and this run hasn't escalated yet.
    *  Sets colorContrastMode/linkTextMode/bookmarkMode to 'apply-to-pdf' and records that
@@ -601,6 +615,15 @@ export class ComparisonTrialAutoRemediationDriver implements AutoRemediationDriv
         autoRoundsCompleted: info.roundsCompleted,
         autoCostSpentUsd: info.costSpentUsd,
       },
+    });
+    return result.count > 0;
+  }
+
+  /** [drain] See AutoRemediationDriver.addAbandonedAnalysisSpend. */
+  async addAbandonedAnalysisSpend(costUsd: number, interruptedAt: Date): Promise<boolean> {
+    const result = await prisma.comparisonTrial.updateMany({
+      where: { id: this.trialId, autoStatus: 'interrupted', autoInterruptedAt: interruptedAt },
+      data: { autoCostSpentUsd: { increment: costUsd } },
     });
     return result.count > 0;
   }
@@ -727,6 +750,15 @@ export class JobAutoRemediationDriver implements AutoRemediationDriver {
     return result.count > 0;
   }
 
+  /** [drain] See AutoRemediationDriver.addAbandonedAnalysisSpend. */
+  async addAbandonedAnalysisSpend(costUsd: number, interruptedAt: Date): Promise<boolean> {
+    const result = await prisma.pdfAutoRemediationRun.updateMany({
+      where: { id: this.runId, autoStatus: 'interrupted', autoInterruptedAt: interruptedAt },
+      data: { autoCostSpentUsd: { increment: costUsd } },
+    });
+    return result.count > 0;
+  }
+
   /** Forces colorContrastMode/linkTextMode/bookmarkMode to 'apply-to-pdf' for
    *  the rest of this run and records that escalation happened, so a second stall stops
    *  for real instead of escalating again. Unconditional -- the caller
@@ -763,14 +795,18 @@ class AutoRemediationLoopService {
     if (entry.interruptPersisted) return;
     entry.interruptPersisted = true;
     const applyStarted = stage === 'apply_fixes' || stage === 'after_save' || stage === 'reaudit';
+    const interruptedAt = new Date();
     try {
       const written = await entry.driver.markInterrupted({
         stage,
-        interruptedAt: new Date(),
+        interruptedAt,
         applyStartedAt: applyStarted ? entry.stageRef.applyStartedAt : null,
         roundsCompleted: entry.roundsCompleted,
-        costSpentUsd: entry.costSpentUsd,
+        // The interrupted round's finished analysis was really paid for,
+        // even though the round never completed: it counts toward the budget.
+        costSpentUsd: entry.costSpentUsd + entry.stageRef.unbilledAnalysisCostUsd,
       });
+      if (written) entry.interruptRecordedAt = interruptedAt;
       logger.warn(
         `[AutoRemediationLoop] ${entry.driver.describe()} (job ${entry.jobId}): ` +
           (written ? `interrupted by worker shutdown at '${stage}'` : `not 'running' any more, interruption at '${stage}' not recorded`),
@@ -780,6 +816,30 @@ class AutoRemediationLoopService {
         `[AutoRemediationLoop] Failed to record interruption of ${entry.driver.describe()} at '${stage}' (non-fatal -- reconciled later as an orphan): ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  /**
+   * An analysis abandoned at 'ai_analysis' keeps running (and spending) in
+   * this dying process. If it finishes before the process exits, add its
+   * actual spend to the recorded interruption. Not awaited: the shutdown
+   * doesn't wait for it, so an analysis still running at exit isn't billed
+   * (its partial token count only exists inside analyzeJob).
+   */
+  private billAbandonedAnalysis(entry: ActiveAutoLoop): void {
+    const pending = entry.stageRef.abandonedAnalysisSpend;
+    const interruptedAt = entry.interruptRecordedAt;
+    if (!pending || !interruptedAt) return;
+    entry.stageRef.abandonedAnalysisSpend = null;
+    void pending.then(async (costUsd) => {
+      if (!costUsd || costUsd <= 0) return;
+      const added = await entry.driver.addAbandonedAnalysisSpend(costUsd, interruptedAt);
+      logger.info(
+        `[AutoRemediationLoop] ${entry.driver.describe()} (job ${entry.jobId}): abandoned analysis finished after the interruption -- ` +
+          (added ? `$${costUsd.toFixed(4)} added to the run's spend` : `$${costUsd.toFixed(4)} not added (run no longer at that interruption)`),
+      );
+    }).catch((err) => {
+      logger.warn(`[AutoRemediationLoop] Failed to bill abandoned analysis for ${entry.driver.describe()} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+    });
   }
 
   /**
@@ -1481,7 +1541,10 @@ class AutoRemediationLoopService {
     }
     const cycleNumber = lock.cycleNumber!;
     const heartbeat = remediationCycleLockService.startHeartbeat(jobId, cycleNumber);
-    const stageRef: AutoLoopStageRef = { current: 'starting', drainStage: 'starting', applyStartedAt: null };
+    const stageRef: AutoLoopStageRef = {
+      current: 'starting', drainStage: 'starting', applyStartedAt: null,
+      unbilledAnalysisCostUsd: 0, abandonedAnalysisSpend: null, // [drain]
+    };
     const memoryHeartbeat = this.startMemoryHeartbeat(jobId, stageRef);
     const loopStartedAt = new Date();
     // [drain] Registered so a SIGTERM can wait for this run's next safe point.
@@ -1490,7 +1553,7 @@ class AutoRemediationLoopService {
     const loopKey = driver.describe();
     const loopEntry: ActiveAutoLoop = {
       driver, jobId, cycleNumber, stageRef, heartbeat,
-      roundsCompleted: 0, costSpentUsd: 0, interruptPersisted: false, done, resolveDone,
+      roundsCompleted: 0, costSpentUsd: 0, interruptPersisted: false, interruptRecordedAt: null, done, resolveDone,
     };
     let interruptedStage: AutoInterruptStage | null = null;
     // [/drain]
@@ -1625,6 +1688,7 @@ class AutoRemediationLoopService {
         await driver.recordRoundProgress(roundsCompleted, costSpentUsd);
         loopEntry.roundsCompleted = roundsCompleted; // [drain]
         loopEntry.costSpentUsd = costSpentUsd; // [drain]
+        stageRef.unbilledAnalysisCostUsd = 0; // [drain] billed just above
 
         // Keyed on resolvedCount minus regressionCount (re-audit-confirmed
         // NET progress), not the raw applied count or resolvedCount alone --
@@ -1736,6 +1800,7 @@ class AutoRemediationLoopService {
         resolveDone();
       }
       if (interrupted) {
+        this.billAbandonedAnalysis(loopEntry);
         await this.logInterruption(jobId, roundsCompleted + 1, 'force_stopped', 'shutdown',
           `Interrupted by worker shutdown at '${interruptedStage ?? stageRef.drainStage}' after ${roundsCompleted} round(s)`);
       }
@@ -1910,6 +1975,7 @@ class AutoRemediationLoopService {
     stageRef.current = `cycle${cycleNumber}_ai_analysis`;
     stageRef.drainStage = 'ai_analysis'; // [drain]
     stageRef.applyStartedAt = null; // [drain]
+    stageRef.unbilledAnalysisCostUsd = 0; // [drain]
     // Scoped to exactly this call -- independent of the separate continuous
     // job.output.memoryHeartbeat sampler, which only ever retains its
     // latest tick. See RemediationCycleEvent.maxEventLoopLagMs's own doc
@@ -1929,13 +1995,19 @@ class AutoRemediationLoopService {
     // [drain] Safe point: the analysis is abandoned if the drain starts (it
     // commits nothing the next round relies on; a resume re-analyzes).
     let analysis: Awaited<ReturnType<typeof aiAnalysisService.analyzeJob>>;
+    const analysisWork = (async () => {
+      const reused = isFirstRound ? await aiAnalysisService.tryReuseFreshAnalysis(jobId, tenantId, sessionOverrides) : null;
+      return reused ?? await aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
+    })();
     try {
-      analysis = await untilDrain((async () => {
-        const reused = isFirstRound ? await aiAnalysisService.tryReuseFreshAnalysis(jobId, tenantId, sessionOverrides) : null;
-        return reused ?? await aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
-      })(), 'ai_analysis');
+      analysis = await untilDrain(analysisWork, 'ai_analysis');
     } catch (err) {
       aiAnalysisEventLoopDelay.disable();
+      // Abandoned, but still spending: its cost is billed if it finishes
+      // in this process (billAbandonedAnalysis).
+      if (err instanceof AutoLoopDrainInterrupt) {
+        stageRef.abandonedAnalysisSpend = analysisWork.then(() => this.getRoundAiCostUsd(jobId), () => null);
+      }
       throw err;
     }
     // [/drain]
@@ -1949,6 +2021,7 @@ class AutoRemediationLoopService {
     // rather than threaded through a shared helper, so the outer loop's
     // existing, already-correct accumulation logic stays untouched).
     const roundCostUsd = await this.getRoundAiCostUsd(jobId);
+    stageRef.unbilledAnalysisCostUsd = roundCostUsd; // [drain] billed by the caller, or by an interruption
     await remediationCycleHistoryService.logEvent({
       jobId,
       cycleNumber,
