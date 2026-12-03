@@ -190,6 +190,21 @@ describe('generateBookmarksFromHeadings', () => {
     }
   });
 
+  it('judges front matter by the lowest heading page, not the first heading in tree order', async () => {
+    const doc = await buildDoc([
+      { page: 2, text: 'Sources of Rivers', size: 24, y: 560, tag: 'H1' },
+      { page: 14, text: 'Deltas at the Coast', size: 24, y: 560, tag: 'H1' },
+    ], 14);
+    // A struct tree out of page order: the page-14 heading comes first.
+    const parent = doc.context.lookup(taggedElements(doc)[0].dict.get(PDFName.of('P')) as PDFRef, PDFDict);
+    const kids = parent.lookup(PDFName.of('K'), PDFArray);
+    parent.set(PDFName.of('K'), doc.context.obj(kids.asArray().reverse()));
+
+    await generate(doc);
+
+    expect(outlineRows(doc).map((r) => r[1])).toEqual(['Deltas at the Coast', 'Sources of Rivers']);
+  });
+
   it('adds no front-matter bookmark when the first heading is near the start', async () => {
     const doc = await buildDoc(BOOK);
     await generate(doc);

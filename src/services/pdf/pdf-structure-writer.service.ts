@@ -6699,7 +6699,7 @@ export class PdfStructureWriterService {
     // many other methods in this file), so real text resolution -- which
     // needs an async pdfjs page read -- happens in pass 2 below, after this
     // walk completes, not inside the callback itself.
-    const headingNodes: Array<{ node: PDFDict; level: number; pageIndex: number }> = [];
+    const headingNodes: Array<{ node: PDFDict; level: number; pageIndex: number; hasPage: boolean }> = [];
 
     this.traverseStructTree(doc, structRoot, (node, ref) => {
       if (!ref) return;
@@ -6716,7 +6716,7 @@ export class PdfStructureWriterService {
         pageIndex = pageRefToIndex.get(pgRaw.objectNumber) ?? 0;
       }
 
-      headingNodes.push({ node, level, pageIndex });
+      headingNodes.push({ node, level, pageIndex, hasPage: pgRaw instanceof PDFRef && pageRefToIndex.has(pgRaw.objectNumber) });
     });
 
     // Pass 2 (async): resolve each heading's real text -- see
@@ -6761,8 +6761,11 @@ export class PdfStructureWriterService {
     // it is a real one.
     // Same rule as pdf-bookmark.validator.ts's BOOKMARK-MISSING-FRONT-MATTER:
     // the first bookmarked page (1-based) is past MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1.
-    const firstHeadingPage = headings[0].pageIndex + 1;
-    if (firstHeadingPage > MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1) {
+    // The lowest page among headings with a real /Pg, not the first heading in
+    // tree order (struct trees are not always in page order); no front-matter
+    // bookmark when no heading has one.
+    const firstHeadingPage = headingNodes.reduce((min, h) => (h.hasPage ? Math.min(min, h.pageIndex + 1) : min), Infinity);
+    if (Number.isFinite(firstHeadingPage) && firstHeadingPage > MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1) {
       const docTitle = doc.getTitle()?.trim();
       const title = docTitle && !isFilenameLikeTitle(docTitle) ? Array.from(docTitle).slice(0, 200).join('') : FRONT_MATTER_TITLE;
       const topLevel = headings.reduce((min, h) => Math.min(min, h.level), Infinity);
