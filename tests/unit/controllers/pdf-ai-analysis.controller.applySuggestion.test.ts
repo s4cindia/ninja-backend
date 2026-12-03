@@ -46,6 +46,7 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     fixHeadingHierarchy: vi.fn(),
     retagDecorativeFigureAsArtifact: vi.fn(),
   },
+  DECORATIVE_FIGURE_HAS_TEXT: 'Figure has text of its own',
 }));
 vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   aiAnalysisService: {
@@ -318,6 +319,25 @@ describe('PdfAiAnalysisController.applySuggestion -- declined existing-content o
     expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
       where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
       data: { status: 'not-applicable', lastErrorReason: declinedReason, updatedAt: expect.any(Date) },
+    });
+    expect(pdfModifierService.savePDF).not.toHaveBeenCalled();
+    expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
+  });
+
+  it('a decorative retag refused because the Figure has text of its own ends not-applicable, with no empty /Alt written', async () => {
+    const reason = 'Figure has text of its own (MCID 3 on page 74), so it is kept tagged (declining to overwrite automatically)';
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(row('alt-text-decorative') as any);
+    vi.mocked(prisma.aiAnalysis.update).mockImplementation((async (args: any) => ({ ...row('alt-text-decorative'), ...args.data })) as any);
+    vi.mocked(pdfStructureWriterService.retagDecorativeFigureAsArtifact).mockReturnValue({ issueId: 'issue-1', success: false, before: 'unknown', after: 'unknown', error: reason } as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.applySuggestion(makeReq(), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(pdfModifierService.setAltText).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+      where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+      data: { status: 'not-applicable', lastErrorReason: reason, updatedAt: expect.any(Date) },
     });
     expect(pdfModifierService.savePDF).not.toHaveBeenCalled();
     expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();

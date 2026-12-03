@@ -13,7 +13,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFString, PDFNumber, PDFNull } from 'pdf-lib';
-import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, DECORATIVE_FIGURE_HAS_TEXT } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
@@ -1025,6 +1025,37 @@ describe('PdfStructureWriterService.retagDecorativeFigureAsArtifact', () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain('single bare MCID');
       expect(decodeContent(doc)).toBe(contentBefore);
+    } finally {
+      await pdfParserService.close(parsedPdf);
+      fs.unlinkSync(tmpPath);
+    }
+  }, 30_000);
+
+  it('declines (no mutation) when text is drawn inside the Figure, such as labels over a picture', async () => {
+    const { doc, parsedPdf, xObjectName, tmpPath } = await buildDocWithTaggedTextAndUntaggedImage();
+    try {
+      const imageId = `img_p1_0_${xObjectName}`;
+      const built = await pdfStructureWriterService.buildFigureFromImage(doc, parsedPdf, [
+        { imageId, pageNumber: 1, position: { x: 50, y: 100, width: 100, height: 80 } },
+      ]);
+      expect(built[0].success).toBe(true);
+      expect(pdfStructureWriterService.figureOwnTextForImage(doc, imageId)).toBe('');
+
+      // Draw two labels inside the Figure's own marked content, after the image.
+      const withLabels = decodeContent(doc).replace(
+        new RegExp(`(/${xObjectName}\\s+Do)`),
+        '$1 BT /F1 8 Tf 60 150 Td (Source) Tj 0 -12 Td (Delta) Tj ET',
+      );
+      expect(withLabels).not.toBe(decodeContent(doc));
+      writePageContent(doc, 1, withLabels);
+
+      expect(pdfStructureWriterService.figureOwnTextForImage(doc, imageId)).toBe('Source Delta');
+
+      const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', imageId);
+      expect(result.success).toBe(false);
+      expect(result.error?.startsWith(DECORATIVE_FIGURE_HAS_TEXT)).toBe(true);
+      expect(decodeContent(doc)).toBe(withLabels);
+      expect(decodeContent(doc)).toMatch(/\/Figure\s*<<[^>]*MCID/);
     } finally {
       await pdfParserService.close(parsedPdf);
       fs.unlinkSync(tmpPath);

@@ -31,7 +31,7 @@ import { getHeadingPlan } from './heading-plan-store';
 import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel } from './heading-plan';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
-import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
+import { pdfStructureWriterService, type FixResult, DECORATIVE_FIGURE_HAS_TEXT } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { createFloatInterruptionBatch, orderFloatSuggestionsByContent } from './reading-order-float-batch';
@@ -2781,6 +2781,35 @@ class AiAnalysisService {
       // round. See extractSingleGlyphAltText's own doc comment for the full
       // reasoning, including why it separately refuses a Figure that also
       // contains a real embedded image (Do/sh/EI) sharing the same span.
+      // Alt text grounded in a figure's own text: used as-is when short,
+      // else AI-drafted with analyzeTextOnlyFigureAltText's word-overlap
+      // guard, falling back to the text itself.
+      const groundedTextAlt = async (groundingText: string, rationale: string): Promise<AiSuggestionResult | null> => {
+        const altMode: 'apply-to-pdf' | 'guidance-only' = config.altTextMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf';
+        const literalFallback = (): AiSuggestionResult => ({
+          suggestionType: 'alt-text-grounded-text-only-literal',
+          value: groundingText.slice(0, 150),
+          guidance:
+            altMode === 'guidance-only'
+              ? `Suggested alt text (the region's own text, used directly): "${groundingText.slice(0, 150)}"`
+              : undefined,
+          confidence: 0.7,
+          rationale,
+          model: 'rule-based',
+          applyMode: altMode,
+        });
+
+        // Short enough to use as-is -- skip the AI call (and its own,
+        // however small, hallucination surface) entirely.
+        if (groundingText.length <= 150) return literalFallback();
+
+        const suggestion = await this.generateWithLanguageEnforcement(
+          targetLanguage,
+          (forceStrong) => this.analyzeTextOnlyFigureAltText(groundingText, altMode, effectiveLanguage, forceStrong)
+        );
+        return suggestion ?? literalFallback();
+      };
+
       const figureMc = issue.element ? /^figure_p(\d+)_mc(\d+)$/.exec(issue.element) : null;
       if (figureMc && parsed.parsedPdf) {
         const mcid = parseInt(figureMc[2], 10);
@@ -2878,29 +2907,7 @@ class AiAnalysisService {
             };
           }
 
-          const altMode: 'apply-to-pdf' | 'guidance-only' = config.altTextMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf';
-          const literalFallback = (): AiSuggestionResult => ({
-            suggestionType: 'alt-text-grounded-text-only-literal',
-            value: groundingText.slice(0, 150),
-            guidance:
-              altMode === 'guidance-only'
-                ? `Suggested alt text (the region's own text, used directly -- it has no image content): "${groundingText.slice(0, 150)}"`
-                : undefined,
-            confidence: 0.7,
-            rationale: "This figure has text content but no image or vector drawing under it -- alt text uses the region's own text directly.",
-            model: 'rule-based',
-            applyMode: altMode,
-          });
-
-          // Short enough to use as-is -- skip the AI call (and its own,
-          // however small, hallucination surface) entirely.
-          if (groundingText.length <= 150) return literalFallback();
-
-          const suggestion = await this.generateWithLanguageEnforcement(
-            targetLanguage,
-            (forceStrong) => this.analyzeTextOnlyFigureAltText(groundingText, altMode, effectiveLanguage, forceStrong)
-          );
-          return suggestion ?? literalFallback();
+          return groundedTextAlt(groundingText, "This figure has text content but no image or vector drawing under it -- alt text uses the region's own text directly.");
         }
       }
 
@@ -2921,7 +2928,7 @@ class AiAnalysisService {
       const imgWithBase64 =
         img?.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, issue, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
-      return this.generateWithLanguageEnforcement(
+      const visionSuggestion = await this.generateWithLanguageEnforcement(
         targetLanguage,
         (forceStrong) => this.analyzeAltText(
           issue,
@@ -2934,6 +2941,17 @@ class AiAnalysisService {
           forceStrong
         )
       );
+      // A "decorative" verdict judges the image; text drawn inside the same
+      // Figure (labels over a picture) is still content. Retagging it as an
+      // Artifact, or clearing its /Alt, would hide that text (QC T2
+      // p230-232), so ground the alt text in it instead.
+      if (visionSuggestion?.suggestionType === 'alt-text-decorative' && issue.element && parsed.parsedPdf) {
+        const ownText = pdfStructureWriterService.figureOwnTextForImage(parsed.parsedPdf.pdfLibDoc, issue.element);
+        if (ownText.length > 0) {
+          return groundedTextAlt(ownText, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+        }
+      }
+      return visionSuggestion;
     }
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
@@ -7469,8 +7487,12 @@ class AiAnalysisService {
           const retag = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, issueId, elementId);
           modification = retag.success
             ? { success: true, description: retag.after }
-            // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
-            : await pdfModifierService.setAltText(doc, elementId, '');
+            // The Figure has text of its own: an empty /Alt would hide it
+            // just as an Artifact would -- leave it for real alt text.
+            : retag.error?.startsWith(DECORATIVE_FIGURE_HAS_TEXT)
+              ? { success: false, error: retag.error }
+              // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
+              : await pdfModifierService.setAltText(doc, elementId, '');
         } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
           // allowReplaceExisting only for the two types where a non-empty
           // existing /Alt is expected and safe to overwrite: improvement
