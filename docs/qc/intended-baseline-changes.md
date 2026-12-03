@@ -37,5 +37,7 @@ Titles are referred to by anonymous id only (T1–T6).
 captures and re-measured. `heading_level_skips` stays 0 on every title. The other levels
 (`h2`–`h6`) move as chapters return to H1 and sections follow; T3 and T6 can differ by ±2
 headings between runs, from which headings Gemini promotes, not from their levels.
-
 #970 (Theme C3) values come from the same simulation, with the outline rebuild applied on top of the #965 outputs.
+
+| TBD | T3 | `links_without_contents` | 149 → 0 | MATTERHORN-28-004 (Link annotation with no /Contents) was previously only ever detected by pdfa11y, an optional external validator not configured in this platform's staging environment (no `PDFA11Y_PATH` anywhere under `infrastructure/`) — so this class of defect was never surfaced to the fixer on a real job. `pdf-link-completeness.validator.ts` now detects it natively and unconditionally, reusing the existing `analyzeLinkText`/`setLinkAltText` fix path (already wired for this code, just never fed real issues). No other metric expected to move — this only adds `/Contents` to an existing Link annotation, never touches visible text or struct tree shape. |
+| TBD | T6 | `links_without_contents` | 221 → 0 | Same PR/fix as above. |

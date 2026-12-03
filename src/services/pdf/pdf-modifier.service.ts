@@ -1815,6 +1815,11 @@ export class PdfModifierService {
    * description target) and setLinkAltText's own bbox-less fallback above
    * (to actually apply it) -- kept as the single resolution so analysis
    * and apply can never disagree about which link is being described.
+   * Treats a present-but-empty/whitespace-only /Contents the same as a
+   * fully absent one -- matching measure.py's own `links_without_contents`
+   * definition (scripts/qc-regression/measure.py), the acceptance metric
+   * this helper's own detection side (pdf-link-completeness.validator.ts's
+   * MATTERHORN-28-004 check) is measured against.
    */
   findLinksMissingContents(doc: PDFDocument, pageNumber: number): PDFDict[] {
     const results: PDFDict[] = [];
@@ -1834,7 +1839,9 @@ export class PdfModifierService {
       if (!(annot instanceof PDFDict)) continue;
       if (annot.get(PDFName.of('Subtype'))?.toString() !== '/Link') continue;
       const contents = annot.get(PDFName.of('Contents'));
-      if (contents instanceof PDFString || contents instanceof PDFHexString) continue;
+      const contentsText =
+        contents instanceof PDFString || contents instanceof PDFHexString ? contents.decodeText().trim() : '';
+      if (contentsText.length > 0) continue;
       results.push(annot);
     }
     return results;
