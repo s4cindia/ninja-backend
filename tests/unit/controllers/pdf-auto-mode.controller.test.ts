@@ -47,6 +47,13 @@ vi.mock('../../../src/queues', () => ({
   areQueuesAvailable: vi.fn(),
   getAutoRemediationQueue: vi.fn(),
 }));
+// [resume] Start/Stop on an interrupted run go through auto-mode-resume.service.
+vi.mock('../../../src/services/pdf/auto-mode-resume.service', () => ({
+  autoModeResumeService: {
+    prepareManualStart: vi.fn().mockResolvedValue({ ok: true }),
+    cancelInterruptedRun: vi.fn().mockResolvedValue(false),
+  },
+}));
 vi.mock('../../../src/services/pdf/auto-mode-budget-estimate.service', () => ({
   estimateBudgetForJob: vi.fn(),
 }));
@@ -67,6 +74,7 @@ import { getEffectiveAiRemediationConfig } from '../../../src/services/pdf/ai-re
 import { areQueuesAvailable, getAutoRemediationQueue } from '../../../src/queues';
 import { estimateBudgetForJob } from '../../../src/services/pdf/auto-mode-budget-estimate.service';
 import { requestEpubGenerationSafely } from '../../../src/services/epub-from-pdf/epub-generation.service';
+import { autoModeResumeService } from '../../../src/services/pdf/auto-mode-resume.service';
 
 const mockQueueAdd = vi.fn();
 
@@ -775,6 +783,80 @@ describe('PdfAutoModeController', () => {
         data: { autoStopRequested: true },
       });
       expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+    });
+  });
+
+  describe('[resume] start/stop on an interrupted run (job-native path)', () => {
+    beforeEach(() => {
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(null as any);
+      vi.mocked(autoModeResumeService.prepareManualStart).mockResolvedValue({ ok: true });
+      vi.mocked(autoModeResumeService.cancelInterruptedRun).mockResolvedValue(false);
+    });
+
+    it('start goes through prepareManualStart and, once cleared, starts a fresh run', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue({ id: 'run-1', autoStatus: 'interrupted' } as any);
+      vi.mocked(prisma.pdfAutoRemediationRun.upsert).mockResolvedValue({ id: 'run-1', jobId: 'job-1' } as any);
+      const res = makeRes();
+
+      await pdfAutoModeController.start(makeReq(), res, next);
+
+      expect(autoModeResumeService.prepareManualStart).toHaveBeenCalledWith('jobRun', 'run-1');
+      expect(mockQueueAdd).toHaveBeenCalledWith('auto-remediation-run-1', { kind: 'jobRun', id: 'run-1' }, { jobId: expect.stringMatching(/^run-1-\d+$/) });
+      expect(res.status).toHaveBeenCalledWith(202);
+    });
+
+    it('start within 120 s of the interruption: 409 AUTO_MODE_INTERRUPTED_RECENTLY, nothing enqueued', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue({ id: 'run-1', autoStatus: 'interrupted' } as any);
+      vi.mocked(autoModeResumeService.prepareManualStart).mockResolvedValue({ ok: false, code: 'TOO_SOON', retryAfterSec: 45 });
+
+      await pdfAutoModeController.start(makeReq(), makeRes(), next);
+
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: 'AUTO_MODE_INTERRUPTED_RECENTLY' }));
+      expect(mockQueueAdd).not.toHaveBeenCalled();
+      expect(prisma.pdfAutoRemediationRun.upsert).not.toHaveBeenCalled();
+    });
+
+    it('start when a resume has already claimed the run: 409 AUTO_MODE_ALREADY_RUNNING', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue({ id: 'run-1', autoStatus: 'interrupted' } as any);
+      vi.mocked(autoModeResumeService.prepareManualStart).mockResolvedValue({ ok: false, code: 'RESUMING' });
+
+      await pdfAutoModeController.start(makeReq(), makeRes(), next);
+
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: 'AUTO_MODE_ALREADY_RUNNING' }));
+      expect(mockQueueAdd).not.toHaveBeenCalled();
+    });
+
+    it('stop on an interrupted run cancels its pending resume', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue({ id: 'run-1', autoStatus: 'interrupted' } as any);
+      vi.mocked(autoModeResumeService.cancelInterruptedRun).mockResolvedValue(true);
+      const res = makeRes();
+
+      await pdfAutoModeController.stop(makeReq(), res, next);
+
+      expect(autoModeResumeService.cancelInterruptedRun).toHaveBeenCalledWith('jobRun', 'run-1', 'manual_stop');
+      expect(res.json).toHaveBeenCalledWith({ success: true, data: { message: expect.stringContaining('pending automatic resume was cancelled') } });
+      expect(prisma.pdfAutoRemediationRun.update).not.toHaveBeenCalled();
+    });
+
+    it('stop racing a resume that already claimed it: falls through to the normal running-run stop request', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique)
+        .mockResolvedValueOnce({ id: 'run-1', autoStatus: 'interrupted' } as any)
+        .mockResolvedValueOnce({ id: 'run-1', autoStatus: 'running' } as any);
+      const res = makeRes();
+
+      await pdfAutoModeController.stop(makeReq(), res, next);
+
+      expect(prisma.pdfAutoRemediationRun.update).toHaveBeenCalledWith({ where: { id: 'run-1' }, data: { autoStopRequested: true } });
+    });
+
+    it('trial path: stop on an interrupted trial cancels its pending resume', async () => {
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue({ id: 'trial-1', mode: 'auto', autoStatus: 'interrupted' } as any);
+      vi.mocked(autoModeResumeService.cancelInterruptedRun).mockResolvedValue(true);
+
+      await pdfAutoModeController.stop(makeReq(), makeRes(), next);
+
+      expect(autoModeResumeService.cancelInterruptedRun).toHaveBeenCalledWith('trial', 'trial-1', 'manual_stop');
+      expect(prisma.comparisonTrial.update).not.toHaveBeenCalled();
     });
   });
 

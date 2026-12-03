@@ -6,6 +6,7 @@ import {
   JobAutoRemediationDriver,
 } from '../../services/pdf/auto-remediation-loop.service';
 import { logger } from '../../lib/logger';
+import { autoModeResumeService } from '../../services/pdf/auto-mode-resume.service';
 
 /**
  * Thin pass-through: reconstructs the right driver from {kind, id} and
@@ -18,6 +19,13 @@ export async function processAutoRemediationJob(
   job: Job<AutoRemediationJobData, AutoRemediationJobResult>
 ): Promise<AutoRemediationJobResult> {
   const { kind, id } = job.data;
+  // [resume] An auto-resume claims the interrupted run here (claim + lock +
+  // loop, or a no-op if another claimer won / it was stopped meanwhile).
+  if (typeof job.data.resumeCount === 'number') {
+    const outcome = await autoModeResumeService.claimAndResume(kind, id, job.data.resumeCount);
+    logger.info(`[AutoRemediationWorker] Resume of ${kind} ${id}: ${outcome}`);
+    return { kind, id };
+  }
   const driver = kind === 'trial'
     ? new ComparisonTrialAutoRemediationDriver(id)
     : new JobAutoRemediationDriver(id);

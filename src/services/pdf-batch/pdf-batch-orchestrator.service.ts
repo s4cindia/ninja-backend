@@ -28,6 +28,7 @@ import { pdfAuditService } from '../pdf/pdf-audit.service';
 import { autoTagIfNeeded } from '../pdf/pdf-auto-tag-orchestrator.service';
 import { createAuditProgressCallbacks } from '../pdf/pdf-audit-progress-tracker';
 import { autoRemediationLoopService, JobAutoRemediationDriver } from '../pdf/auto-remediation-loop.service';
+import { autoModeResumeService } from '../pdf/auto-mode-resume.service'; // [resume]
 import { computeRemediationCounts } from '../pdf/remediation-cycle-history.service';
 import {
   concurrencyBudgetService,
@@ -451,6 +452,8 @@ class PdfBatchOrchestratorService {
       // auto-remediation-loop.service.ts): it did not finish, so this item
       // must not be marked REMEDIATED.
       if (finalRun?.autoStatus === 'interrupted') {
+        // [resume] The batch owns the retry: cancel the automatic resume.
+        await autoModeResumeService.cancelInterruptedRun('jobRun', run.id, 'interrupted').catch(() => false);
         throw new Error('Remediation was interrupted by a worker restart before it finished');
       }
       if (finalRun?.autoStopReason === 'error' && finalRun.autoRoundsCompleted === 0) {
