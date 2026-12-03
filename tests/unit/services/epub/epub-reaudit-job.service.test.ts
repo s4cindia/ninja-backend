@@ -113,7 +113,7 @@ describe('runEpubReauditForJob', () => {
     const { reauditJobId } = await startEpubReaudit('src-1', UPLOAD);
     const output = await runEpubReauditForJob(reauditJobId);
 
-    expect(h.reauditEpub).toHaveBeenCalledWith('src-1', { buffer: UPLOAD.buffer, originalname: 'Book-fixed.epub' }, { reauditJobId });
+    expect(h.reauditEpub).toHaveBeenCalledWith('src-1', { buffer: UPLOAD.buffer, originalname: 'Book-fixed.epub' }, { reauditJobId, allowLongAce: true });
     expect(output).toEqual({
       score: 88, combinedIssues: [{ code: 'X' }],
       auditedFileSha256: createHash('sha256').update(UPLOAD.buffer).digest('hex'),

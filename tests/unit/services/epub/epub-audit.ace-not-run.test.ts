@@ -29,6 +29,25 @@ async function audit(): Promise<Audit> {
   return (await epubAuditService.runAudit(Buffer.from('PK synthetic'), 'job-1', 'synthetic.epub')) as Audit;
 }
 
+describe('runAudit: the Ace limit', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    const svc = epubAuditService as unknown as Record<string, unknown>;
+    vi.spyOn(svc as never, 'runEpubCheck' as never).mockResolvedValue(CLEAN_EPUBCHECK as never);
+    vi.spyOn(svc as never, 'storeResult' as never).mockResolvedValue(undefined as never);
+    ace.runAce.mockReset();
+    ace.runAce.mockResolvedValue({ status: 'ran', result: ACE_RESULT, durationMs: 1200 });
+  });
+
+  it('asks for the large-EPUB limit only when the caller heartbeats the job (allowLongAce)', async () => {
+    await epubAuditService.runAudit(Buffer.from('PK synthetic'), 'job-1', 'synthetic.epub', { allowLongAce: true });
+    expect(ace.runAce).toHaveBeenLastCalledWith(expect.any(Buffer), 'synthetic.epub', { allowLargeLimit: true });
+
+    await epubAuditService.runAudit(Buffer.from('PK synthetic'), 'job-1', 'synthetic.epub');
+    expect(ace.runAce).toHaveBeenLastCalledWith(expect.any(Buffer), 'synthetic.epub', { allowLargeLimit: false });
+  });
+});
+
 describe('runAudit: the Ace outcome', () => {
   beforeEach(() => {
     vi.restoreAllMocks();

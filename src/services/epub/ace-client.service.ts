@@ -73,6 +73,30 @@ interface AceMicroserviceResponse {
  */
 export const ACE_CLIENT_TIMEOUT_MS = boundedNumberEnv('ACE_CLIENT_TIMEOUT_MINUTES', 11, 1, 15) * 60 * 1000;
 
+/**
+ * Large EPUBs: Ace checks content documents on one CPU core, so its time
+ * grows with the number of documents (a 55 MB, 548-document EPUB was still
+ * checking after 30 minutes). Pairs with the Ace microservice:
+ *   - ACE_LARGE_EPUB_BYTES (default 25 MB) is the same threshold on both
+ *     sides: a file larger than this is "large".
+ *   - ACE_CLIENT_LARGE_TIMEOUT_MINUTES (default 46, 1-90) is the service's
+ *     ACE_LARGE_TIMEOUT_MS (default 45 min) plus the same one-minute margin.
+ * Only callers that heartbeat their job get it (runAce's allowLargeLimit):
+ * the worker's EPUB audit and re-audit, which keep the job's updatedAt and
+ * queue lock fresh, so neither the 20-minute watchdog nor BullMQ's stalled
+ * check fails a long audit. Synchronous web requests keep the normal limit.
+ */
+export const ACE_LARGE_EPUB_BYTES = boundedNumberEnv('ACE_LARGE_EPUB_BYTES', 25 * 1024 * 1024, 1, 1024 * 1024 * 1024);
+export const ACE_CLIENT_LARGE_TIMEOUT_MS = Math.max(
+  ACE_CLIENT_TIMEOUT_MS,
+  boundedNumberEnv('ACE_CLIENT_LARGE_TIMEOUT_MINUTES', 46, 1, 90) * 60 * 1000,
+);
+
+/** The client limit for an EPUB of `sizeBytes`; the large limit only when the caller allows it. */
+export function aceClientTimeoutMs(sizeBytes: number, allowLargeLimit = false): number {
+  return allowLargeLimit && sizeBytes > ACE_LARGE_EPUB_BYTES ? ACE_CLIENT_LARGE_TIMEOUT_MS : ACE_CLIENT_TIMEOUT_MS;
+}
+
 /** Why Ace produced no result. Never a pass: callers record it and release is blocked. */
 export type AceNotRunReason =
   | 'not-configured'   // no ACE_SERVICE_URL
@@ -168,7 +192,14 @@ function toAceResult(data: NonNullable<AceMicroserviceResponse['data']>): AceRes
 export async function runAce(
   epubBuffer: Buffer,
   fileName: string,
-  options: { timeoutMs?: number } = {},
+  options: {
+    timeoutMs?: number;
+    /**
+     * Use the large-EPUB limit for files over ACE_LARGE_EPUB_BYTES. Only for
+     * callers that heartbeat their job while they wait (see above).
+     */
+    allowLargeLimit?: boolean;
+  } = {},
 ): Promise<AceRun> {
   const started = Date.now();
   const aceServiceUrl = config.aceServiceUrl;
@@ -177,8 +208,18 @@ export async function runAce(
     return { status: 'not-run', reason: 'not-configured', message: 'ACE_SERVICE_URL is not configured', durationMs: 0 };
   }
 
-  const timeoutMs = options.timeoutMs ?? ACE_CLIENT_TIMEOUT_MS;
-  logger.info(`[ACE Client] Starting audit for ${fileName} (limit ${Math.round(timeoutMs / 1000)} s)`);
+  const timeoutMs = options.timeoutMs ?? aceClientTimeoutMs(epubBuffer.length, options.allowLargeLimit);
+  if (epubBuffer.length > ACE_LARGE_EPUB_BYTES && !options.allowLargeLimit && options.timeoutMs === undefined) {
+    logger.warn(
+      `[ACE Client] ${fileName} is a large EPUB (${epubBuffer.length} bytes) on a path without a job heartbeat: ` +
+        `keeping the normal ${Math.round(timeoutMs / 1000)} s limit (the Ace service may allow longer)`,
+    );
+  }
+  // The threshold is logged so a mismatch with the Ace service's own ACE_LARGE_EPUB_BYTES shows in the logs.
+  logger.info(
+    `[ACE Client] Starting audit for ${fileName} (${epubBuffer.length} bytes, limit ${Math.round(timeoutMs / 1000)} s; ` +
+      `large over ${ACE_LARGE_EPUB_BYTES} bytes)`,
+  );
   try {
     const { status, body } = await postEpub(`${aceServiceUrl}/audit`, epubBuffer, fileName, timeoutMs);
     let parsed: AceMicroserviceResponse | undefined;

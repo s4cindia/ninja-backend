@@ -127,7 +127,8 @@ export async function runEpubAuditForJob(
   // throughout, so neither the stale-job watchdog (no update for 20 min)
   // nor BullMQ's stalled-job check (via onHeartbeat) takes it for dead.
   const result = await withHeartbeat(
-    () => epubAuditService.runAudit(fileBuffer, jobId, file.originalName),
+    // allowLongAce: this heartbeat covers a large EPUB's longer Ace limit.
+    () => epubAuditService.runAudit(fileBuffer, jobId, file.originalName, { allowLongAce: true }),
     auditBeat(jobId, options.onHeartbeat),
     EPUB_AUDIT_HEARTBEAT_MS,
     `EPUB audit ${jobId}`,
@@ -298,7 +299,7 @@ export async function runEpubReauditForJob(
   if (!buffer) throw new Error(`The uploaded EPUB for re-audit ${reauditJobId} is missing from storage`);
 
   const comparison = await withHeartbeat(
-    () => remediationService.reauditEpub(input.sourceJobId, { buffer, originalname: input.fileName }, { reauditJobId }),
+    () => remediationService.reauditEpub(input.sourceJobId, { buffer, originalname: input.fileName }, { reauditJobId, allowLongAce: true }),
     auditBeat(reauditJobId, options.onHeartbeat),
     EPUB_AUDIT_HEARTBEAT_MS,
     `EPUB re-audit ${reauditJobId}`,

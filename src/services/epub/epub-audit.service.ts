@@ -231,7 +231,17 @@ class EpubAuditService {
     };
   }
 
-  async runAudit(buffer: Buffer, jobId: string, fileName: string): Promise<EpubAuditResult> {
+  /**
+   * options.allowLongAce: the caller heartbeats the job while this runs (the
+   * worker's audit and re-audit), so a large EPUB may get Ace's large-file
+   * limit (ace-client.service.ts). Synchronous web paths leave it off.
+   */
+  async runAudit(
+    buffer: Buffer,
+    jobId: string,
+    fileName: string,
+    options: { allowLongAce?: boolean } = {},
+  ): Promise<EpubAuditResult> {
     this.issueCounter = 0;
     clearSnapshots();
     
@@ -245,7 +255,7 @@ class EpubAuditService {
       const epubCheckResult = await this.runEpubCheck(epubPath);
 
       // Ace (microservice). A failure is recorded as "not run", never as no issues.
-      const aceRun = await runAceMicroservice(buffer, fileName);
+      const aceRun = await runAceMicroservice(buffer, fileName, { allowLargeLimit: options.allowLongAce === true });
       const aceResult: AceResult | null = aceRun.status === 'ran' ? aceRun.result : null;
       if (aceResult) {
         logger.info(`ACE audit complete: score=${aceResult.score}, violations=${aceResult.violations.length}`);

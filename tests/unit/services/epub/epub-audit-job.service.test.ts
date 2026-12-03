@@ -59,7 +59,7 @@ describe('runEpubAuditForJob', () => {
 
     expect(calls).toEqual(['s3.get', 'storage.save', 'runAudit', 'job.update:output', 'plan']);
     expect(fileStorageService.saveFile).toHaveBeenCalledWith('job-1', 'synthetic.epub', Buffer.from('epub-s3'));
-    expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub');
+    expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub', { allowLongAce: true });
     // JSON round trip, as before: undefined dropped, dates as strings.
     // Plus the sha256 of the exact bytes audited (5b-3: release refuses a file changed since).
     expect(output).toEqual({
@@ -134,7 +134,7 @@ describe('enqueueEpubAudit', () => {
     queue.available = false;
     await enqueueEpubAudit(job, S3_FILE);
     expect(queue.add).not.toHaveBeenCalled();
-    expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub');
+    expect(epubAuditService.runAudit).toHaveBeenCalledWith(Buffer.from('epub-s3'), 'job-1', 'synthetic.epub', { allowLongAce: true });
   });
 
   it('passes a queue failure to the caller', async () => {
@@ -173,6 +173,42 @@ describe('runEpubAuditForJob: progress while a long audit runs', () => {
       await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
       expect(onHeartbeat).toHaveBeenCalledTimes(22);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the stale-job watchdog satisfied through a large EPUB 46-minute Ace wait', async () => {
+    // The watchdog (workers/index.ts cleanupStalePdfJobs) fails a PROCESSING
+    // EPUB job whose updatedAt is older than 20 minutes. Check it at every
+    // minute of a 46-minute wait: the job is never older than one interval.
+    const originalUpdate = vi.mocked(prisma.job.update).getMockImplementation();
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: unknown) => void;
+      vi.mocked(epubAuditService.runAudit).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+      const WATCHDOG_MS = 20 * 60 * 1000;
+      let lastTouch = Date.now();
+      vi.mocked(prisma.job.update).mockImplementation((async (args: { data: Record<string, unknown> }) => {
+        if ('updatedAt' in args.data) lastTouch = Date.now();
+        return {};
+      }) as never);
+      const onHeartbeat = vi.fn(async () => {});
+
+      const running = runEpubAuditForJob('job-1', S3_FILE, { onHeartbeat });
+      let oldest = 0;
+      for (let minute = 1; minute <= 46; minute++) {
+        await vi.advanceTimersByTimeAsync(60 * 1000);
+        oldest = Math.max(oldest, Date.now() - lastTouch);
+      }
+      finish({ score: 80 });
+      await running;
+
+      expect(oldest).toBeLessThanOrEqual(EPUB_AUDIT_HEARTBEAT_MS);
+      expect(oldest).toBeLessThan(WATCHDOG_MS);
+      // One beat per interval for the whole wait: the queue lock is renewed throughout too.
+      expect(onHeartbeat).toHaveBeenCalledTimes(Math.floor((46 * 60 * 1000) / EPUB_AUDIT_HEARTBEAT_MS));
+    } finally {
+      vi.mocked(prisma.job.update).mockImplementation(originalUpdate as never);
       vi.useRealTimers();
     }
   });
