@@ -16,7 +16,7 @@
 
 import type * as pdfjsLib from 'pdfjs-dist';
 import { logger } from '../../lib/logger';
-import { isFilenameLike } from './pdf-modifier.service';
+import { isFilenameLikeTitle } from './pdf-modifier.service';
 import { pdfParserService } from './pdf-parser.service';
 
 /** Pages scanned from the front: cover, half-title, title page, copyright. */
@@ -40,6 +40,8 @@ const MAX_TITLE_CHARS = 250;
 
 const CONTENTS_HEADING = /^\s*(table of )?contents\s*$/i;
 /** An edition line ("Sixth Edition") is appended with a comma, not a colon. */
+/** A credit line: never part of the title, however large it is set. */
+const CREDIT_LINE = /^(by|edited by|written by|compiled by|translated by)\b/i;
 const EDITION_LINE = /\b(edition|auflage|édition|edición)\b/i;
 
 export interface TextRun {
@@ -158,7 +160,7 @@ function median(values: number[]): number {
 function looksLikeTitle(text: string): boolean {
   if (text.length < 3 || text.length > MAX_TITLE_CHARS) return false;
   if (!/\p{L}{2,}/u.test(text)) return false;
-  if (isFilenameLike(text)) return false;
+  if (isFilenameLikeTitle(text)) return false;
   if (CONTENTS_HEADING.test(text)) return false;
   if (/^(copyright|©)/i.test(text)) return false;
   return true;
@@ -178,6 +180,7 @@ export function titleFromPageLines(lines: Line[]): { title: string; size: number
   while (
     i < lines.length &&
     lines[i].size >= titleSize * TITLE_CONTINUATION_RATIO &&
+    !CREDIT_LINE.test(lines[i].text) &&
     titleLines[titleLines.length - 1].y - lines[i].y <= titleSize * TITLE_MAX_LINE_GAP
   ) {
     titleLines.push(lines[i]);
@@ -200,7 +203,7 @@ export function titleFromPageLines(lines: Line[]): { title: string; size: number
   }
   if (subtitleLines.length > 0) {
     const subtitle = joinLines(subtitleLines.map((l) => l.text));
-    if (looksLikeTitle(subtitle) && !/^(by|edited by)\b/i.test(subtitle)) {
+    if (looksLikeTitle(subtitle) && !CREDIT_LINE.test(subtitle)) {
       if (EDITION_LINE.test(subtitle)) title = `${title}, ${subtitle}`;
       else title = /[:.?!]$/.test(title) ? `${title} ${subtitle}` : `${title}: ${subtitle}`;
     }

@@ -69,12 +69,22 @@ export function isFilenameLike(title: string): boolean {
   if (/\.(pdf|docx?|txt|epub|indd|idml|ai|psd|eps|qxp)$/i.test(title)) return true;
   // Short alphanumeric code (e.g. "9791090636071")
   if (/^\d{10,}$/.test(title)) return true;
-  // An ISBN-13 anywhere in it: a book title never contains its own ISBN, a
-  // production file name usually does.
+  return false;
+}
+
+/**
+ * isFilenameLike plus two rules that only make sense for a document title,
+ * so they are kept out of isGenericOrPlaceholderAlt (alt text such as
+ * "Barcode for ISBN 9780306406157" is real, authored alt text):
+ * - an ISBN-13 anywhere in it: a book title never contains its own ISBN, a
+ *   production file name usually does;
+ * - underscore-joined tokens with a long digit run and no spaces, e.g.
+ *   "Name_123456_Title" (QC finding F-01: the job file stem landed in the
+ *   title bar). Matches measure.py's own title_looks_like_filename rule.
+ */
+export function isFilenameLikeTitle(title: string): boolean {
+  if (isFilenameLike(title)) return true;
   if (/(?:^|\D)97[89]\d{10}(?:\D|$)/.test(title)) return true;
-  // Underscore-joined tokens with a long digit run and no spaces, e.g.
-  // "Name_123456_Title" (QC finding F-01: the job file stem landed in the
-  // title bar). Matches measure.py's own title_looks_like_filename rule.
   if (!/\s/.test(title) && title.includes('_') && /\d{5,}/.test(title)) return true;
   return false;
 }
@@ -2457,14 +2467,15 @@ export class PdfModifierService {
   ): Promise<ModificationResult> {
     const existing = doc.getTitle();
     let derivedTitle: string;
-    if (existing && !isFilenameLike(existing)) {
+    if (existing && !isFilenameLikeTitle(existing)) {
       // Existing title is already meaningful — still ensure DisplayDocTitle and dc:title are set
       derivedTitle = existing;
     } else {
       const titlePage = options.titlePageTitle?.trim();
-      const found = (titlePage && !isFilenameLike(titlePage) ? titlePage : null) ?? this.extractFirstH1Text(doc);
+      const h1 = this.extractFirstH1Text(doc)?.trim();
+      const found = (titlePage && !isFilenameLikeTitle(titlePage) ? titlePage : null) ?? (h1 && !isFilenameLikeTitle(h1) ? h1 : null);
       const stem = fileNameStem.trim();
-      if (!found && (!stem || isFilenameLike(stem))) {
+      if (!found && (!stem || isFilenameLikeTitle(stem))) {
         logger.info('[PdfModifier] No title page or H1, and the file name is not a title: title left unchanged');
         return {
           success: false,

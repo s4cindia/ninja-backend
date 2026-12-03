@@ -34,8 +34,9 @@ afterEach(async () => {
   opened = undefined;
 });
 
-async function parsedWith(pages: { text: string; size: number; y: number }[][]): Promise<PdfParseResult> {
+async function parsedWith(pages: { text: string; size: number; y: number }[][], title?: string): Promise<PdfParseResult> {
   const doc = await PDFDocument.create();
+  if (title) doc.setTitle(title);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   for (const texts of pages) {
     const page = doc.addPage([432, 648]);
@@ -56,6 +57,23 @@ describe('dispatchIssue: WCAG-2.4.2 (document title) routing', () => {
     expect(res.applyMode).toBe('apply-to-pdf');
     expect(res.value).toBe('River Ecology');
     expect(res.model).toBe('rule-based');
+  });
+
+  it('never offers to overwrite a real title set since the audit (stale issue)', async () => {
+    const parsed = await parsedWith([[{ text: 'River Ecology', size: 30, y: 460 }], body], 'River Ecology: Revised Edition');
+    const res = await svc.dispatchIssue(TITLE_ISSUE, parsed, CONFIG, new Map(), new Map(), new Map());
+
+    expect(res.suggestionType).toBe('document-title-fix');
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.value).toBeUndefined();
+  });
+
+  it('still derives a title when the current one is filename-like', async () => {
+    const parsed = await parsedWith([[{ text: 'River Ecology', size: 30, y: 460 }], body], 'Name_123456_9780306406157');
+    const res = await svc.dispatchIssue(TITLE_ISSUE, parsed, CONFIG, new Map(), new Map(), new Map());
+
+    expect(res.applyMode).toBe('apply-to-pdf');
+    expect(res.value).toBe('River Ecology');
   });
 
   it('declines to guidance when there is no title page and no first heading', async () => {

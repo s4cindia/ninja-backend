@@ -24,7 +24,7 @@ import { aiConfig } from '../../config/ai.config';
 import { pdfConfig } from '../../config/pdf.config';
 import { fileStorageService } from '../storage/file-storage.service';
 import { PDFDict, type PDFDocument } from 'pdf-lib';
-import { pdfModifierService, isGenericOrPlaceholderAlt } from './pdf-modifier.service';
+import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
@@ -2596,8 +2596,22 @@ class AiAnalysisService {
    * than setting another file name.
    */
   private async analyzeDocumentTitle(parsed: PdfParseResult): Promise<AiSuggestionResult> {
+    // The issue can be stale (an operator already set a title since the
+    // audit): never offer to overwrite a real title.
+    const current = parsed.parsedPdf?.pdfLibDoc?.getTitle()?.trim();
+    if (current && !isFilenameLikeTitle(current)) {
+      return {
+        suggestionType: 'document-title-fix',
+        guidance: `The document already has a title ("${current}"); the next audit will clear this issue.`,
+        confidence: 1.0,
+        rationale: 'Current title is set and is not a file name',
+        model: 'rule-based',
+        applyMode: 'guidance-only',
+      };
+    }
     const fromTitlePage = parsed.parsedPdf?.pdfjsDoc ? await findTitlePageTitle(parsed.parsedPdf.pdfjsDoc) : null;
-    const fromH1 = !fromTitlePage && parsed.parsedPdf?.pdfLibDoc ? pdfModifierService.extractFirstH1Text(parsed.parsedPdf.pdfLibDoc) : null;
+    const h1 = !fromTitlePage && parsed.parsedPdf?.pdfLibDoc ? pdfModifierService.extractFirstH1Text(parsed.parsedPdf.pdfLibDoc)?.trim() : null;
+    const fromH1 = h1 && !isFilenameLikeTitle(h1) ? h1 : null;
     const title = fromTitlePage?.title ?? fromH1;
     if (!title) {
       return {

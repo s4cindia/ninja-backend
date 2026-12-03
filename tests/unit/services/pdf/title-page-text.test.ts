@@ -103,6 +103,16 @@ describe('title shapes seen on real front matter', () => {
     expect(chooseTitle([page])?.title).toBe('Coastal Wetlands: A Survey Manual');
   });
 
+  it('never takes a large credit line as a continuation of the title', () => {
+    const page = [{ text: 'River Ecology', y: 500, size: 30 }, { text: 'by A. Author', y: 460, size: 24 }, ...bodyLines];
+    expect(chooseTitle([page])?.title).toBe('River Ecology');
+  });
+
+  it('keeps a wrapped title line that starts with "with"', () => {
+    const page = [{ text: 'Walking', y: 500, size: 30 }, { text: 'with Rivers', y: 466, size: 30 }, ...bodyLines];
+    expect(chooseTitle([page])?.title).toBe('Walking with Rivers');
+  });
+
   it('appends an edition line with a comma', () => {
     const page = [{ text: 'River Surveys', y: 500, size: 40 }, { text: 'Third Edition', y: 450, size: 20 }, ...bodyLines];
     expect(chooseTitle([page])?.title).toBe('River Surveys, Third Edition');

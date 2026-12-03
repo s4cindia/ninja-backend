@@ -10,8 +10,22 @@
  * title in window title" (Matterhorn 06-001).
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFDict, PDFBool, PDFRawStream } from 'pdf-lib';
-import { pdfModifierService, isFilenameLike } from '../../../../src/services/pdf/pdf-modifier.service';
+import { PDFDocument, PDFName, PDFDict, PDFBool, PDFRawStream, PDFString } from 'pdf-lib';
+import {
+  pdfModifierService,
+  isFilenameLike,
+  isFilenameLikeTitle,
+  isGenericOrPlaceholderAlt,
+} from '../../../../src/services/pdf/pdf-modifier.service';
+
+/** A one-element structure tree: StructTreeRoot -> H1 carrying /ActualText. */
+function addH1(doc: PDFDocument, actualText: string): void {
+  const ctx = doc.context;
+  const rootRef = ctx.nextRef();
+  const h1 = ctx.register(ctx.obj({ Type: 'StructElem', S: 'H1', P: rootRef, ActualText: PDFString.of(actualText) }));
+  ctx.assign(rootRef, ctx.obj({ Type: 'StructTreeRoot', K: [h1] }));
+  doc.catalog.set(PDFName.of('StructTreeRoot'), rootRef);
+}
 
 describe('isFilenameLike', () => {
   it('recognizes design-tool export filenames (.indd/.idml/.ai/.psd/.eps/.qxp)', () => {
@@ -32,27 +46,40 @@ describe('isFilenameLike', () => {
     expect(isFilenameLike('9791090636071')).toBe(true); // long digit-only code
   });
 
-  it('recognizes a job file stem: underscore-joined tokens with a long digit run (QC F-01)', () => {
-    expect(isFilenameLike('Name_123456_9780306406157')).toBe(true);
-    expect(isFilenameLike('Book_123456_draft')).toBe(true);
-    expect(isFilenameLike('Title_12345')).toBe(true);
-  });
-
-  it('recognizes an ISBN-13 inside a title string', () => {
-    expect(isFilenameLike('9780306406157 print')).toBe(true);
-    expect(isFilenameLike('Rivers-9791090636071')).toBe(true);
-  });
-
-  it('does not flag real titles that contain numbers or underscores', () => {
-    expect(isFilenameLike('1984')).toBe(false);
-    expect(isFilenameLike('Rivers of the World, 2nd Edition (2026)')).toBe(false);
-    expect(isFilenameLike('Field_Notes')).toBe(false);
-    expect(isFilenameLike('Population 12345 and Beyond')).toBe(false);
-  });
-
   it('does not flag a genuinely meaningful title', () => {
     expect(isFilenameLike('A Field Guide to Rivers')).toBe(false);
     expect(isFilenameLike('The Fundamentals of River Ecology')).toBe(false);
+  });
+});
+
+describe('isFilenameLikeTitle (title-only rules)', () => {
+  it('recognizes a job file stem: underscore-joined tokens with a long digit run (QC F-01)', () => {
+    expect(isFilenameLikeTitle('Name_123456_9780306406157')).toBe(true);
+    expect(isFilenameLikeTitle('Book_123456_draft')).toBe(true);
+    expect(isFilenameLikeTitle('Title_12345')).toBe(true);
+  });
+
+  it('recognizes an ISBN-13 inside a title string', () => {
+    expect(isFilenameLikeTitle('9780306406157 print')).toBe(true);
+    expect(isFilenameLikeTitle('Rivers-9791090636071')).toBe(true);
+  });
+
+  it('still includes every isFilenameLike rule', () => {
+    expect(isFilenameLikeTitle('9780306406157_PRINT.indd')).toBe(true);
+    expect(isFilenameLikeTitle('a1b2c3d4-e5f6-7890-abcd-ef1234567890')).toBe(true);
+  });
+
+  it('does not flag real titles that contain numbers or underscores', () => {
+    expect(isFilenameLikeTitle('1984')).toBe(false);
+    expect(isFilenameLikeTitle('Rivers of the World, 2nd Edition (2026)')).toBe(false);
+    expect(isFilenameLikeTitle('Field_Notes')).toBe(false);
+    expect(isFilenameLikeTitle('Population 12345 and Beyond')).toBe(false);
+  });
+
+  it('stays out of the alt-text check: authored alt text with an ISBN or code is not a placeholder', () => {
+    expect(isFilenameLike('Barcode for ISBN 9780306406157')).toBe(false);
+    expect(isGenericOrPlaceholderAlt('Barcode for ISBN 9780306406157')).toBe(false);
+    expect(isGenericOrPlaceholderAlt('Sample_12345_label')).toBe(false);
   });
 });
 
@@ -106,6 +133,27 @@ describe('deriveAndSetTitle', () => {
     doc.addPage([612, 792]);
 
     const result = await pdfModifierService.deriveAndSetTitle(doc, 'Book_123456_draft');
+
+    expect(result.success).toBe(false);
+    expect(doc.getTitle()).toBeUndefined();
+  });
+
+  it('uses a real first-H1 text when there is no title page', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    addH1(doc, 'River Ecology');
+
+    await pdfModifierService.deriveAndSetTitle(doc, 'Name_123456_9780306406157');
+
+    expect(doc.getTitle()).toBe('River Ecology');
+  });
+
+  it('skips a filename-like first-H1 text the same way as a filename-like stem', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    addH1(doc, 'Book_123456_draft');
+
+    const result = await pdfModifierService.deriveAndSetTitle(doc, 'Name_123456_9780306406157');
 
     expect(result.success).toBe(false);
     expect(doc.getTitle()).toBeUndefined();
