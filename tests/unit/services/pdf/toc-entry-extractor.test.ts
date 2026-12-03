@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extractTocSpans, extractTocRowCandidates } from '../../../../src/services/pdf/toc-entry-extractor';
+import { extractTocSpans, extractTocRowCandidates, extractTocRowsFromLayout, type TocLayoutRun } from '../../../../src/services/pdf/toc-entry-extractor';
 
 // Real, live-confirmed shapes from T1.pdf's own
 // page 7 ("Contents") content stream, captured via direct pdf-lib inspection
@@ -240,5 +240,64 @@ describe('extractTocRowCandidates', () => {
     const rows = extractTocRowCandidates(PAGE9_EXCERPT);
     expect(rows[0].mcids).toEqual([89, 91, 92, 93]);
     expect(rows[0].mcids.slice(-3)).toEqual([91, 92, 93]);
+  });
+});
+
+// QC T5: a Contents page with no marked content (untagged source), read from
+// text-layer runs. Synthetic geometry: a 400pt-wide page, page numbers
+// right-aligned at x=360, 11pt entries, rows 14pt apart.
+describe('extractTocRowsFromLayout', () => {
+  let y = 700;
+  const line = (...parts: Array<[string, number]>): TocLayoutRun[] => {
+    y -= 14;
+    return parts.map(([text, x]) => ({ text, x, y, size: 11 }));
+  };
+  const isHeading = (t: string) => /^contents$/i.test(t);
+
+  it('reads chapters listed without a page number as rows of their own, above their sections', () => {
+    y = 700;
+    const runs = [
+      { text: 'Contents', x: 40, y: 740, size: 20 },
+      ...line(['1', 40], ['Sources', 52]),
+      ...line(['1.1', 60], ['Mountain Springs', 80], ['3', 360]),
+      ...line(['1.2', 60], ['Glacial Melt', 80], ['9', 360]),
+      ...line(['2', 40], ['Streams', 52]),
+      ...line(['2.1', 60], ['Riffles and Pools', 80], ['15', 360]),
+    ];
+    expect(extractTocRowsFromLayout(runs, isHeading)).toEqual([
+      '1 Sources', '1.1 Mountain Springs', '1.2 Glacial Melt', '2 Streams', '2.1 Riffles and Pools',
+    ]);
+  });
+
+  it('joins a wrapped title, at the same indent or a hanging indent past the number', () => {
+    y = 700;
+    const runs = [
+      ...line(['Floodplains and the', 40]),
+      ...line(['Shape of Valleys', 40], ['21', 360]),
+      ...line(['3.1', 60], ['Meanders, Oxbows and', 80]),
+      ...line(['Braided Channels', 80], ['27', 360]),
+    ];
+    expect(extractTocRowsFromLayout(runs)).toEqual([
+      'Floodplains and the Shape of Valleys', '3.1 Meanders, Oxbows and Braided Channels',
+    ]);
+  });
+
+  it('reads a page label after dot leaders in the same run, and roman-numbered front matter', () => {
+    y = 700;
+    const runs = [...line(['Preface', 40], ['xi', 360]), ...line(['Deltas ........ 33', 40])];
+    expect(extractTocRowsFromLayout(runs)).toEqual(['Preface', 'Deltas']);
+  });
+
+  it('skips the page heading and a running head, and a page with no rows', () => {
+    y = 700;
+    const runs = [
+      { text: 'Contents', x: 40, y: 760, size: 11 },
+      { text: 'Rivers of the World', x: 40, y: 740, size: 9 },
+      ...line(['Estuaries', 40], ['40', 360]),
+    ];
+    expect(extractTocRowsFromLayout(runs, isHeading)).toEqual(['Estuaries']);
+    expect(extractTocRowsFromLayout([])).toEqual([]);
+    y = 700;
+    expect(extractTocRowsFromLayout(line(['An ordinary paragraph of body text.', 40]))).toEqual([]);
   });
 });

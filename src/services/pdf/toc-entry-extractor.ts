@@ -300,3 +300,106 @@ export function extractTocRowCandidates(content: string): TocRowCandidate[] {
 
   return rows;
 }
+
+/** One positioned text run, as read from the page's text layer (pdfjs). */
+export interface TocLayoutRun {
+  text: string;
+  x: number;
+  y: number;
+  size: number;
+}
+
+/** Runs closer than this (in font sizes) vertically share a baseline. */
+const SAME_BASELINE = 1 / 3;
+/** How far (pt) a line's start may differ and still count as the same indent. */
+const SAME_INDENT_PT = 2;
+/** A trailing run of dot leaders and then a page label, inside one run. */
+const LEADER_THEN_LABEL_RE = /^(.*?)\s*[.·•…]{2,}\s*((?:[ivxlcdm]{1,8}|\d{1,4}))$/i;
+
+interface LayoutLine { runs: TocLayoutRun[]; x: number; size: number }
+
+function toLayoutLines(runs: readonly TocLayoutRun[]): LayoutLine[] {
+  const lines: Array<{ runs: TocLayoutRun[]; y: number; size: number }> = [];
+  for (const r of [...runs].sort((p, q) => q.y - p.y || p.x - q.x)) {
+    if (!r.text.trim()) continue;
+    const line = lines.find((l) => Math.abs(l.y - r.y) <= Math.max(l.size, r.size) * SAME_BASELINE);
+    if (line) {
+      line.runs.push(r);
+      line.size = Math.max(line.size, r.size);
+    } else {
+      lines.push({ runs: [r], y: r.y, size: r.size });
+    }
+  }
+  return lines.map((l) => {
+    const sorted = l.runs.sort((p, q) => p.x - q.x);
+    return { runs: sorted, x: sorted[0].x, size: l.size };
+  });
+}
+
+const joinRuns = (runs: TocLayoutRun[]): string => runs.map((r) => r.text.trim()).filter(Boolean).join(' ');
+const stripLeaders = (text: string): string => text.replace(/[\s.·•…]+$/, '').trim();
+
+/** The line's title text when it ends in a page label (its own run, or after dot leaders); null otherwise. */
+function titleBeforeLabel(line: LayoutLine): string | null {
+  const last = line.runs[line.runs.length - 1].text.trim();
+  if (LABEL_RE.test(last) && line.runs.length > 1) {
+    const title = stripLeaders(joinRuns(line.runs.slice(0, -1)));
+    return title && !DOT_LEADER_ONLY_RE.test(title) ? title : null;
+  }
+  const m = LEADER_THEN_LABEL_RE.exec(last);
+  if (m) {
+    const title = stripLeaders(joinRuns([...line.runs.slice(0, -1), { ...line.runs[line.runs.length - 1], text: m[1] }]));
+    return title || null;
+  }
+  return null;
+}
+
+/**
+ * Contents rows read from text-layer geometry, for a Contents page with no
+ * marked content (an untagged source, where extractTocRowCandidates finds
+ * no spans). Display text only, for the heading plan; this never feeds
+ * TOC links, which need the marked-content reader above.
+ *
+ * Lines are grouped by baseline and read top to bottom:
+ *   - a line ending in a page label (its own run, or after dot leaders) is
+ *     a row, titled with the text before the label;
+ *   - a line without a label, followed by a labelled line at the SAME
+ *     indent and size, or one that starts where this line's title text
+ *     starts (a hanging indent past the entry number), is the first part
+ *     of that wrapped title;
+ *   - a line without a label, followed by a labelled line indented further,
+ *     is an entry heading its own sub-entries (a chapter listed without a
+ *     page number, its sections below it) and is a row of its own;
+ *   - anything else (the page heading, a running head) is skipped.
+ */
+export function extractTocRowsFromLayout(runs: readonly TocLayoutRun[], isPageHeading: (text: string) => boolean = () => false): string[] {
+  const lines = toLayoutLines(runs);
+  const titles = lines.map(titleBeforeLabel);
+  const rows: string[] = [];
+  let carried: string[] = [];
+  lines.forEach((line, i) => {
+    const title = titles[i];
+    if (title !== null) {
+      rows.push([...carried, title].join(' '));
+      carried = [];
+      return;
+    }
+    const text = joinRuns(line.runs);
+    const next = lines[i + 1];
+    if (!next || titles[i + 1] === null || isPageHeading(text)) {
+      carried = [];
+      return;
+    }
+    const sameIndent = Math.abs(next.x - line.x) <= SAME_INDENT_PT;
+    const hangingIndent = line.runs.length > 1 && Math.abs(next.x - line.runs[1].x) <= SAME_INDENT_PT;
+    if ((sameIndent || hangingIndent) && Math.abs(next.size - line.size) <= 0.3) {
+      carried.push(text);
+    } else if (next.x > line.x + SAME_INDENT_PT) {
+      rows.push([...carried, text].join(' '));
+      carried = [];
+    } else {
+      carried = [];
+    }
+  });
+  return rows;
+}

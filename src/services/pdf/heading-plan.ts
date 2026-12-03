@@ -14,12 +14,16 @@
  * (heading-plan-writer.ts). It is a pure function of the original file, so
  * two builds give the same map.
  *
- * Chapter openers come from four sources, first that works wins:
- *   (a) the Contents page's rows, matched to large text after the Contents;
+ * Chapter openers come from these sources, first that works wins:
+ *   (a) the Contents page's rows (read from its marked content), matched to
+ *       large text after the Contents;
  *   (b) else the publisher's outline: its top-level bookmarks, each matched
  *       to the heading text on the page it points at (the bookmarks
  *       themselves are left as they are);
  *   (c) else the source's own tagged H1s;
+ *   (c2) else Contents rows read from text-layer geometry, for a Contents
+ *       page with no marked content (an untagged source, QC T5): less
+ *       reliable than (a), so ranked below the outline and tagged H1s;
  *   (d) else the layout: the largest text cluster at the top of a page,
  *       repeated on several pages.
  * A "CHAPTER 3" label directly above a chapter title becomes a P (F-04).
@@ -65,7 +69,7 @@ export const CHAPTER_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NU
 /** The same label at the start of a longer text ("Chapter 3 Rivers", "3. Rivers"). */
 const LEADING_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NUMBER}|\\d{1,3})\\s*[.:\\u2014\\u2013-]?\\s+`, 'i');
 
-export type HeadingPlanSource = 'contents' | 'outline' | 'tagged-h1' | 'layout' | 'none';
+export type HeadingPlanSource = 'contents' | 'outline' | 'tagged-h1' | 'contents-layout' | 'layout' | 'none';
 
 export interface PlanEntry {
   /** 1-based physical page. Pages never move during remediation. */
@@ -129,6 +133,12 @@ export interface PlanInput {
   contentsRows: string[];
   /** Last Contents page (0 when none): openers are looked for after it. */
   contentsLastPage: number;
+  /**
+   * The rows were read from text-layer geometry (no marked content on the
+   * Contents page), not from tagged content. Such rows rank below the
+   * outline and tagged H1s, above plain layout (QC T5).
+   */
+  contentsFromLayout?: boolean;
   /** The publisher's top-level bookmarks, in outline order (empty when none). */
   outlineTop?: OutlineEntry[];
   /** Whether the source has an outline at all (even one whose entries do not resolve to pages). */
@@ -360,10 +370,12 @@ function buildSizeLevels(input: PlanInput, others: TaggedHeading[], openerFontSi
 
 export function buildHeadingPlan(input: PlanInput): HeadingPlan {
   let source: HeadingPlanSource = 'none';
-  let found: OpenerResult | null = openersFromContents(input);
+  const contentsFromLayout = input.contentsFromLayout === true;
+  let found: OpenerResult | null = contentsFromLayout ? null : openersFromContents(input);
   if (found) source = 'contents';
   else if ((found = openersFromOutline(input))) source = 'outline';
   else if ((found = openersFromTaggedH1s(input))) source = 'tagged-h1';
+  else if (contentsFromLayout && (found = openersFromContents(input))) source = 'contents-layout';
   else if ((found = openersFromLayout(input))) source = 'layout';
   const openers = found?.openers ?? [];
   const labels = found?.labels ?? [];
