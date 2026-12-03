@@ -206,7 +206,8 @@ export function joinHeadingText(segments: HeadingTextSegment[]): string {
     });
     prev = seg;
   }
-  return out.replace(/\s+/g, ' ').trim();
+  // A soft hyphen only marks where a word may break; it is never shown in a title.
+  return out.replace(/\u00ad/g, '').replace(/\s+/g, ' ').trim();
 }
 
 // One raw-tagged IDX1/IDX1F/IDX2/IDX3 struct element within a contiguous

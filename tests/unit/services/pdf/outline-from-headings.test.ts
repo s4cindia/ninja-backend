@@ -142,6 +142,10 @@ describe('joinHeadingText (F-03)', () => {
     expect(joinHeadingText([{ parts: ['Rivers and ', 'Streams'], eols: [true, false], top: 10, height: 20 }])).toBe('Rivers and Streams');
     expect(joinHeadingText([{ parts: ['Water-', 'shed'], eols: [true, false], top: 10, height: 20 }])).toBe('Water-shed');
   });
+
+  it("drops a soft hyphen at a line break, joining the word", () => {
+    expect(joinHeadingText([{ parts: ['Riv\u00ad', 'ers'], eols: [true, false], top: 10, height: 20 }])).toBe('Rivers');
+  });
 });
 
 describe('generateBookmarksFromHeadings', () => {
