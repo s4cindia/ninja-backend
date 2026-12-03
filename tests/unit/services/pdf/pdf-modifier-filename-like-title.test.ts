@@ -88,6 +88,29 @@ describe('deriveAndSetTitle', () => {
     expect(Buffer.from(xmp.contents).toString('utf8')).toContain('A Field Guide to Rivers: Crossings, Currents and Floods');
   });
 
+  it('does not set a filename-like stem when there is no title page and no H1 (F-01 must not return)', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    doc.setTitle('9780306406157_PRINT.indd');
+
+    const result = await pdfModifierService.deriveAndSetTitle(doc, 'Name_123456_9780306406157', { titlePageTitle: null });
+
+    expect(result.success).toBe(false);
+    expect(doc.getTitle()).toBe('9780306406157_PRINT.indd');
+    expect(doc.catalog.get(PDFName.of('ViewerPreferences'))).toBeUndefined();
+    expect(doc.catalog.get(PDFName.of('Metadata'))).toBeUndefined();
+  });
+
+  it('leaves a document with no title untitled rather than using a filename-like stem', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+
+    const result = await pdfModifierService.deriveAndSetTitle(doc, 'Book_123456_draft');
+
+    expect(result.success).toBe(false);
+    expect(doc.getTitle()).toBeUndefined();
+  });
+
   it('ignores a title-page title that is itself a file name', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([612, 792]);

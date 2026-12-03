@@ -2446,7 +2446,9 @@ export class PdfModifierService {
    *
    * Title priority: existing meaningful title → the title page's title
    * (title-page-text.ts, read by the caller, which has the pdfjs document)
-   * → first H1 text → filename stem.
+   * → first H1 text → filename stem. A stem that is itself filename-like
+   * ("Name_123456_<isbn>") is never set: the document is left as it is and
+   * the WCAG-2.4.2 guidance suggestion stays open for a person to resolve.
    */
   async deriveAndSetTitle(
     doc: PDFDocument,
@@ -2460,7 +2462,18 @@ export class PdfModifierService {
       derivedTitle = existing;
     } else {
       const titlePage = options.titlePageTitle?.trim();
-      derivedTitle = (titlePage && !isFilenameLike(titlePage) ? titlePage : null) ?? this.extractFirstH1Text(doc) ?? fileNameStem;
+      const found = (titlePage && !isFilenameLike(titlePage) ? titlePage : null) ?? this.extractFirstH1Text(doc);
+      const stem = fileNameStem.trim();
+      if (!found && (!stem || isFilenameLike(stem))) {
+        logger.info('[PdfModifier] No title page or H1, and the file name is not a title: title left unchanged');
+        return {
+          success: false,
+          description: 'No title source found; the file name is not a usable title, so the title was left unchanged',
+          before: existing || 'Not set',
+          after: existing || 'Not set',
+        };
+      }
+      derivedTitle = found ?? stem;
     }
     return this.setDocumentTitle(doc, derivedTitle);
   }
