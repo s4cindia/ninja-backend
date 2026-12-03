@@ -9,7 +9,7 @@
  * than the structure tree fixHeadingHierarchy etc. mutate.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFString, PDFHexString, PDFDict, PDFRef } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFString, PDFHexString, PDFDict, PDFRef, PDFNumber } from 'pdf-lib';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
@@ -368,6 +368,107 @@ describe('findLinksMissingContents', () => {
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);
     expect(pdfModifierService.findLinksMissingContents(doc, 99)).toEqual([]);
+  });
+});
+
+describe('getLinkDestinationPageNumber', () => {
+  it('resolves a direct /A /GoTo destination array whose target is a page reference', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    doc.addPage([400, 600]);
+    const targetPage = doc.addPage([400, 600]); // page 3
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('GoTo'), D: doc.context.obj([targetPage.ref, PDFName.of('Fit')]) }),
+    });
+
+    expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBe(3);
+  });
+
+  it('resolves a legacy destination array whose target is a bare 0-indexed page number', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('GoTo'), D: doc.context.obj([PDFNumber.of(1), PDFName.of('Fit')]) }),
+    });
+
+    expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBe(2);
+  });
+
+  it('resolves a named destination via the catalog\'s own /Dests dict', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    const targetPage = doc.addPage([400, 600]); // page 2
+
+    const destsDict = doc.context.obj({
+      Chapter2: doc.context.obj([targetPage.ref, PDFName.of('Fit')]),
+    });
+    doc.catalog.set(PDFName.of('Dests'), destsDict);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('GoTo'), D: PDFName.of('Chapter2') }),
+    });
+
+    expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBe(2);
+  });
+
+  it('resolves a named destination via the catalog\'s own /Names /Dests name tree', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    const targetPage = doc.addPage([400, 600]); // page 2
+
+    const namesArray = doc.context.obj([
+      PDFHexString.fromText('Chapter2'),
+      doc.context.obj([targetPage.ref, PDFName.of('Fit')]),
+    ]);
+    const destsNameTree = doc.context.obj({ Names: namesArray });
+    doc.catalog.set(PDFName.of('Names'), doc.context.obj({ Dests: destsNameTree }));
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('GoTo'), D: PDFHexString.fromText('Chapter2') }),
+    });
+
+    expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBe(2);
+  });
+
+  it('resolves a legacy direct /Dest (no /A action at all)', async () => {
+    const doc = await PDFDocument.create();
+    const targetPage = doc.addPage([400, 600]); // page 1
+    doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      Dest: doc.context.obj([targetPage.ref, PDFName.of('Fit')]),
+    });
+
+    expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBe(1);
+  });
+
+  it('returns null for a /URI action (not a GoTo)', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('URI'), URI: PDFHexString.fromText('https://example.com') }),
+    });
+
+    expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBeNull();
+  });
+
+  it('returns null when there is neither an /A action nor a /Dest', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({ Subtype: PDFName.of('Link') });
+
+    expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBeNull();
   });
 });
 

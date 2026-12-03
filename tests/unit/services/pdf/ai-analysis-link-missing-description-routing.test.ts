@@ -9,13 +9,18 @@ import type { PdfParseResult, PdfPage } from '../../../../src/services/pdf/pdf-c
 /**
  * Regression coverage for MATTERHORN-28-004's dispatch routing -- pdfa11y-
  * sourced (UA-28-025): a Link annotation with neither a /Contents entry nor
- * an /Alt on its enclosing structure element. Unlike LINK_CODES'
- * LINK-NOT-DESCRIPTIVE/etc (whose issue.context already carries "Link
- * text:"/"URL:" in a format analyzeLinkText's regex can extract), pdfa11y's
- * own context is a struct_path -- analyzeLinkText falls back to resolving
- * the real annotation via pdfModifierService.findLinksMissingContents,
- * declining (null) whenever that isn't exactly 1 candidate, same "refuse to
- * guess" discipline as every positional match in this file.
+ * an /Alt on its enclosing structure element.
+ *
+ * Deterministic, not AI-drafted (ai-analysis.service.ts's own
+ * analyzeLinkMissingContents doc comment): the link's own destination (a
+ * URI's host/path, or an internal GoTo's own target page number) is already
+ * fully known from the annotation itself, so there's nothing for Gemini to
+ * add except cost and a non-exact paraphrase. Always applyMode
+ * 'apply-to-pdf' and confidence 1.0, independent of the tenant's own
+ * linkTextMode guidance-only/apply-to-pdf choice (DEFAULT_CONFIG's own
+ * default is 'guidance-only' -- this code must still apply unattended under
+ * that default, unlike LINK_CODES' genuinely AI-drafted replacement-wording
+ * case, which does respect guidance-only). Still gated by 'disabled'.
  */
 
 // dispatchIssue is private; exercise via cast, same pattern as every other
@@ -78,24 +83,66 @@ function pdfa11yLinkIssue(): AuditIssue {
 describe('dispatchIssue: MATTERHORN-28-004 routing', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('resolves the sole undescribed Link annotation and drafts a description via AI', async () => {
+  it('resolves the sole undescribed Link annotation and builds a deterministic description from its URI -- apply-to-pdf even though linkTextMode is guidance-only', async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
     vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue('https://example.com/enroll');
-    vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({
-      data: { suggestedText: 'Enrollment form', confidence: 0.8, rationale: 'r' },
-      usage: { promptTokens: 10, completionTokens: 5 },
-      attempts: 1,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any);
+    const geminiSpy = vi.spyOn(geminiService, 'generateWithSchema');
 
     const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('link-text');
-    expect(res.value).toBe('Enrollment form');
-    expect(res.applyMode).toBe('guidance-only');
+    expect(res.value).toBe('Link to example.com/enroll');
+    expect(res.applyMode).toBe('apply-to-pdf');
+    expect(res.confidence).toBe(1.0);
+    expect(res.model).toBe('rule-based');
     expect(pdfModifierService.findLinksMissingContents).toHaveBeenCalledWith(expect.anything(), 4);
+    // Deterministic -- never calls out to Gemini at all.
+    expect(geminiSpy).not.toHaveBeenCalled();
+  });
+
+  it('omits a bare root path from the URI description', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue('https://example.com/');
+
+    const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res?.value).toBe('Link to example.com');
+  });
+
+  it('falls back to the raw URI verbatim for a scheme with no real host (e.g. mailto:)', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue('mailto:info@example.com');
+
+    const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res?.value).toBe('Link to mailto:info@example.com');
+  });
+
+  it('falls back to the internal GoTo destination page number when the link has no URI', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkDestinationPageNumber').mockReturnValue(12);
+
+    const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res).not.toBeNull();
+    expect(res.value).toBe('Link to page 12');
+    expect(res.applyMode).toBe('apply-to-pdf');
+  });
+
+  it('declines when neither a URI nor a resolvable internal destination exists', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkDestinationPageNumber').mockReturnValue(null);
+
+    const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+    expect(res).toBeNull();
   });
 
   it('declines when zero undescribed Link annotations resolve on the page', async () => {

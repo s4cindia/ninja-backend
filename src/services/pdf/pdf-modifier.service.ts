@@ -1857,6 +1857,97 @@ export class PdfModifierService {
   }
 
   /**
+   * Resolves a Link annotation's own internal GoTo destination -- its own
+   * /A action when /S is /GoTo, falling back to a legacy direct /Dest --
+   * to a 1-indexed page number. Named destinations (a PDFName or string,
+   * resolved through the catalog's /Dests dict and /Names /Dests name
+   * tree) are followed up to a small depth guard against a malformed
+   * cyclic map. Returns null for anything else (an external GoToR/Launch
+   * action, an unresolvable name, a destination array with no page
+   * reference) -- declines rather than guesses, matching this file's own
+   * established discipline for every other positional/structural match.
+   */
+  getLinkDestinationPageNumber(doc: PDFDocument, annot: PDFDict): number | null {
+    const actionRaw = annot.get(PDFName.of('A'));
+    const action = actionRaw instanceof PDFRef ? doc.context.lookup(actionRaw) : actionRaw;
+    let dest: unknown;
+    if (action instanceof PDFDict) {
+      if (action.get(PDFName.of('S'))?.toString() !== '/GoTo') return null; // a real action exists but isn't /GoTo
+      dest = action.get(PDFName.of('D'));
+    } else {
+      dest = annot.get(PDFName.of('Dest'));
+    }
+
+    const pageIndexByRef = new Map<string, number>();
+    doc.getPages().forEach((p, i) => pageIndexByRef.set(p.ref.toString(), i + 1));
+    return this.resolveDestToPageNumber(doc, dest, pageIndexByRef, this.getNamedDestinations(doc), 0);
+  }
+
+  /** Named destinations from the catalog's own /Dests dict and /Names /Dests name tree, keyed by each source's own natural string form (see resolveDestToPageNumber's own lookup-side matching). */
+  private getNamedDestinations(doc: PDFDocument): Map<string, unknown> {
+    const out = new Map<string, unknown>();
+    const catalog = doc.context.lookup(doc.context.trailerInfo.Root);
+    if (!(catalog instanceof PDFDict)) return out;
+
+    const destsRaw = catalog.get(PDFName.of('Dests'));
+    const destsDict = destsRaw instanceof PDFRef ? doc.context.lookup(destsRaw) : destsRaw;
+    if (destsDict instanceof PDFDict) {
+      for (const [k, v] of destsDict.entries()) out.set(k.toString(), v);
+    }
+
+    const namesRaw = catalog.get(PDFName.of('Names'));
+    const names = namesRaw instanceof PDFRef ? doc.context.lookup(namesRaw) : namesRaw;
+    const treeRaw = names instanceof PDFDict ? names.get(PDFName.of('Dests')) : undefined;
+    const tree = treeRaw instanceof PDFRef ? doc.context.lookup(treeRaw) : treeRaw;
+    const stack: unknown[] = tree ? [tree] : [];
+    let guard = 0;
+    while (stack.length > 0 && guard++ < 10000) {
+      const nodeRaw = stack.pop();
+      const node = nodeRaw instanceof PDFRef ? doc.context.lookup(nodeRaw) : nodeRaw;
+      if (!(node instanceof PDFDict)) continue;
+      const pairsRaw = node.get(PDFName.of('Names'));
+      const pairs = pairsRaw instanceof PDFRef ? doc.context.lookup(pairsRaw) : pairsRaw;
+      if (pairs instanceof PDFArray) {
+        for (let i = 0; i + 1 < pairs.size(); i += 2) {
+          const keyRaw = pairs.get(i);
+          const key = keyRaw instanceof PDFString || keyRaw instanceof PDFHexString ? keyRaw.decodeText() : null;
+          if (key !== null) out.set(key, pairs.get(i + 1));
+        }
+      }
+      const kidsRaw = node.get(PDFName.of('Kids'));
+      const kids = kidsRaw instanceof PDFRef ? doc.context.lookup(kidsRaw) : kidsRaw;
+      if (kids instanceof PDFArray) for (let i = 0; i < kids.size(); i++) stack.push(kids.get(i));
+    }
+    return out;
+  }
+
+  private resolveDestToPageNumber(
+    doc: PDFDocument,
+    dest: unknown,
+    pageIndexByRef: Map<string, number>,
+    namedDests: Map<string, unknown>,
+    depth: number
+  ): number | null {
+    if (depth > 3 || dest === undefined || dest === null) return null;
+    const d = dest instanceof PDFRef ? doc.context.lookup(dest) : dest;
+    if (d instanceof PDFString || d instanceof PDFHexString) {
+      return this.resolveDestToPageNumber(doc, namedDests.get(d.decodeText()), pageIndexByRef, namedDests, depth + 1);
+    }
+    if (d instanceof PDFName) {
+      return this.resolveDestToPageNumber(doc, namedDests.get(d.toString()), pageIndexByRef, namedDests, depth + 1);
+    }
+    if (d instanceof PDFDict) {
+      return this.resolveDestToPageNumber(doc, d.get(PDFName.of('D')), pageIndexByRef, namedDests, depth + 1);
+    }
+    if (d instanceof PDFArray && d.size() > 0) {
+      const target = d.get(0);
+      if (target instanceof PDFRef) return pageIndexByRef.get(target.toString()) ?? null;
+      if (target instanceof PDFNumber) return target.asNumber() + 1; // legacy 0-indexed page-number form
+    }
+    return null;
+  }
+
+  /**
    * Set a form field's tooltip (/TU) by matching its fully qualified /T
    * (name) against the field name pdf-form.validator.ts records verbatim in
    * the issue's context — an exact, unambiguous key, unlike the positional
