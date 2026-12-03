@@ -37,6 +37,7 @@ import { pdfReadingOrderFloatValidator } from './validators/pdf-reading-order-fl
 import { pdfStructureParentMismatchValidator } from './validators/pdf-structure-parent-mismatch.validator';
 import { pdfHeadingStyleMismatchValidator } from './validators/pdf-heading-style-mismatch.validator';
 import { pdfSpanIllegalNestingValidator } from './validators/pdf-span-illegal-nesting.validator';
+import { pdfTableInParagraphValidator } from './validators/pdf-table-in-paragraph.validator';
 import { pdfDuplicateFigureTilesValidator } from './validators/pdf-duplicate-figure-tiles.validator';
 import { pdfHyphenatedLineBreakValidator } from './validators/pdf-hyphenated-line-break.validator';
 import { pdfTableCellTreeValidator } from './validators/pdf-table-cell-tree.validator';
@@ -669,6 +670,21 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
             logger.error(`[PdfAudit] PdfSpanIllegalNestingValidator failed:`, error);
             result.validatorErrors.push({ validator: 'PdfSpanIllegalNestingValidator', error: errorMessage });
+          }
+        }
+
+        // 1l-b. Table-Inside-Paragraph Validator -- QC F-15: PAC's "Possibly
+        // inappropriate use of a Table structure element". See
+        // table-in-paragraph.ts's own header comment.
+        if (willRunStructure) {
+          try {
+            const tableInParagraphResult = await pdfTableInParagraphValidator.validate(parsedPdf);
+            result.structureIssues.push(...tableInParagraphResult.issues);
+            result.issues.push(...tableInParagraphResult.issues);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfTableInParagraphValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfTableInParagraphValidator', error: errorMessage });
           }
         }
 

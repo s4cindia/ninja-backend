@@ -48,6 +48,7 @@ import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } 
 import { normalizeForComparison } from './validators/pdf-header-footer-content.validator';
 import { findStructureParentMismatches } from './structure-parent-mismatch';
 import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
+import { findTablesInParagraphs, type TableInParagraph } from './table-in-paragraph';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { extractTocRowCandidates, type TocRowCandidate } from './toc-entry-extractor';
 import { buildContentIdBBoxMap, type ContentIdMaps } from '../zone-extractor/tagged-pdf-extractor';
@@ -3875,6 +3876,84 @@ export class PdfStructureWriterService {
       success: true,
       before: `/Span (object ${objectNumber}) wrapped ${target.illegalChildTags.length} illegal child element(s) (/${target.illegalChildTags.join(', /')})`,
       after: `Span dissolved -- child element(s) promoted directly under /${target.parentS ?? 'StructTreeRoot'}`,
+    };
+  }
+
+  /**
+   * QC F-15: a /P wrapper whose only children are /Table elements is
+   * removed, and the table(s) take its place in its parent's /K, with each
+   * table's /P updated (the same reparenting care as fixSpanIllegalNesting
+   * above). Re-confirmed fresh via findTablesInParagraphs at apply time;
+   * only the clean shape (see table-in-paragraph.ts) is ever changed.
+   *
+   * A table without its own /Pg inherited the page from the wrapper, so
+   * the wrapper's /Pg is copied onto it. An indirect /K array in the
+   * parent is updated in place (struct elements own their /K; a /K array
+   * shared between two elements would be malformed and is not handled).
+   *
+   * `precomputed` is the round's own findTablesInParagraphs result,
+   * computed once (a title can have 100+ of these, and a full tree walk per
+   * issue cost seconds a round). Its target is re-checked cheaply against
+   * the current tree -- the wrapper is still in its parent's /K and still
+   * holds exactly those tables -- and a target an earlier fix in the same
+   * round changed fails with the "Stale batch result:" prefix, like
+   * fixDuplicateFigureTiles. Without it (single-suggestion apply), the
+   * tree is walked fresh.
+   */
+  fixTableInParagraph(doc: PDFDocument, issue: AuditIssue, precomputed?: TableInParagraph[]): FixResult {
+    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
+    const match = issue.element ? /^table-in-paragraph_r(\d+)$/.exec(issue.element) : null;
+    if (!match) return fail(`Unrecognized element id "${issue.element}"`);
+    const objectNumber = parseInt(match[1], 10);
+
+    const target = (precomputed ?? findTablesInParagraphs(doc)).find((v) => v.paragraphRef.objectNumber === objectNumber);
+    if (!target) return fail(`Could not re-confirm a table inside paragraph object ${objectNumber} -- may already be fixed, or the document changed`);
+    if (!target.autoFixable) return fail('Not auto-fixable -- the paragraph has content of its own beside the table, carries its own attributes, or its parent cannot hold a table directly');
+
+    const parent = doc.context.lookup(target.parentRef);
+    if (!(parent instanceof PDFDict)) return fail("The paragraph's parent does not resolve to a dictionary");
+    if (precomputed) {
+      const refNumbers = (value: unknown): number[] => {
+        const resolved = value instanceof PDFRef ? doc.context.lookup(value) : value;
+        const items = resolved instanceof PDFArray ? resolved.asArray() : value === undefined ? [] : [value];
+        return items.map((item) => (item instanceof PDFRef ? item.objectNumber : -1));
+      };
+      const wrapperNow = doc.context.lookup(target.paragraphRef);
+      const stillThere = refNumbers(parent.get(PDFName.of('K'))).includes(objectNumber);
+      const sameTables = wrapperNow instanceof PDFDict &&
+        refNumbers(wrapperNow.get(PDFName.of('K'))).join(',') === target.tableRefs.map((r) => r.objectNumber).join(',');
+      if (!stillThere || !sameTables) return fail(`Stale batch result: paragraph object ${objectNumber} changed earlier in this round`);
+    }
+    // Resolve every table before changing anything, so a decline never leaves a half-edited tree.
+    const tables = target.tableRefs.map((ref) => doc.context.lookup(ref));
+    if (!tables.every((t) => t instanceof PDFDict)) return fail('A table under the paragraph does not resolve to a dictionary');
+
+    const k = parent.get(PDFName.of('K'));
+    const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+    if (k instanceof PDFRef && k.objectNumber === objectNumber) {
+      parent.set(PDFName.of('K'), target.tableRefs.length === 1 ? target.tableRefs[0] : doc.context.obj(target.tableRefs));
+    } else if (kResolved instanceof PDFArray) {
+      const idx = kResolved.asArray().findIndex((item) => item instanceof PDFRef && item.objectNumber === objectNumber);
+      if (idx === -1) return fail("The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed");
+      kResolved.remove(idx);
+      target.tableRefs.forEach((ref, i) => kResolved.insert(idx + i, ref));
+    } else {
+      return fail("The paragraph's parent /K is neither a matching reference nor an array");
+    }
+    const wrapper = doc.context.lookup(target.paragraphRef);
+    const wrapperPg = wrapper instanceof PDFDict ? wrapper.get(PDFName.of('Pg')) : undefined;
+    for (const table of tables as PDFDict[]) {
+      table.set(PDFName.of('P'), target.parentRef);
+      if (wrapperPg !== undefined && table.get(PDFName.of('Pg')) === undefined) table.set(PDFName.of('Pg'), wrapperPg);
+    }
+
+    const where = target.parentType ?? 'StructTreeRoot';
+    logger.info(`[StructureWriter] fixTableInParagraph: removed /P wrapper (object ${objectNumber}); ${target.tableRefs.length} table(s) now directly under /${where}`);
+    return {
+      issueId: issue.id,
+      success: true,
+      before: `/Table nested inside /P (object ${objectNumber})`,
+      after: `Paragraph wrapper removed (with its layout-only attributes) -- table directly under /${where}`,
     };
   }
 
