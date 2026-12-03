@@ -192,7 +192,7 @@ export async function resumeFirstStep(
 
   if (status === 'complete') {
     const audit = (output.postRemediationAudit ?? {}) as { resolved?: number; regressions?: number };
-    return { resolvedCount: audit.resolved ?? 0, regressionCount: audit.regressions ?? 0, costUsd: roundCostUsd(output) };
+    return { resolvedCount: audit.resolved ?? 0, regressionCount: audit.regressions ?? 0 };
   }
 
   const fileName = output.fileName as string | undefined;
@@ -243,15 +243,7 @@ export async function resumeFirstStep(
   if (!comparison.success) {
     throw new Error(comparison.error ?? 'Re-audit failed while resuming an interrupted Auto Mode round');
   }
-  return { resolvedCount, regressionCount, costUsd: roundCostUsd(output) };
-}
-
-/** The interrupted round's AI spend: its analysis wrote aiAnalysisStats. */
-function roundCostUsd(output: Record<string, unknown>): number {
-  const stats = output.aiAnalysisStats as
-    | { gemini?: { estimatedCostUsd?: number }; claude?: { estimatedCostUsd?: number } }
-    | undefined;
-  return (stats?.gemini?.estimatedCostUsd ?? 0) + (stats?.claude?.estimatedCostUsd ?? 0);
+  return { resolvedCount, regressionCount };
 }
 
 async function revertApplyPass(jobId: string, applyStartedAt: Date | null): Promise<void> {

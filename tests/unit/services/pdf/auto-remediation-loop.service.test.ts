@@ -3131,14 +3131,15 @@ describe('startAutoLoop resuming an interrupted run', () => {
     const resume = makeResume({
       stage: 'reaudit',
       roundsCompleted: 9,
-      firstStep: vi.fn().mockResolvedValue({ resolvedCount: 2, regressionCount: 0, costUsd: 0.1 }),
+      firstStep: vi.fn().mockResolvedValue({ resolvedCount: 2, regressionCount: 0 }),
     });
 
     await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'), resume);
 
+    // The round's spend was billed at the interruption: not added again.
     expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
       where: { id: 'trial-1' },
-      data: { autoRoundsCompleted: 10, autoCostSpentUsd: 0.6 },
+      data: { autoRoundsCompleted: 10, autoCostSpentUsd: 0.5 },
     });
     expect(aiAnalysisService.analyzeJob).not.toHaveBeenCalled();
     expect(prisma.comparisonTrial.update).toHaveBeenCalledWith(
@@ -3148,6 +3149,45 @@ describe('startAutoLoop resuming an interrupted run', () => {
 
   it('the cost limit still holds across a resume', async () => {
     const resume = makeResume({ costSpentUsd: 2.0 }); // limit is $2.00
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'), resume);
+
+    expect(aiAnalysisService.analyzeJob).not.toHaveBeenCalled();
+    expect(prisma.comparisonTrial.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ autoStatus: 'stopped', autoStopReason: 'budget_limit' }) }),
+    );
+  });
+
+  it("interrupted at ai_analysis with $X spent: the resumed run's spend includes $X and the budget stop triggers on it", async () => {
+    // Run 1: one completed round ($1.25), then round 2's analysis is under
+    // way when the drain starts; it finishes in the dying process ($0.75).
+    mockProductiveRound(3, 1.25);
+    let finishAnalysis: (v: unknown) => void = () => undefined;
+    vi.mocked(aiAnalysisService.analyzeJob)
+      .mockResolvedValueOnce({ analyzed: 1, skipped: 0 } as any)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishAnalysis = resolve; }) as any);
+    const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+    await vi.waitFor(() => expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(2));
+    beginDrain();
+    await run;
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      id: 'job-1', tenantId: 'tenant-1', output: { aiAnalysisStats: { gemini: { estimatedCostUsd: 0.75 } } },
+    } as any);
+    finishAnalysis({ analyzed: 1, skipped: 0 });
+    await vi.waitFor(() => expect(mockComparisonTrialUpdateMany).toHaveBeenCalledTimes(2));
+
+    // What the row holds: the interrupt write's spend plus the late increment.
+    const [interruptCall, incrementCall] = mockComparisonTrialUpdateMany.mock.calls.map((c) => c[0]);
+    expect(interruptCall.data).toMatchObject({ autoStatus: 'interrupted', autoInterruptedStage: 'ai_analysis', autoCostSpentUsd: 1.25 });
+    expect(incrementCall.data).toEqual({ autoCostSpentUsd: { increment: 0.75 } });
+    const rowSpend = interruptCall.data.autoCostSpentUsd + incrementCall.data.autoCostSpentUsd.increment;
+    expect(rowSpend).toBe(2.0);
+
+    // Run 2: the resume, with the limit at $2.00, stops on budget before any new analysis.
+    resetDrainForTests();
+    vi.mocked(aiAnalysisService.analyzeJob).mockReset();
+    vi.mocked(prisma.comparisonTrial.update).mockClear();
+    const resume = makeResume({ stage: 'ai_analysis', roundsCompleted: 1, costSpentUsd: rowSpend });
 
     await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'), resume);
 

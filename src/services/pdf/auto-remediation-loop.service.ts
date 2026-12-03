@@ -346,11 +346,12 @@ interface ActiveAutoLoop {
 
 // ─── [resume] Continuing an 'interrupted' run (auto-mode-resume.service.ts) ──
 /** A resumed run's first step finished the interrupted round (its save was
- *  committed and is now re-audited): counted like any completed round. */
+ *  committed and is now re-audited): counted like any completed round. Its
+ *  AI spend is not here: the interruption already added it to the run's
+ *  costSpentUsd (persistInterruption / billAbandonedAnalysis). */
 export interface AutoResumeCompletedRound {
   resolvedCount: number;
   regressionCount: number;
-  costUsd: number;
 }
 
 /** Passed to startAutoLoop by the resume claimer (the run is already claimed
@@ -1635,8 +1636,7 @@ class AutoRemediationLoopService {
         stageRef.applyStartedAt = resume.applyStartedAt;
         const finished = await untilDrain(resume.firstStep(jobId, cycleNumber), resume.stage);
         if (finished) {
-          roundsCompleted++;
-          costSpentUsd += finished.costUsd;
+          roundsCompleted++; // its spend was billed at the interruption
           await driver.recordRoundProgress(roundsCompleted, costSpentUsd);
           loopEntry.roundsCompleted = roundsCompleted;
           loopEntry.costSpentUsd = costSpentUsd;

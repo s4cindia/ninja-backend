@@ -494,7 +494,7 @@ describe('resumeFirstStep -- by interrupt stage', () => {
     jobOutput({ remediatedSave: committedSave, postRemediationStatus: 'pending', fileName: 'doc.pdf', aiAnalysisStats: { gemini: { estimatedCostUsd: 0.2 }, claude: { estimatedCostUsd: 0.05 } } });
     reauditResult(true);
 
-    await expect(resumeFirstStep('job-1', 9, 'apply_fixes', applyStartedAt)).resolves.toEqual({ resolvedCount: 5, regressionCount: 1, costUsd: 0.25 });
+    await expect(resumeFirstStep('job-1', 9, 'apply_fixes', applyStartedAt)).resolves.toEqual({ resolvedCount: 5, regressionCount: 1 }); // spend: billed at the interruption, not again here
 
     expect(pdfReauditService.revertUnpersistedApplies).not.toHaveBeenCalled();
     expect(promotePendingRemediatedSave).toHaveBeenCalledWith('job-1');
@@ -525,7 +525,7 @@ describe('resumeFirstStep -- by interrupt stage', () => {
   it("'reaudit', already complete (another sweep got there first): skips the re-audit, counts the round from the stored result", async () => {
     jobOutput({ remediatedSave: committedSave, postRemediationStatus: 'complete', postRemediationAudit: { resolved: 7, regressions: 2 } });
 
-    await expect(resumeFirstStep('job-1', 9, 'reaudit', applyStartedAt)).resolves.toEqual({ resolvedCount: 7, regressionCount: 2, costUsd: 0 });
+    await expect(resumeFirstStep('job-1', 9, 'reaudit', applyStartedAt)).resolves.toEqual({ resolvedCount: 7, regressionCount: 2 });
     expect(pdfReauditService.reauditAndCompare).not.toHaveBeenCalled();
   });
 
