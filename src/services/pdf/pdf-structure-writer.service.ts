@@ -6759,7 +6759,10 @@ export class PdfStructureWriterService {
     // pages the bookmark validator allows without coverage, one top-level
     // bookmark to page 1 covers them, titled with the document title when
     // it is a real one.
-    if (headings[0].pageIndex + 1 > MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1) {
+    // Same rule as pdf-bookmark.validator.ts's BOOKMARK-MISSING-FRONT-MATTER:
+    // the first bookmarked page (1-based) is past MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1.
+    const firstHeadingPage = headings[0].pageIndex + 1;
+    if (firstHeadingPage > MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1) {
       const docTitle = doc.getTitle()?.trim();
       const title = docTitle && !isFilenameLikeTitle(docTitle) ? Array.from(docTitle).slice(0, 200).join('') : FRONT_MATTER_TITLE;
       const topLevel = headings.reduce((min, h) => Math.min(min, h.level), Infinity);

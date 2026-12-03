@@ -182,6 +182,14 @@ describe('generateBookmarksFromHeadings', () => {
     expect(rows.slice(1).map((r) => r[2])).toEqual([13, 14, 15]);
   });
 
+  it("uses the validator's boundary: a first heading on page 11 needs no front-matter bookmark, one on page 12 does", async () => {
+    for (const [firstPage, expected] of [[11, 'Sources of Rivers'], [12, 'Front Matter']] as const) {
+      const doc = await buildDoc(BOOK.map((l) => ({ ...l, page: l.page + firstPage - 1 })), firstPage + 2);
+      await generate(doc);
+      expect(outlineRows(doc)[0]).toEqual([1, expected, 1 + (expected === 'Front Matter' ? 0 : firstPage - 1)]);
+    }
+  });
+
   it('adds no front-matter bookmark when the first heading is near the start', async () => {
     const doc = await buildDoc(BOOK);
     await generate(doc);
