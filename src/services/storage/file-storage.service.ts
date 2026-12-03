@@ -126,12 +126,56 @@ async function s3ObjectExists(key: string): Promise<boolean> {
 // "Network Error", since axios reports that for any request that gets no
 // response at all). CopyObjectCommand does the same net effect (the file
 // ends up at the new key) without ever loading it into this process.
-async function s3CopyObject(sourceKey: string, destKey: string): Promise<void> {
-  await s3Client.send(new CopyObjectCommand({
+async function s3CopyObject(sourceKey: string, destKey: string): Promise<{ ETag?: string; VersionId?: string }> {
+  const result = await s3Client.send(new CopyObjectCommand({
     Bucket: config.s3Bucket,
     Key: destKey,
     CopySource: `${config.s3Bucket}/${encodeURIComponent(sourceKey)}`,
   }));
+  return { ETag: result?.CopyObjectResult?.ETag, VersionId: result?.VersionId };
+}
+
+/** LastModified of an S3 object (HEAD only), or null if it doesn't exist. */
+async function s3LastModified(key: string): Promise<number | null> {
+  try {
+    const head = await s3Client.send(new HeadObjectCommand({ Bucket: config.s3Bucket, Key: key }));
+    return head.LastModified ? new Date(head.LastModified).getTime() : 0;
+  } catch (error) {
+    if (isNotFoundError(error)) return null;
+    throw error;
+  }
+}
+
+async function localMtime(filePath: string): Promise<number | null> {
+  try {
+    return (await fs.stat(filePath)).mtimeMs;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** Writes via a temp file in the same directory + rename, so a reader never sees a half-written file. */
+async function writeFileAtomic(filePath: string, data: Buffer): Promise<void> {
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmp, data);
+    await fs.rename(tmp, filePath);
+  } catch (error) {
+    await fs.unlink(tmp).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Staged (per-cycle) remediated files. See src/services/pdf/remediated-save.ts:
+ * a cycle's output is written here first, the job.output write commits it,
+ * and only then is it promoted to the canonical remediated/<file> key that
+ * every reader uses. Never read by anything but that promotion.
+ */
+function stagedRemediatedName(cycleNumber: number, fileName: string): { dir: string; name: string } {
+  if (!Number.isInteger(cycleNumber) || cycleNumber < 0) throw new Error(`Invalid cycle number: ${cycleNumber}`);
+  return { dir: `cycle-${cycleNumber}`, name: path.basename(fileName) };
 }
 
 class FileStorageService {
@@ -309,6 +353,129 @@ class FileStorageService {
       });
     }
     return filePath;
+  }
+
+  /**
+   * The reference saveRemediatedFile returns for this job + file name (S3
+   * key, or local path), without touching storage.
+   */
+  remediatedFileRef(jobId: string, fileName: string): string {
+    const name = path.basename(fileName);
+    return s3Service.isConfigured()
+      ? `${S3_PREFIX}/${jobId}/remediated/${name}`
+      : path.join(STORAGE_BASE, jobId, 'remediated', name);
+  }
+
+  private stagedRemediatedRef(jobId: string, cycleNumber: number, fileName: string): string {
+    const { dir, name } = stagedRemediatedName(cycleNumber, fileName);
+    return s3Service.isConfigured()
+      ? `${S3_PREFIX}/${jobId}/remediated/${dir}/${name}`
+      : path.join(STORAGE_BASE, jobId, 'remediated', dir, name);
+  }
+
+  /**
+   * Writes a remediation cycle's output to its own staging key
+   * (remediated/cycle-<n>/<file>), NOT the canonical remediated/<file>.
+   * Fires no remediated-file-saved listeners: nothing is committed yet, so
+   * a certification of the current file must not be touched. Local storage
+   * writes via temp file + rename. Returns the staged reference.
+   */
+  async stageRemediatedCycleFile(jobId: string, cycleNumber: number, fileName: string, buffer: Buffer): Promise<string> {
+    const ref = this.stagedRemediatedRef(jobId, cycleNumber, fileName);
+    if (s3Service.isConfigured()) {
+      await s3PutBuffer(ref, buffer);
+      logger.info(`Staged remediated file in S3: ${ref} (${buffer.length} bytes)`);
+      return ref;
+    }
+    await this.ensureDir(path.dirname(ref));
+    await writeFileAtomic(ref, buffer);
+    logger.info(`Staged remediated file locally: ${ref}`);
+    return ref;
+  }
+
+  /**
+   * Whether a committed staged cycle file still has to be promoted to the
+   * canonical key: the staged object exists and the canonical one is missing
+   * or older. Both times come from the same store (S3 LastModified, or local
+   * mtime), so no clock skew. A canonical file written after the staged one
+   * (a later manual save) is newer and is never overwritten.
+   */
+  async stagedRemediatedFileNeedsPromotion(jobId: string, cycleNumber: number, fileName: string): Promise<boolean> {
+    const stagedRef = this.stagedRemediatedRef(jobId, cycleNumber, fileName);
+    const canonicalRef = this.remediatedFileRef(jobId, fileName);
+    const [staged, canonical] = s3Service.isConfigured()
+      ? await Promise.all([s3LastModified(stagedRef), s3LastModified(canonicalRef)])
+      : await Promise.all([localMtime(stagedRef), localMtime(canonicalRef)]);
+    if (staged === null) return false;
+    return canonical === null || canonical < staged;
+  }
+
+  /** Reads a staged cycle file, or null if it is gone. */
+  async getStagedRemediatedCycleFile(jobId: string, cycleNumber: number, fileName: string): Promise<Buffer | null> {
+    const ref = this.stagedRemediatedRef(jobId, cycleNumber, fileName);
+    if (s3Service.isConfigured()) return s3GetBuffer(ref);
+    try {
+      return await fs.readFile(ref);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Copies a staged cycle file onto the canonical remediated/<file> key
+   * (S3: server-side copy, the bytes never pass through this process;
+   * local: copy to a temp file + rename) and then notifies the
+   * remediated-file-saved listeners exactly as saveRemediatedFile does, so
+   * the certification hook sees the same canonical reference as before.
+   * `buffer` must be the staged bytes; it is only handed to the listeners.
+   * Returns the canonical reference.
+   */
+  async promoteStagedRemediatedFile(jobId: string, cycleNumber: number, fileName: string, buffer: Buffer): Promise<string> {
+    const stagedRef = this.stagedRemediatedRef(jobId, cycleNumber, fileName);
+    const canonicalRef = this.remediatedFileRef(jobId, fileName);
+    const name = path.basename(fileName);
+
+    if (s3Service.isConfigured()) {
+      const copied = await s3CopyObject(stagedRef, canonicalRef);
+      logger.info(`Promoted staged remediated file in S3: ${stagedRef} -> ${canonicalRef}`);
+      await this.notifyRemediatedFileSaved({
+        jobId, fileName: name, fileRef: canonicalRef, buffer, fingerprint: s3Fingerprint(copied.ETag, copied.VersionId),
+      });
+      return canonicalRef;
+    }
+
+    await this.ensureDir(path.dirname(canonicalRef));
+    const tmp = `${canonicalRef}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await fs.copyFile(stagedRef, tmp);
+      await fs.rename(tmp, canonicalRef);
+    } catch (error) {
+      await fs.unlink(tmp).catch(() => undefined);
+      throw error;
+    }
+    logger.info(`Promoted staged remediated file locally: ${stagedRef} -> ${canonicalRef}`);
+    if (this.remediatedSavedListeners.size > 0) {
+      const stat = await fs.stat(canonicalRef);
+      await this.notifyRemediatedFileSaved({
+        jobId, fileName: name, fileRef: canonicalRef, buffer, fingerprint: localFingerprint(stat),
+      });
+    }
+    return canonicalRef;
+  }
+
+  /** Removes a staged cycle file once promoted. Missing is fine. */
+  async deleteStagedRemediatedCycleFile(jobId: string, cycleNumber: number, fileName: string): Promise<void> {
+    const ref = this.stagedRemediatedRef(jobId, cycleNumber, fileName);
+    if (s3Service.isConfigured()) {
+      try {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: config.s3Bucket, Key: ref }));
+      } catch (error) {
+        if (!isNotFoundError(error)) throw error;
+      }
+      return;
+    }
+    await fs.rm(path.dirname(ref), { recursive: true, force: true });
   }
 
   async getRemediatedFile(jobId: string, fileName: string): Promise<Buffer | null> {

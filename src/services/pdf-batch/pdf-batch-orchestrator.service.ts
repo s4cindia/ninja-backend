@@ -447,6 +447,12 @@ class PdfBatchOrchestratorService {
       // here reuses that same existing, correct error-handling path
       // (processItem's catch, below) instead of duplicating it.
       const finalRun = await prisma.pdfAutoRemediationRun.findUnique({ where: { id: run.id } });
+      // A worker shutdown stopped the run at a safe point ('interrupted', see
+      // auto-remediation-loop.service.ts): it did not finish, so this item
+      // must not be marked REMEDIATED.
+      if (finalRun?.autoStatus === 'interrupted') {
+        throw new Error('Remediation was interrupted by a worker restart before it finished');
+      }
       if (finalRun?.autoStopReason === 'error' && finalRun.autoRoundsCompleted === 0) {
         throw new Error(
           'Remediation failed to start: auto-mode stopped immediately with no rounds completed (see the remediation history for this job)'

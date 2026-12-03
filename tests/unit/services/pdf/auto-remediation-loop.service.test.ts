@@ -19,7 +19,7 @@
  * real unapplied work still outstanding.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // $transaction invokes its callback against a `tx` that shares the SAME
 // comparisonTrial.updateMany/$queryRaw mock functions as the top-level
@@ -1932,6 +1932,10 @@ describe('ComparisonTrialAutoRemediationDriver', () => {
         autoCostSpentUsd: 0,
         autoStartedAt: startedAt,
         autoStoppedAt: null,
+        autoInterruptedAt: null,
+        autoInterruptedStage: null,
+        autoApplyStartedAt: null,
+        autoResumeCount: 0,
       },
     });
   });
@@ -2138,6 +2142,10 @@ describe('JobAutoRemediationDriver', () => {
         autoCostSpentUsd: 0,
         autoStartedAt: startedAt,
         autoStoppedAt: null,
+        autoInterruptedAt: null,
+        autoInterruptedStage: null,
+        autoApplyStartedAt: null,
+        autoResumeCount: 0,
         autoStallEscalated: false,
       },
     });
@@ -2769,3 +2777,292 @@ describe('autoRemediationLoopService.startAutoLoop -- not-applicable rows (QC Th
   });
 });
 
+
+// ─── [drain] Safe points on a graceful worker shutdown (PR 3) ───────────────
+// The real drain module (workers/drain.ts): beginDrain() is what SIGTERM calls.
+import { beginDrain, resetDrainForTests } from '../../../../src/workers/drain';
+
+describe('Auto Mode safe points on worker drain', () => {
+  const never = <T,>() => new Promise<T>(() => undefined);
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    resetDrainForTests();
+    vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ autoEscalateOnStallDefault: false } as any);
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial() as any);
+    mockComparisonTrialUpdateMany.mockResolvedValue({ count: 1 });
+    mockPdfAutoRemediationRunUpdateMany.mockResolvedValue({ count: 1 });
+    mockLockAcquired(7);
+    mockJobFound();
+  });
+
+  afterEach(() => resetDrainForTests());
+
+  function interruptedWrite(stage: string, extra: Record<string, unknown> = {}) {
+    return {
+      where: { id: 'trial-1', autoStatus: 'running' },
+      data: {
+        autoStatus: 'interrupted',
+        autoInterruptedAt: expect.any(Date),
+        autoInterruptedStage: stage,
+        autoApplyStartedAt: null,
+        autoRoundsCompleted: 0,
+        autoCostSpentUsd: 0,
+        ...extra,
+      },
+    };
+  }
+
+  function expectInterruptedNotStopped() {
+    expect(prisma.comparisonTrial.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ autoStatus: 'stopped' }) }),
+    );
+    expect(remediationCycleLockService.releaseLock).toHaveBeenCalledWith('job-1', 7);
+    expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'force_stopped', source: 'shutdown' }),
+    );
+    expect(remediationCycleHistoryService.logEvent).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'auto_loop_summary' }),
+    );
+    expect(notificationService.createNotification).not.toHaveBeenCalled();
+  }
+
+  it('before a round: a drain already under way stops the run before any work, as ONE interrupted write', async () => {
+    beginDrain();
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).not.toHaveBeenCalled();
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledTimes(1);
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('before_round'));
+    expectInterruptedNotStopped();
+  });
+
+  it('during the AI analysis: abandons it and stops at ai_analysis', async () => {
+    vi.mocked(aiAnalysisService.analyzeJob).mockImplementation(() => never());
+    const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+    await vi.waitFor(() => expect(aiAnalysisService.analyzeJob).toHaveBeenCalled());
+
+    beginDrain();
+    await run;
+
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('ai_analysis'));
+    expect(aiAnalysisService.applyApprovedSuggestions).not.toHaveBeenCalled();
+    expectInterruptedNotStopped();
+  });
+
+  it('before apply: stops after auto-approve, before applyApprovedSuggestions', async () => {
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValue({ analyzed: 1, skipped: 0 } as any);
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(3);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockImplementation((async () => { beginDrain(); return { count: 3 }; }) as any);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.applyApprovedSuggestions).not.toHaveBeenCalled();
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('before_apply'));
+    expectInterruptedNotStopped();
+  });
+
+  it('after the save: the apply is never abandoned; the run stops with the save committed and records when apply started', async () => {
+    mockProductiveRound(3);
+    vi.mocked(aiAnalysisService.applyApprovedSuggestions).mockReset().mockImplementation(async () => {
+      beginDrain(); // SIGTERM arrives mid-apply
+      return { applied: 3, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' };
+    });
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.applyApprovedSuggestions).toHaveBeenCalledTimes(1);
+    expect(pdfReauditService.reauditAndCompare).not.toHaveBeenCalled();
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('after_save', { autoApplyStartedAt: expect.any(Date) }));
+    expectInterruptedNotStopped();
+  });
+
+  it('during the re-audit: abandons it, leaves postRemediationStatus pending (not failed), and a later rejection of the abandoned re-audit is swallowed', async () => {
+    mockProductiveRound(3);
+    let rejectReaudit: (e: Error) => void = () => undefined;
+    vi.mocked(pdfReauditService.reauditAndCompare).mockReset().mockImplementation(
+      () => new Promise((_, reject) => { rejectReaudit = reject; }),
+    );
+    const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+    await vi.waitFor(() => expect(pdfReauditService.reauditAndCompare).toHaveBeenCalled());
+
+    beginDrain();
+    await run;
+    rejectReaudit(new Error('Redis connection closed')); // the dying process tears down under it
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('reaudit', { autoApplyStartedAt: expect.any(Date) }));
+    expect(prisma.job.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: { output: expect.objectContaining({ postRemediationStatus: 'failed' }) } }),
+    );
+    expectInterruptedNotStopped();
+  });
+
+  it('keeps completed rounds and cost on the interrupted row', async () => {
+    mockProductiveRound(3, 0.25);
+    // Round 2's analysis is under way when the drain starts.
+    vi.mocked(aiAnalysisService.analyzeJob)
+      .mockResolvedValueOnce({ analyzed: 1, skipped: 0 } as any)
+      .mockImplementationOnce(() => never());
+    const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+    await vi.waitFor(() => expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(2));
+
+    beginDrain();
+    await run;
+
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(
+      interruptedWrite('ai_analysis', { autoRoundsCompleted: 1, autoCostSpentUsd: 0.25 }),
+    );
+  });
+
+  // The budget is the cost guard: an interrupted round's AI analysis was
+  // really paid for even though the round never completed.
+  function mockAnalysisSpend(costUsd: { gemini: number; claude: number }) {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      id: 'job-1',
+      tenantId: 'tenant-1',
+      output: { aiAnalysisStats: { gemini: { estimatedCostUsd: costUsd.gemini }, claude: { estimatedCostUsd: costUsd.claude } } },
+    } as any);
+  }
+
+  it("bills the interrupted round's finished analysis: interrupted before apply, its actual spend is on the interrupted row", async () => {
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValue({ analyzed: 1, skipped: 0 } as any);
+    mockAnalysisSpend({ gemini: 0.25, claude: 0.125 });
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(3);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockImplementation((async () => { beginDrain(); return { count: 3 }; }) as any);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledTimes(1);
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('before_apply', { autoCostSpentUsd: 0.375 }));
+  });
+
+  it('bills a completed round once and the interrupted round on top (no double count)', async () => {
+    mockProductiveRound(3, 0.25);
+    // Round 2: analysis finishes ($0.5), then the drain starts before apply.
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(3);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockImplementationOnce((async () => {
+      beginDrain();
+      return { count: 3 };
+    }) as any);
+    vi.mocked(aiAnalysisService.analyzeJob)
+      .mockResolvedValueOnce({ analyzed: 1, skipped: 0 } as any)
+      .mockImplementationOnce((async () => { mockAnalysisSpend({ gemini: 0.5, claude: 0 }); return { analyzed: 1, skipped: 0 }; }) as any);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(
+      interruptedWrite('before_apply', { autoRoundsCompleted: 1, autoCostSpentUsd: 0.75 }),
+    );
+  });
+
+  it('an analysis abandoned at ai_analysis that finishes later adds its actual spend to THAT interruption (atomic increment)', async () => {
+    let finishAnalysis: (v: unknown) => void = () => undefined;
+    vi.mocked(aiAnalysisService.analyzeJob).mockImplementation(() => new Promise((resolve) => { finishAnalysis = resolve; }) as any);
+    const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+    await vi.waitFor(() => expect(aiAnalysisService.analyzeJob).toHaveBeenCalled());
+
+    beginDrain();
+    await run;
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('ai_analysis'));
+    const interruptedAt = mockComparisonTrialUpdateMany.mock.calls[0][0].data.autoInterruptedAt;
+
+    // The dying process's abandoned analysis completes and writes its stats.
+    mockAnalysisSpend({ gemini: 0.5, claude: 0.25 });
+    finishAnalysis({ analyzed: 1, skipped: 0 });
+
+    await vi.waitFor(() => expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'trial-1', autoStatus: 'interrupted', autoInterruptedAt: interruptedAt },
+      data: { autoCostSpentUsd: { increment: 0.75 } },
+    }));
+  });
+
+  it('an abandoned analysis that fails afterwards adds nothing', async () => {
+    let failAnalysis: (e: Error) => void = () => undefined;
+    vi.mocked(aiAnalysisService.analyzeJob).mockImplementation(() => new Promise((_, reject) => { failAnalysis = reject; }) as any);
+    const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+    await vi.waitFor(() => expect(aiAnalysisService.analyzeJob).toHaveBeenCalled());
+
+    beginDrain();
+    await run;
+    failAnalysis(new Error('Redis connection closed'));
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(mockComparisonTrialUpdateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('job-native driver: the late spend goes to PdfAutoRemediationRun with the same guard', async () => {
+    mockPdfAutoRemediationRunUpdateMany.mockResolvedValue({ count: 1 });
+    const at = new Date('2026-12-03T10:00:00Z');
+    await expect(new JobAutoRemediationDriver('run-1').addAbandonedAnalysisSpend(0.2, at)).resolves.toBe(true);
+    expect(mockPdfAutoRemediationRunUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'run-1', autoStatus: 'interrupted', autoInterruptedAt: at },
+      data: { autoCostSpentUsd: { increment: 0.2 } },
+    });
+  });
+
+  it('job-native runs write the same interruption to PdfAutoRemediationRun', async () => {
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+    beginDrain();
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(mockPdfAutoRemediationRunUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'run-1', autoStatus: 'running' },
+      data: expect.objectContaining({ autoStatus: 'interrupted', autoInterruptedStage: 'before_round' }),
+    });
+    expect(prisma.pdfAutoRemediationRun.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ autoStatus: 'stopped' }) }),
+    );
+  });
+
+  describe('interruptLocalRunsForShutdown', () => {
+    it('returns at once when this process runs no Auto Mode run', async () => {
+      await expect(autoRemediationLoopService.interruptLocalRunsForShutdown(60_000)).resolves.toBeUndefined();
+      expect(mockComparisonTrialUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it('waits for a run to reach its safe point, then returns well inside the budget', async () => {
+      mockProductiveRound(3);
+      vi.mocked(pdfReauditService.reauditAndCompare).mockReset().mockImplementation(() => never());
+      const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+      await vi.waitFor(() => expect(pdfReauditService.reauditAndCompare).toHaveBeenCalled());
+
+      beginDrain();
+      const started = Date.now();
+      await autoRemediationLoopService.interruptLocalRunsForShutdown(60_000);
+      await run;
+
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(mockComparisonTrialUpdateMany).toHaveBeenCalledTimes(1);
+      expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('reaudit', { autoApplyStartedAt: expect.any(Date) }));
+    });
+
+    it('budget runs out mid-apply: persists apply_fixes with autoApplyStartedAt, stops the lock heartbeat and releases the lock', async () => {
+      mockProductiveRound(3);
+      let finishApply: () => void = () => undefined;
+      vi.mocked(aiAnalysisService.applyApprovedSuggestions).mockReset().mockImplementation(
+        () => new Promise((resolve) => {
+          finishApply = () => resolve({ applied: 3, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' });
+        }),
+      );
+      const run = autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+      await vi.waitFor(() => expect(aiAnalysisService.applyApprovedSuggestions).toHaveBeenCalled());
+
+      beginDrain();
+      await autoRemediationLoopService.interruptLocalRunsForShutdown(20);
+
+      expect(mockComparisonTrialUpdateMany).toHaveBeenCalledWith(interruptedWrite('apply_fixes', { autoApplyStartedAt: expect.any(Date) }));
+      expect(remediationCycleLockService.stopHeartbeat).toHaveBeenCalledWith('heartbeat');
+      expect(remediationCycleLockService.releaseLock).toHaveBeenCalledWith('job-1', 7);
+
+      // If the apply still finishes before the process exits, the run stops at
+      // the next safe point and does not overwrite 'interrupted' with a stop.
+      finishApply();
+      await run;
+      expect(mockComparisonTrialUpdateMany).toHaveBeenCalledTimes(1);
+      expectInterruptedNotStopped();
+    });
+  });
+});

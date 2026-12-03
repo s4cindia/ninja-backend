@@ -553,6 +553,20 @@ describe('PdfBatchOrchestratorService.processItem', () => {
     expect(mockReleaseLease).toHaveBeenCalledTimes(2);
   });
 
+  it('[drain] marks the item FAILED (not REMEDIATED) when a worker shutdown interrupted the run, even after completed rounds', async () => {
+    mockAutoRemediationRunFindUnique.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStatus: 'interrupted', autoStopReason: null, autoRoundsCompleted: 2 });
+
+    await pdfBatchOrchestratorService.processItem('batch-1', 'item-1');
+
+    expect(mockPdfBatchItemUpdate).toHaveBeenCalledWith({
+      where: { id: 'item-1' },
+      data: expect.objectContaining({ status: 'FAILED', error: expect.stringContaining('interrupted by a worker restart') }),
+    });
+    expect(mockPdfBatchItemUpdate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'REMEDIATED' }) })
+    );
+  });
+
   it('still marks the item REMEDIATED when the loop stops on an error after completing at least one round (partial progress preserved, not discarded)', async () => {
     mockAutoRemediationRunFindUnique.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStopReason: 'error', autoRoundsCompleted: 2 });
 
