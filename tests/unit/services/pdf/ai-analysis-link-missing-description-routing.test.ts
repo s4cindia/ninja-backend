@@ -189,6 +189,30 @@ describe('dispatchIssue: MATTERHORN-28-004 routing', () => {
     expect(res?.applyMode).toBe('apply-to-pdf');
   });
 
+  it('falls back to a generic "companion title" description when the /GoToR file name is ISBN/product-code-like, not a real word (synthetic digits, not a real ISBN)', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkDestinationPageNumber').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkExternalFileName').mockReturnValue('9780000000000.pdf');
+
+    const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res?.value).toBe('Link to companion title');
+  });
+
+  it('falls back to a generic "companion title" description for a word-free hyphenated /GoToR file name (low digit ratio, but no real word either)', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkDestinationPageNumber').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkExternalFileName').mockReturnValue('x-y-z-w-v-u.pdf');
+
+    const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res?.value).toBe('Link to companion title');
+  });
+
   it('declines when neither a URI, a resolvable internal destination, nor a cross-reference file name exists', async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);

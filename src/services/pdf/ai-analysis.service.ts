@@ -489,6 +489,27 @@ function buildUriLinkDescription(uri: string): string {
     return `Link to ${uri}`;
   }
 }
+
+/**
+ * "Link to <filename>" when the filename itself reads as a real word/title,
+ * else a generic "Link to companion title" fallback. Real-corpus check
+ * (T6, anonymized): a cross-reference's own /GoToR target filename there is
+ * a bare product/ISBN-style code (digit-heavy, no real word in it at all)
+ * -- confirmed digit-heavy and word-free, classification only, the literal
+ * value was never logged or committed, per this repo's standing rule on
+ * real corpus content. Surfacing a code like that verbatim as a link's own
+ * accessible description would read to a screen-reader user as noise, not
+ * a destination -- the generic fallback is honest about what's known (a
+ * companion title exists) without claiming a readable name that isn't
+ * there.
+ */
+function buildExternalFileLinkDescription(fileName: string): string {
+  const stem = fileName.replace(/\.pdf$/i, '');
+  const digitRatio = (stem.match(/\d/g)?.length ?? 0) / Math.max(stem.length, 1);
+  const hasWord = /[a-zA-Z]{3,}/.test(stem);
+  if (digitRatio >= 0.5 || !hasWord) return 'Link to companion title';
+  return `Link to ${fileName}`;
+}
 const FORM_CODES = new Set(['FORM-FIELD-NO-LABEL', 'FORM-FIELD-MISSING-TOOLTIP']);
 // BOOKMARK-MISSING-FRONT-MATTER (QC Theme C3) takes the same 'bookmark-generate'
 // route: the generated outline covers front matter before the first heading.
@@ -5340,7 +5361,7 @@ class AiAnalysisService {
         description = `Link to page ${destPage}`;
       } else {
         const externalFile = pdfModifierService.getLinkExternalFileName(doc, annot);
-        description = externalFile ? `Link to ${externalFile}` : null;
+        description = externalFile ? buildExternalFileLinkDescription(externalFile) : null;
       }
     }
     if (!description) {
