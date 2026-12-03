@@ -5302,26 +5302,49 @@ class AiAnalysisService {
    */
   private analyzeLinkMissingContents(issue: AuditIssue, doc: PDFDocument): AiSuggestionResult | null {
     if (issue.pageNumber === undefined) return null;
-    // Same single-candidate resolution setLinkAltText's own bbox-less
-    // fallback uses at apply time (pdf-modifier.service.ts), so analysis
-    // and apply can never disagree about which link is being described.
+
+    // pdf-link-completeness.validator.ts attaches a real boundingBox (from
+    // the annotation's own /Rect) to every issue it creates, so most pages
+    // with several undescribed links can still be resolved exactly --
+    // matches setLinkAltText's own positional-match branch at apply time
+    // (pdf-modifier.service.ts), so analysis and apply can never disagree
+    // about which link is being described. Only falls back to the
+    // bbox-less "exactly 1 candidate on the page" heuristic when there's no
+    // boundingBox to match against at all (a malformed /Rect the validator
+    // itself already declined to build one from).
+    if (issue.boundingBox) {
+      const annot = pdfModifierService.matchUndescribedLinkByPosition(doc, issue.pageNumber, issue.boundingBox);
+      if (!annot) {
+        logger.info(`[AiAnalysis] analyzeLinkMissingContents: no close/unambiguous positional match on page ${issue.pageNumber} -- declining`);
+        return null;
+      }
+      return this.buildLinkMissingContentsResult(doc, annot, issue.pageNumber);
+    }
+
     const candidates = pdfModifierService.findLinksMissingContents(doc, issue.pageNumber);
     if (candidates.length !== 1) {
-      logger.info(`[AiAnalysis] analyzeLinkMissingContents: ${candidates.length} undescribed Link annotation(s) on page ${issue.pageNumber} -- declining (need exactly 1)`);
+      logger.info(`[AiAnalysis] analyzeLinkMissingContents: ${candidates.length} undescribed Link annotation(s) on page ${issue.pageNumber}, no position data -- declining (need exactly 1)`);
       return null;
     }
-    const annot = candidates[0];
+    return this.buildLinkMissingContentsResult(doc, candidates[0], issue.pageNumber);
+  }
 
+  private buildLinkMissingContentsResult(doc: PDFDocument, annot: PDFDict, pageNumber: number): AiSuggestionResult | null {
     const uri = pdfModifierService.getLinkUri(doc, annot);
     let description: string | null;
     if (uri) {
       description = buildUriLinkDescription(uri);
     } else {
       const destPage = pdfModifierService.getLinkDestinationPageNumber(doc, annot);
-      description = destPage !== null ? `Link to page ${destPage}` : null;
+      if (destPage !== null) {
+        description = `Link to page ${destPage}`;
+      } else {
+        const externalFile = pdfModifierService.getLinkExternalFileName(doc, annot);
+        description = externalFile ? `Link to ${externalFile}` : null;
+      }
     }
     if (!description) {
-      logger.info(`[AiAnalysis] analyzeLinkMissingContents: could not resolve a destination for the Link annotation on page ${issue.pageNumber} -- declining`);
+      logger.info(`[AiAnalysis] analyzeLinkMissingContents: could not resolve a destination for the Link annotation on page ${pageNumber} -- declining`);
       return null;
     }
 
@@ -5330,7 +5353,7 @@ class AiAnalysisService {
       value: description,
       guidance: `Sets the link's accessible description to "${description}" (derived from its own destination, no visible text changed)`,
       confidence: 1.0,
-      rationale: 'Destination-derived, not AI-drafted -- the link\'s own URI host/path or internal target page number is already fully known, so no guess is needed',
+      rationale: 'Destination-derived, not AI-drafted -- the link\'s own URI host/path, internal target page number, or cross-reference file name is already fully known, so no guess is needed',
       model: 'rule-based',
       applyMode: 'apply-to-pdf',
     };

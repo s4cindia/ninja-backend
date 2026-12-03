@@ -13,9 +13,10 @@ import type { PdfParseResult, PdfPage } from '../../../../src/services/pdf/pdf-c
  *
  * Deterministic, not AI-drafted (ai-analysis.service.ts's own
  * analyzeLinkMissingContents doc comment): the link's own destination (a
- * URI's host/path, or an internal GoTo's own target page number) is already
- * fully known from the annotation itself, so there's nothing for Gemini to
- * add except cost and a non-exact paraphrase. Always applyMode
+ * URI's host/path, an internal GoTo's own target page number, or a GoToR
+ * cross-reference's own target file name) is already fully known from the
+ * annotation itself, so there's nothing for Gemini to add except cost and a
+ * non-exact paraphrase. Always applyMode
  * 'apply-to-pdf' and confidence 1.0, independent of the tenant's own
  * linkTextMode guidance-only/apply-to-pdf choice (DEFAULT_CONFIG's own
  * default is 'guidance-only' -- this code must still apply unattended under
@@ -80,6 +81,16 @@ function pdfa11yLinkIssue(): AuditIssue {
   } as AuditIssue;
 }
 
+/** pdf-link-completeness.validator.ts's own native issue -- carries a real boundingBox from the annotation's own /Rect, unlike the legacy pdfa11y-sourced fixture above. */
+function linkCompletenessIssue(): AuditIssue {
+  return {
+    ...pdfa11yLinkIssue(),
+    id: 'link-completeness-1',
+    source: 'link-completeness-validator',
+    boundingBox: { x: 100, y: 200, width: 50, height: 12, pageWidth: 612, pageHeight: 792 },
+  } as AuditIssue;
+}
+
 describe('dispatchIssue: MATTERHORN-28-004 routing', () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -112,6 +123,36 @@ describe('dispatchIssue: MATTERHORN-28-004 routing', () => {
     expect(res?.value).toBe('Link to example.com');
   });
 
+  it('resolves via positional match against the boundingBox even when the page has several undescribed links', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const matched = {} as any;
+    const matchSpy = vi
+      .spyOn(pdfModifierService, 'matchUndescribedLinkByPosition')
+      .mockReturnValue(matched);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue('https://example.com/enroll');
+    const findSpy = vi.spyOn(pdfModifierService, 'findLinksMissingContents');
+
+    const res = await svc.dispatchIssue(linkCompletenessIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res).not.toBeNull();
+    expect(res.value).toBe('Link to example.com/enroll');
+    expect(matchSpy).toHaveBeenCalledWith(expect.anything(), 4, linkCompletenessIssue().boundingBox);
+    // The exactly-1-on-the-page bbox-less fallback is never consulted once a positional match succeeds.
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it('declines when the boundingBox has no close/unambiguous positional match, even though undescribed links exist on the page', async () => {
+    vi.spyOn(pdfModifierService, 'matchUndescribedLinkByPosition').mockReturnValue(null);
+    // Must NOT fall back to the bbox-less "exactly 1" heuristic once a boundingBox was present but didn't match --
+    // falling back could silently resolve the wrong annotation.
+    const findSpy = vi.spyOn(pdfModifierService, 'findLinksMissingContents');
+
+    const res = await svc.dispatchIssue(linkCompletenessIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res).toBeNull();
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
   it('falls back to the raw URI verbatim for a scheme with no real host (e.g. mailto:)', async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
@@ -135,11 +176,25 @@ describe('dispatchIssue: MATTERHORN-28-004 routing', () => {
     expect(res.applyMode).toBe('apply-to-pdf');
   });
 
-  it('declines when neither a URI nor a resolvable internal destination exists', async () => {
+  it('falls back to the cross-reference file name for a /GoToR (external file) action when there is no URI or internal page', async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
     vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue(null);
     vi.spyOn(pdfModifierService, 'getLinkDestinationPageNumber').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkExternalFileName').mockReturnValue('companion-title.pdf');
+
+    const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res?.value).toBe('Link to companion-title.pdf');
+    expect(res?.applyMode).toBe('apply-to-pdf');
+  });
+
+  it('declines when neither a URI, a resolvable internal destination, nor a cross-reference file name exists', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfModifierService, 'findLinksMissingContents').mockReturnValue([{}] as any);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkDestinationPageNumber').mockReturnValue(null);
+    vi.spyOn(pdfModifierService, 'getLinkExternalFileName').mockReturnValue(null);
 
     const res = await svc.dispatchIssue(pdfa11yLinkIssue(), buildParsed(), CONFIG, new Map(), new Map(), new Map());
     expect(res).toBeNull();

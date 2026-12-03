@@ -371,6 +371,91 @@ describe('findLinksMissingContents', () => {
   });
 });
 
+describe('matchUndescribedLinkByPosition', () => {
+  function annot(doc: PDFDocument, rect: [number, number, number, number], contents?: string) {
+    const fields: Record<string, unknown> = { Subtype: PDFName.of('Link'), Rect: doc.context.obj(rect) };
+    if (contents !== undefined) fields.Contents = PDFHexString.fromText(contents);
+    const ref = doc.context.register(doc.context.obj(fields));
+    return { ref, dict: doc.context.lookup(ref) as PDFDict };
+  }
+
+  it('matches the undescribed link closest to the boundingBox when several exist on the page', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([600, 800]);
+    const near = annot(doc, [100, 700, 150, 715]);
+    const far = annot(doc, [400, 100, 450, 115]);
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([near.ref, far.ref]));
+
+    // boundingBox is top-left-origin; near's Rect (bottom-left-origin, page height 800)
+    // sits at y 700-715 from the bottom, i.e. 85-100 from the top.
+    const match = pdfModifierService.matchUndescribedLinkByPosition(doc, 1, {
+      x: 100,
+      y: 85,
+      width: 50,
+      height: 15,
+      pageHeight: 800,
+    });
+    expect(match).toBe(near.dict);
+  });
+
+  it('returns null when the closest candidate is too far from the target position', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([600, 800]);
+    const far = annot(doc, [400, 100, 450, 115]);
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([far.ref]));
+
+    const match = pdfModifierService.matchUndescribedLinkByPosition(doc, 1, {
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 10,
+      pageHeight: 800,
+    });
+    expect(match).toBeNull();
+  });
+
+  it('returns null when two undescribed candidates are both within the ambiguity margin of the target', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([600, 800]);
+    const a = annot(doc, [100, 700, 150, 715]);
+    const b = annot(doc, [105, 700, 155, 715]);
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([a.ref, b.ref]));
+
+    const match = pdfModifierService.matchUndescribedLinkByPosition(doc, 1, {
+      x: 100,
+      y: 85,
+      width: 50,
+      height: 15,
+      pageHeight: 800,
+    });
+    expect(match).toBeNull();
+  });
+
+  it('ignores a candidate that already has /Contents -- not in findLinksMissingContents\' own result', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([600, 800]);
+    const described = annot(doc, [100, 700, 150, 715], 'Already described');
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([described.ref]));
+
+    const match = pdfModifierService.matchUndescribedLinkByPosition(doc, 1, {
+      x: 100,
+      y: 85,
+      width: 50,
+      height: 15,
+      pageHeight: 800,
+    });
+    expect(match).toBeNull();
+  });
+
+  it('returns null when the page has no undescribed links at all', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([600, 800]);
+    expect(
+      pdfModifierService.matchUndescribedLinkByPosition(doc, 1, { x: 0, y: 0, width: 10, height: 10, pageHeight: 800 })
+    ).toBeNull();
+  });
+});
+
 describe('getLinkDestinationPageNumber', () => {
   it('resolves a direct /A /GoTo destination array whose target is a page reference', async () => {
     const doc = await PDFDocument.create();
@@ -469,6 +554,66 @@ describe('getLinkDestinationPageNumber', () => {
     const annot = doc.context.obj({ Subtype: PDFName.of('Link') });
 
     expect(pdfModifierService.getLinkDestinationPageNumber(doc, annot)).toBeNull();
+  });
+});
+
+describe('getLinkExternalFileName', () => {
+  it('extracts the base filename from a /GoToR action with a bare string /F', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('GoToR'), F: PDFHexString.fromText('../companion-title.pdf'), D: PDFNumber.of(0) }),
+    });
+
+    expect(pdfModifierService.getLinkExternalFileName(doc, annot)).toBe('companion-title.pdf');
+  });
+
+  it('prefers /UF over /F when the file spec is a dict', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({
+        S: PDFName.of('GoToR'),
+        F: doc.context.obj({ F: PDFHexString.fromText('legacy.pdf'), UF: PDFHexString.fromText('companion-title.pdf') }),
+      }),
+    });
+
+    expect(pdfModifierService.getLinkExternalFileName(doc, annot)).toBe('companion-title.pdf');
+  });
+
+  it('falls back to the dict\'s /F when there is no /UF', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('GoToR'), F: doc.context.obj({ F: PDFHexString.fromText('companion-title.pdf') }) }),
+    });
+
+    expect(pdfModifierService.getLinkExternalFileName(doc, annot)).toBe('companion-title.pdf');
+  });
+
+  it('returns null for a /GoTo action (same-file, not remote)', async () => {
+    const doc = await PDFDocument.create();
+    const targetPage = doc.addPage([400, 600]);
+
+    const annot = doc.context.obj({
+      Subtype: PDFName.of('Link'),
+      A: doc.context.obj({ S: PDFName.of('GoTo'), D: doc.context.obj([targetPage.ref, PDFName.of('Fit')]) }),
+    });
+
+    expect(pdfModifierService.getLinkExternalFileName(doc, annot)).toBeNull();
+  });
+
+  it('returns null when there is no /A action at all', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    const annot = doc.context.obj({ Subtype: PDFName.of('Link') });
+    expect(pdfModifierService.getLinkExternalFileName(doc, annot)).toBeNull();
   });
 });
 
