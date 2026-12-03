@@ -36,6 +36,15 @@ function floatIssue(objectNumber: number): AuditIssue {
 }
 
 const PAGES = 35;
+
+/**
+ * The two equivalence tests below build their reference tree the old way, one
+ * fresh scan per float, which is quadratic over about 250 floats. Alone they
+ * take about 5.5 s, but under parallel CI load they passed the 10 s default
+ * and flaked. The fixture keeps its size, since the scale is what the batch is
+ * proving; only these two tests get a longer timeout.
+ */
+const REFERENCE_SCAN_TIMEOUT_MS = 30_000;
 // Floats per gap between consecutive paragraphs, cycled: several gaps hold
 // more than one float, which is where apply order matters.
 const GAP_PATTERN = [1, 2, 1, 3, 1, 0, 2];
@@ -129,7 +138,7 @@ describe('reading-order float batch (one scan per round)', () => {
     expect(scanSpy).toHaveBeenCalledTimes(1);
     expect(flowKids(doc, flowRef)).toEqual(expected);
     expect(findFloatInterruptions(doc)).toEqual([]);
-  });
+  }, REFERENCE_SCAN_TIMEOUT_MS);
 
   it('reaches the same tree when the floats arrive in any order', async () => {
     const ref = await buildDoc();
@@ -142,7 +151,7 @@ describe('reading-order float batch (one scan per round)', () => {
       expect(pdfStructureWriterService.fixReadingOrderFloatInterruption(doc, floatIssue(n), batch).success).toBe(true);
     }
     expect(flowKids(doc, flowRef)).toEqual(expected);
-  });
+  }, REFERENCE_SCAN_TIMEOUT_MS);
 
   it('declines a move as a stale batch result when the float was moved after the scan, without rescanning', async () => {
     const { doc, floatsInContentOrder } = await buildDoc();
