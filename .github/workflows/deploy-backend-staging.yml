@@ -4,6 +4,25 @@ name: Deploy Backend to Staging
   push:
     branches:
       - main
+    # Merges that only touch docs, tests, dev scripts, .claude or Markdown
+    # don't change the image, so they don't redeploy. Keep this list in sync
+    # with the other staging deploy workflow (web / worker).
+    # Order matters: a later pattern overrides an earlier one.
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!tests/**'
+      - '!scripts/**'
+      # Scripts the Dockerfile copies into the image still deploy
+      # (tests/unit/ci/deploy-path-filters.test.ts checks this list).
+      - 'scripts/install-verapdf.sh'
+      - 'scripts/install-pdfa11y.sh'
+      - 'scripts/spot-check-ecs.js'
+      - 'scripts/backfill-empty-pages.js'
+      - 'scripts/export-pikepdf-spike-bundle.js'
+      - '!.claude/**'
+      - '!*.md'
+      - '!src/**/*.md'
   # Lets a redeploy be triggered without a code change -- needed to pick up
   # a new/rotated secret or repo variable (e.g. STAGING_AXES4_*_SECRET_ARN,
   # AXES4_QUOTA_*), since nothing about those changes the committed source.
