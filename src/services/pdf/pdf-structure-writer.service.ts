@@ -3815,53 +3815,6 @@ export class PdfStructureWriterService {
    * than guess" posture as fixStructureElementWrongParent above and every
    * other mechanical fixer in this file.
    */
-  /**
-   * QC F-15: a /P wrapper whose only children are /Table elements is
-   * removed, and the table(s) take its place in its parent's /K, with each
-   * table's /P updated (the same reparenting care as fixSpanIllegalNesting
-   * below). Re-confirmed fresh via findTablesInParagraphs at apply time;
-   * only the clean shape (see table-in-paragraph.ts) is ever changed.
-   */
-  fixTableInParagraph(doc: PDFDocument, issue: AuditIssue): FixResult {
-    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
-    const match = issue.element ? /^table-in-paragraph_r(\d+)$/.exec(issue.element) : null;
-    if (!match) return fail(`Unrecognized element id "${issue.element}"`);
-    const objectNumber = parseInt(match[1], 10);
-
-    const target = findTablesInParagraphs(doc).find((v) => v.paragraphRef.objectNumber === objectNumber);
-    if (!target) return fail(`Could not re-confirm a table inside paragraph object ${objectNumber} -- may already be fixed, or the document changed`);
-    if (!target.autoFixable) return fail('Not auto-fixable -- the paragraph has content of its own beside the table, carries its own attributes, or its parent cannot hold a table directly');
-
-    const parent = doc.context.lookup(target.parentRef);
-    if (!(parent instanceof PDFDict)) return fail("The paragraph's parent does not resolve to a dictionary");
-
-    const k = parent.get(PDFName.of('K'));
-    const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
-    if (k instanceof PDFRef && k.objectNumber === objectNumber) {
-      parent.set(PDFName.of('K'), target.tableRefs.length === 1 ? target.tableRefs[0] : doc.context.obj(target.tableRefs));
-    } else if (kResolved instanceof PDFArray) {
-      const arr = kResolved.asArray();
-      const idx = arr.findIndex((item) => item instanceof PDFRef && item.objectNumber === objectNumber);
-      if (idx === -1) return fail("The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed");
-      parent.set(PDFName.of('K'), doc.context.obj([...arr.slice(0, idx), ...target.tableRefs, ...arr.slice(idx + 1)]));
-    } else {
-      return fail("The paragraph's parent /K is neither a matching reference nor an array");
-    }
-    for (const tableRef of target.tableRefs) {
-      const table = doc.context.lookup(tableRef);
-      if (table instanceof PDFDict) table.set(PDFName.of('P'), target.parentRef);
-    }
-
-    const where = target.parentType ?? 'StructTreeRoot';
-    logger.info(`[StructureWriter] fixTableInParagraph: removed /P wrapper (object ${objectNumber}); ${target.tableRefs.length} table(s) now directly under /${where}`);
-    return {
-      issueId: issue.id,
-      success: true,
-      before: `/Table nested inside /P (object ${objectNumber})`,
-      after: `Paragraph wrapper removed -- table directly under /${where}`,
-    };
-  }
-
   fixSpanIllegalNesting(doc: PDFDocument, issue: AuditIssue): FixResult {
     const match = issue.element ? /^span-illegal-nesting_r(\d+)$/.exec(issue.element) : null;
     if (!match) {
@@ -3923,6 +3876,61 @@ export class PdfStructureWriterService {
       success: true,
       before: `/Span (object ${objectNumber}) wrapped ${target.illegalChildTags.length} illegal child element(s) (/${target.illegalChildTags.join(', /')})`,
       after: `Span dissolved -- child element(s) promoted directly under /${target.parentS ?? 'StructTreeRoot'}`,
+    };
+  }
+
+  /**
+   * QC F-15: a /P wrapper whose only children are /Table elements is
+   * removed, and the table(s) take its place in its parent's /K, with each
+   * table's /P updated (the same reparenting care as fixSpanIllegalNesting
+   * above). Re-confirmed fresh via findTablesInParagraphs at apply time;
+   * only the clean shape (see table-in-paragraph.ts) is ever changed.
+   *
+   * A table without its own /Pg inherited the page from the wrapper, so
+   * the wrapper's /Pg is copied onto it. An indirect /K array in the
+   * parent is updated in place.
+   */
+  fixTableInParagraph(doc: PDFDocument, issue: AuditIssue): FixResult {
+    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
+    const match = issue.element ? /^table-in-paragraph_r(\d+)$/.exec(issue.element) : null;
+    if (!match) return fail(`Unrecognized element id "${issue.element}"`);
+    const objectNumber = parseInt(match[1], 10);
+
+    const target = findTablesInParagraphs(doc).find((v) => v.paragraphRef.objectNumber === objectNumber);
+    if (!target) return fail(`Could not re-confirm a table inside paragraph object ${objectNumber} -- may already be fixed, or the document changed`);
+    if (!target.autoFixable) return fail('Not auto-fixable -- the paragraph has content of its own beside the table, carries its own attributes, or its parent cannot hold a table directly');
+
+    const parent = doc.context.lookup(target.parentRef);
+    if (!(parent instanceof PDFDict)) return fail("The paragraph's parent does not resolve to a dictionary");
+
+    const k = parent.get(PDFName.of('K'));
+    const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+    if (k instanceof PDFRef && k.objectNumber === objectNumber) {
+      parent.set(PDFName.of('K'), target.tableRefs.length === 1 ? target.tableRefs[0] : doc.context.obj(target.tableRefs));
+    } else if (kResolved instanceof PDFArray) {
+      const idx = kResolved.asArray().findIndex((item) => item instanceof PDFRef && item.objectNumber === objectNumber);
+      if (idx === -1) return fail("The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed");
+      kResolved.remove(idx);
+      target.tableRefs.forEach((ref, i) => kResolved.insert(idx + i, ref));
+    } else {
+      return fail("The paragraph's parent /K is neither a matching reference nor an array");
+    }
+    const wrapper = doc.context.lookup(target.paragraphRef);
+    const wrapperPg = wrapper instanceof PDFDict ? wrapper.get(PDFName.of('Pg')) : undefined;
+    for (const tableRef of target.tableRefs) {
+      const table = doc.context.lookup(tableRef);
+      if (!(table instanceof PDFDict)) continue;
+      table.set(PDFName.of('P'), target.parentRef);
+      if (wrapperPg !== undefined && table.get(PDFName.of('Pg')) === undefined) table.set(PDFName.of('Pg'), wrapperPg);
+    }
+
+    const where = target.parentType ?? 'StructTreeRoot';
+    logger.info(`[StructureWriter] fixTableInParagraph: removed /P wrapper (object ${objectNumber}); ${target.tableRefs.length} table(s) now directly under /${where}`);
+    return {
+      issueId: issue.id,
+      success: true,
+      before: `/Table nested inside /P (object ${objectNumber})`,
+      after: `Paragraph wrapper removed -- table directly under /${where}`,
     };
   }
 

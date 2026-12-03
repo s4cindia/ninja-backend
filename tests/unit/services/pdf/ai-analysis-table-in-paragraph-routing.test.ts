@@ -44,7 +44,6 @@ describe('dispatchIssue: TABLE-IN-PARAGRAPH routing', () => {
   });
 
   it('gives the manual shape no automatic suggestion', async () => {
-    const res = await dispatch('TABLE-IN-PARAGRAPH-MANUAL');
-    expect(res?.suggestionType).not.toBe('table-in-paragraph-fix');
+    expect(await dispatch('TABLE-IN-PARAGRAPH-MANUAL')).toBeNull();
   });
 });

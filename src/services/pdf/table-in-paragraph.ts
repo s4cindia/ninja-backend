@@ -14,8 +14,15 @@
  *   - autoFixable only when EVERY child of the /P is a /Table struct
  *     element (no text or other content of the paragraph's own), the /P
  *     carries nothing that would be lost by removing it (/ID, /Lang, /Alt,
- *     /ActualText, /E), and the /P's own parent is a grouping element or
- *     the StructTreeRoot, which can hold a /Table directly.
+ *     /ActualText, /E, /T), and the /P's own parent is a grouping element
+ *     or the StructTreeRoot, which can hold a /Table directly.
+ *   - Attributes on the wrapper (/A, or classes via /C and the ClassMap)
+ *     may only be Layout-owner ones: visual presentation such as LineHeight
+ *     or TextAlign, which is all the corpus wrappers carry. Any other owner,
+ *     or a class that doesn't resolve, makes the case manual.
+ *   - Because /ID blocks the auto-fix, a removed wrapper is never named in
+ *     /IDTree. A wrapper holding only tables has no marked content of its
+ *     own, so it has no ParentTree entry either.
  *   - A /P that mixes a /Table with its own text, or sits under a parent
  *     that cannot hold a /Table, is flagged for manual review, never
  *     auto-fixed: splitting a paragraph's content is a judgment call.
@@ -26,12 +33,12 @@
  * time), the same convention as span-illegal-nesting.ts.
  */
 
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
 
 /** Grouping types (ISO 32000-1 Table 332) that can hold a /Table directly. */
 const TABLE_PARENT_TYPES = new Set(['Document', 'Part', 'Art', 'Sect', 'Div', 'BlockQuote', 'NonStruct', 'Private']);
 /** Keys on the /P wrapper whose meaning would be lost by removing it. */
-const WRAPPER_KEYS_THAT_MATTER = ['ID', 'Lang', 'Alt', 'ActualText', 'E'];
+const WRAPPER_KEYS_THAT_MATTER = ['ID', 'Lang', 'Alt', 'ActualText', 'E', 'T'];
 const MAX_DEPTH = 200;
 
 export interface TableInParagraph {
@@ -60,6 +67,38 @@ function childEntries(doc: PDFDocument, dict: PDFDict): unknown[] {
   return [kRaw];
 }
 
+/** Attribute dicts from a value that is one dict, a ref, or an array of
+ *  them (attribute arrays may interleave revision numbers, which are skipped). */
+function attributeDicts(doc: PDFDocument, value: unknown): PDFDict[] | null {
+  const resolved = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  const items = resolved instanceof PDFArray ? resolved.asArray() : [resolved];
+  const dicts: PDFDict[] = [];
+  for (const item of items) {
+    const d = item instanceof PDFRef ? doc.context.lookup(item) : item;
+    if (d instanceof PDFDict) dicts.push(d);
+    else if (!(d instanceof PDFNumber)) return null;
+  }
+  return dicts;
+}
+
+/** True when the wrapper's /A and /C attributes are all Layout-owner ones. */
+function onlyLayoutAttributes(doc: PDFDocument, wrapper: PDFDict, classMap: PDFDict | undefined): boolean {
+  const isLayout = (dicts: PDFDict[] | null) => dicts !== null && dicts.every((d) => nameStr(d.get(PDFName.of('O'))) === 'Layout');
+  const a = wrapper.get(PDFName.of('A'));
+  if (a !== undefined && !isLayout(attributeDicts(doc, a))) return false;
+  const c = wrapper.get(PDFName.of('C'));
+  if (c === undefined) return true;
+  const cResolved = c instanceof PDFRef ? doc.context.lookup(c) : c;
+  const classes = cResolved instanceof PDFArray ? cResolved.asArray() : [cResolved];
+  for (const cls of classes) {
+    if (cls instanceof PDFNumber) continue;
+    if (!(cls instanceof PDFName) || !classMap) return false;
+    const entry = classMap.get(cls);
+    if (entry === undefined || !isLayout(attributeDicts(doc, entry))) return false;
+  }
+  return true;
+}
+
 /** Role-mapped tag to its standard type (following the RoleMap chain). */
 function makeResolver(doc: PDFDocument, structRoot: PDFDict): (tag: string | undefined) => string | undefined {
   const roleMap = structRoot.lookup(PDFName.of('RoleMap'));
@@ -82,6 +121,8 @@ export function findTablesInParagraphs(doc: PDFDocument): TableInParagraph[] {
   const structRoot = doc.context.lookup(structRootRaw);
   if (!(structRoot instanceof PDFDict)) return [];
   const typeOf = makeResolver(doc, structRoot);
+  const classMapRaw = structRoot.lookup(PDFName.of('ClassMap'));
+  const classMap = classMapRaw instanceof PDFDict ? classMapRaw : undefined;
 
   const pageByRef = new Map<string, number>();
   doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
@@ -119,7 +160,9 @@ export function findTablesInParagraphs(doc: PDFDocument): TableInParagraph[] {
         }
         if (tableRefs.length > 0) {
           const holdsTable = parentType === undefined || TABLE_PARENT_TYPES.has(parentType);
-          const wrapperMatters = WRAPPER_KEYS_THAT_MATTER.some((k) => child.get(PDFName.of(k)) !== undefined);
+          const wrapperMatters =
+            WRAPPER_KEYS_THAT_MATTER.some((k) => child.get(PDFName.of(k)) !== undefined) ||
+            !onlyLayoutAttributes(doc, child, classMap);
           results.push({
             paragraphRef: entry,
             parentRef,
