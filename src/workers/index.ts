@@ -2,6 +2,7 @@ import { Job, Worker } from 'bullmq';
 import { createWorker } from './base.worker';
 import { QUEUE_NAMES, QUEUE_PREFIX, BatchJobData, BatchJobResult, BatchProcessingJobData, BatchProcessingJobResult, AutoRemediationJobData, AutoRemediationJobResult, PdfBatchItemJobData, PdfBatchItemJobResult, ACCESSIBILITY_LOCK_DURATION_MS, EpubBuildJobData, EpubBuildJobResult, JobData, JobResult, getBullMQConnection, getCitationQueue, getAccessibilityQueue, JOB_TYPES, areQueuesAvailable } from '../queues';
 import { autoRemediationLoopService } from '../services/pdf/auto-remediation-loop.service';
+import { autoModeResumeService } from '../services/pdf/auto-mode-resume.service'; // [resume]
 import { concurrencyBudgetService } from '../services/pdf-batch/concurrency-budget.service';
 import { pdfBatchOrchestratorService } from '../services/pdf-batch/pdf-batch-orchestrator.service';
 import { processAccessibilityJob } from './processors/accessibility.processor';
@@ -633,6 +634,10 @@ export function startBackgroundWorkers(): void {
     recoverStaleJobs().catch(err => {
       logger.error('[Recovery] Startup recovery failed:', err);
     });
+    // [resume] Runs interrupted by an earlier worker shutdown (120 s gate inside).
+    autoModeResumeService.sweepInterruptedRuns().catch(err => {
+      logger.error('[Startup] Auto Mode resume sweep failed:', err);
+    });
 
     // Start periodic watchdog to catch jobs that get stuck during runtime
     // (e.g., BullMQ job fails all retries but DB stays in QUEUED/ANALYZING,
@@ -647,6 +652,10 @@ export function startBackgroundWorkers(): void {
       });
       autoRemediationLoopService.reconcileAllOrphanedRuns().catch(err => {
         logger.error('[Watchdog] Periodic auto-remediation orphan sweep failed:', err);
+      });
+      // [resume] Skipped while this process is draining (checked inside).
+      autoModeResumeService.sweepInterruptedRuns().catch(err => {
+        logger.error('[Watchdog] Periodic Auto Mode resume sweep failed:', err);
       });
       // Real incident, 2026-10-29: a job's postRemediationStatus was stuck
       // at 'pending' -- and its audit report stale relative to a newer

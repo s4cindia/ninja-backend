@@ -344,6 +344,33 @@ interface ActiveAutoLoop {
 }
 // ─── [/drain] ────────────────────────────────────────────────────────────────
 
+// ─── [resume] Continuing an 'interrupted' run (auto-mode-resume.service.ts) ──
+/** A resumed run's first step finished the interrupted round (its save was
+ *  committed and is now re-audited): counted like any completed round. */
+export interface AutoResumeCompletedRound {
+  resolvedCount: number;
+  regressionCount: number;
+  costUsd: number;
+}
+
+/** Passed to startAutoLoop by the resume claimer (the run is already claimed
+ *  'running' with autoResumeCount n+1); never by a fresh start. */
+export interface AutoLoopResume {
+  stage: AutoInterruptStage;
+  applyStartedAt: Date | null;
+  roundsCompleted: number;
+  costSpentUsd: number;
+  /** The run could not start (lock busy / not eligible): undo the claim. */
+  notStarted(reason: 'lock_busy' | 'not_eligible'): Promise<void>;
+  /** After the lock is acquired: is the claim still ours? */
+  confirmClaim(): Promise<boolean>;
+  /** Settles the interrupted round by stage; non-null if it completed it. */
+  firstStep(jobId: string, cycleNumber: number): Promise<AutoResumeCompletedRound | null>;
+  /** Clears autoInterrupted* once the first step is done. */
+  clearInterruptFields(): Promise<void>;
+}
+// ─── [/resume] ───────────────────────────────────────────────────────────────
+
 /**
  * Maps a terminal AutoStopReason to the operator notification it deserves.
  * 'converged' is a genuine success (nothing left to auto-fix); the two
@@ -1507,10 +1534,11 @@ class AutoRemediationLoopService {
    * orchestrator using a JobAutoRemediationDriver awaits this instead, since
    * it needs to know when the run finishes to release its concurrency lease.
    */
-  async startAutoLoop(driver: AutoRemediationDriver): Promise<void> {
+  async startAutoLoop(driver: AutoRemediationDriver, resume?: AutoLoopResume): Promise<void> {
     const config = await driver.getConfig();
     if (!config) {
       logger.warn(`[AutoRemediationLoop] ${driver.describe()}: not found, missing job, or not in auto mode -- refusing to start`);
+      await resume?.notStarted('not_eligible'); // [resume]
       return;
     }
     const { jobId, tenantId } = config;
@@ -1527,6 +1555,7 @@ class AutoRemediationLoopService {
       lock = await remediationCycleLockService.acquireLock(jobId, AUTO_MODE_ACTOR, 'auto_loop');
       if (!lock.acquired) {
         logger.warn(`[AutoRemediationLoop] Could not acquire remediation lock for job ${jobId} -- another cycle is already in progress`);
+        await resume?.notStarted('lock_busy'); // [resume]
         return;
       }
     } catch (err) {
@@ -1537,9 +1566,15 @@ class AutoRemediationLoopService {
       logger.error(
         `[AutoRemediationLoop] Failed to start auto loop for ${driver.describe()} (job ${jobId}): ${err instanceof Error ? err.message : String(err)}`
       );
+      await resume?.notStarted('lock_busy'); // [resume]
       return;
     }
     const cycleNumber = lock.cycleNumber!;
+    // [resume] The claim may have been overtaken between the claim and the lock.
+    if (resume && !(await resume.confirmClaim().catch(() => false))) {
+      await remediationCycleLockService.releaseLock(jobId, cycleNumber);
+      return;
+    }
     const heartbeat = remediationCycleLockService.startHeartbeat(jobId, cycleNumber);
     const stageRef: AutoLoopStageRef = {
       current: 'starting', drainStage: 'starting', applyStartedAt: null,
@@ -1553,19 +1588,21 @@ class AutoRemediationLoopService {
     const loopKey = driver.describe();
     const loopEntry: ActiveAutoLoop = {
       driver, jobId, cycleNumber, stageRef, heartbeat,
-      roundsCompleted: 0, costSpentUsd: 0, interruptPersisted: false, interruptRecordedAt: null, done, resolveDone,
+      roundsCompleted: resume?.roundsCompleted ?? 0, costSpentUsd: resume?.costSpentUsd ?? 0, // [resume]
+      interruptPersisted: false, interruptRecordedAt: null, done, resolveDone,
     };
     let interruptedStage: AutoInterruptStage | null = null;
     // [/drain]
 
     // Fresh run -- reset the counters even if a previous run left them
     // populated, so a restarted auto-mode session reports its own totals.
-    await driver.resetForNewRun(loopStartedAt);
+    // [resume] A resumed run keeps its counters, start time and resume count.
+    if (!resume) await driver.resetForNewRun(loopStartedAt);
     this.activeLoops.set(loopKey, loopEntry); // [drain]
 
     let stopReason: AutoStopReason = 'converged';
-    let roundsCompleted = 0;
-    let costSpentUsd = 0;
+    let roundsCompleted = resume?.roundsCompleted ?? 0; // [resume]
+    let costSpentUsd = resume?.costSpentUsd ?? 0; // [resume]
     let consecutiveStalls = 0;
     let stopErrorMessage: string | undefined;
     let escalatedThisRun = false;
@@ -1589,6 +1626,25 @@ class AutoRemediationLoopService {
       // [atomic-save] Finish a previous run's committed-but-unpromoted save
       // before this run's first analysis reads the remediated file.
       await promotePendingRemediatedSave(jobId);
+      // [resume] First step by stage (auto-mode-resume.service.ts). A drain
+      // during it re-interrupts at the ORIGINAL stage, so the next resume
+      // redoes it. A round it completes counts like any other round.
+      if (resume) {
+        stageRef.current = 'resume_first_step';
+        stageRef.drainStage = resume.stage;
+        stageRef.applyStartedAt = resume.applyStartedAt;
+        const finished = await untilDrain(resume.firstStep(jobId, cycleNumber), resume.stage);
+        if (finished) {
+          roundsCompleted++;
+          costSpentUsd += finished.costUsd;
+          await driver.recordRoundProgress(roundsCompleted, costSpentUsd);
+          loopEntry.roundsCompleted = roundsCompleted;
+          loopEntry.costSpentUsd = costSpentUsd;
+          if (finished.resolvedCount - finished.regressionCount <= 0) consecutiveStalls = 1;
+        }
+        await resume.clearInterruptFields();
+      }
+      // [/resume]
       while (true) {
         // [drain] Safe point: before a round.
         stageRef.drainStage = 'before_round';

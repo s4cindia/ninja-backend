@@ -29,6 +29,7 @@ import { Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
 import { AppError } from '../utils/app-error';
 import { logger } from '../lib/logger';
+import { autoModeResumeService } from '../services/pdf/auto-mode-resume.service'; // [resume]
 import {
   autoRemediationLoopService,
   resolveColorContrastMode,
@@ -67,6 +68,25 @@ import { requestEpubGenerationSafely } from '../services/epub-from-pdf/epub-gene
  * reporting false success -- the lock's own staleness safety margin is
  * left completely untouched.
  */
+/**
+ * [resume] A manual Start stays a fresh run. On an interrupted run it first
+ * cancels the pending automatic resume (auto-mode-resume.service.ts); it is
+ * refused while a resume already holds the run, and within 120 s of the
+ * interruption (the stopping worker may still be finishing its apply).
+ */
+async function assertManualStartAllowed(kind: 'trial' | 'jobRun', id: string): Promise<void> {
+  const check = await autoModeResumeService.prepareManualStart(kind, id);
+  if (check.ok) return;
+  if (check.code === 'RESUMING') {
+    throw AppError.conflict('Auto mode is resuming this run after a server restart.', 'AUTO_MODE_ALREADY_RUNNING');
+  }
+  throw AppError.conflict(
+    `The previous run was interrupted by a server restart moments ago. Try again in ${check.retryAfterSec} s.`,
+    'AUTO_MODE_INTERRUPTED_RECENTLY',
+    { retryAfterSec: check.retryAfterSec },
+  );
+}
+
 function lockHeldError(lockStatus: { lockedAt?: Date; source?: string }): AppError {
   const retryAt = lockStatus.lockedAt ? new Date(lockStatus.lockedAt.getTime() + STALE_LOCK_MS) : undefined;
   const retryHint = retryAt ? ` Try again after ${retryAt.toISOString()} if nothing resolves it sooner.` : '';
@@ -191,6 +211,7 @@ export class PdfAutoModeController {
         if (!trial) {
           throw AppError.notFound('Trial not found.');
         }
+        await assertManualStartAllowed('trial', trial.id); // [resume]
 
         const trialLockStatus = await remediationCycleLockService.getLockStatus(jobId);
         if (trialLockStatus.inProgress) {
@@ -222,6 +243,7 @@ export class PdfAutoModeController {
           throw AppError.conflict('Auto mode is already running for this job.', 'AUTO_MODE_ALREADY_RUNNING');
         }
       }
+      if (run) await assertManualStartAllowed('jobRun', run.id); // [resume]
 
       const jobRunLockStatus = await remediationCycleLockService.getLockStatus(jobId);
       if (jobRunLockStatus.inProgress) {
@@ -417,6 +439,14 @@ export class PdfAutoModeController {
           await autoRemediationLoopService.reconcileIfOrphaned(trial.id);
           trial = (await prisma.comparisonTrial.findUnique({ where: { id: trial.id } })) ?? trial;
         }
+        // [resume] Stop on an interrupted run cancels its pending resume.
+        if (trial.autoStatus === 'interrupted') {
+          if (await autoModeResumeService.cancelInterruptedRun('trial', trial.id, 'manual_stop')) {
+            res.json({ success: true, data: { message: 'Auto mode stopped. Its pending automatic resume was cancelled.' } });
+            return;
+          }
+          trial = (await prisma.comparisonTrial.findUnique({ where: { id: trial.id } })) ?? trial;
+        }
 
         if (trial.autoStatus !== 'running') {
           res.json({ success: true, data: { message: 'Auto mode is not currently running.' } });
@@ -441,6 +471,14 @@ export class PdfAutoModeController {
 
       if (run.autoStatus === 'running') {
         await autoRemediationLoopService.reconcileIfOrphanedJobRun(run.id);
+        run = (await prisma.pdfAutoRemediationRun.findUnique({ where: { id: run.id } })) ?? run;
+      }
+      // [resume] Stop on an interrupted run cancels its pending resume.
+      if (run.autoStatus === 'interrupted') {
+        if (await autoModeResumeService.cancelInterruptedRun('jobRun', run.id, 'manual_stop')) {
+          res.json({ success: true, data: { message: 'Auto mode stopped. Its pending automatic resume was cancelled.' } });
+          return;
+        }
         run = (await prisma.pdfAutoRemediationRun.findUnique({ where: { id: run.id } })) ?? run;
       }
 

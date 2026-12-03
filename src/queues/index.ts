@@ -105,6 +105,9 @@ export interface BatchProcessingJobResult {
 export interface AutoRemediationJobData {
   kind: 'trial' | 'jobRun';
   id: string;
+  /** [resume] Set for an auto-resume: the autoResumeCount the claim expects
+   *  (see auto-mode-resume.service.ts). Absent for a fresh start. */
+  resumeCount?: number;
 }
 
 export interface AutoRemediationJobResult {

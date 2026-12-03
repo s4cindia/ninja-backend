@@ -88,6 +88,10 @@ vi.mock('../../../../src/services/pdf/auto-remediation-loop.service', () => {
 });
 
 const mockListForJob = vi.fn();
+const { mockCancelInterruptedRun } = vi.hoisted(() => ({ mockCancelInterruptedRun: vi.fn() }));
+vi.mock('../../../../src/services/pdf/auto-mode-resume.service', () => ({
+  autoModeResumeService: { cancelInterruptedRun: mockCancelInterruptedRun },
+}));
 vi.mock('../../../../src/services/pdf/remediation-cycle-history.service', () => ({
   remediationCycleHistoryService: { listForJob: (...args: unknown[]) => mockListForJob(...args) },
   // Real implementation, routed through the same mocked listForJob --
@@ -555,6 +559,7 @@ describe('PdfBatchOrchestratorService.processItem', () => {
 
   it('[drain] marks the item FAILED (not REMEDIATED) when a worker shutdown interrupted the run, even after completed rounds', async () => {
     mockAutoRemediationRunFindUnique.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStatus: 'interrupted', autoStopReason: null, autoRoundsCompleted: 2 });
+    mockCancelInterruptedRun.mockResolvedValue(true);
 
     await pdfBatchOrchestratorService.processItem('batch-1', 'item-1');
 
@@ -565,6 +570,8 @@ describe('PdfBatchOrchestratorService.processItem', () => {
     expect(mockPdfBatchItemUpdate).not.toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: 'REMEDIATED' }) })
     );
+    // [resume] The batch owns the retry: the run's automatic resume is cancelled.
+    expect(mockCancelInterruptedRun).toHaveBeenCalledWith('jobRun', 'run-1', 'interrupted');
   });
 
   it('still marks the item REMEDIATED when the loop stops on an error after completing at least one round (partial progress preserved, not discarded)', async () => {
