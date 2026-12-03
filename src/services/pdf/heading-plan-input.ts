@@ -94,14 +94,14 @@ function readContents(parsed: ParsedPDF, blocks: TextBlock[]): { rows: string[];
 interface PdfjsOutlineItem { title?: string; dest?: string | unknown[] | null }
 
 /** The publisher's top-level bookmarks, resolved to 1-based pages; entries without a page are dropped. */
-async function readOutlineTop(parsed: ParsedPDF): Promise<OutlineEntry[]> {
+async function readOutlineTop(parsed: ParsedPDF): Promise<{ entries: OutlineEntry[]; hasOutline: boolean }> {
   const pdfjsDoc = parsed.pdfjsDoc;
   let items: PdfjsOutlineItem[] = [];
   try {
     items = ((await pdfjsDoc.getOutline()) ?? []) as PdfjsOutlineItem[];
   } catch (err) {
     logger.debug(`[HeadingPlan] could not read the outline: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
+    return { entries: [], hasOutline: false };
   }
   const out: OutlineEntry[] = [];
   for (const item of items) {
@@ -116,7 +116,7 @@ async function readOutlineTop(parsed: ParsedPDF): Promise<OutlineEntry[]> {
       logger.debug(`[HeadingPlan] could not resolve a bookmark: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return out;
+  return { entries: out, hasOutline: items.length > 0 };
 }
 
 export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
@@ -129,6 +129,14 @@ export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
       .filter((h) => h.pageNumber !== undefined && h.text)
       .map((h) => ({ page: h.pageNumber!, text: h.text!, fontSize: h.fontSize, level: h.level }));
   }
-  const outlineTop = await readOutlineTop(parsed);
-  return { bodyFontSize, blocks, taggedHeadings, contentsRows: contents.rows, contentsLastPage: contents.lastPage, outlineTop };
+  const outline = await readOutlineTop(parsed);
+  return {
+    bodyFontSize,
+    blocks,
+    taggedHeadings,
+    contentsRows: contents.rows,
+    contentsLastPage: contents.lastPage,
+    outlineTop: outline.entries,
+    sourceHasOutline: outline.hasOutline,
+  };
 }

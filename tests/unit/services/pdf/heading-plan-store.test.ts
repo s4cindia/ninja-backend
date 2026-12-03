@@ -77,4 +77,11 @@ describe('getHeadingPlan', () => {
     expect(await getHeadingPlan('job-3', 'book.pdf')).toBeNull();
     expect(prisma.job.updateMany).not.toHaveBeenCalled();
   });
+
+  it('returns null, without throwing, when the plan store fails', async () => {
+    // Callers (bookmark-generate's publisher-outline check) rely on this:
+    // null means the outline is kept, so a DB failure never fails an apply.
+    vi.mocked(prisma.job.findUnique).mockRejectedValueOnce(new Error('connection reset'));
+    await expect(getHeadingPlan('job-4', 'book.pdf')).resolves.toBeNull();
+  });
 });

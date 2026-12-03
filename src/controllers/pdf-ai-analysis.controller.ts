@@ -11,7 +11,8 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
+import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
@@ -587,17 +588,23 @@ export class PdfAiAnalysisController {
         // fresh, isolated parse is done here, same on-demand pattern as
         // table-from-layout-fix above.
         let parsedForBookmarks: ParsedPDF | null = null;
-        try {
-          parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);
-          const result = await pdfStructureWriterService.generateBookmarksFromHeadings(doc, parsedForBookmarks);
-          modification = {
-            success: result.generated > 0,
-            description: `Generated ${result.generated} bookmark(s) from heading structure`,
-            error: result.generated === 0 ? 'No headings found to generate bookmarks from' : undefined,
-          };
-        } finally {
-          if (parsedForBookmarks) {
-            await pdfParserService.close(parsedForBookmarks).catch(() => {});
+        // QC Theme C3: a publisher's own outline is never replaced (same
+        // decline as the bulk apply path; ends not-applicable below).
+        if (pdfStructureWriterService.isPublisherOutline(doc, (await getHeadingPlan(jobId, fileName))?.sourceHasOutline)) {
+          modification = { success: false, error: PUBLISHER_OUTLINE_KEPT_REASON };
+        } else {
+          try {
+            parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);
+            const result = await pdfStructureWriterService.generateBookmarksFromHeadings(doc, parsedForBookmarks);
+            modification = {
+              success: result.generated > 0,
+              description: `Generated ${result.generated} bookmark(s) from heading structure`,
+              error: result.generated === 0 ? 'No headings found to generate bookmarks from' : undefined,
+            };
+          } finally {
+            if (parsedForBookmarks) {
+              await pdfParserService.close(parsedForBookmarks).catch(() => {});
+            }
           }
         }
       } else if (suggestionType === 'bookmark-title-regenerate') {

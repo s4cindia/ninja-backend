@@ -1811,5 +1811,35 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       expect(result.failed).toBe(1);
       expect(result.errors[0].reason).toContain('bookmark-generate is also approved');
     });
+
+    // QC Theme C3 (Codex review on #970): on a publisher's own outline,
+    // bookmark-generate is declined -- and the in-place title repair still
+    // runs instead of being skipped for a rebuild that never happens.
+    it("declines bookmark-generate on a publisher's outline as not-applicable, and still repairs its generic titles", async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'bm-1', suggestionType: 'bookmark-title-regenerate', value: null },
+        { issueId: 'bg-1', suggestionType: 'bookmark-generate', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({} as any);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined as any);
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfStructureWriterService.isPublisherOutline).mockReturnValue(true);
+      vi.mocked(pdfStructureWriterService.regenerateGenericBookmarkTitles).mockResolvedValue({ updated: 1 });
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(pdfStructureWriterService.generateBookmarksFromHeadings).not.toHaveBeenCalled();
+      expect(pdfStructureWriterService.regenerateGenericBookmarkTitles).toHaveBeenCalledTimes(1);
+      expect(result.applied).toBe(1);
+      expect(result.failed).toBe(0);
+      const declined = vi.mocked(prisma.aiAnalysis.update).mock.calls
+        .filter(call => call[0].where.jobId_issueId.issueId === 'bg-1');
+      expect(declined.at(-1)?.[0].data).toMatchObject({ status: 'not-applicable' });
+      vi.mocked(pdfStructureWriterService.isPublisherOutline).mockReset();
+    });
   });
 });

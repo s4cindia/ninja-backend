@@ -28,7 +28,7 @@ import { PDFDict, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
 import { getHeadingPlan } from './heading-plan-store';
-import { applyHeadingPlan } from './heading-plan-writer';
+import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel } from './heading-plan';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult } from './pdf-structure-writer.service';
@@ -245,6 +245,9 @@ export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already insid
 const DECLINED_EXISTING_ALT_REASON_MARKER = 'declining to overwrite automatically';
 export const isDeclinedExistingOverwrite = (reason: string | undefined): boolean =>
   reason?.includes(DECLINED_EXISTING_ALT_REASON_MARKER) ?? false;
+/** QC Theme C3: bookmark-generate declined on a publisher's own outline. It
+ *  carries the marker above, so both apply paths end it not-applicable. */
+export const PUBLISHER_OUTLINE_KEPT_REASON = `The publisher's own outline is kept (${DECLINED_EXISTING_ALT_REASON_MARKER})`;
 
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
@@ -470,7 +473,9 @@ const LINK_CODES = new Set(['LINK-NOT-DESCRIPTIVE', 'LINK-URL-AS-TEXT', 'LINK-GE
 // struct_path, not that format) so both share one 'link-text' dispatch.
 const LINK_MISSING_DESCRIPTION_CODES = new Set(['MATTERHORN-28-004']);
 const FORM_CODES = new Set(['FORM-FIELD-NO-LABEL', 'FORM-FIELD-MISSING-TOOLTIP']);
-const BOOKMARK_CODES = new Set(['BOOKMARK-MISSING', 'BOOKMARK-INSUFFICIENT', 'BOOKMARK-GENERIC-TEXT']);
+// BOOKMARK-MISSING-FRONT-MATTER (QC Theme C3) takes the same 'bookmark-generate'
+// route: the generated outline covers front matter before the first heading.
+const BOOKMARK_CODES = new Set(['BOOKMARK-MISSING', 'BOOKMARK-INSUFFICIENT', 'BOOKMARK-GENERIC-TEXT', 'BOOKMARK-MISSING-FRONT-MATTER']);
 // See the "Heading-Style-Mismatch Classifier Design" doc
 // (https://claude.ai/artifact/4CwarLbLEjpTgALdFgnUBD) for why this previously
 // had no dispatch at all (pdf-heading-style-mismatch.validator.ts's own
@@ -6746,7 +6751,13 @@ class AiAnalysisService {
     // rebuilds the whole /Outlines tree from scratch, so pre-regenerating
     // titles on the tree about to be replaced is pure waste either way.
     const bookmarkTitleRegenerateIssues = approved.filter(a => a.suggestionType === 'bookmark-title-regenerate');
-    const bookmarkGenerateAlsoApproved = approved.some(a => a.suggestionType === 'bookmark-generate');
+    // QC Theme C3: bookmark-generate never replaces a publisher's own outline
+    // (decided once per round). When it is declined, the in-place title
+    // repair below still runs on that outline.
+    const bookmarkGenerateApproved = approved.some(a => a.suggestionType === 'bookmark-generate');
+    const publisherOutlineKept = bookmarkGenerateApproved
+      && pdfStructureWriterService.isPublisherOutline(doc, (await getHeadingPlan(jobId, fileName))?.sourceHasOutline);
+    const bookmarkGenerateAlsoApproved = bookmarkGenerateApproved && !publisherOutlineKept;
     let bookmarkTitleRegenerateResult: { updated: number } | null = null;
     if (bookmarkTitleRegenerateIssues.length > 0 && !bookmarkGenerateAlsoApproved) {
       let parsedForBookmarkTitleBatch: ParsedPDF | null = null;
@@ -7103,17 +7114,24 @@ class AiAnalysisService {
           // isolated parse is done on demand, same pattern as
           // parsedForImages above.
           let parsedForBookmarks: ParsedPDF | null = null;
-          try {
-            parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);
-            const result = await pdfStructureWriterService.generateBookmarksFromHeadings(doc, parsedForBookmarks);
-            modification = {
-              success: result.generated > 0,
-              description: `Generated ${result.generated} bookmark(s)`,
-              error: result.generated === 0 ? 'No headings found' : undefined,
-            };
-          } finally {
-            if (parsedForBookmarks) {
-              await pdfParserService.close(parsedForBookmarks).catch(() => {});
+          // QC Theme C3: a publisher's own outline is never replaced. The
+          // decline text carries isDeclinedExistingOverwrite's marker, so the
+          // issue ends not-applicable rather than failed or retried.
+          if (publisherOutlineKept) {
+            modification = { success: false, error: PUBLISHER_OUTLINE_KEPT_REASON };
+          } else {
+            try {
+              parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);
+              const result = await pdfStructureWriterService.generateBookmarksFromHeadings(doc, parsedForBookmarks);
+              modification = {
+                success: result.generated > 0,
+                description: `Generated ${result.generated} bookmark(s)`,
+                error: result.generated === 0 ? 'No headings found' : undefined,
+              };
+            } finally {
+              if (parsedForBookmarks) {
+                await pdfParserService.close(parsedForBookmarks).catch(() => {});
+              }
             }
           }
         } else if (suggestionType === 'bookmark-title-regenerate') {
@@ -7738,6 +7756,10 @@ class AiAnalysisService {
           logger.warn(`[AiAnalysis] applyHeadingPlan failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
         });
       }
+      // QC Theme C3: Ninja's own outline follows the corrected headings.
+      await rebuildOutlineFromHeadings(doc, plan, fileName).catch((err) => {
+        logger.warn(`[AiAnalysis] outline rebuild failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
     }
 
     const saveStartedAt = Date.now();

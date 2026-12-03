@@ -287,6 +287,11 @@ export interface ContentIdMaps {
   bboxMap: ContentIdBBoxMap;
   fontMap: ContentIdFontMap;
   textMap: ContentIdTextMap;
+  /** Per content ID, parallel to textMap's parts: true where that part ends
+   *  a line (pdfjs hasEOL). Only the bookmark title reader uses it, to put a
+   *  space between the lines of a multi-line heading (QC F-03); textMap
+   *  itself is left as it was for its other readers. */
+  eolMap?: Map<string, boolean[]>;
 }
 
 /**
@@ -309,6 +314,7 @@ export async function buildContentIdBBoxMap(
   const bboxMap: ContentIdBBoxMap = new Map();
   const fontMap: ContentIdFontMap = new Map();
   const textMap: ContentIdTextMap = new Map();
+  const eolMap = new Map<string, boolean[]>();
 
   const idStack: string[] = [];
 
@@ -329,6 +335,7 @@ export async function buildContentIdBBoxMap(
       transform: number[];
       width: number;
       height: number;
+      hasEOL?: boolean;
     };
     if (!textItem.transform) continue;
 
@@ -359,10 +366,18 @@ export async function buildContentIdBBoxMap(
       } else {
         textMap.set(activeId, [textItem.str]);
       }
+      const eols = eolMap.get(activeId);
+      if (eols) eols.push(!!textItem.hasEOL);
+      else eolMap.set(activeId, [!!textItem.hasEOL]);
+    } else if (textItem.hasEOL) {
+      // An empty item that only carries the line break: it ends the line of
+      // the part before it.
+      const eols = eolMap.get(activeId);
+      if (eols && eols.length > 0) eols[eols.length - 1] = true;
     }
   }
 
-  return { bboxMap, fontMap, textMap };
+  return { bboxMap, fontMap, textMap, eolMap };
 }
 
 /**

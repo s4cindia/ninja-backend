@@ -28,11 +28,13 @@ import {
   PDFNull,
   PDFObject,
   PDFRawStream,
+  PDFBool,
   decodePDFRawStream,
 } from 'pdf-lib';
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
-import { pdfModifierService } from './pdf-modifier.service';
+import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
+import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
   mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact,
@@ -160,6 +162,53 @@ const INDEX_LEVEL_PATTERN = /^IDX[-_]?([1-3])/i;
 // fails the match, which is exactly the desired "bail rather than guess"
 // outcome rather than a wrong split.
 const FOOTNOTE_LABEL_PATTERN = /^\d+[.)]?$/;
+
+/** Marks an /Outlines tree Ninja generated, so a later round can tell it
+ *  from a publisher's own outline (QC Theme C3). A private key, not a
+ *  registered developer-prefixed name: PDF readers ignore dictionary keys
+ *  they do not know. regenerateGenericBookmarkTitles edits titles in place
+ *  and keeps it; generateBookmarksFromHeadings is the only writer that
+ *  replaces /Outlines. */
+export const NINJA_OUTLINE_MARK = PDFName.of('NinjaGenerated');
+/** Title of the bookmark that covers front matter before the first heading,
+ *  when the document has no real title of its own. */
+const FRONT_MATTER_TITLE = 'Front Matter';
+
+export interface HeadingTextSegment {
+  parts: string[];
+  /** Parallel to parts: true where that part ends a line. */
+  eols?: boolean[];
+  /** Top of the run's box and its height, when known. */
+  top: number | null;
+  height: number | null;
+}
+
+/**
+ * A heading's text from its content runs, in order (QC F-03): a space at
+ * each line end, and between runs that sit on different lines, unless the
+ * text already has one there or the line ends in a hyphen. Whitespace is
+ * collapsed.
+ */
+export function joinHeadingText(segments: HeadingTextSegment[]): string {
+  let out = '';
+  let prev: HeadingTextSegment | null = null;
+  const addBreak = () => {
+    if (out && !/[\s\-\u00ad]$/.test(out)) out += ' ';
+  };
+  for (const seg of segments) {
+    if (prev && prev.top !== null && seg.top !== null) {
+      const lineHeight = Math.min(prev.height ?? 0, seg.height ?? 0) || Math.max(prev.height ?? 0, seg.height ?? 0);
+      if (lineHeight > 0 && Math.abs(seg.top - prev.top) > lineHeight * 0.5) addBreak();
+    }
+    seg.parts.forEach((part, i) => {
+      out += part;
+      if (seg.eols?.[i]) addBreak();
+    });
+    prev = seg;
+  }
+  // A soft hyphen only marks where a word may break; it is never shown in a title.
+  return out.replace(/\u00ad/g, '').replace(/\s+/g, ' ').trim();
+}
 
 // One raw-tagged IDX1/IDX1F/IDX2/IDX3 struct element within a contiguous
 // run -- see fixIndexStructure/findIndexRuns.
@@ -6546,16 +6595,20 @@ export class PdfStructureWriterService {
 
     const pageRef = doc.getPage(pageIndex).ref;
     let topY: number | null = null;
-    let pdfjsText = '';
+    // QC F-03: the parts of a heading that runs over two or more lines are
+    // joined with a space at each line end (and between content runs that
+    // sit on different lines), not run together ("Riversand Streams").
+    const segments: HeadingTextSegment[] = [];
     for (const mcid of mcids) {
       const key = `p${pageRef.objectNumber}R_mc${mcid}`;
       const parts = maps.textMap.get(key);
-      if (parts) pdfjsText += parts.join('');
       const bbox = maps.bboxMap.get(key);
+      if (parts) segments.push({ parts, eols: maps.eolMap?.get(key), top: bbox?.y ?? null, height: bbox?.h ?? null });
       if (bbox && (topY === null || bbox.y < topY)) topY = bbox.y;
     }
+    const pdfjsText = joinHeadingText(segments);
 
-    const text = directText ?? (pdfjsText.trim() || null);
+    const text = directText ?? (pdfjsText || null);
     return { text, topY };
   }
 
@@ -6588,6 +6641,40 @@ export class PdfStructureWriterService {
     }
   }
 
+  /**
+   * True when the document's current outline is the publisher's own, which
+   * Ninja leaves as it is (QC Theme C3): an outline Ninja generated carries
+   * NINJA_OUTLINE_MARK; an unmarked one is the publisher's when the original
+   * upload had an outline (`sourceHadOutline`, from the job's heading plan).
+   * Unknown provenance (no plan) counts as the publisher's.
+   */
+  isPublisherOutline(doc: PDFDocument, sourceHadOutline: boolean | undefined): boolean {
+    const outlines = doc.catalog.lookup(PDFName.of('Outlines'));
+    if (!(outlines instanceof PDFDict)) return false;
+    if (outlines.get(NINJA_OUTLINE_MARK) !== undefined) return false;
+    return sourceHadOutline !== false;
+  }
+
+  /**
+   * QC Theme C3: rebuild an outline Ninja generated from the document's
+   * current headings, at the end of a round whose heading fixes changed them,
+   * so the bookmarks follow the corrected headings. A publisher's outline,
+   * and a document with no outline at all, are left as they are.
+   */
+  async rebuildGeneratedOutline(
+    doc: PDFDocument,
+    parsedPdf: ParsedPDF,
+    sourceHadOutline: boolean | undefined,
+  ): Promise<{ rebuilt: boolean; generated: number; reason?: string }> {
+    // The same two checks run in heading-plan-writer's rebuildOutlineFromHeadings
+    // before it pays for a save and parse; repeated here so this method is
+    // safe on its own.
+    if (!(doc.catalog.lookup(PDFName.of('Outlines')) instanceof PDFDict)) return { rebuilt: false, generated: 0, reason: 'no outline' };
+    if (this.isPublisherOutline(doc, sourceHadOutline)) return { rebuilt: false, generated: 0, reason: 'publisher outline kept' };
+    const { generated } = await this.generateBookmarksFromHeadings(doc, parsedPdf);
+    return { rebuilt: generated > 0, generated };
+  }
+
   async generateBookmarksFromHeadings(doc: PDFDocument, parsedPdf: ParsedPDF): Promise<{ generated: number }> {
     const structRoot = this.getStructTreeRoot(doc);
     if (!structRoot) return { generated: 0 };
@@ -6613,7 +6700,7 @@ export class PdfStructureWriterService {
     // many other methods in this file), so real text resolution -- which
     // needs an async pdfjs page read -- happens in pass 2 below, after this
     // walk completes, not inside the callback itself.
-    const headingNodes: Array<{ node: PDFDict; level: number; pageIndex: number }> = [];
+    const headingNodes: Array<{ node: PDFDict; level: number; pageIndex: number; hasPage: boolean }> = [];
 
     this.traverseStructTree(doc, structRoot, (node, ref) => {
       if (!ref) return;
@@ -6630,7 +6717,7 @@ export class PdfStructureWriterService {
         pageIndex = pageRefToIndex.get(pgRaw.objectNumber) ?? 0;
       }
 
-      headingNodes.push({ node, level, pageIndex });
+      headingNodes.push({ node, level, pageIndex, hasPage: pgRaw instanceof PDFRef && pageRefToIndex.has(pgRaw.objectNumber) });
     });
 
     // Pass 2 (async): resolve each heading's real text -- see
@@ -6669,8 +6756,26 @@ export class PdfStructureWriterService {
       logger.info(`[StructureWriter] Bookmark generation: ${fallbackCount}/${headings.length} headings used placeholder titles`);
     }
 
+    // Front matter (QC Theme C3): when the first heading comes after the
+    // pages the bookmark validator allows without coverage, one top-level
+    // bookmark to page 1 covers them, titled with the document title when
+    // it is a real one.
+    // Same rule as pdf-bookmark.validator.ts's BOOKMARK-MISSING-FRONT-MATTER:
+    // the first bookmarked page (1-based) is past MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1.
+    // The lowest page among headings with a real /Pg, not the first heading in
+    // tree order (struct trees are not always in page order); no front-matter
+    // bookmark when no heading has one.
+    const firstHeadingPage = headingNodes.reduce((min, h) => (h.hasPage ? Math.min(min, h.pageIndex + 1) : min), Infinity);
+    if (Number.isFinite(firstHeadingPage) && firstHeadingPage > MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1) {
+      const docTitle = doc.getTitle()?.trim();
+      const title = docTitle && !isFilenameLikeTitle(docTitle) ? Array.from(docTitle).slice(0, 200).join('') : FRONT_MATTER_TITLE;
+      const topLevel = headings.reduce((min, h) => Math.min(min, h.level), Infinity);
+      headings.unshift({ level: topLevel, title, pageIndex: 0, fallback: false });
+    }
+
     const outlineRef = this.buildOutlineTree(doc, headings, pages);
     if (!outlineRef) return { generated: 0 };
+    doc.context.lookup(outlineRef, PDFDict).set(NINJA_OUTLINE_MARK, PDFBool.True);
 
     doc.catalog.set(PDFName.of('Outlines'), outlineRef);
     doc.catalog.set(PDFName.of('PageMode'), PDFName.of('UseOutlines'));

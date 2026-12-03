@@ -128,6 +128,12 @@ describe('buildHeadingPlan: (b) the publisher\'s outline', () => {
     expect(plannedLevel(plan, { page: 4, text: 'Water section', fontSize: 16 })).toEqual({ kind: 'source', level: 3 });
   });
 
+  it('records whether the source has an outline of its own (QC C3 keeps a publisher outline)', () => {
+    expect(buildHeadingPlan(input({ blocks, taggedHeadings })).sourceHasOutline).toBe(false);
+    expect(buildHeadingPlan(input({ blocks, taggedHeadings, outlineTop: [{ title: 'Cover', page: 1 }] })).sourceHasOutline).toBe(true);
+    expect(buildHeadingPlan(input({ blocks, taggedHeadings, sourceHasOutline: true })).sourceHasOutline).toBe(true);
+  });
+
   it('falls back to the tagged H1s when too few bookmarks match heading text', () => {
     const outlineTop = [{ title: 'Cover', page: 1 }, { title: 'Rivers and Streams', page: 3 }, { title: 'Index', page: 19 }];
     expect(buildHeadingPlan(input({ blocks, taggedHeadings, outlineTop })).source).toBe('tagged-h1');

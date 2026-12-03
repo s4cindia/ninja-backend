@@ -14,7 +14,7 @@
  * Only renames /S (MCID-safe), like every other heading fix.
  */
 
-import type { PDFDocument } from 'pdf-lib';
+import { PDFDict, PDFName, type PDFDocument } from 'pdf-lib';
 import { logger } from '../../lib/logger';
 import { pdfParserService } from './pdf-parser.service';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
@@ -88,4 +88,31 @@ export async function applyHeadingPlan(doc: PDFDocument, plan: HeadingPlan, file
       `${result.openersPromoted} opener(s) promoted from P`,
   );
   return result;
+}
+
+/**
+ * QC Theme C3: after a round's heading fixes (and the plan) have settled the
+ * headings, rebuild the outline from them -- only an outline Ninja generated;
+ * a publisher's outline (the original upload had one, per the plan) and a
+ * document without an outline are left alone.
+ */
+export async function rebuildOutlineFromHeadings(
+  doc: PDFDocument,
+  plan: HeadingPlan | null,
+  fileName: string,
+): Promise<{ rebuilt: boolean; generated: number; reason?: string }> {
+  const sourceHadOutline = plan?.sourceHasOutline;
+  if (!(doc.catalog.lookup(PDFName.of('Outlines')) instanceof PDFDict)) return { rebuilt: false, generated: 0, reason: 'no outline' };
+  if (pdfStructureWriterService.isPublisherOutline(doc, sourceHadOutline)) return { rebuilt: false, generated: 0, reason: 'publisher outline kept' };
+  // One extra save and parse, only in a round whose heading fixes applied
+  // and only for an outline Ninja owns: the heading text the outline needs
+  // is read through pdfjs from the document as it now stands.
+  const parsed = await pdfParserService.parseBuffer(Buffer.from(await doc.save()), fileName);
+  try {
+    const r = await pdfStructureWriterService.rebuildGeneratedOutline(doc, parsed, sourceHadOutline);
+    logger.info(`[HeadingPlan] outline ${r.rebuilt ? `rebuilt from ${r.generated} heading(s)` : `not rebuilt (${r.reason ?? 'no headings'})`}`);
+    return r;
+  } finally {
+    await pdfParserService.close(parsed).catch(() => undefined);
+  }
 }

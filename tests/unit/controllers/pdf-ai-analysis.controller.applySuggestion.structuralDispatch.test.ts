@@ -69,6 +69,7 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'already tagged',
   isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
+  PUBLISHER_OUTLINE_KEPT_REASON: "The publisher's own outline is kept (declining to overwrite automatically)",
 }));
 
 const { structResult } = vi.hoisted(() => ({
@@ -99,7 +100,12 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     fixCrossReferenceLink: vi.fn().mockResolvedValue(structResult),
     fixHeadingPromoteFix: vi.fn().mockReturnValue(structResult),
     regenerateGenericBookmarkTitles: vi.fn().mockResolvedValue({ updated: 1 }),
+    isPublisherOutline: vi.fn().mockReturnValue(false),
+    generateBookmarksFromHeadings: vi.fn().mockResolvedValue({ generated: 3 }),
   },
+}));
+vi.mock('../../../src/services/pdf/heading-plan-store', () => ({
+  getHeadingPlan: vi.fn().mockResolvedValue({ sourceHasOutline: true }),
 }));
 
 import prisma from '../../../src/lib/prisma';
@@ -218,6 +224,29 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
     expect(next).not.toHaveBeenCalled();
     expect(pdfStructureWriterService.regenerateGenericBookmarkTitles).toHaveBeenCalledTimes(1);
     expect(res.json).toHaveBeenCalled();
+  });
+
+  // QC Theme C3: same publisher-outline decline as the bulk apply path.
+  it("declines bookmark-generate on a publisher's own outline as not-applicable, without generating", async () => {
+    vi.mocked(pdfStructureWriterService.isPublisherOutline).mockReturnValueOnce(true);
+    vi.mocked(pdfStructureWriterService.generateBookmarksFromHeadings).mockClear();
+    const { res, next } = await run('bookmark-generate', null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(pdfStructureWriterService.isPublisherOutline).toHaveBeenCalledWith(expect.anything(), true);
+    expect(pdfStructureWriterService.generateBookmarksFromHeadings).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: expect.stringContaining("publisher's own outline is kept") }),
+    }));
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+  });
+
+  it("dispatches bookmark-generate when the outline is not the publisher's", async () => {
+    vi.mocked(pdfStructureWriterService.generateBookmarksFromHeadings).mockClear();
+    const { next } = await run('bookmark-generate', null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(pdfStructureWriterService.generateBookmarksFromHeadings).toHaveBeenCalledTimes(1);
   });
 
   it('dispatches heading-promote-fix with the AI-inferred level parsed from value', async () => {
