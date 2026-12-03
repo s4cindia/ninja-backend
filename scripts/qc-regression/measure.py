@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 
 import pikepdf
 
-VERSION = "0.5.1"
+VERSION = "0.6"
 
 STANDARD_TYPES = {
     "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC", "TOCI",
@@ -432,6 +432,108 @@ class Doc:
         return e["page"]
 
 
+def resolve_dest_page(d, dest, depth=0):
+    """Page number (1-based) a destination or GoTo action points at, else None."""
+    if dest is None or depth > 5:
+        return None
+    if isinstance(dest, pikepdf.Dictionary):
+        if "/D" in dest:
+            return resolve_dest_page(d, dest.D, depth + 1)
+        return None
+    if isinstance(dest, pikepdf.Array):
+        if len(dest) == 0:
+            return None
+        target = dest[0]
+        if isinstance(target, pikepdf.Dictionary):
+            return d.pg.get(target.objgen)
+        return None
+    if isinstance(dest, (pikepdf.Name, pikepdf.String, str)):
+        key = str(dest)
+        root = d.pdf.Root
+        try:
+            if "/Names" in root and "/Dests" in root.Names:
+                tree = pikepdf.NameTree(root.Names.Dests)
+                if key in tree:
+                    return resolve_dest_page(d, tree[key], depth + 1)
+            if "/Dests" in root:
+                name_key = key if key.startswith("/") else "/" + key
+                if name_key in root.Dests:
+                    return resolve_dest_page(d, root.Dests[name_key], depth + 1)
+        except Exception:
+            return None
+    return None
+
+
+def outline_entries(d):
+    """(depth, page) for every outline item, in reading (pre-)order."""
+    out = []
+    try:
+        # Iterative, not a recursive closure: a self-referencing closure
+        # keeps the Doc alive until GC, and Windows can't delete the file.
+        with d.pdf.open_outline() as ol:
+            stack = [(it, 0) for it in reversed(list(ol.root))]
+            while stack:
+                it, depth = stack.pop()
+                page = resolve_dest_page(d, it.destination)
+                if page is None and it.action is not None:
+                    page = resolve_dest_page(d, it.action)
+                out.append((depth, page))
+                stack.extend((c, depth + 1) for c in reversed(list(it.children)))
+    except Exception:
+        pass
+    return out
+
+
+def heading_outline(levels):
+    """The outline the headings imply: each heading nested under the nearest
+    earlier heading of a lower level. levels: [(level, page)] in tree order."""
+    out = []
+    stack = []
+    for lv, page in levels:
+        while stack and stack[-1] >= lv:
+            stack.pop()
+        out.append((len(stack), page))
+        stack.append(lv)
+    return out
+
+
+LCS_MAX_CELLS = 4_000_000  # beyond this the outline comparison is skipped (memory)
+
+
+def sequence_mismatch(a, b):
+    """Items of a and of b left out of their longest common subsequence, or
+    None when the two are too long to compare after trimming the common
+    prefix and suffix."""
+    lo = 0
+    while lo < len(a) and lo < len(b) and a[lo] == b[lo]:
+        lo += 1
+    hi_a, hi_b = len(a), len(b)
+    while hi_a > lo and hi_b > lo and a[hi_a - 1] == b[hi_b - 1]:
+        hi_a -= 1
+        hi_b -= 1
+    a, b = a[lo:hi_a], b[lo:hi_b]
+    n, k = len(a), len(b)
+    if n * k > LCS_MAX_CELLS:
+        return None
+    dp = [[0] * (k + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(k - 1, -1, -1):
+            dp[i][j] = dp[i + 1][j + 1] + 1 if a[i] == b[j] else max(dp[i + 1][j], dp[i][j + 1])
+    ua, ub = [], []
+    i = j = 0
+    while i < n and j < k:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            ua.append(a[i])
+            i += 1
+        else:
+            ub.append(b[j])
+            j += 1
+    return ua + list(a[i:]), ub + list(b[j:])
+
+
 def measure(path, source_doc=None):
     d = Doc(path)
     els = d.walk()
@@ -471,17 +573,9 @@ def measure(path, source_doc=None):
     m["pdfx_claim"] = int(info_pdfx or bool(re.search(r"GTS_PDFX|pdfxid:", xmp)))
     m["pages_without_tabs_s"] = sum(1 for p in d.pages if str(p.obj.get("/Tabs", "")) != "/S")
     m["has_page_labels"] = int("/PageLabels" in root)
-    outline_count = 0
-    try:
-        with d.pdf.open_outline() as ol:
-            stack = list(ol.root)
-            while stack:
-                it = stack.pop()
-                outline_count += 1
-                stack.extend(it.children)
-    except Exception:
-        pass
-    m["bookmarks"] = outline_count
+    outline = outline_entries(d)
+    m["bookmarks"] = len(outline)
+    m["bookmarks_top_level"] = sum(1 for depth, _ in outline if depth == 0)
 
     # ---- content tagging (page scans) ----------------------------------------
     text_ops = Counter()
@@ -708,6 +802,24 @@ def measure(path, source_doc=None):
         prev = lv
     m["heading_level_skips"] = len(skips)
     det["heading_level_skips"] = skips[:50]
+    # Outline vs headings: a bookmark per heading, nested the way the
+    # headings nest, pointing at the heading's page. Entries on either side
+    # with no counterpart in the other (longest common subsequence of
+    # (depth, page) pairs) are mismatches. Ignores bookmark titles: heading
+    # text is font-encoded bytes here, not reliably comparable.
+    expected = heading_outline(levels)
+    diff = sequence_mismatch(outline, expected)
+    if diff is None:
+        m["outline_heading_mismatch"] = None
+        det["outline_heading_mismatch"] = {"skipped": "too large to compare",
+                                           "bookmarks": len(outline), "headings": len(expected)}
+    else:
+        unmatched_outline, unmatched_headings = diff
+        m["outline_heading_mismatch"] = len(unmatched_outline) + len(unmatched_headings)
+        det["outline_heading_mismatch"] = {
+            "bookmarks_without_heading": [{"depth": dp, "page": pg} for dp, pg in unmatched_outline[:50]],
+            "headings_without_bookmark": [{"depth": dp, "page": pg} for dp, pg in unmatched_headings[:50]],
+        }
 
     # ---- reading order -------------------------------------------------------
     # Main-flow level: descend from the root while there is a single wrapper element.
@@ -781,7 +893,7 @@ def measure(path, source_doc=None):
 
 DELTA_KEYS = ["figures", "figures_with_alt", "figures_without_alt", "tables_without_th", "li_not_in_l",
               "top_level_floats", "reading_order_backward_jumps", "pages_running_head_tagged_as_content",
-              "text_ops_untagged", "bookmarks", "heading_level_skips", "alt_noise_words",
+              "text_ops_untagged", "bookmarks", "bookmarks_top_level", "outline_heading_mismatch", "heading_level_skips", "alt_noise_words",
               "th_without_scope", "tables_without_summary", "lbl_lbody_not_in_li", "l_illegal_children",
               "li_illegal_children", "nested_mcid_spans", "artifact_inside_tagged", "figures_labelled_table",
               "pdfx_claim"]
