@@ -6748,7 +6748,13 @@ class AiAnalysisService {
     // rebuilds the whole /Outlines tree from scratch, so pre-regenerating
     // titles on the tree about to be replaced is pure waste either way.
     const bookmarkTitleRegenerateIssues = approved.filter(a => a.suggestionType === 'bookmark-title-regenerate');
-    const bookmarkGenerateAlsoApproved = approved.some(a => a.suggestionType === 'bookmark-generate');
+    // QC Theme C3: bookmark-generate never replaces a publisher's own outline
+    // (decided once per round). When it is declined, the in-place title
+    // repair below still runs on that outline.
+    const bookmarkGenerateApproved = approved.some(a => a.suggestionType === 'bookmark-generate');
+    const publisherOutlineKept = bookmarkGenerateApproved
+      && pdfStructureWriterService.isPublisherOutline(doc, (await getHeadingPlan(jobId, fileName))?.sourceHasOutline);
+    const bookmarkGenerateAlsoApproved = bookmarkGenerateApproved && !publisherOutlineKept;
     let bookmarkTitleRegenerateResult: { updated: number } | null = null;
     if (bookmarkTitleRegenerateIssues.length > 0 && !bookmarkGenerateAlsoApproved) {
       let parsedForBookmarkTitleBatch: ParsedPDF | null = null;
@@ -7105,10 +7111,11 @@ class AiAnalysisService {
           // isolated parse is done on demand, same pattern as
           // parsedForImages above.
           let parsedForBookmarks: ParsedPDF | null = null;
-          // QC Theme C3: a publisher's own outline is never replaced.
-          const planForOutline = await getHeadingPlan(jobId, fileName);
-          if (pdfStructureWriterService.isPublisherOutline(doc, planForOutline?.sourceHasOutline)) {
-            modification = { success: false, error: "The publisher's own outline is kept; it is not regenerated" };
+          // QC Theme C3: a publisher's own outline is never replaced. The
+          // decline text carries isDeclinedExistingOverwrite's marker, so the
+          // issue ends not-applicable rather than failed or retried.
+          if (publisherOutlineKept) {
+            modification = { success: false, error: "The publisher's own outline is kept (declining to overwrite automatically)" };
           } else {
             try {
               parsedForBookmarks = await pdfParserService.parseBuffer(pdfBuffer, fileName);

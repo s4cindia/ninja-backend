@@ -104,6 +104,9 @@ export async function rebuildOutlineFromHeadings(
   const sourceHadOutline = plan?.sourceHasOutline;
   if (!(doc.catalog.lookup(PDFName.of('Outlines')) instanceof PDFDict)) return { rebuilt: false, generated: 0, reason: 'no outline' };
   if (pdfStructureWriterService.isPublisherOutline(doc, sourceHadOutline)) return { rebuilt: false, generated: 0, reason: 'publisher outline kept' };
+  // One extra save and parse, only in a round whose heading fixes applied
+  // and only for an outline Ninja owns: the heading text the outline needs
+  // is read through pdfjs from the document as it now stands.
   const parsed = await pdfParserService.parseBuffer(Buffer.from(await doc.save()), fileName);
   try {
     const r = await pdfStructureWriterService.rebuildGeneratedOutline(doc, parsed, sourceHadOutline);

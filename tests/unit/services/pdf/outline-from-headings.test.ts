@@ -161,6 +161,17 @@ describe('generateBookmarksFromHeadings', () => {
     expect(outlines.get(NINJA_OUTLINE_MARK)).toBeDefined();
   });
 
+  it('keeps the mark through a save and reload, so a later round still rebuilds its own outline', async () => {
+    const doc = await buildDoc(BOOK);
+    await generate(doc);
+    const reloaded = await PDFDocument.load(await doc.save());
+
+    expect(reloaded.catalog.lookup(PDFName.of('Outlines'), PDFDict).get(NINJA_OUTLINE_MARK)).toBeDefined();
+    // Even with a plan that says the source had an outline, a marked one is Ninja's.
+    expect(pdfStructureWriterService.isPublisherOutline(reloaded, true)).toBe(false);
+    expect((await rebuildOutlineFromHeadings(reloaded, plan(true), 'book.pdf')).rebuilt).toBe(true);
+  });
+
   it('gives front matter a bookmark when the first heading starts after the uncovered-page limit', async () => {
     const lines = BOOK.map((l) => ({ ...l, page: l.page + 12 }));
     const doc = await buildDoc(lines, 15);

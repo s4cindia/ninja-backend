@@ -164,8 +164,11 @@ const INDEX_LEVEL_PATTERN = /^IDX[-_]?([1-3])/i;
 const FOOTNOTE_LABEL_PATTERN = /^\d+[.)]?$/;
 
 /** Marks an /Outlines tree Ninja generated, so a later round can tell it
- *  from a publisher's own outline (QC Theme C3). A second-class key: PDF
- *  readers ignore keys they do not know. */
+ *  from a publisher's own outline (QC Theme C3). A private key, not a
+ *  registered developer-prefixed name: PDF readers ignore dictionary keys
+ *  they do not know. regenerateGenericBookmarkTitles edits titles in place
+ *  and keeps it; generateBookmarksFromHeadings is the only writer that
+ *  replaces /Outlines. */
 export const NINJA_OUTLINE_MARK = PDFName.of('NinjaGenerated');
 /** Title of the bookmark that covers front matter before the first heading,
  *  when the document has no real title of its own. */
@@ -6662,6 +6665,9 @@ export class PdfStructureWriterService {
     parsedPdf: ParsedPDF,
     sourceHadOutline: boolean | undefined,
   ): Promise<{ rebuilt: boolean; generated: number; reason?: string }> {
+    // The same two checks run in heading-plan-writer's rebuildOutlineFromHeadings
+    // before it pays for a save and parse; repeated here so this method is
+    // safe on its own.
     if (!(doc.catalog.lookup(PDFName.of('Outlines')) instanceof PDFDict)) return { rebuilt: false, generated: 0, reason: 'no outline' };
     if (this.isPublisherOutline(doc, sourceHadOutline)) return { rebuilt: false, generated: 0, reason: 'publisher outline kept' };
     const { generated } = await this.generateBookmarksFromHeadings(doc, parsedPdf);
@@ -6755,13 +6761,14 @@ export class PdfStructureWriterService {
     // it is a real one.
     if (headings[0].pageIndex + 1 > MAX_PAGES_BEFORE_FIRST_BOOKMARK + 1) {
       const docTitle = doc.getTitle()?.trim();
-      const title = docTitle && !isFilenameLikeTitle(docTitle) ? docTitle.slice(0, 200) : FRONT_MATTER_TITLE;
-      headings.unshift({ level: Math.min(...headings.map((h) => h.level)), title, pageIndex: 0, fallback: false });
+      const title = docTitle && !isFilenameLikeTitle(docTitle) ? Array.from(docTitle).slice(0, 200).join('') : FRONT_MATTER_TITLE;
+      const topLevel = headings.reduce((min, h) => Math.min(min, h.level), Infinity);
+      headings.unshift({ level: topLevel, title, pageIndex: 0, fallback: false });
     }
 
     const outlineRef = this.buildOutlineTree(doc, headings, pages);
     if (!outlineRef) return { generated: 0 };
-    (doc.context.lookup(outlineRef) as PDFDict).set(NINJA_OUTLINE_MARK, PDFBool.True);
+    doc.context.lookup(outlineRef, PDFDict).set(NINJA_OUTLINE_MARK, PDFBool.True);
 
     doc.catalog.set(PDFName.of('Outlines'), outlineRef);
     doc.catalog.set(PDFName.of('PageMode'), PDFName.of('UseOutlines'));
