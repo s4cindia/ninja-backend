@@ -290,7 +290,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   it('is a no-op for a PDF with no zones', async () => {
     const doc = await PDFDocument.load(await makeUntaggedPdf());
     const result = buildStructTreeFromZones(doc, []);
-    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0 });
+    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0 });
     expect(doc.catalog.get(PDFName.of('StructTreeRoot'))).toBeFalsy();
   });
 });
@@ -389,5 +389,71 @@ describe('zoneToDevice: zones are measured from the CropBox', () => {
     expect(result.unzonedParagraphZones).toBe(0);
     const { tree } = await serializeStructTreeAsync((await loaded.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
     expect((tree[0].children || []).map((c) => c.tag)).toEqual(['H1']);
+  });
+});
+
+describe('buildStructTreeFromZones: running heads the detector labelled section-header', () => {
+  // Page 400 x 600; the header band is the top 12% (y >= 528), the footer the bottom 10% (y <= 60).
+  type PageSpec = { head?: string; headY?: number; rightAligned?: boolean };
+  async function book(pagesSpec: PageSpec[]) {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const zones: OrderableZone[] = [];
+    pagesSpec.forEach((spec, i) => {
+      const page = doc.addPage([400, 600]);
+      const headY = spec.headY ?? 560;
+      if (spec.head) {
+        // Right-aligned heads end at x 350, so their left edge moves with their length.
+        const width = font.widthOfTextAtSize(spec.head, 9);
+        const x = spec.rightAligned ? 350 - width : 50;
+        page.drawText(spec.head, { x, y: headY, size: 9, font });
+        // Box edges sit a fraction of a point inside the glyphs, as detector boxes do.
+        const left = x + 0.4;
+        const right = spec.rightAligned ? 350 : x + width;
+        zones.push({ pageNumber: i + 1, zoneType: 'section-header', bbox: { x: left, y: 600 - headY - 12, w: right - left, h: 18 } });
+      }
+      page.drawText(`Body text on page ${i + 1}.`, { x: 50, y: 300, size: 11, font });
+      zones.push({ pageNumber: i + 1, zoneType: 'paragraph', bbox: { x: 40, y: 285, w: 300, h: 25 } });
+    });
+    const loaded = await PDFDocument.load(await doc.save());
+    const result = buildStructTreeFromZones(loaded, zones);
+    const { tree } = await serializeStructTreeAsync((await loaded.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
+    const headings = (tree[0].children || []).filter((c) => /^H\d$/.test(c.tag)).length;
+    return { result, headings };
+  }
+
+  it('tags a running head with the same text on every page as an Artifact', async () => {
+    // Page numbers in the head differ per page; digits are normalised away.
+    const { result, headings } = await book([1, 2, 3, 4, 5, 6].map((n) => ({ head: `${n}  A Field Guide` })));
+    expect(result.runningHeadZones).toBe(6);
+    expect(headings).toBe(0);
+  });
+
+  it('tags per-chapter running heads (one variant per run of pages) as Artifacts', async () => {
+    const heads = ['Chapter One Title', 'Chapter One Title', 'Chapter One Title', 'Another Chapter', 'Another Chapter', 'Another Chapter'];
+    const { result, headings } = await book(heads.map((head) => ({ head })));
+    expect(result.runningHeadZones).toBe(6);
+    expect(headings).toBe(0);
+  });
+
+  it('tags right-aligned per-chapter running heads as Artifacts (one slot by their right edge)', async () => {
+    const heads = ['Short', 'Short', 'Short', 'A Much Longer Chapter Title', 'A Much Longer Chapter Title', 'A Much Longer Chapter Title'];
+    const { result, headings } = await book(heads.map((head) => ({ head, rightAligned: true })));
+    expect(result.runningHeadZones).toBe(6);
+    expect(headings).toBe(0);
+  });
+
+  it('keeps a heading whose text recurs below the thresholds (4 pages, one variant)', async () => {
+    const { result, headings } = await book([
+      { head: 'Repeated Head' }, { head: 'Repeated Head' }, { head: 'Repeated Head' }, { head: 'Repeated Head' }, {}, {}, {}, {}, {}, {},
+    ]);
+    expect(result.runningHeadZones).toBe(0);
+    expect(headings).toBe(4);
+  });
+
+  it('keeps a recurring heading that is not inside a page band', async () => {
+    const { result, headings } = await book([1, 2, 3, 4, 5, 6].map(() => ({ head: 'Section Opening', headY: 450 })));
+    expect(result.runningHeadZones).toBe(0);
+    expect(headings).toBe(6);
   });
 });

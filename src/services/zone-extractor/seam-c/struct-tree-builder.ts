@@ -4,7 +4,7 @@ import {
 } from 'pdf-lib';
 import { synthesizeReadingOrder, type OrderableZone } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
-import { tagContentStream, findUnzonedTextLines, type ZoneBand, type UnzonedTextLine } from './content-stream';
+import { tagContentStream, findUnzonedTextLines, zoneTexts, type ZoneBand, type UnzonedTextLine } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
@@ -36,6 +36,8 @@ export interface BuildResult {
   /** Paragraph zones made for body text the detector left in no zone
    *  (paragraphZonesForUnzonedText); not part of droppedZoneCounts. */
   unzonedParagraphZones: number;
+  /** Section-header zones in a page band whose text recurs as a running head, tagged as Artifacts. */
+  runningHeadZones: number;
 }
 
 type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
@@ -205,12 +207,108 @@ function linkDescription(doc: PDFDocument, annot: PDFDict): string {
   return 'Link';
 }
 
+/**
+ * Running-head bands: the top 12% and bottom 10% of the visible page
+ * (CropBox) -- artifact-marker.ts's HEADER/FOOTER_HEIGHT_RATIO, the bands
+ * the header/footer-content validator judges running text by.
+ */
+export const RUNNING_HEAD_BANDS = { header: 0.12, footer: 0.10 } as const;
+// The header/footer-content validator's own thresholds, so a running head
+// Seam-C tags as an Artifact is exactly one the validator would flag as
+// content. Exact text: on >= 5 pages and >= 50% of the document's pages.
+const RECUR_MIN_PAGES = 5;
+const RECUR_MIN_RATIO = 0.5;
+// Text that varies by chapter at one slot: each variant on >= 3 pages, its
+// pages at least 40% contiguous (pages / span).
+const VARIANT_MIN_PAGES = 3;
+const VARIANT_MIN_CONTIGUITY = 0.4;
+// Cross-page position tolerance for "the same slot", points: the baseline,
+// and the left edge, right edge or centre (running heads are often set
+// right-aligned or centred, so their left edge moves with their length).
+const SLOT_TOLERANCE_PT = 8;
+
+const normalizeRunningText = (bytes: string): string =>
+  bytes.replace(/\s+/g, ' ').trim().toLowerCase().replace(/\d+/g, '#');
+
+/**
+ * Section-header zones that are really running heads: lying entirely inside
+ * the top or bottom band, with text that recurs across the document the way
+ * the header/footer validator defines it (exact text, or per-chapter
+ * variants at one slot). The detector labels no header/footer on some titles,
+ * so a running head arrives as a section-header and would otherwise become a
+ * heading on nearly every page. Returns each such zone and its band.
+ */
+export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone[]): Map<OrderableZone, 'header' | 'footer'> {
+  type Occurrence = { zone: OrderableZone; region: 'header' | 'footer'; page: number; text: string; left: number; right: number; center: number; y: number };
+  const occurrences: Occurrence[] = [];
+  const pages = doc.getPages();
+  const byPage = new Map<number, OrderableZone[]>();
+  for (const z of zones) {
+    const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
+  }
+
+  for (const [pageNumber, pageZones] of byPage) {
+    const page = pages[pageNumber - 1];
+    if (!page) continue;
+    const crop = page.getCropBox();
+    const top = crop.y + crop.height;
+    const candidates: Array<{ zone: OrderableZone; region: 'header' | 'footer'; index: number }> = [];
+    const bands: ZoneBand[] = pageZones.map((z, index) => {
+      const d = zoneToDevice(page, z.bbox);
+      if (z.zoneType === 'section-header') {
+        if (d.yBottom >= top - RUNNING_HEAD_BANDS.header * crop.height) candidates.push({ zone: z, region: 'header', index });
+        else if (d.yTop <= crop.y + RUNNING_HEAD_BANDS.footer * crop.height) candidates.push({ zone: z, region: 'footer', index });
+      }
+      return { zoneIndex: index, tag: 'P', ...d };
+    });
+    if (candidates.length === 0) continue;
+    const content = pageContent(doc, page.node);
+    if (content === null) continue;
+    const texts = zoneTexts(content, bands);
+    for (const c of candidates) {
+      const t = texts.get(c.index);
+      const text = t ? normalizeRunningText(t.bytes) : '';
+      if (!t || !text) continue;
+      const d = bands[c.index];
+      occurrences.push({
+        zone: c.zone, region: c.region, page: pageNumber, text, y: top - t.y,
+        left: t.x - crop.x, right: d.xRight - crop.x, center: (d.xLeft + d.xRight) / 2 - crop.x,
+      });
+    }
+  }
+
+  const close = (a: number, b: number) => Math.abs(a - b) <= SLOT_TOLERANCE_PT;
+  type Slot = { region: 'header' | 'footer'; at: Occurrence; variants: Map<string, Occurrence[]> };
+  const sameSlot = (s: Slot, o: Occurrence) => s.region === o.region && close(s.at.y, o.y) &&
+    (close(s.at.left, o.left) || close(s.at.right, o.right) || close(s.at.center, o.center));
+  const slots: Slot[] = [];
+  for (const o of occurrences) {
+    let slot = slots.find((s) => sameSlot(s, o));
+    if (!slot) { slot = { region: o.region, at: o, variants: new Map() }; slots.push(slot); }
+    const list = slot.variants.get(o.text);
+    if (list) list.push(o); else slot.variants.set(o.text, [o]);
+  }
+
+  const out = new Map<OrderableZone, 'header' | 'footer'>();
+  const totalPages = pages.length;
+  for (const slot of slots) {
+    for (const list of slot.variants.values()) {
+      const pageSet = [...new Set(list.map((o) => o.page))].sort((a, b) => a - b);
+      const exact = pageSet.length >= RECUR_MIN_PAGES && pageSet.length >= RECUR_MIN_RATIO * totalPages;
+      const span = pageSet[pageSet.length - 1] - pageSet[0] + 1;
+      const varying = slot.variants.size >= 2 && pageSet.length >= VARIANT_MIN_PAGES && pageSet.length / span >= VARIANT_MIN_CONTIGUITY;
+      if (exact || varying) for (const o of list) out.set(o.zone, o.region);
+    }
+  }
+  return out;
+}
+
 export function buildStructTreeFromZones(
   doc: PDFDocument,
-  zones: OrderableZone[],
+  detectedZones: OrderableZone[],
   lang = 'en-US',
 ): BuildResult {
-  if (zones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0 };
+  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0 };
 
   // Seam C only tags GENUINELY untagged PDFs. Running on a doc that already has a
   // /StructTreeRoot (and existing MCID marked content) would create duplicate /
@@ -219,6 +317,14 @@ export function buildStructTreeFromZones(
   if (doc.catalog.get(PDFName.of('StructTreeRoot'))) {
     throw new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot');
   }
+
+  // A section-header that is really a running head becomes a header/footer
+  // zone, so it is tagged as an Artifact rather than a heading.
+  const runningHeads = recurringBandHeadingZones(doc, detectedZones);
+  const zones = detectedZones.map((z) => {
+    const region = runningHeads.get(z);
+    return region ? { ...z, zoneType: region } : z;
+  });
 
   const unzoned = paragraphZonesForUnzonedText(doc, zones);
   const unzonedSet = new Set<OrderableZone>(unzoned);
@@ -511,5 +617,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size };
 }

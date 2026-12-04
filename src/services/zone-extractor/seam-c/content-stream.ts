@@ -132,11 +132,42 @@ interface TextShow {
   /** offset where a new marked-content run may open before this show, or null
    *  (no safe point: inside the source's own marked content, or first show). */
   splitAt: number | null;
+  /** the show's string operand(s), decoded to bytes (one char per byte) -- compared, never read as text. */
+  raw: string;
 }
 
 interface TextObject { start: number; end: number; shows: TextShow[]; }
 
 interface WalkUnit { start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject; }
+
+/** A literal (`(...)`) or hex (`<...>`) string token's bytes, one char per byte. */
+function stringBytes(o: Token): string {
+  if (o.t === 'h') {
+    const hex = o.v.slice(1, -1).replace(/\s+/g, '');
+    const padded = hex.length % 2 === 0 ? hex : `${hex}0`;
+    let out = '';
+    for (let i = 0; i < padded.length; i += 2) out += String.fromCharCode(parseInt(padded.slice(i, i + 2), 16) || 0);
+    return out;
+  }
+  const inner = o.v.slice(1, -1);
+  const ESC: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' };
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c !== '\\') { out += c; continue; }
+    const oct = /^[0-7]{1,3}/.exec(inner.slice(i + 1))?.[0];
+    if (oct) { out += String.fromCharCode(parseInt(oct, 8) & 0xff); i += oct.length; continue; }
+    const next = inner[++i] ?? '';
+    if (next === '\r') { if (inner[i + 1] === '\n') i++; }   // escaped line break: not part of the string
+    else if (next !== '\n') out += ESC[next] ?? next;
+  }
+  return out;
+}
+
+/** A show operator's string operand(s) as bytes (a TJ array's strings, in order). */
+function showBytes(operands: Token[]): string {
+  return operands.filter((o) => o.t === 's' || o.t === 'h').map(stringBytes).join('');
+}
 
 /** Rough glyph count of a show's string operand(s), for a paragraph-box width estimate. */
 function glyphCount(operands: Token[]): number {
@@ -213,7 +244,7 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
           // device size of the text's vertical unit, whatever the rotation
           const scale = Math.hypot(m[2], m[3]);
           const size = Math.abs(fontSize) * scale || scale;
-          obj.shows.push({ x, y, size, endX: x + glyphCount(operands) * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt });
+          obj.shows.push({ x, y, size, endX: x + glyphCount(operands) * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands) });
           if (depth === 0) splitAt = nextStart;
         }
         break;
@@ -305,6 +336,37 @@ function showBands(bands: ZoneBand[], shows: TextShow[]): (ZoneBand | null)[] {
   for (let i = 0; i < shows.length; i++) {
     const s = shows[i];
     out.push(i > 0 && s.depth > 0 ? out[i - 1] : regionFor(bands, s.x, s.y));
+  }
+  return out;
+}
+
+/** The text a zone holds on its page: its shows' bytes, and its first show's anchor. */
+export interface ZoneText { bytes: string; x: number; y: number }
+
+/**
+ * Each zone's text on this page: the shows anchored inside it, credited to
+ * every zone that contains them (detector boxes overlap; edges get
+ * ZONE_TEXT_EDGE_PT of slack, since a box often starts a fraction of a point
+ * right of its text's first glyph), with no nearest-zone fallback, so stray
+ * text can't make one page's occurrence
+ * differ from the next. Bytes are for comparing occurrences across pages
+ * (a running head's), not for reading.
+ */
+const ZONE_TEXT_EDGE_PT = 2;
+
+export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneText> {
+  const e = ZONE_TEXT_EDGE_PT;
+  const out = new Map<number, ZoneText>();
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    for (const s of u.obj.shows) {
+      for (const b of bands) {
+        if (!(s.x >= b.xLeft - e && s.x <= b.xRight + e && s.y <= b.yTop + e && s.y >= b.yBottom - e)) continue;
+        const cur = out.get(b.zoneIndex);
+        if (cur) cur.bytes += s.raw;
+        else out.set(b.zoneIndex, { bytes: s.raw, x: s.x, y: s.y });
+      }
+    }
   }
   return out;
 }
