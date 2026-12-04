@@ -231,8 +231,10 @@ const normalizeRunningText = (bytes: string): string =>
   bytes.replace(/\s+/g, ' ').trim().toLowerCase().replace(/\d+/g, '#');
 
 /**
- * Section-header zones that are really running heads: lying entirely inside
- * the top or bottom band, with text that recurs across the document the way
+ * Section-header zones that are really running heads: every baseline of the
+ * zone's text inside the top or bottom band (the text, not the detector's box,
+ * which often reaches past the band line), with text that recurs across the
+ * document -- the real safety gate -- the way
  * the header/footer validator defines it (exact text, or per-chapter
  * variants at one slot). The detector labels no header/footer on some titles,
  * so a running head arrives as a section-header and would otherwise become a
@@ -252,26 +254,30 @@ export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone
     if (!page) continue;
     const crop = page.getCropBox();
     const top = crop.y + crop.height;
-    const candidates: Array<{ zone: OrderableZone; region: 'header' | 'footer'; index: number }> = [];
+    const headerFloor = top - RUNNING_HEAD_BANDS.header * crop.height;
+    const footerCeiling = crop.y + RUNNING_HEAD_BANDS.footer * crop.height;
+    // Only a section-header whose box reaches into a band can hold text there
+    // (zoneTexts gives box edges 2 pt of slack); the box itself need not fit.
+    const candidates: number[] = [];
     const bands: ZoneBand[] = pageZones.map((z, index) => {
       const d = zoneToDevice(page, z.bbox);
-      if (z.zoneType === 'section-header') {
-        if (d.yBottom >= top - RUNNING_HEAD_BANDS.header * crop.height) candidates.push({ zone: z, region: 'header', index });
-        else if (d.yTop <= crop.y + RUNNING_HEAD_BANDS.footer * crop.height) candidates.push({ zone: z, region: 'footer', index });
-      }
+      if (z.zoneType === 'section-header' && (d.yTop + 2 >= headerFloor || d.yBottom - 2 <= footerCeiling)) candidates.push(index);
       return { zoneIndex: index, tag: 'P', ...d };
     });
     if (candidates.length === 0) continue;
     const content = pageContent(doc, page.node);
     if (content === null) continue;
     const texts = zoneTexts(content, bands);
-    for (const c of candidates) {
-      const t = texts.get(c.index);
+    for (const index of candidates) {
+      const t = texts.get(index);
       const text = t ? normalizeRunningText(t.bytes) : '';
       if (!t || !text) continue;
-      const d = bands[c.index];
+      // The zone's TEXT decides: every baseline inside one band.
+      const region = t.yMin >= headerFloor ? 'header' : t.yMax <= footerCeiling ? 'footer' : null;
+      if (!region) continue;
+      const d = bands[index];
       occurrences.push({
-        zone: c.zone, region: c.region, page: pageNumber, text, y: top - t.y,
+        zone: pageZones[index], region, page: pageNumber, text, y: top - t.y,
         left: t.x - crop.x, right: d.xRight - crop.x, center: (d.xLeft + d.xRight) / 2 - crop.x,
       });
     }

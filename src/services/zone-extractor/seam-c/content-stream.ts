@@ -340,8 +340,8 @@ function showBands(bands: ZoneBand[], shows: TextShow[]): (ZoneBand | null)[] {
   return out;
 }
 
-/** The text a zone holds on its page: its shows' bytes, and its first show's anchor. */
-export interface ZoneText { bytes: string; x: number; y: number }
+/** The text a zone holds on its page: its shows' bytes, its first show's anchor, and the range of its baselines. */
+export interface ZoneText { bytes: string; x: number; y: number; yMin: number; yMax: number }
 
 /**
  * Each zone's text on this page: the shows anchored inside it, credited to
@@ -363,8 +363,8 @@ export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneT
       for (const b of bands) {
         if (!(s.x >= b.xLeft - e && s.x <= b.xRight + e && s.y <= b.yTop + e && s.y >= b.yBottom - e)) continue;
         const cur = out.get(b.zoneIndex);
-        if (cur) cur.bytes += s.raw;
-        else out.set(b.zoneIndex, { bytes: s.raw, x: s.x, y: s.y });
+        if (cur) { cur.bytes += s.raw; cur.yMin = Math.min(cur.yMin, s.y); cur.yMax = Math.max(cur.yMax, s.y); }
+        else out.set(b.zoneIndex, { bytes: s.raw, x: s.x, y: s.y, yMin: s.y, yMax: s.y });
       }
     }
   }

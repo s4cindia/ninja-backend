@@ -394,7 +394,7 @@ describe('zoneToDevice: zones are measured from the CropBox', () => {
 
 describe('buildStructTreeFromZones: running heads the detector labelled section-header', () => {
   // Page 400 x 600; the header band is the top 12% (y >= 528), the footer the bottom 10% (y <= 60).
-  type PageSpec = { head?: string; headY?: number; rightAligned?: boolean };
+  type PageSpec = { head?: string; headY?: number; rightAligned?: boolean; boxH?: number; secondLineY?: number };
   async function book(pagesSpec: PageSpec[]) {
     const doc = await PDFDocument.create();
     const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -407,10 +407,11 @@ describe('buildStructTreeFromZones: running heads the detector labelled section-
         const width = font.widthOfTextAtSize(spec.head, 9);
         const x = spec.rightAligned ? 350 - width : 50;
         page.drawText(spec.head, { x, y: headY, size: 9, font });
+        if (spec.secondLineY !== undefined) page.drawText('continued', { x, y: spec.secondLineY, size: 9, font });
         // Box edges sit a fraction of a point inside the glyphs, as detector boxes do.
         const left = x + 0.4;
         const right = spec.rightAligned ? 350 : x + width;
-        zones.push({ pageNumber: i + 1, zoneType: 'section-header', bbox: { x: left, y: 600 - headY - 12, w: right - left, h: 18 } });
+        zones.push({ pageNumber: i + 1, zoneType: 'section-header', bbox: { x: left, y: 600 - headY - 12, w: right - left, h: spec.boxH ?? 18 } });
       }
       page.drawText(`Body text on page ${i + 1}.`, { x: 50, y: 300, size: 11, font });
       zones.push({ pageNumber: i + 1, zoneType: 'paragraph', bbox: { x: 40, y: 285, w: 300, h: 25 } });
@@ -441,6 +442,19 @@ describe('buildStructTreeFromZones: running heads the detector labelled section-
     const { result, headings } = await book(heads.map((head) => ({ head, rightAligned: true })));
     expect(result.runningHeadZones).toBe(6);
     expect(headings).toBe(0);
+  });
+
+  it('judges the band by the text, not the box: a box reaching past the band line still qualifies', async () => {
+    // Box from y 572 down to 512, past the header band line (528); the text's baseline (560) is inside.
+    const { result, headings } = await book([1, 2, 3, 4, 5, 6].map(() => ({ head: 'A Field Guide', boxH: 60 })));
+    expect(result.runningHeadZones).toBe(6);
+    expect(headings).toBe(0);
+  });
+
+  it('keeps a recurring heading with a text line below the band line', async () => {
+    const { result, headings } = await book([1, 2, 3, 4, 5, 6].map(() => ({ head: 'A Field Guide', boxH: 60, secondLineY: 520 })));
+    expect(result.runningHeadZones).toBe(0);
+    expect(headings).toBe(6);
   });
 
   it('keeps a heading whose text recurs below the thresholds (4 pages, one variant)', async () => {
