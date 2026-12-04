@@ -37,6 +37,7 @@ Titles are referred to by anonymous id only (T1–T6).
 captures and re-measured. `heading_level_skips` stays 0 on every title. The other levels
 (`h2`–`h6`) move as chapters return to H1 and sections follow; T3 and T6 can differ by ±2
 headings between runs, from which headings Gemini promotes, not from their levels.
+
 #970 (Theme C3) values come from the same simulation, with the outline rebuild applied on top of the #965 outputs.
 
 | #968 | T3 | `links_without_contents` | 178 → 0 | MATTERHORN-28-004 (Link annotation with no /Contents) was previously only ever detected by pdfa11y, an optional external validator not configured in this platform's staging environment (no `PDFA11Y_PATH` anywhere under `infrastructure/`) — so this class of defect was never surfaced to the fixer on a real job. `pdf-link-completeness.validator.ts` now detects it natively and unconditionally. The fix applies unattended (destination-derived description: URI host/path, internal page number, or a `/GoToR` cross-reference's own target file name — never AI-drafted, and always `apply-to-pdf` regardless of the tenant's own `linkTextMode`, since adding `/Contents` changes no visible text). Measured via a DB-free local run against this title's own output: 178/178 of its own native issues resolve. |
