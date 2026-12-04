@@ -15,6 +15,7 @@ import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFString, PDFNumber, PDFNull } from 'pdf-lib';
 import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
+import { isDeclinedExistingOverwrite } from '../../../../src/services/pdf/ai-analysis.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import type { OrderableZone } from '../../../../src/services/zone-extractor/seam-c/reading-order';
@@ -1054,8 +1055,41 @@ describe('PdfStructureWriterService.retagDecorativeFigureAsArtifact', () => {
       const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', imageId);
       expect(result.success).toBe(false);
       expect(isDecorativeFigureHasText(result.error)).toBe(true);
+      // The real writer error carries the not-applicable marker both apply paths route on.
+      expect(isDeclinedExistingOverwrite(result.error)).toBe(true);
       expect(decodeContent(doc)).toBe(withLabels);
       expect(decodeContent(doc)).toMatch(/\/Figure\s*<<[^>]*MCID/);
+    } finally {
+      await pdfParserService.close(parsedPdf);
+      fs.unlinkSync(tmpPath);
+    }
+  }, 30_000);
+
+  // Review on #981: figureOwnText checks every MCID, the writer guard only one. The writer
+  // never retags a multi-MCID Figure at all, so its one MCID is the Figure's whole set.
+  it('never retags a Figure whose text sits in a second MCID (multi-MCID Figures are out of scope)', async () => {
+    const { doc, parsedPdf, xObjectName, tmpPath } = await buildDocWithTaggedTextAndUntaggedImage();
+    try {
+      const imageId = `img_p1_0_${xObjectName}`;
+      const built = await pdfStructureWriterService.buildFigureFromImage(doc, parsedPdf, [
+        { imageId, pageNumber: 1, position: { x: 50, y: 100, width: 100, height: 80 } },
+      ]);
+      expect(built[0].success).toBe(true);
+
+      // Give the Figure a second marked-content sequence holding a label.
+      const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId)!;
+      const [imageMcid] = pdfStructureWriterService.collectLeafMcids(doc, figureDict);
+      const labelMcid = 90;
+      figureDict.set(PDFName.of('K'), doc.context.obj([PDFNumber.of(imageMcid), PDFNumber.of(labelMcid)]));
+      const withLabel = `${decodeContent(doc)}
+/Figure <</MCID ${labelMcid}>> BDC BT /F1 8 Tf 60 150 Td (Source) Tj ET EMC`;
+      writePageContent(doc, 1, withLabel);
+
+      expect(pdfStructureWriterService.figureOwnText(doc, imageId).hasText).toBe(true);
+      const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', imageId);
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('not a single bare MCID');
+      expect(decodeContent(doc)).toBe(withLabel);
     } finally {
       await pdfParserService.close(parsedPdf);
       fs.unlinkSync(tmpPath);
