@@ -198,6 +198,13 @@ describe('tagContentStream: zones per text-show, not per text object', () => {
     expect(assignments).toEqual([{ mcid: 0, zoneIndex: 1 }]);
   });
 
+  it('places rotated text where it is drawn (a landscape table turned 90°)', () => {
+    // [0 1 -1 0 400 100] maps text-space (50, 20) to device (380, 150).
+    const zone: ZoneBand = { zoneIndex: 3, tag: 'P', yTop: 160, yBottom: 140, xLeft: 370, xRight: 390 };
+    const { assignments } = tagContentStream('q 0 1 -1 0 400 100 cm BT 1 0 0 1 50 20 Tm (Cell) Tj ET Q', [zone]);
+    expect(assignments).toEqual([{ mcid: 0, zoneIndex: 3 }]);
+  });
+
   it('moves Td by the text matrix scale', () => {
     // 10x Tm, then 0 -6 Td: the second line is 60 pt lower (y=520 → 460), outside body.
     const src = 'BT 10 0 0 10 50 520 Tm (a) Tj 0 -6 Td (b) Tj ET';

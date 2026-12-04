@@ -14,7 +14,7 @@
 //   · Non-text content is marked too, or it fails PDF/UA 7.1-3: images (`Do`) and
 //     inline images (`BI…EI`) → Figure (in a figure zone) or Artifact; painted paths
 //     and shadings → Artifact; clip paths (`W n`) are left unmarked.
-//   · Assumes axis-aligned CTM/text matrices (no rotation/skew) — the common case.
+//   · CTM and text matrices are composed in full, so rotated text and images are placed where drawn.
 
 export interface ZoneBand {
   zoneIndex: number;
@@ -102,6 +102,22 @@ export function tokenize(s: string): Token[] {
 
 const num = (t: Token | undefined): number => (t && t.t === 'n' ? parseFloat(t.v) : 0);
 
+/** A PDF matrix [a b c d e f]. */
+type Mat = [number, number, number, number, number, number];
+const IDENTITY: Mat = [1, 0, 0, 1, 0, 0];
+/** m1 × m2 (apply m1, then m2), as PDF composes `cm` onto the CTM. */
+function matMul(m1: Mat, m2: Mat): Mat {
+  return [
+    m1[0] * m2[0] + m1[1] * m2[2], m1[0] * m2[1] + m1[1] * m2[3],
+    m1[2] * m2[0] + m1[3] * m2[2], m1[2] * m2[1] + m1[3] * m2[3],
+    m1[4] * m2[0] + m1[5] * m2[2] + m2[4], m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+  ];
+}
+/** Where an image (the unit square under the CTM) is centred. */
+function unitSquareCenter(m: Mat): [number, number] {
+  return [0.5 * m[0] + 0.5 * m[2] + m[4], 0.5 * m[1] + 0.5 * m[3] + m[5]];
+}
+
 /** One text-show operator inside a text object, positioned in device space. */
 interface TextShow {
   /** device-space anchor: the show's starting x and baseline y. */
@@ -137,19 +153,17 @@ function glyphCount(operands: Token[]): number {
 
 /**
  * Walk a content stream once: every text object with its positioned shows, and
- * every painted image/path, with source offsets. Axis-aligned CTM/text matrices
- * (no rotation/skew), as before; Td/TD/T* now move by the text matrix's own
- * scale, as the spec composes them (a scaled Tm followed by `0 -1.2 Td` moves
- * 1.2 * scale, not 1.2).
+ * every painted image/path, with source offsets. CTM and text matrices are
+ * composed in full (PDF32000 §9.4.2): a rotated table or figure (a 90° `cm`)
+ * places its text where it is drawn, and Td/TD/T* move by the text matrix's
+ * own scale (a scaled Tm followed by `0 -1.2 Td` moves 1.2 * scale, not 1.2).
  */
 function walkContent(content: string, tokens: Token[]): WalkUnit[] {
-  type Ctm = { a: number; d: number; e: number; f: number };
-  let ctm: Ctm = { a: 1, d: 1, e: 0, f: 0 };
-  const ctmStack: Ctm[] = [];
+  let ctm: Mat = IDENTITY;
+  const ctmStack: Mat[] = [];
   let obj: TextObject | null = null;
   let tld = 0;                // text leading (TL)
-  let tmA = 1, tmD = 1;       // text line matrix scale
-  let tmE = 0, tmF = 0;       // text line matrix translation (text space)
+  let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
   let fontSize = 0;
   let depth = 0;              // marked-content depth inside the current text object
   let splitAt: number | null = null;
@@ -157,7 +171,8 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
   const units: WalkUnit[] = [];
   const operands: Token[] = [];
 
-  const lineMove = (tx: number, ty: number): void => { tmE += tx * tmA; tmF += ty * tmD; };
+  const lineMove = (tx: number, ty: number): void => { tlm = matMul([1, 0, 0, 1, tx, ty], tlm); };
+  const lastSix = (): Mat => operands.slice(-6).map((o) => num(o)) as unknown as Mat;
 
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
@@ -165,19 +180,12 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
     const op = tk.v;
     const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
-      case 'q': ctmStack.push({ ...ctm }); break;
-      case 'Q': { const p = ctmStack.pop(); if (p) ctm = { ...p }; break; }
-      case 'cm': {
-        const a = num(operands[operands.length - 6]);
-        const d = num(operands[operands.length - 3]);
-        const e = num(operands[operands.length - 2]);
-        const f = num(operands[operands.length - 1]);
-        ctm = { a: ctm.a * a, d: ctm.d * d, e: ctm.a * e + ctm.e, f: ctm.d * f + ctm.f };
-        break;
-      }
+      case 'q': ctmStack.push(ctm); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'cm': if (operands.length >= 6) ctm = matMul(lastSix(), ctm); break;
       case 'BT':
         obj = { start: tk.start, end: tk.end, shows: [] };
-        tmA = 1; tmD = 1; tmE = 0; tmF = 0; depth = 0; splitAt = null;
+        tlm = IDENTITY; depth = 0; splitAt = null;
         break;
       case 'BDC': case 'BMC':
         if (obj) { depth++; splitAt = null; }
@@ -194,19 +202,17 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
         lineMove(tx, ty);
         break;
       }
-      case 'Tm':                                                   // a b c d e f
-        tmA = num(operands[operands.length - 6]) || 1;
-        tmD = num(operands[operands.length - 3]) || 1;
-        tmE = num(operands[operands.length - 2]);
-        tmF = num(operands[operands.length - 1]);
-        break;
+      case 'Tm': if (operands.length >= 6) tlm = lastSix(); break;   // a b c d e f
       case 'T*': lineMove(0, -tld); break;
       case 'Tj': case 'TJ': case "'": case '"': {
         if (op === "'" || op === '"') lineMove(0, -tld);   // these move to the next line first
         if (obj) {
-          const x = ctm.a * tmE + ctm.e;
-          const y = ctm.d * tmF + ctm.f;
-          const size = Math.abs(fontSize * tmD * ctm.d) || Math.abs(tmD * ctm.d);
+          const m = matMul(tlm, ctm);
+          const x = m[4];
+          const y = m[5];
+          // device size of the text's vertical unit, whatever the rotation
+          const scale = Math.hypot(m[2], m[3]);
+          const size = Math.abs(fontSize) * scale || scale;
           obj.shows.push({ x, y, size, endX: x + glyphCount(operands) * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt });
           if (depth === 0) splitAt = nextStart;
         }
@@ -225,7 +231,8 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
       case 'Do': {
         // XObject paint. Position = the unit square [0,1]² transformed by the CTM.
         const start = operands.length ? operands[operands.length - 1].start : tk.start; // include the /Name
-        units.push({ start, end: tk.end, kind: 'image', x: ctm.e + ctm.a / 2, y: ctm.f + ctm.d / 2 });
+        const [cx, cy] = unitSquareCenter(ctm);
+        units.push({ start, end: tk.end, kind: 'image', x: cx, y: cy });
         break;
       }
       case 'sh': {                                         // shading fill → Artifact
@@ -241,7 +248,8 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
         const from = idm ? tk.end + idm.index + 2 : tk.end;
         const eim = /\sEI\b/.exec(content.slice(from));
         const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
-        units.push({ start: tk.start, end: eiEnd, kind: 'image', x: ctm.e + ctm.a / 2, y: ctm.f + ctm.d / 2 });
+        const [cx, cy] = unitSquareCenter(ctm);
+        units.push({ start: tk.start, end: eiEnd, kind: 'image', x: cx, y: cy });
         while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;   // skip the binary
         break;
       }

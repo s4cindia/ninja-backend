@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, StandardFonts, PDFName, PDFDict, PDFBool, PDFString, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import { buildStructTreeFromZones, groupUnzonedLines } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { buildStructTreeFromZones, groupUnzonedLines, zoneToDevice } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
 import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
@@ -365,8 +365,29 @@ describe('buildStructTreeFromZones: body text the detector left in no zone', () 
     page.drawText('Cropped running head', { x: 50, y: 490, size: 9, font });
     page.drawText('Body text', { x: 50, y: 300, size: 10, font });
     const loaded = await PDFDocument.load(await doc.save());
-    // Only the body line has a zone (band 290..310).
-    const result = buildStructTreeFromZones(loaded, [{ pageNumber: 1, bbox: { x: 40, y: 290, w: 300, h: 20 }, zoneType: 'paragraph' }]);
+    // Only the body line has a zone: device band 290..310, i.e. 190 pt below the CropBox top (500).
+    const result = buildStructTreeFromZones(loaded, [{ pageNumber: 1, bbox: { x: 40, y: 190, w: 300, h: 20 }, zoneType: 'paragraph' }]);
     expect(result.unzonedParagraphZones).toBe(0);
+  });
+});
+
+describe('zoneToDevice: zones are measured from the CropBox', () => {
+  it('maps a zone from the CropBox top-left to device space', () => {
+    const page = { getCropBox: () => ({ x: 80, y: 100, width: 430, height: 650 }) };
+    expect(zoneToDevice(page, { x: 50, y: 100, w: 300, h: 20 })).toEqual({ xLeft: 130, xRight: 430, yTop: 650, yBottom: 630 });
+  });
+
+  it('binds the text of a cropped page to its zone (the MediaBox reading missed it)', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([600, 800]);
+    page.setCropBox(80, 100, 430, 650);           // visible page: x 80..510, y 100..750
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Body line', { x: 130, y: 640, size: 10, font });
+    const loaded = await PDFDocument.load(await doc.save());
+    // From the CropBox top-left: x 130-80 = 50, y 750-650 = 100.
+    const result = buildStructTreeFromZones(loaded, [{ pageNumber: 1, bbox: { x: 40, y: 95, w: 300, h: 20 }, zoneType: 'section-header' }]);
+    expect(result.unzonedParagraphZones).toBe(0);
+    const { tree } = await serializeStructTreeAsync((await loaded.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
+    expect((tree[0].children || []).map((c) => c.tag)).toEqual(['H1']);
   });
 });

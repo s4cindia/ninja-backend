@@ -16,9 +16,9 @@ import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp,
 //   3. writes a StructElem tree whose leaves' /K reference those MCIDs, plus
 //      /MarkInfo, /ParentTree and per-page /StructParents.
 //
-// Coordinate reconciliation: detector bbox is top-left {x,y,w,h}; a page's
-// content space is bottom-left, so a zone's device-space band is
-// [H-(y+h), H-y] (yBottom..yTop), H = page height.
+// Coordinate reconciliation: detector bbox is top-left {x,y,w,h} from the
+// CropBox's top-left corner; a page's content space is bottom-left, so a
+// zone's device-space band is zoneToDevice's [cropTop-(y+h), cropTop-y].
 //
 // Scope: the Phase-2 spike targets simple single-column PDFs (see content-stream.ts).
 
@@ -36,6 +36,30 @@ export interface BuildResult {
   /** Paragraph zones made for body text the detector left in no zone
    *  (paragraphZonesForUnzonedText); not part of droppedZoneCounts. */
   unzonedParagraphZones: number;
+}
+
+type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
+
+/**
+ * A detector zone (top-left origin, points) to device space (bottom-left).
+ * Zones are measured from the top-left of the page's CropBox -- the visible
+ * page the detector sees -- not the MediaBox. On a cropped page (trim marks
+ * outside a CropBox inset into the MediaBox) the MediaBox reading put every
+ * zone off by the inset. QC corpus, one title with 152 cropped pages: 81% of
+ * body text falls inside a zone read this way, 68% the MediaBox way.
+ */
+export function zoneToDevice(page: PageLike, b: { x: number; y: number; w: number; h: number }):
+  { xLeft: number; xRight: number; yTop: number; yBottom: number } {
+  const crop = page.getCropBox();
+  const top = crop.y + crop.height;
+  return { xLeft: crop.x + b.x, xRight: crop.x + b.x + b.w, yTop: top - b.y, yBottom: top - (b.y + b.h) };
+}
+
+/** Inverse of zoneToDevice. */
+function deviceToZone(page: PageLike, left: number, right: number, top: number, bottom: number): { x: number; y: number; w: number; h: number } {
+  const crop = page.getCropBox();
+  const cropTop = crop.y + crop.height;
+  return { x: left - crop.x, y: cropTop - top, w: right - left, h: top - bottom };
 }
 
 /** Top/bottom fraction of the visible page (CropBox) where text in no zone
@@ -95,10 +119,8 @@ export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZ
     const pageNumber = pageIdx + 1;
     const content = pageContent(doc, page.node);
     if (!content) return;
-    const H = page.getHeight();
     const bands: ZoneBand[] = (byPage.get(pageNumber) ?? []).map((z, i) => ({
-      zoneIndex: i, tag: 'P',
-      yTop: H - z.bbox.y, yBottom: H - (z.bbox.y + z.bbox.h), xLeft: z.bbox.x, xRight: z.bbox.x + z.bbox.w,
+      zoneIndex: i, tag: 'P', ...zoneToDevice(page, z.bbox),
     }));
     const crop = page.getCropBox();
     const inBody = (l: UnzonedTextLine): boolean => {
@@ -112,7 +134,7 @@ export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZ
       const right = Math.max(...para.map((l) => l.endX)) + 1;
       const top = Math.max(...para.map((l) => l.y + 0.8 * l.size));
       const bottom = Math.min(...para.map((l) => l.y - 0.25 * l.size));
-      out.push({ pageNumber, zoneType: 'paragraph', bbox: { x: left, y: H - top, w: right - left, h: top - bottom } });
+      out.push({ pageNumber, zoneType: 'paragraph', bbox: deviceToZone(page, left, right, top, bottom) });
     }
   });
   return out;
@@ -235,16 +257,12 @@ export function buildStructTreeFromZones(
     const pageNum = pageIdx + 1;
     const pageZones = zonesByPage.get(pageNum) ?? [];
     const page = pages[pageIdx];
-    const H = page.getHeight();
 
     const bands: ZoneBand[] = pageZones.map((z) => {
       const m = zoneMeta.get(z)!;
       return {
         zoneIndex: m.index,
-        yTop: H - z.bbox.y,
-        yBottom: H - (z.bbox.y + z.bbox.h),
-        xLeft: z.bbox.x,
-        xRight: z.bbox.x + z.bbox.w,
+        ...zoneToDevice(page, z.bbox),
         tag: m.tag,
         isArtifact: m.isArtifact,
       };
@@ -359,10 +377,10 @@ export function buildStructTreeFromZones(
   const setLayoutBBox = (dict: PDFDict, zone: OrderableZone): void => {
     const pageIdx = pageByNumber.get(zone.pageNumber);
     if (pageIdx === undefined) return;
-    const H = pages[pageIdx].getHeight();
     const b = zone.bbox;
     const a = doc.context.obj({ O: PDFName.of('Layout') });
-    a.set(PDFName.of('BBox'), doc.context.obj([b.x, H - (b.y + b.h), b.x + b.w, H - b.y].map((n) => PDFNumber.of(n))));
+    const d = zoneToDevice(pages[pageIdx], b);
+    a.set(PDFName.of('BBox'), doc.context.obj([d.xLeft, d.yBottom, d.xRight, d.yTop].map((n) => PDFNumber.of(n))));
     dict.set(PDFName.of('A'), a);
   };
 
