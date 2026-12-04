@@ -49,6 +49,7 @@ import { pdfStructureValidator } from './validators/pdf-structure.validator';
 import { pdfLinkValidator } from './validators/pdf-link.validator';
 import { pdfLinkCompletenessValidator } from './validators/pdf-link-completeness.validator';
 import { pdfTocValidator } from './validators/pdf-toc.validator';
+import { pdfLinkDestinationValidator } from './validators/pdf-link-destination.validator';
 import { pdfFormValidator } from './validators/pdf-form.validator';
 import { pdfBookmarkValidator } from './validators/pdf-bookmark.validator';
 import { pdfSupplementalValidator } from './validators/pdf-supplemental.validator';
@@ -946,6 +947,22 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
             logger.error(`[PdfAudit] PdfTocValidator failed:`, error);
             result.validatorErrors.push({ validator: 'PdfTocValidator', error: errorMessage });
+          }
+
+          // 5d. Link Destination Validator -- a Link annotation that
+          // already exists but has no /A and no /Dest, so activating it
+          // does nothing. Same no-onValidatorComplete convention as 5b/5c
+          // above.
+          try {
+            logger.info(`[PdfAudit] Running PdfLinkDestinationValidator...`);
+            const linkDestinationResult = await pdfLinkDestinationValidator.validate(parsedPdf);
+            result.linkIssues.push(...linkDestinationResult.issues);
+            result.issues.push(...linkDestinationResult.issues);
+            logger.info(`[PdfAudit] PdfLinkDestinationValidator found ${linkDestinationResult.issues.length} issues`);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfLinkDestinationValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfLinkDestinationValidator', error: errorMessage });
           }
         }
       };
