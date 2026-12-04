@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 
 import pikepdf
 
-VERSION = "0.6"
+VERSION = "0.7"
 
 STANDARD_TYPES = {
     "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC", "TOCI",
@@ -150,6 +150,10 @@ class PageScan:
         #     MCID-bearing one (PDF/UA, Matterhorn 01-003).
         self.nested_mcid = 0
         self.artifact_in_tagged = 0
+        # Non-blank text shows inside /Artifact whose baseline lies between
+        # the header and footer bands (MARGIN_BAND): body text hidden from
+        # assistive technology as decoration (QC T5 page 148).
+        self.artifact_body_runs = 0
         self._margin_raw = []            # (y, state, bytes) per text show in the margin bands
         self.margin = []                 # (state, line bytes) per header/footer line
         box = page.obj.get("/CropBox", page.obj.get("/MediaBox", [0, 0, 612, 792]))
@@ -258,8 +262,11 @@ class PageScan:
                     self.mcid[m]["text"] += s
                 y = mat_mul(tm, ctm)[5]
                 rel = (y - self.y0) / self.h
-                if (rel < MARGIN_BAND or rel > 1 - MARGIN_BAND) and s.strip():
+                in_margin = rel < MARGIN_BAND or rel > 1 - MARGIN_BAND
+                if in_margin and s.strip():
                     self._margin_raw.append((round(y), state, s))
+                elif state == "artifact" and s.strip():
+                    self.artifact_body_runs += 1
             elif o == "Do":
                 state, m = self._state(stack)
                 xo = xobjs.get(operands[0]) if operands else None
@@ -583,6 +590,7 @@ def measure(path, source_doc=None):
     margin_by_page = {}
     nested_mcid = Counter()
     artifact_in_tagged = Counter()
+    artifact_body = Counter()
     for i in range(1, len(d.pages) + 1):
         sc = d.scan(i)
         text_ops.update(sc.text_ops)
@@ -592,10 +600,15 @@ def measure(path, source_doc=None):
             nested_mcid[i] = sc.nested_mcid
         if sc.artifact_in_tagged:
             artifact_in_tagged[i] = sc.artifact_in_tagged
+        if sc.artifact_body_runs:
+            artifact_body[i] = sc.artifact_body_runs
     m["nested_mcid_spans"] = sum(nested_mcid.values())
     m["artifact_inside_tagged"] = sum(artifact_in_tagged.values())
     det["nested_mcid_spans_pages"] = sorted(nested_mcid)
     det["artifact_inside_tagged_pages"] = sorted(artifact_in_tagged)
+    m["artifact_body_text_runs"] = sum(artifact_body.values())
+    m["artifact_body_text_pages"] = len(artifact_body)
+    det["artifact_body_text_runs_pages"] = [{"page": p, "runs": n} for p, n in artifact_body.most_common()]
     m["text_ops_tagged"] = text_ops["tagged"]
     m["text_ops_artifact"] = text_ops["artifact"]
     m["text_ops_untagged"] = text_ops["untagged"]
@@ -895,7 +908,7 @@ DELTA_KEYS = ["figures", "figures_with_alt", "figures_without_alt", "tables_with
               "top_level_floats", "reading_order_backward_jumps", "pages_running_head_tagged_as_content",
               "text_ops_untagged", "bookmarks", "bookmarks_top_level", "outline_heading_mismatch", "heading_level_skips", "alt_noise_words",
               "th_without_scope", "tables_without_summary", "lbl_lbody_not_in_li", "l_illegal_children",
-              "li_illegal_children", "nested_mcid_spans", "artifact_inside_tagged", "figures_labelled_table",
+              "li_illegal_children", "nested_mcid_spans", "artifact_inside_tagged", "artifact_body_text_runs", "figures_labelled_table",
               "pdfx_claim"]
 
 

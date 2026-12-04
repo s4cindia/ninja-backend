@@ -2,6 +2,7 @@
 
 Run: python scripts/qc-regression/test_measure.py -v   (needs pikepdf)
 """
+import gc
 import os
 import sys
 import tempfile
@@ -81,6 +82,9 @@ class MeasureMetricsTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        # The measured document can still hold the file open through a
+        # reference cycle; Windows can't delete an open file.
+        gc.collect()
         cls.tmp.cleanup()
 
     def test_scope_read_from_attribute_array(self):
@@ -107,6 +111,38 @@ class MeasureMetricsTest(unittest.TestCase):
 
     def test_pdfx_claim(self):
         self.assertEqual(self.m["pdfx_claim"], 1)
+
+
+class ArtifactBodyTextTest(unittest.TestCase):
+    """Artifact text between the header/footer bands counts; in the bands it doesn't."""
+
+    def test_counts_artifact_text_in_the_body_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "artifact.pdf")
+            pdf = pikepdf.new()
+            pdf.add_blank_page(page_size=(400, 600))
+            page = pdf.pages[0]
+            font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+            page.obj.Resources = Dictionary(Font=Dictionary(F1=font))
+            # Header at y=580 and footer at y=20 (inside the 10% bands): not counted.
+            # Two body lines as artifacts: counted, one placed through Td and one
+            # through a cm that moves an origin-drawn line into the body.
+            # A tagged body line and a blank artifact show: not counted.
+            page.obj.Contents = pdf.make_stream(b"""
+/Artifact BMC BT /F1 9 Tf 50 580 Td (Running head) Tj ET EMC
+/Artifact BMC BT /F1 9 Tf 200 20 Td (12) Tj ET EMC
+/Artifact BMC BT /F1 20 Tf 50 450 Td (Index) Tj ET EMC
+q 1 0 0 1 50 300 cm /Artifact BMC BT /F1 10 Tf 0 0 Td (river, 4) Tj ET EMC Q
+/P <</MCID 0>> BDC BT /F1 10 Tf 50 280 Td (body text) Tj ET EMC
+/Artifact BMC BT /F1 10 Tf 50 260 Td ( ) Tj ET EMC
+""")
+            pdf.save(path)
+            pdf.close()
+            m, det, _ = measure.measure(path)
+            gc.collect()  # release measure's handle before the directory is deleted (Windows)
+        self.assertEqual(m["artifact_body_text_runs"], 2)
+        self.assertEqual(m["artifact_body_text_pages"], 1)
+        self.assertEqual(det["artifact_body_text_runs_pages"], [{"page": 1, "runs": 2}])
 
 
 class PdfxClaimAbsentTest(unittest.TestCase):
