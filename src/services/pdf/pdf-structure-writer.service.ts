@@ -818,6 +818,94 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * Moves all of `sourceRef`'s content to the front of `targetRef`'s /K, then
+   * removes the source element: a chapter-number label joining its title's
+   * heading. Both must be on `pageNumber`. Each moved MCID's /ParentTree slot
+   * is pointed at the target, and moved child elements get the target as /P.
+   * Returns false, changing nothing, when either element or the page's
+   * /ParentTree array can't be resolved, or the source holds an MCID on
+   * another page.
+   */
+  mergeElementInto(doc: PDFDocument, sourceRef: PDFRef, targetRef: PDFRef, pageNumber: number): boolean {
+    const source = doc.context.lookup(sourceRef);
+    const target = doc.context.lookup(targetRef);
+    if (!(source instanceof PDFDict) || !(target instanceof PDFDict) || sourceRef === targetRef) return false;
+    let pageRef: PDFRef;
+    try { pageRef = doc.getPage(pageNumber - 1).ref; } catch { return false; }
+
+    const asArray = (raw: PDFObject | undefined): PDFObject[] => {
+      if (raw === undefined) return [];
+      const r = raw instanceof PDFRef && !(doc.context.lookup(raw) instanceof PDFDict) ? doc.context.lookup(raw) : raw;
+      return r instanceof PDFArray ? r.asArray() : r ? [r] : [];
+    };
+    const samePageRef = (raw: PDFObject | undefined): boolean => raw instanceof PDFRef && raw.objectNumber === pageRef.objectNumber;
+    const sourcePgOk = !source.get(PDFName.of('Pg')) || samePageRef(source.get(PDFName.of('Pg')));
+    const targetPgOk = samePageRef(target.get(PDFName.of('Pg')));
+
+    // What moves, and which MCIDs on this page it carries.
+    const moved: PDFObject[] = [];
+    const mcids: number[] = [];
+    const children: PDFDict[] = [];
+    for (const item of asArray(source.get(PDFName.of('K')))) {
+      const resolved = item instanceof PDFRef ? doc.context.lookup(item) : item;
+      if (resolved instanceof PDFNumber) {
+        if (!sourcePgOk) return false;
+        mcids.push(resolved.asNumber());
+        // A bare MCID takes its page from the element's /Pg; the target's may differ.
+        moved.push(targetPgOk ? resolved : doc.context.obj({ Type: 'MCR', Pg: pageRef, MCID: resolved.asNumber() }));
+      } else if (resolved instanceof PDFDict && resolved.get(PDFName.of('MCID')) instanceof PDFNumber) {
+        const pg = resolved.get(PDFName.of('Pg'));
+        if (pg ? !samePageRef(pg) : !sourcePgOk) return false;
+        mcids.push((resolved.get(PDFName.of('MCID')) as PDFNumber).asNumber());
+        moved.push(pg ? item : doc.context.obj({ Type: 'MCR', Pg: pageRef, MCID: resolved.get(PDFName.of('MCID')) as PDFNumber }));
+      } else if (resolved instanceof PDFDict) {
+        children.push(resolved);
+        moved.push(item);
+      } else {
+        moved.push(item);
+      }
+    }
+
+    // The page's /ParentTree array, before anything changes.
+    const page = doc.getPage(pageNumber - 1);
+    const spRaw = page.node.get(PDFName.of('StructParents'));
+    const sp = spRaw instanceof PDFRef ? doc.context.lookup(spRaw) : spRaw;
+    let slots: PDFArray | null = null;
+    if (mcids.length > 0) {
+      if (!(sp instanceof PDFNumber)) return false;
+      const ptRaw = this.getStructTreeRoot(doc)?.get(PDFName.of('ParentTree'));
+      const pt = ptRaw instanceof PDFRef ? doc.context.lookup(ptRaw) : ptRaw;
+      if (!(pt instanceof PDFDict)) return false;
+      try {
+        const leaf = this.findParentTreeLeafNums(doc, pt, sp.asNumber());
+        const raw = leaf.asArray();
+        for (let i = 0; i < raw.length; i += 2) {
+          const k = raw[i] instanceof PDFRef ? doc.context.lookup(raw[i] as PDFRef) : raw[i];
+          if (k instanceof PDFNumber && k.asNumber() === sp.asNumber()) {
+            const v = raw[i + 1] instanceof PDFRef ? doc.context.lookup(raw[i + 1] as PDFRef) : raw[i + 1];
+            if (v instanceof PDFArray) slots = v;
+            break;
+          }
+        }
+      } catch {
+        return false;
+      }
+      if (!slots || mcids.some((m) => m >= slots!.size())) return false;
+    }
+
+    // Commit.
+    for (const m of mcids) slots!.set(m, targetRef);
+    for (const c of children) c.set(PDFName.of('P'), targetRef);
+    const targetKids = asArray(target.get(PDFName.of('K')));
+    target.set(PDFName.of('K'), doc.context.obj([...moved, ...targetKids]));
+    const parentRaw = source.get(PDFName.of('P'));
+    if (parentRaw instanceof PDFRef) this.removeFromKids(doc, parentRaw, sourceRef);
+    source.delete(PDFName.of('K'));
+    source.delete(PDFName.of('P'));
+    return true;
+  }
+
+  /**
    * Detach an element from its parent and clear its K array.
    * Descendants remain in the PDF context but are unreachable.
    */
