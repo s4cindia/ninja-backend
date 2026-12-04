@@ -58,7 +58,7 @@ const CONFIG: AiRemediationConfig = {
 
 const SHORT_TEXT_ONLY_CONTENT = `/Figure <</MCID 5 >>BDC
 BT
-(Placenta Uterus Umbilical cord Cervix Vagina)Tj
+(Source Tributary Main channel Delta Estuary)Tj
 ET
 EMC
 `;
@@ -126,7 +126,7 @@ describe('dispatchIssue: text-only Figure grounded alt text (Rule 2)', () => {
 
     expect(res).not.toBeNull();
     expect(res!.suggestionType).toBe('alt-text-grounded-text-only-literal');
-    expect(res!.value).toBe('Placenta Uterus Umbilical cord Cervix Vagina');
+    expect(res!.value).toBe('Source Tributary Main channel Delta Estuary');
     expect(geminiService.generateWithSchema).not.toHaveBeenCalled();
   });
 
