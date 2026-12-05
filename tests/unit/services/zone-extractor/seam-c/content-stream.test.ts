@@ -205,6 +205,13 @@ describe('tagContentStream: zones per text-show, not per text object', () => {
     expect(assignments).toEqual([{ mcid: 0, zoneIndex: 3 }]);
   });
 
+  it('gives text inside both a figure box and a text zone to the text zone, whichever is listed first', () => {
+    const figure: ZoneBand = { zoneIndex: 0, tag: 'Figure', yTop: 400, yBottom: 100, xLeft: 0, xRight: 500 };
+    const para: ZoneBand = { zoneIndex: 1, tag: 'P', yTop: 210, yBottom: 190, xLeft: 40, xRight: 400 };
+    const { assignments } = tagContentStream('BT /F1 11 Tf 50 200 Td (Body) Tj ET', [figure, para]);
+    expect(assignments).toEqual([{ mcid: 0, zoneIndex: 1 }]);
+  });
+
   it('moves Td by the text matrix scale', () => {
     // 10x Tm, then 0 -6 Td: the second line is 60 pt lower (y=520 → 460), outside body.
     const src = 'BT 10 0 0 10 50 520 Tm (a) Tj 0 -6 Td (b) Tj ET';

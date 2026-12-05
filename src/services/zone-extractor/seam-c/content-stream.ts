@@ -306,9 +306,15 @@ const NEAREST_TOL = 12;
  *  alone can't tell a left-column line from a right-column line at the same height. */
 function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   if (Number.isNaN(x) || Number.isNaN(y)) return null;
+  // Inside several zones (detector boxes overlap): a text zone over a figure
+  // box, so text in a paragraph the figure box reaches over stays a paragraph.
+  let containing: ZoneBand | null = null;
   for (const b of bands) {
-    if (x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+    if (!(x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom)) continue;
+    if (b.tag !== 'Figure') return b;
+    containing ??= b;
   }
+  if (containing) return containing;
   let best: ZoneBand | null = null;
   let bestDist = Infinity;
   for (const b of bands) {
