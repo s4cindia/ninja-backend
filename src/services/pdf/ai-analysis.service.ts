@@ -675,6 +675,17 @@ const CITATION_MISSING_LINK_CODES = new Set(['CITATION-MISSING-LINK']);
 // exclusion list for 'header-footer-varying-artifact-fix', added for the
 // same reason as 'alt-text-decorative'.
 const HEADER_FOOTER_VARYING_CODES = new Set(['HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT']);
+// HEADER-FOOTER-FIXED-TAGGED-AS-CONTENT: that same validator's THIRD pass --
+// a single, unchanging running-head/footer text confirmed to recur across
+// most of the whole document (tagged + /Artifact occurrences combined), but
+// tagged as real content on a scattered few. Unlike HEADER_FOOTER_VARYING_CODES
+// above, this one IS confident enough to auto-apply: an exact single-text
+// match plus whole-document recurrence (not a fuzzy position+approximate-
+// variant heuristic), with a genuine heading occurrence of the same text
+// already excluded by the validator itself (see its own role check) -- so
+// this suggestionType is deliberately NOT in this file's no-auto-apply
+// exclusion list.
+const HEADER_FOOTER_FIXED_CODES = new Set(['HEADER-FOOTER-FIXED-TAGGED-AS-CONTENT']);
 
 // Document-level codes always produce the same result for the whole document,
 // so the suggestion cache below keys them by code alone.
@@ -3795,6 +3806,18 @@ class AiAnalysisService {
       };
     }
 
+    if (HEADER_FOOTER_FIXED_CODES.has(code)) {
+      if (!issue.context || !issue.element) return null;
+      return {
+        suggestionType: 'header-footer-fixed-artifact-fix',
+        guidance: `This recurring running head/footer ("${issue.element}") will be retagged as /Artifact on every confirmed occurrence and removed from the structure tree.`,
+        confidence: 0.92,
+        rationale: 'Exact single-text match confirmed to recur across most of the whole document (tagged + /Artifact occurrences combined), with any genuine heading occurrence of the same text already excluded by the validator\'s own struct-role check -- re-derives and confirms each occurrence fresh at apply time, declining any page whose occurrence can no longer be unambiguously re-located',
+        model: 'rule-based',
+        applyMode: 'apply-to-pdf',
+      };
+    }
+
     if (CITATION_MISSING_LINK_CODES.has(code)) {
       // Same link-creation-is-opt-in reasoning as
       // LINK_MISSING_ANNOTATION_CODES/CROSS_REFERENCE_MISSING_LINK_CODES
@@ -6869,7 +6892,13 @@ class AiAnalysisService {
     // QC F-15: same once-per-round batch; fixTableInParagraph re-checks each target.
     const tablesInParagraphs = approved.some(a => a.suggestionType === 'table-in-paragraph-fix') ? findTablesInParagraphs(doc) : [];
 
-    const headerFooterVaryingIssues = approved.filter(a => a.suggestionType === 'header-footer-varying-artifact-fix');
+    // header-footer-fixed-artifact-fix (HEADER-FOOTER-FIXED-TAGGED-AS-CONTENT)
+    // shares this exact same precompute -- fixHeaderFooterVaryingTaggedAsContent
+    // re-derives its own candidates by (region, text) match regardless of
+    // which detection pass produced the issue, so one shared batch covers both.
+    const headerFooterVaryingIssues = approved.filter(a =>
+      a.suggestionType === 'header-footer-varying-artifact-fix' || a.suggestionType === 'header-footer-fixed-artifact-fix'
+    );
     let headerFooterVaryingCandidates: VaryingHeaderFooterCandidate[] = [];
     if (headerFooterVaryingIssues.length > 0) {
       headerFooterVaryingCandidates = await findVaryingHeaderFooterCandidates(doc);
@@ -7084,6 +7113,7 @@ class AiAnalysisService {
     const BATCH_ELIGIBLE_SUGGESTION_TYPES = [
       'duplicate-figure-tiles-fix',
       'header-footer-varying-artifact-fix',
+      'header-footer-fixed-artifact-fix',
       'bookmark-title-regenerate',
       'reading-order-float-fix',
     ] as const;
@@ -7354,13 +7384,16 @@ class AiAnalysisService {
           // fixTocStructure's own doc comment for the full algorithm.
           const result = pdfStructureWriterService.fixTocStructure(doc, originalIssue);
           modification = { success: result.success, description: result.after, error: result.error };
-        } else if (suggestionType === 'header-footer-varying-artifact-fix') {
-          // headerFooterVaryingCandidates is the whole round's own batch,
-          // computed once upfront -- fixHeaderFooterVaryingTaggedAsContent
-          // still re-validates every page's own preconditions (BDC span,
-          // /ParentTree slot) against the current struct tree before
-          // applying, same as before, and fixes each page independently --
-          // see its own doc comment for the full algorithm.
+        } else if (suggestionType === 'header-footer-varying-artifact-fix' || suggestionType === 'header-footer-fixed-artifact-fix') {
+          // Same writer for both: fixHeaderFooterVaryingTaggedAsContent
+          // re-derives its own candidates purely by (region, text) match,
+          // independent of which detection pass (per-chapter-varying vs
+          // FIXED/single-text) produced the issue. headerFooterVaryingCandidates
+          // is the whole round's own shared batch, computed once upfront --
+          // the writer still re-validates every page's own preconditions
+          // (BDC span, /ParentTree slot) against the current struct tree
+          // before applying, and fixes each page independently -- see its
+          // own doc comment for the full algorithm.
           const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue, headerFooterVaryingCandidates);
           modification = { success: result.success, description: result.after, error: result.error };
         } else if (suggestionType === 'footnote-structure-fix') {

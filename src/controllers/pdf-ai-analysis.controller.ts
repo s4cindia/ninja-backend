@@ -669,7 +669,7 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'toc-structure-fix') {
         const result = pdfStructureWriterService.fixTocStructure(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
-      } else if (suggestionType === 'header-footer-varying-artifact-fix') {
+      } else if (suggestionType === 'header-footer-varying-artifact-fix' || suggestionType === 'header-footer-fixed-artifact-fix') {
         const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'footnote-structure-fix') {
