@@ -212,6 +212,19 @@ describe('tagContentStream: zones per text-show, not per text object', () => {
     expect(assignments).toEqual([{ mcid: 0, zoneIndex: 1 }]);
   });
 
+  it('puts an image in a small figure box on its corner when its centre is in no figure box', () => {
+    // Image covers 0..200 x 0..200 (centre 100,100); the label's figure box sits on its top-left corner.
+    const label: ZoneBand = { zoneIndex: 2, tag: 'Figure', yTop: 200, yBottom: 160, xLeft: 0, xRight: 60 };
+    const { assignments } = tagContentStream('q 200 0 0 200 0 0 cm /Im1 Do Q', [label]);
+    expect(assignments).toEqual([{ mcid: 0, zoneIndex: 2 }]);
+  });
+
+  it('leaves an image an Artifact when a figure box only grazes it', () => {
+    const graze: ZoneBand = { zoneIndex: 2, tag: 'Figure', yTop: 400, yBottom: 190, xLeft: 0, xRight: 300 };
+    const { assignments } = tagContentStream('q 200 0 0 200 0 0 cm /Im1 Do Q', [graze]);
+    expect(assignments).toEqual([]);
+  });
+
   it('moves Td by the text matrix scale', () => {
     // 10x Tm, then 0 -6 Td: the second line is 60 pt lower (y=520 → 460), outside body.
     const src = 'BT 10 0 0 10 50 520 Tm (a) Tj 0 -6 Td (b) Tj ET';

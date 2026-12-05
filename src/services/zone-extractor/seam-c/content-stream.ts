@@ -34,10 +34,22 @@ export interface McidAssignment {
   zoneIndex: number;
 }
 
+/** What text one zone received on the page: run counts by font size (rounded to 0.5 pt), baselines, glyphs. */
+export interface ZoneTextStats {
+  sizes: Map<number, number>;
+  baselines: number[];
+  glyphs: number;
+}
+
 export interface TagResult {
   content: string;
   assignments: McidAssignment[];
+  /** Per zone index: the text it received. */
+  zoneText: Map<number, ZoneTextStats>;
 }
+
+/** Font size rounded to the 0.5 pt bins size histograms use. */
+export const sizeBin = (size: number): number => Math.round(size * 2) / 2;
 
 interface Token {
   /** number | string | hex | name | op | arr | dict | comment */
@@ -113,6 +125,13 @@ function matMul(m1: Mat, m2: Mat): Mat {
     m1[4] * m2[0] + m1[5] * m2[2] + m2[4], m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
   ];
 }
+/** The device-space box an image (the unit square under the CTM) covers. */
+function unitSquareBox(m: Mat): [number, number, number, number] {
+  const xs = [m[4], m[0] + m[4], m[2] + m[4], m[0] + m[2] + m[4]];
+  const ys = [m[5], m[1] + m[5], m[3] + m[5], m[1] + m[3] + m[5]];
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
 /** Where an image (the unit square under the CTM) is centred. */
 function unitSquareCenter(m: Mat): [number, number] {
   return [0.5 * m[0] + 0.5 * m[2] + m[4], 0.5 * m[1] + 0.5 * m[3] + m[5]];
@@ -134,11 +153,17 @@ interface TextShow {
   splitAt: number | null;
   /** the show's string operand(s), decoded to bytes (one char per byte) -- compared, never read as text. */
   raw: string;
+  /** rough glyph count (see glyphCount). */
+  glyphs: number;
 }
 
 interface TextObject { start: number; end: number; shows: TextShow[]; }
 
-interface WalkUnit { start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject; }
+interface WalkUnit {
+  start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject;
+  /** an image's device-space box [x0, y0, x1, y1]. */
+  box?: [number, number, number, number];
+}
 
 /** A literal (`(...)`) or hex (`<...>`) string token's bytes, one char per byte. */
 function stringBytes(o: Token): string {
@@ -244,7 +269,8 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
           // device size of the text's vertical unit, whatever the rotation
           const scale = Math.hypot(m[2], m[3]);
           const size = Math.abs(fontSize) * scale || scale;
-          obj.shows.push({ x, y, size, endX: x + glyphCount(operands) * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands) });
+          const glyphs = glyphCount(operands);
+          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs });
           if (depth === 0) splitAt = nextStart;
         }
         break;
@@ -263,7 +289,7 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
         // XObject paint. Position = the unit square [0,1]² transformed by the CTM.
         const start = operands.length ? operands[operands.length - 1].start : tk.start; // include the /Name
         const [cx, cy] = unitSquareCenter(ctm);
-        units.push({ start, end: tk.end, kind: 'image', x: cx, y: cy });
+        units.push({ start, end: tk.end, kind: 'image', x: cx, y: cy, box: unitSquareBox(ctm) });
         break;
       }
       case 'sh': {                                         // shading fill → Artifact
@@ -280,7 +306,7 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
         const eim = /\sEI\b/.exec(content.slice(from));
         const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
         const [cx, cy] = unitSquareCenter(ctm);
-        units.push({ start: tk.start, end: eiEnd, kind: 'image', x: cx, y: cy });
+        units.push({ start: tk.start, end: eiEnd, kind: 'image', x: cx, y: cy, box: unitSquareBox(ctm) });
         while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;   // skip the binary
         break;
       }
@@ -327,12 +353,31 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
 }
 
 /** Images bind only to a FIGURE zone they sit inside; otherwise they're Artifacts. */
-function figureFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
-  for (const b of bands) {
-    if (b.tag === 'Figure' && !b.isArtifact &&
-        x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+/** When an image's centre is in no figure box, it joins the figure box it
+ *  overlaps by at least this share of the SMALLER of the two areas -- e.g. a
+ *  small label box on a corner of a large image. (Measured against the image
+ *  alone it could never reach 50%: a box that misses the centre covers at
+ *  most half of it.) */
+const IMAGE_FIGURE_OVERLAP = 0.5;
+
+function figureFor(bands: ZoneBand[], x: number, y: number, box?: [number, number, number, number]): ZoneBand | null {
+  const figures = bands.filter((b) => b.tag === 'Figure' && !b.isArtifact);
+  for (const b of figures) {
+    if (x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
   }
-  return null;
+  if (!box) return null;
+  const imageArea = (box[2] - box[0]) * (box[3] - box[1]);
+  if (!(imageArea > 0)) return null;
+  let best: ZoneBand | null = null;
+  let bestShare = IMAGE_FIGURE_OVERLAP;
+  for (const b of figures) {
+    const w = Math.min(box[2], b.xRight) - Math.max(box[0], b.xLeft);
+    const h = Math.min(box[3], b.yTop) - Math.max(box[1], b.yBottom);
+    const smaller = Math.min(imageArea, (b.xRight - b.xLeft) * (b.yTop - b.yBottom));
+    const share = w > 0 && h > 0 && smaller > 0 ? (w * h) / smaller : 0;
+    if (share >= bestShare) { best = b; bestShare = share; }
+  }
+  return best;
 }
 
 /** Each show's zone; a show inside the source's own marked content keeps the
@@ -375,6 +420,15 @@ export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneT
     }
   }
   return out;
+}
+
+/** Text runs on this page by font size (0.5 pt bins): for the document's body size. */
+export function textSizeHistogram(content: string, into: Map<number, number> = new Map()): Map<number, number> {
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    for (const s of u.obj.shows) into.set(sizeBin(s.size), (into.get(sizeBin(s.size)) ?? 0) + 1);
+  }
+  return into;
 }
 
 export interface UnzonedTextLine {
@@ -434,8 +488,9 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
 
   interface Unit { start: number; end: number; band: ZoneBand | null; whole: boolean; }
   const units: Unit[] = [];
+  const zoneText = new Map<number, ZoneTextStats>();
   for (const w of walkContent(content, tokens)) {
-    if (w.kind === 'image') { units.push({ start: w.start, end: w.end, band: figureFor(bands, w.x, w.y), whole: true }); continue; }
+    if (w.kind === 'image') { units.push({ start: w.start, end: w.end, band: figureFor(bands, w.x, w.y, w.box), whole: true }); continue; }
     if (w.kind === 'path' || !w.obj || w.obj.shows.length === 0) { units.push({ start: w.start, end: w.end, band: null, whole: true }); continue; }
 
     const shows = w.obj.shows;
@@ -443,12 +498,24 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
     const key = (b: ZoneBand | null): string => (b ? `${b.zoneIndex}` : 'none');
     const segs: Unit[] = [];
     let seg: Unit = { start: w.start, end: w.end, band: zoned[0], whole: false };
+    const count = (i: number): void => {
+      if (!seg.band) return;
+      const st = zoneText.get(seg.band.zoneIndex) ?? { sizes: new Map<number, number>(), baselines: [], glyphs: 0 };
+      const bin = sizeBin(shows[i].size);
+      st.sizes.set(bin, (st.sizes.get(bin) ?? 0) + 1);
+      st.baselines.push(shows[i].y);
+      st.glyphs += shows[i].glyphs;
+      zoneText.set(seg.band.zoneIndex, st);
+    };
+    count(0);
     for (let i = 1; i < shows.length; i++) {
       const at = shows[i].splitAt;
-      if (at === null || key(zoned[i]) === key(seg.band)) continue;
-      seg.end = at;
-      segs.push(seg);
-      seg = { start: at, end: w.end, band: zoned[i], whole: false };
+      if (at !== null && key(zoned[i]) !== key(seg.band)) {
+        seg.end = at;
+        segs.push(seg);
+        seg = { start: at, end: w.end, band: zoned[i], whole: false };
+      }
+      count(i);
     }
     segs.push(seg);
     if (segs.length === 1) segs[0].whole = true;
@@ -500,5 +567,5 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
   let out = content;
   for (const ins of insertions) out = out.slice(0, ins.offset) + ins.text + out.slice(ins.offset);
 
-  return { content: out, assignments };
+  return { content: out, assignments, zoneText };
 }

@@ -4,7 +4,7 @@ import {
 } from 'pdf-lib';
 import { synthesizeReadingOrder, type OrderableZone } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
-import { tagContentStream, findUnzonedTextLines, zoneTexts, type ZoneBand, type UnzonedTextLine } from './content-stream';
+import { tagContentStream, findUnzonedTextLines, zoneTexts, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
@@ -38,6 +38,8 @@ export interface BuildResult {
   unzonedParagraphZones: number;
   /** Section-header zones in a page band whose text recurs as a running head, tagged as Artifacts. */
   runningHeadZones: number;
+  /** Figure zones holding body-text prose and no image, tagged P instead. */
+  proseFigures: number;
 }
 
 type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
@@ -309,12 +311,43 @@ export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone
   return out;
 }
 
+/** The document's body font size: the size most of its text runs are set in (0.5 pt bins). */
+function documentBodySize(doc: PDFDocument): number {
+  const hist = new Map<number, number>();
+  for (const page of doc.getPages()) {
+    const content = pageContent(doc, page.node);
+    if (content !== null) textSizeHistogram(content, hist);
+  }
+  let best = 0;
+  let bestCount = 0;
+  for (const [size, count] of hist) if (count > bestCount || (count === bestCount && size < best)) { best = size; bestCount = count; }
+  return best;
+}
+
+// A Figure with no image is prose, not a diagram of positioned text (#886),
+// when most of its text runs are at body size and it is more than one short
+// line: two or more lines, or about 12+ words (~60 glyphs).
+const PROSE_MIN_LINES = 2;
+const PROSE_MIN_GLYPHS = 60;
+
+export function isBodyProse(stats: ZoneTextStats | undefined, bodySize: number): boolean {
+  if (!stats || !(bodySize > 0)) return false;
+  let total = 0;
+  let body = 0;
+  for (const [size, n] of stats.sizes) { total += n; if (Math.abs(size - bodySize) <= 0.5) body += n; }
+  if (total === 0 || body * 2 <= total) return false;
+  const ys = [...stats.baselines].sort((a, b) => b - a);
+  let lines = ys.length ? 1 : 0;
+  for (let i = 1; i < ys.length; i++) if (ys[i - 1] - ys[i] > bodySize * 0.5) lines++;
+  return lines >= PROSE_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS;
+}
+
 export function buildStructTreeFromZones(
   doc: PDFDocument,
   detectedZones: OrderableZone[],
   lang = 'en-US',
 ): BuildResult {
-  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0 };
+  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0 };
 
   // Seam C only tags GENUINELY untagged PDFs. Running on a doc that already has a
   // /StructTreeRoot (and existing MCID marked content) would create duplicate /
@@ -350,6 +383,9 @@ export function buildStructTreeFromZones(
 
   // ── 2c: tag each page's content stream, collect zone → { pageIdx, mcids }
   const zoneMcids = new Map<number, { pageIdx: number; mcids: number[] }>(); // key = zone index
+  // Figure zones whose content is body-text prose with no image, tagged P instead (key = zone index).
+  const proseFigureZones = new Set<number>();
+  const bodySize = documentBodySize(doc);
   const parentTree = new Map<number, PDFRef[]>();     // pageIdx → [elemRef by mcid]
 
   const zonesByPage = new Map<number, OrderableZone[]>();
@@ -390,7 +426,7 @@ export function buildStructTreeFromZones(
       // zones-only loop already had for any page with no detected zones.
       continue;
     }
-    const { content: initiallyTagged, assignments } = tagContentStream(content, bands, 0);
+    const { content: initiallyTagged, assignments, zoneText } = tagContentStream(content, bands, 0);
 
     // Real bug, 2026-11-25 (see git log): tagContentStream assigns an MCID
     // to a zone whenever ANY marked content falls inside its bbox -- but
@@ -424,7 +460,13 @@ export function buildStructTreeFromZones(
       const shouldDemote =
         (!hasImageOrVector && combinedText.length === 0) ||
         (isFigureZone && !hasImageOrVector && looksLikeProductionStamp(combinedText));
-      if (!shouldDemote) continue;
+      if (!shouldDemote) {
+        if (isFigureZone && !hasImageOrVector && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
+          for (const m of mcids) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
+          proseFigureZones.add(zoneIndex);
+        }
+        continue;
+      }
       droppedZoneIndexes.add(zoneIndex);
       for (const m of mcids) {
         const retag = retagMcidToArtifact(tagged2, m);
@@ -518,9 +560,10 @@ export function buildStructTreeFromZones(
           // end-to-end in production). Drop the zone instead.
           return null;
         }
-        const { ref, dict } = makeElem(node.tag, parentRef);
+        const tag = node.tag === 'Figure' && proseFigureZones.has(meta.index) ? 'P' : node.tag;
+        const { ref, dict } = makeElem(tag, parentRef);
         bindLeaf(ref, dict, node.zone);
-        if (node.tag === 'Figure' || node.tag === 'Formula') setLayoutBBox(dict, node.zone);
+        if (tag === 'Figure' || tag === 'Formula') setLayoutBBox(dict, node.zone);
         return ref;
       }
       case 'table': {
@@ -623,5 +666,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, proseFigures: proseFigureZones.size };
 }

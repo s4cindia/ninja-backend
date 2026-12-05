@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, StandardFonts, PDFName, PDFDict, PDFBool, PDFString, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import { buildStructTreeFromZones, groupUnzonedLines, zoneToDevice } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { buildStructTreeFromZones, groupUnzonedLines, zoneToDevice, isBodyProse } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
 import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
@@ -133,7 +133,11 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   });
 
   it('sets an /A /BBox on Figure elements (region for downstream crop/alt)', async () => {
-    const doc = await PDFDocument.load(await makeUntaggedPdf());
+    // A diagram label (one short line) -- a Figure, not prose.
+    const src = await PDFDocument.create();
+    const pg = src.addPage([400, 600]);
+    pg.drawText('Fig. 1', { x: 60, y: 460, size: 8, font: await src.embedFont(StandardFonts.Helvetica) });
+    const doc = await PDFDocument.load(await src.save());
     buildStructTreeFromZones(doc, [{ pageNumber: 1, bbox: { x: 50, y: 100, w: 200, h: 80 }, zoneType: 'figure' }]);
     const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot'))) as PDFDict;
     let figureBBox: unknown = null;
@@ -290,7 +294,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   it('is a no-op for a PDF with no zones', async () => {
     const doc = await PDFDocument.load(await makeUntaggedPdf());
     const result = buildStructTreeFromZones(doc, []);
-    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0 });
+    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0 });
     expect(doc.catalog.get(PDFName.of('StructTreeRoot'))).toBeFalsy();
   });
 });
@@ -469,5 +473,51 @@ describe('buildStructTreeFromZones: running heads the detector labelled section-
     const { result, headings } = await book([1, 2, 3, 4, 5, 6].map(() => ({ head: 'Section Opening', headY: 450 })));
     expect(result.runningHeadZones).toBe(0);
     expect(headings).toBe(6);
+  });
+});
+
+describe('a Figure box over body text with no image (detector false positive)', () => {
+  async function page(figureLines: string[], figureSize: number) {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const pg = doc.addPage([400, 600]);
+    // Body text sets the document's body size (11 pt).
+    [0, 1, 2, 3, 4, 5].forEach((i) => pg.drawText(`Ordinary body text line number ${i}.`, { x: 50, y: 300 - i * 14, size: 11, font }));
+    figureLines.forEach((t, i) => pg.drawText(t, { x: 50, y: 500 - i * 14, size: figureSize, font }));
+    const loaded = await PDFDocument.load(await doc.save());
+    const result = buildStructTreeFromZones(loaded, [
+      { pageNumber: 1, zoneType: 'figure', bbox: { x: 40, y: 85, w: 320, h: 20 + figureLines.length * 14 } },
+      { pageNumber: 1, zoneType: 'paragraph', bbox: { x: 40, y: 285, w: 320, h: 90 } },
+    ]);
+    const { tree } = await serializeStructTreeAsync((await loaded.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
+    return { result, tags: (tree[0].children || []).map((c) => c.tag) };
+  }
+
+  it('tags two or more lines of body-size text as P', async () => {
+    const { result, tags } = await page(['A paragraph the detector boxed', 'as a figure, in body type.'], 11);
+    expect(result.proseFigures).toBe(1);
+    expect(tags).not.toContain('Figure');
+  });
+
+  it('keeps one short body-size line as a Figure (a diagram label, #886)', async () => {
+    const { result, tags } = await page(['Low cost vs differentiation'], 11);
+    expect(result.proseFigures).toBe(0);
+    expect(tags).toContain('Figure');
+  });
+
+  it('keeps small-type labels as a Figure, however many lines', async () => {
+    const { result, tags } = await page(['Input', 'Process', 'Output'], 7);
+    expect(result.proseFigures).toBe(0);
+    expect(tags).toContain('Figure');
+  });
+});
+
+describe('isBodyProse', () => {
+  const stats = (sizes: Array<[number, number]>, baselines: number[], glyphs: number) => ({ sizes: new Map(sizes), baselines, glyphs });
+  it('one long body-size line (12+ words) is prose', () => {
+    expect(isBodyProse(stats([[11, 1]], [500], 70), 11)).toBe(true);
+  });
+  it('mostly small text is not prose', () => {
+    expect(isBodyProse(stats([[11, 1], [7, 3]], [500, 480, 460, 440], 80), 11)).toBe(false);
   });
 });
