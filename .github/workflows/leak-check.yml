@@ -29,5 +29,6 @@ jobs:
         run: npx tsx scripts/leak-check/scan.ts
         env:
           LEAK_NAME_HASHES: ${{ secrets.LEAK_NAME_HASHES }}
+          LEAK_CHECK_HMAC_KEY: ${{ secrets.LEAK_CHECK_HMAC_KEY }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
