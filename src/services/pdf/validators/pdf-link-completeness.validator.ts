@@ -30,9 +30,10 @@
  */
 
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
 import { AuditIssue } from '../../audit/base-audit.service';
 import { PdfParseResult, PdfLink } from '../pdf-comprehensive-parser.service';
+import { pdfModifierService } from '../pdf-modifier.service';
 import { logger } from '../../../lib/logger';
 
 // Matches a URL starting at a word boundary. Excludes whitespace and common
@@ -209,6 +210,13 @@ class PdfLinkCompletenessValidator {
           indexEntriesWithPageRefs += found.length;
           for (const text of found) {
             if (indexExamples.length < 5) indexExamples.push({ page: page.pageNumber, text });
+          }
+        }
+
+        if (parsed.parsedPdf?.pdfLibDoc) {
+          for (const annot of pdfModifierService.findLinksMissingContents(parsed.parsedPdf.pdfLibDoc, page.pageNumber)) {
+            const issue = this.createLinkMissingContentsIssue(annot, page.pageNumber, page.width, page.height);
+            if (issue) issues.push(issue);
           }
         }
       } catch (error) {
@@ -492,6 +500,64 @@ class PdfLinkCompletenessValidator {
         pageWidth,
         pageHeight,
       },
+    };
+  }
+
+  /**
+   * MATTERHORN-28-004 ("An annotation, other than of subtype Widget, does
+   * not have a Contents entry and does not have an alternative
+   * description"), for an EXISTING /Link annotation -- distinct from every
+   * other issue code in this file, which is about text that never became a
+   * real link at all. Previously only ever surfaced by pdfa11y (an optional
+   * external validator, see ai-analysis.service.ts's LINK_MISSING_
+   * DESCRIPTION_CODES), which is not configured in this platform's own
+   * staging environment -- confirmed via grep, no PDFA11Y_PATH anywhere
+   * under infrastructure/ -- so this class of defect was never detected at
+   * all on a real job, only when pdfa11y happened to be run locally.
+   * Native detection closes that gap unconditionally. Reuses
+   * pdfModifierService.findLinksMissingContents for the actual "/Contents
+   * missing" predicate (the SAME helper the apply side already uses for its
+   * own bbox-less single-candidate fallback) so detection and apply can
+   * never disagree about which links qualify -- this method only adds a
+   * real boundingBox (from the annotation's own /Rect) so multiple
+   * undescribed links on the same page can still be told apart positionally
+   * by setLinkAltText's own positional-match branch, rather than every page
+   * with more than one needing the bbox-less "exactly 1 candidate" fallback
+   * to decline all of them. Returns null (no /Rect, or a malformed one) --
+   * same "decline rather than guess" convention as the rest of this file;
+   * a Link this can't position is still reachable via the bbox-less
+   * fallback at apply time regardless.
+   */
+  private createLinkMissingContentsIssue(annot: PDFDict, pageNumber: number, pageWidth: number, pageHeight: number): AuditIssue | null {
+    const rect = annot.get(PDFName.of('Rect'));
+    if (!(rect instanceof PDFArray) || rect.size() !== 4) return null;
+    const coords = [0, 1, 2, 3].map((idx) => {
+      const n = rect.get(idx);
+      return n instanceof PDFNumber ? n.asNumber() : null;
+    });
+    if (coords.some((n) => n === null)) return null;
+    const [llx, lly, urx, ury] = coords as number[];
+
+    // PDF /Rect is bottom-left-origin; boundingBox is top-left-origin --
+    // same y-flip idiom setLinkAltText's own positional-match branch
+    // inverts (pdf-modifier.service.ts).
+    const box: Box = { x: llx, y: pageHeight - ury, width: urx - llx, height: ury - lly };
+
+    return {
+      id: `link-completeness-${++this.issueCounter}`,
+      source: 'link-completeness-validator',
+      severity: 'serious',
+      code: 'MATTERHORN-28-004',
+      message: 'Link annotation has no accessible description (/Contents) and no alternative description',
+      wcagCriteria: ['1.3.1', '4.1.2'],
+      matterhornCheckpoint: '28-004',
+      matterhornHow: 'M',
+      location: `Page ${pageNumber} at (${Math.round(box.x)}, ${Math.round(box.y)})`,
+      category: 'links',
+      suggestion:
+        'Set the link annotation\'s /Contents to a meaningful accessible description of its destination (e.g. "Link to https://example.com" or "Link to page 12").',
+      pageNumber,
+      boundingBox: { ...box, pageWidth, pageHeight },
     };
   }
 

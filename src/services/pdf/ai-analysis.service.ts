@@ -467,14 +467,49 @@ function stripRedundantAltTextPrefix(altText: string | undefined): string | null
   return rest.length > 0 ? rest : null;
 }
 const LINK_CODES = new Set(['LINK-NOT-DESCRIPTIVE', 'LINK-URL-AS-TEXT', 'LINK-GENERIC-TEXT']);
-// pdfa11y-sourced (UA-28-025 -> 28-004): a Link annotation with neither a
-// /Contents entry nor an /Alt on its enclosing structure element -- no
-// visible link text at all, as opposed to LINK_CODES' "text exists but is
-// low-quality" issues. Routed through analyzeLinkText too (it falls back to
-// resolving the real annotation directly when issue.context has no "Link
-// text:"/"URL:" pattern to extract -- pdfa11y's own context is a
-// struct_path, not that format) so both share one 'link-text' dispatch.
+// A Link annotation with neither a /Contents entry nor an /Alt on its
+// enclosing structure element -- no visible link text at all, as opposed
+// to LINK_CODES' "text exists but is low-quality" issues. Routed through
+// analyzeLinkMissingContents, NOT analyzeLinkText -- the destination (a
+// URI's own host/path, or an internal GoTo's own target page number) is
+// already fully known from the annotation itself, so a deterministic
+// description is both exact and free, unlike LINK_CODES' AI-drafted guess
+// at replacement wording for already-present-but-low-quality text. Both
+// still write through the same 'link-text'/setLinkAltText apply path.
 const LINK_MISSING_DESCRIPTION_CODES = new Set(['MATTERHORN-28-004']);
+
+/** "Link to example.com/some/path" -- host + non-root path only, no query/fragment/credentials (those describe a request, not a destination). Falls back to the raw URI verbatim for anything `new URL` can't parse, or whose scheme has no real host (e.g. mailto:, tel:). */
+function buildUriLinkDescription(uri: string): string {
+  try {
+    const parsed = new URL(uri);
+    if (!parsed.host) return `Link to ${uri}`;
+    const path = parsed.pathname === '/' ? '' : parsed.pathname;
+    return `Link to ${parsed.host}${path}`;
+  } catch {
+    return `Link to ${uri}`;
+  }
+}
+
+/**
+ * "Link to <filename>" when the filename itself reads as a real word/title,
+ * else a generic "Link to companion title" fallback. Real-corpus check
+ * (T6, anonymized): a cross-reference's own /GoToR target filename there is
+ * a bare product/ISBN-style code (digit-heavy, no real word in it at all)
+ * -- confirmed digit-heavy and word-free, classification only, the literal
+ * value was never logged or committed, per this repo's standing rule on
+ * real corpus content. Surfacing a code like that verbatim as a link's own
+ * accessible description would read to a screen-reader user as noise, not
+ * a destination -- the generic fallback is honest about what's known (a
+ * companion title exists) without claiming a readable name that isn't
+ * there.
+ */
+function buildExternalFileLinkDescription(fileName: string): string {
+  const stem = fileName.replace(/\.pdf$/i, '');
+  const digitRatio = (stem.match(/\d/g)?.length ?? 0) / Math.max(stem.length, 1);
+  const hasWord = /[a-zA-Z]{3,}/.test(stem);
+  if (digitRatio >= 0.5 || !hasWord) return 'Link to companion title';
+  return `Link to ${fileName}`;
+}
 const FORM_CODES = new Set(['FORM-FIELD-NO-LABEL', 'FORM-FIELD-MISSING-TOOLTIP']);
 // BOOKMARK-MISSING-FRONT-MATTER (QC Theme C3) takes the same 'bookmark-generate'
 // route: the generated outline covers front matter before the first heading.
@@ -3439,14 +3474,19 @@ class AiAnalysisService {
 
     if (LINK_CODES.has(code)) {
       if (config.linkTextMode === 'disabled') return null;
-      if (!page || !parsed.parsedPdf) return null;
-      return this.analyzeLinkText(issue, page, config.linkTextMode, parsed.parsedPdf.pdfLibDoc);
+      if (!page) return null;
+      return this.analyzeLinkText(issue, page, config.linkTextMode);
     }
 
     if (LINK_MISSING_DESCRIPTION_CODES.has(code)) {
+      // 'disabled' still fully opts a tenant out of link-related
+      // remediation, same as LINK_CODES above -- but otherwise this never
+      // reads config.linkTextMode's guidance-only/apply-to-pdf choice: see
+      // analyzeLinkMissingContents' own doc comment for why this one is
+      // always apply-to-pdf.
       if (config.linkTextMode === 'disabled') return null;
-      if (!page || !parsed.parsedPdf) return null;
-      return this.analyzeLinkText(issue, page, config.linkTextMode, parsed.parsedPdf.pdfLibDoc);
+      if (!issue.pageNumber || !parsed.parsedPdf) return null;
+      return this.analyzeLinkMissingContents(issue, parsed.parsedPdf.pdfLibDoc);
     }
 
     if (FORM_CODES.has(code)) {
@@ -5266,34 +5306,89 @@ class AiAnalysisService {
     return match.confidence;
   }
 
+  /**
+   * MATTERHORN-28-004 (a Link annotation with no /Contents at all):
+   * deterministic, not AI-drafted. Adding a description to a link that
+   * currently has none changes no visible text and carries no creative
+   * judgment call -- the link's own destination (a URI's host/path, or an
+   * internal GoTo's own target page number, both already fully known from
+   * the annotation itself) already says everything a human reviewer would
+   * need. Unlike analyzeLinkText's LINK_CODES case (replacement wording for
+   * text that's already present but low-quality, which genuinely needs a
+   * judgment call), there's nothing here for Gemini to add except cost and
+   * a non-exact paraphrase -- so this always returns confidence 1.0 and
+   * applyMode 'apply-to-pdf', independent of the tenant's own linkTextMode
+   * guidance-only/apply-to-pdf choice (still gated by 'disabled' at the
+   * call site, same as LINK_CODES).
+   */
+  private analyzeLinkMissingContents(issue: AuditIssue, doc: PDFDocument): AiSuggestionResult | null {
+    if (issue.pageNumber === undefined) return null;
+
+    // pdf-link-completeness.validator.ts attaches a real boundingBox (from
+    // the annotation's own /Rect) to every issue it creates, so most pages
+    // with several undescribed links can still be resolved exactly --
+    // matches setLinkAltText's own positional-match branch at apply time
+    // (pdf-modifier.service.ts), so analysis and apply can never disagree
+    // about which link is being described. Only falls back to the
+    // bbox-less "exactly 1 candidate on the page" heuristic when there's no
+    // boundingBox to match against at all (a malformed /Rect the validator
+    // itself already declined to build one from).
+    if (issue.boundingBox) {
+      const annot = pdfModifierService.matchUndescribedLinkByPosition(doc, issue.pageNumber, issue.boundingBox);
+      if (!annot) {
+        logger.info(`[AiAnalysis] analyzeLinkMissingContents: no close/unambiguous positional match on page ${issue.pageNumber} -- declining`);
+        return null;
+      }
+      return this.buildLinkMissingContentsResult(doc, annot, issue.pageNumber);
+    }
+
+    const candidates = pdfModifierService.findLinksMissingContents(doc, issue.pageNumber);
+    if (candidates.length !== 1) {
+      logger.info(`[AiAnalysis] analyzeLinkMissingContents: ${candidates.length} undescribed Link annotation(s) on page ${issue.pageNumber}, no position data -- declining (need exactly 1)`);
+      return null;
+    }
+    return this.buildLinkMissingContentsResult(doc, candidates[0], issue.pageNumber);
+  }
+
+  private buildLinkMissingContentsResult(doc: PDFDocument, annot: PDFDict, pageNumber: number): AiSuggestionResult | null {
+    const uri = pdfModifierService.getLinkUri(doc, annot);
+    let description: string | null;
+    if (uri) {
+      description = buildUriLinkDescription(uri);
+    } else {
+      const destPage = pdfModifierService.getLinkDestinationPageNumber(doc, annot);
+      if (destPage !== null) {
+        description = `Link to page ${destPage}`;
+      } else {
+        const externalFile = pdfModifierService.getLinkExternalFileName(doc, annot);
+        description = externalFile ? buildExternalFileLinkDescription(externalFile) : null;
+      }
+    }
+    if (!description) {
+      logger.info(`[AiAnalysis] analyzeLinkMissingContents: could not resolve a destination for the Link annotation on page ${pageNumber} -- declining`);
+      return null;
+    }
+
+    return {
+      suggestionType: 'link-text',
+      value: description,
+      guidance: `Sets the link's accessible description to "${description}" (derived from its own destination, no visible text changed)`,
+      confidence: 1.0,
+      rationale: 'Destination-derived, not AI-drafted -- the link\'s own URI host/path, internal target page number, or cross-reference file name is already fully known, so no guess is needed',
+      model: 'rule-based',
+      applyMode: 'apply-to-pdf',
+    };
+  }
+
   private async analyzeLinkText(
     issue: AuditIssue,
     page: PdfPage,
-    mode: 'guidance-only' | 'apply-to-pdf',
-    doc: PDFDocument
+    mode: 'guidance-only' | 'apply-to-pdf'
   ): Promise<AiSuggestionResult | null> {
     const linkTextMatch = issue.context?.match(/Link text: "([^"]+)"/);
     const urlMatch = issue.context?.match(/URL: "([^"]+)"/);
     const linkText = linkTextMatch?.[1] ?? '';
-    let url = urlMatch?.[1] ?? '';
-
-    // pdfa11y-sourced issues (MATTERHORN-28-004) carry no "Link text:"/
-    // "URL:" context string -- their own context is a struct_path instead.
-    // Fall back to resolving the real annotation directly: the same
-    // single-candidate resolution setLinkAltText's own bbox-less fallback
-    // uses at apply time (pdf-modifier.service.ts), so analysis and apply
-    // can never disagree about which link is being described. Declines
-    // (returns null) whenever that resolution isn't exactly 1 candidate --
-    // same "refuse to guess" discipline as every positional match in this
-    // file.
-    if (!url && !linkText && issue.pageNumber !== undefined) {
-      const candidates = pdfModifierService.findLinksMissingContents(doc, issue.pageNumber);
-      if (candidates.length !== 1) {
-        logger.info(`[AiAnalysis] analyzeLinkText: ${candidates.length} undescribed Link annotation(s) on page ${issue.pageNumber} -- declining (need exactly 1)`);
-        return null;
-      }
-      url = pdfModifierService.getLinkUri(doc, candidates[0]) ?? '';
-    }
+    const url = urlMatch?.[1] ?? '';
 
     const surroundingText = page.content
       .map(c => c.text)
