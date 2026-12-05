@@ -41,6 +41,7 @@ import prisma from '../../../../src/lib/prisma';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { remediationCycleHistoryService } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { logger } from '../../../../src/lib/logger';
@@ -89,6 +90,30 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
       expect.objectContaining({ jobId: 'job-1', cycleNumber: 5, action: 'apply_fixes', source: 'apply_all', status: 'completed', appliedCount: 1, failedCount: 0 })
     );
+  });
+
+  it('ends a decorative retag refused for a Figure with its own text as not-applicable, without writing an empty /Alt', async () => {
+    const reason = 'Figure has text of its own (MCID 3 on page 7), so it is kept tagged (declining to overwrite automatically)';
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'issue-1', suggestionType: 'alt-text-decorative', value: null, element: 'img_p7_0_Im0' },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+    // The module is auto-mocked; this predicate needs its real behavior.
+    vi.mocked(isDecorativeFigureHasText).mockImplementation((e) => e?.startsWith('Figure has text of its own') ?? false);
+    vi.mocked(pdfStructureWriterService.retagDecorativeFigureAsArtifact).mockReturnValue(
+      { issueId: 'issue-1', success: false, before: 'unknown', after: 'unknown', error: reason } as any,
+    );
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+    expect(pdfModifierService.setAltText).not.toHaveBeenCalled();
+    expect(result.failed).toBe(0);
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: reason }),
+    }));
   });
 
   it('applies suggestions in deterministic page order (by issueFingerprint), regardless of the order the DB query returned them in', async () => {

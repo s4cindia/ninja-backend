@@ -171,6 +171,13 @@ const FOOTNOTE_LABEL_PATTERN = /^\d+[.)]?$/;
  *  and keeps it; generateBookmarksFromHeadings is the only writer that
  *  replaces /Outlines. */
 export const NINJA_OUTLINE_MARK = PDFName.of('NinjaGenerated');
+
+/** retagDecorativeFigureAsArtifact's error prefix when the Figure's own
+ *  marked content carries text. Callers check it so they don't fall back to
+ *  an empty /Alt, which hides the same text just as an Artifact would. */
+export const DECORATIVE_FIGURE_HAS_TEXT = 'Figure has text of its own';
+export const isDecorativeFigureHasText = (error: string | undefined): boolean =>
+  error?.startsWith(DECORATIVE_FIGURE_HAS_TEXT) ?? false;
 /** Title of the bookmark that covers front matter before the first heading,
  *  when the document has no real title of its own. */
 const FRONT_MATTER_TITLE = 'Front Matter';
@@ -4156,6 +4163,18 @@ export class PdfStructureWriterService {
     if (!span) {
       return { issueId, success: false, before: 'unknown', after: 'unknown', error: `No BDC sequence found opening MCID ${mcid} on page ${pageNumber}` };
     }
+    // The decorative verdict is about the image alone; text drawn inside the
+    // same marked content (labels over a picture) is real content, and an
+    // Artifact would hide it from assistive technology. QC T2 p230-232:
+    // 57 labels hidden this way.
+    if (extractMcidText(content, mcid).trim().length > 0) {
+      return {
+        issueId, success: false, before: 'unknown', after: 'unknown',
+        // Carries ai-analysis.service.ts's isDeclinedExistingOverwrite marker,
+        // so both apply paths end the suggestion not-applicable, not failed.
+        error: `${DECORATIVE_FIGURE_HAS_TEXT} (MCID ${mcid} on page ${pageNumber}), so it is kept tagged (declining to overwrite automatically)`,
+      };
+    }
 
     // Resolve this page's own per-page /ParentTree value array BEFORE any
     // mutation -- same "resolve everything first" discipline as
@@ -4200,6 +4219,31 @@ export class PdfStructureWriterService {
       success: true,
       before: 'Figure with an empty /Alt (decorative, PAC flags empty as missing)',
       after: `Retagged as /Artifact (MCID ${mcid} removed from the structure tree and /ParentTree)`,
+    };
+  }
+
+  /**
+   * Text drawn inside the marked content of the Figure that holds this image.
+   * `hasText`: any non-blank text show (extractMcidText -- the same test
+   * retagDecorativeFigureAsArtifact refuses on, so it counts text that can't
+   * be decoded). `text`: the readable part (extractReadableTextInSpan,
+   * fragments space-joined, whitespace collapsed), '' when none decodes.
+   * Lets the suggestion step keep a "decorative" verdict, made from the image
+   * alone, from hiding labels drawn over it.
+   */
+  figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string } {
+    const none = { hasText: false, text: '' };
+    const pageMatch = imageId.match(/^img_p(\d+)_/);
+    if (!pageMatch) return none;
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId);
+    if (!figureDict) return none;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    if (mcids.length === 0) return none;
+    const content = decodePageContent(doc, parseInt(pageMatch[1], 10));
+    if (content === null) return none;
+    return {
+      hasText: mcids.some((m) => extractMcidText(content, m).trim().length > 0),
+      text: mcids.map((m) => this.extractReadableTextInSpan(content, m)).join(' ').replace(/\s+/g, ' ').trim(),
     };
   }
 

@@ -37,6 +37,7 @@ vi.mock('../../../../src/services/ai/gemini.service', () => ({
 
 import { decodePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
+import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 
 // dispatchIssue is private; exercise via cast, same pattern as every other
 // *-routing.test.ts in this suite.
@@ -198,5 +199,47 @@ describe('dispatchIssue: text-only Figure grounded alt text (Rule 2)', () => {
     expect(res).not.toBeNull();
     expect(res!.suggestionType).toBe('drop-empty-figure-fix');
     expect(geminiService.generateWithSchema).not.toHaveBeenCalled();
+  });
+});
+
+describe('dispatchIssue: a decorative verdict on an image Figure with its own text', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const imageIssue = (): AuditIssue => figureIssue({ id: 'alt-img-1', element: 'img_p1_0_Im0', boundingBox: undefined });
+  const imageById = () => new Map([['img_p1_0_Im0', { id: 'img_p1_0_Im0', pageNumber: 1, base64: 'ZmFrZQ==', mimeType: 'image/png' }]]);
+  const decorative = { suggestionType: 'alt-text-decorative', confidence: 0.9, rationale: 'ornamental', model: 'gemini-flash', applyMode: 'apply-to-pdf' };
+  const run = (issue: AuditIssue) =>
+    svc.dispatchIssue(issue, buildParsed(), CONFIG, imageById(), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'original.pdf', async () => undefined);
+
+  it('grounds alt text in the labels drawn inside the Figure instead of hiding them', async () => {
+    vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: 'Source Tributary Main channel Delta' });
+
+    const res = await run(imageIssue());
+
+    expect(res).not.toBeNull();
+    expect(res!.suggestionType).toBe('alt-text-grounded-text-only-literal');
+    expect(res!.value).toBe('Source Tributary Main channel Delta');
+  });
+
+  it('keeps the decorative verdict when the Figure has no text of its own', async () => {
+    vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: false, text: '' });
+
+    const res = await run(imageIssue());
+
+    expect(res!.suggestionType).toBe('alt-text-decorative');
+    expect(res!.applyMode).toBe('apply-to-pdf');
+  });
+
+  it('asks for alt text (guidance-only) when the Figure has text that cannot be read automatically', async () => {
+    vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: '' });
+
+    const res = await run(imageIssue());
+
+    expect(res!.suggestionType).toBe('alt-text-decorative');
+    expect(res!.applyMode).toBe('guidance-only');
+    expect(res!.guidance).toContain('write alt text');
   });
 });

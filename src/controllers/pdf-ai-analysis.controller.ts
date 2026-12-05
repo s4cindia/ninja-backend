@@ -16,7 +16,7 @@ import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
-import { pdfStructureWriterService } from '../services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText } from '../services/pdf/pdf-structure-writer.service';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
 import { pdfContrastWriterService, resolveColorContrastTargets } from '../services/pdf/pdf-contrast-writer.service';
 import { pdfReauditService } from '../services/pdf/pdf-reaudit.service';
@@ -804,6 +804,10 @@ export class PdfAiAnalysisController {
           modification = ALREADY_TAGGED_NOOP;
         } else if (retag.success) {
           modification = { success: true, description: retag.after };
+        } else if (isDecorativeFigureHasText(retag.error)) {
+          // The Figure has text of its own: an empty /Alt would hide it just
+          // as an Artifact would -- leave it for real alt text.
+          modification = { success: false, error: retag.error };
         } else {
           // Hardcoded '' rather than the stored value — '' is falsy and
           // would otherwise trip the "no value to apply" guard below for
