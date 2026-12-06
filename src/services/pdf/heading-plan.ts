@@ -421,14 +421,20 @@ export type PlannedLevel =
 /**
  * What the plan says one heading (or heading candidate) should be. Null when
  * the plan has nothing to say (no text, no size): the caller leaves it alone.
+ * `skipOpeners` gives the level an element would have if it were not its
+ * page's opener -- for a second element that also matches the one opener.
  */
-export function plannedLevel(plan: HeadingPlan, h: { page: number; text: string; fontSize: number }): PlannedLevel | null {
+export function plannedLevel(
+  plan: HeadingPlan,
+  h: { page: number; text: string; fontSize: number },
+  opts: { skipOpeners?: boolean } = {},
+): PlannedLevel | null {
   const key = headingKey(h.text);
   if (!key) return null;
   const variants = keyVariants(key);
   const on = (e: PlanEntry) => e.page === h.page && variants.some((k) => keysMatch(e.key, k));
   if (plan.labels.some(on) && CHAPTER_LABEL.test(h.text)) return { kind: 'label' };
-  if (plan.openers.some(on)) return { kind: 'opener', level: plan.chapterLevel };
+  if (!opts.skipOpeners && plan.openers.some(on)) return { kind: 'opener', level: plan.chapterLevel };
   const src = plan.sourceHeadings.find(on);
   if (src) return { kind: 'source', level: src.level };
   if (!(h.fontSize > 0)) return null;
@@ -442,4 +448,18 @@ export function plannedLevel(plan: HeadingPlan, h: { page: number; text: string;
   if (larger.length > 0) return { kind: 'size', level: larger[larger.length - 1].level };
   const smallest = plan.sizeLevels[plan.sizeLevels.length - 1];
   return { kind: 'size', level: smallest ? Math.min(MAX_LEVEL, smallest.level + 1) : below };
+}
+
+/**
+ * How closely an element's text matches its page's opener entry: 2 for the
+ * same key, 1 for a prefix match (including one only after a leading chapter
+ * label is stripped), 0 for none. Ranks elements that all claim one opener.
+ */
+export function openerMatchQuality(plan: HeadingPlan, h: { page: number; text: string }): 0 | 1 | 2 {
+  const key = headingKey(h.text);
+  if (!key) return 0;
+  const entries = plan.openers.filter((e) => e.page === h.page);
+  if (entries.some((e) => e.key === key)) return 2;
+  const variants = keyVariants(key);
+  return entries.some((e) => variants.some((k) => keysMatch(e.key, k))) ? 1 : 0;
 }

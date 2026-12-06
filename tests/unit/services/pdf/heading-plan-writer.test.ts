@@ -1,6 +1,7 @@
 /**
  * Applying the heading plan to a real tagged PDF (QC Theme C2): chapters
- * stay H1 (no single-H1 demotion), chapter-number labels become P, a chapter
+ * stay H1 (no single-H1 demotion), chapter-number labels join their title's
+ * H1, one opener per page, a chapter
  * title still tagged P is promoted, and applying the same plan again, or to
  * a tree whose fixes landed in a different order, ends on the same tags.
  *
@@ -11,10 +12,10 @@
  * explicitly.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, StandardFonts } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, StandardFonts } from 'pdf-lib';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import type { OrderableZone } from '../../../../src/services/zone-extractor/seam-c/reading-order';
-import { applyHeadingPlan } from '../../../../src/services/pdf/heading-plan-writer';
+import { applyHeadingPlan, planRenames } from '../../../../src/services/pdf/heading-plan-writer';
 import { buildHeadingPlanFromBuffer } from '../../../../src/services/pdf/heading-plan-store';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import type { HeadingPlan } from '../../../../src/services/pdf/heading-plan';
@@ -63,6 +64,34 @@ function taggedElements(doc: PDFDocument): Array<{ ref: PDFRef; dict: PDFDict }>
 
 const tags = (doc: PDFDocument) => taggedElements(doc).map((e) => e.dict.get(PDFName.of('S'))!.toString().replace(/^\//, ''));
 
+const isLabel = (l: Line) => l.text.startsWith('CHAPTER');
+
+/** The MCIDs an element holds directly (bare or via MCR). */
+const mcidsOf = (doc: PDFDocument, dict: PDFDict): number[] => {
+  const k = dict.get(PDFName.of('K'));
+  return (k instanceof PDFArray ? k.asArray() : k ? [k] : []).flatMap((x) => {
+    const r = x instanceof PDFRef ? doc.context.lookup(x) : x;
+    if (r instanceof PDFNumber) return [r.asNumber()];
+    const m = r instanceof PDFDict ? r.get(PDFName.of('MCID')) : undefined;
+    return m instanceof PDFNumber ? [m.asNumber()] : [];
+  });
+};
+
+/** The struct element a page's /ParentTree slot points at. */
+const parentTreeSlot = (doc: PDFDocument, pageIndex: number, mcid: number): PDFRef | undefined => {
+  const root = doc.catalog.lookup(PDFName.of('StructTreeRoot'), PDFDict);
+  const pt = root.lookup(PDFName.of('ParentTree'), PDFDict);
+  const key = (doc.getPage(pageIndex).node.get(PDFName.of('StructParents')) as PDFNumber).asNumber();
+  const nums = pt.lookup(PDFName.of('Nums'), PDFArray).asArray();
+  for (let i = 0; i < nums.length; i += 2) {
+    if ((nums[i] as PDFNumber).asNumber() === key) {
+      const arr = (nums[i + 1] instanceof PDFRef ? doc.context.lookup(nums[i + 1] as PDFRef) : nums[i + 1]) as PDFArray;
+      return arr.get(mcid) as PDFRef;
+    }
+  }
+  return undefined;
+};
+
 /** A tagged PDF with one element per line, each element's /S set to line.tag. */
 async function buildDoc(lines: Line[]): Promise<PDFDocument> {
   const src = await PDFDocument.create();
@@ -91,7 +120,7 @@ async function sourcePlan(lines: Line[]): Promise<HeadingPlan> {
 }
 
 describe('applyHeadingPlan', () => {
-  it('keeps one H1 per chapter, turns chapter-number labels into P, and keeps sections below', async () => {
+  it('keeps one H1 per chapter, joins each chapter-number label into its H1, and keeps sections below', async () => {
     const lines = bookLines();
     const plan = await sourcePlan(lines);
     expect(plan.source).toBe('tagged-h1');
@@ -107,10 +136,46 @@ describe('applyHeadingPlan', () => {
 
     const r = await applyHeadingPlan(doc, plan, 'round.pdf');
 
-    const expected = lines.map((l) => (l.text.startsWith('CHAPTER') ? 'P' : l.tag));
+    // The label elements are gone: their content now opens the title's H1.
+    const expected = lines.filter((l) => !isLabel(l)).map((l) => l.tag);
     expect(tags(doc)).toEqual(expected);
     expect(tags(doc).filter((t) => t === 'H1')).toHaveLength(3);
-    expect(r.labelsToP).toBe(3);
+    expect(r.labelsJoined).toBe(3);
+    expect(r.labelsToP).toBe(0);
+
+    const h1s = taggedElements(doc).filter((e) => e.dict.get(PDFName.of('S'))!.toString() === '/H1');
+    CHAPTERS.forEach((_, i) => {
+      const ids = mcidsOf(doc, h1s[i].dict);
+      expect(ids).toHaveLength(2);             // label MCID first, then the title's
+      expect(ids[0]).toBeLessThan(ids[1]);
+      for (const m of ids) expect(parentTreeSlot(doc, i * 2, m)).toBe(h1s[i].ref);
+    });
+  });
+
+  it('turns a label into P when its page has no opener element to join', async () => {
+    const lines = bookLines();
+    const plan = await sourcePlan(lines);
+    const renames = planRenames(plan, {
+      headings: [{ pageNumber: 1, mcid: 0, level: 1, text: 'CHAPTER 1', fontSize: 14 }] as never,
+      paragraphs: [],
+    });
+    expect(renames).toEqual([{ page: 1, mcid: 0, from: 'heading', to: 'P' }]);
+  });
+
+  it('gives a page only one opener: a subtitle that also prefix-matches the title keeps its own level', async () => {
+    const lines = bookLines();
+    const plan = await sourcePlan(lines);
+    const title = CHAPTERS[0];
+    // "1 Sources of Rivers" (13 pt): with its leading number stripped, a match for the title.
+    const renames = planRenames(plan, {
+      headings: [
+        { pageNumber: 1, mcid: 1, level: 4, text: title, fontSize: 24 },
+        { pageNumber: 1, mcid: 2, level: 3, text: `1 ${title}`, fontSize: 13 },
+      ] as never,
+      paragraphs: [],
+    });
+    expect(renames.find((r) => r.mcid === 1)).toMatchObject({ to: 'H1' });
+    expect(renames.find((r) => r.mcid === 2)?.to).not.toBe('H1');
   });
 
   it('promotes a chapter title that is still tagged P', async () => {
@@ -122,7 +187,8 @@ describe('applyHeadingPlan', () => {
     const r = await applyHeadingPlan(doc, plan, 'round.pdf');
 
     expect(r.openersPromoted).toBe(1);
-    expect(tags(doc)[lines.findIndex((l) => l.text === CHAPTERS[1])]).toBe('H1');
+    const kept = untagged.filter((l) => !isLabel(l));
+    expect(tags(doc)[kept.findIndex((l) => l.text === CHAPTERS[1])]).toBe('H1');
   });
 
   it('applying the plan twice gives the same tree (second pass renames nothing)', async () => {
@@ -135,7 +201,7 @@ describe('applyHeadingPlan', () => {
     const r = await applyHeadingPlan(doc, plan, 'round.pdf');
 
     expect(tags(doc)).toEqual(once);
-    expect(r.relevelled + r.labelsToP + r.openersPromoted).toBe(0);
+    expect(r.relevelled + r.labelsToP + r.labelsJoined + r.openersPromoted).toBe(0);
   });
 
   it('same plan across rounds: two trees whose fixes landed differently end on the same tags', async () => {
@@ -151,5 +217,17 @@ describe('applyHeadingPlan', () => {
     await applyHeadingPlan(b, planRound2, 'round2.pdf');
 
     expect(tags(a)).toEqual(tags(b));
+  });
+});
+
+describe('mergeElementInto', () => {
+  it('changes nothing when the source holds MCIDs on a different page from the one given', async () => {
+    const doc = await buildDoc(bookLines());
+    const els = taggedElements(doc);
+    const before = tags(doc);
+    // Element 0 is page 1's label; claim it is on page 3.
+    expect(pdfStructureWriterService.mergeElementInto(doc, els[0].ref, els[1].ref, 3)).toBe(false);
+    expect(tags(doc)).toEqual(before);
+    expect(mcidsOf(doc, els[1].dict)).toHaveLength(1);
   });
 });
