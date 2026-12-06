@@ -499,8 +499,20 @@ resource "aws_service_discovery_service" "ace" {
     }
   }
 
+  # Deregister any instances before deleting, so a replacement can't fail on
+  # a registered instance.
+  force_destroy = true
+
   # ECS reports task health to Cloud Map, so only healthy tasks are returned.
+  # NOTE: an empty block is never sent to AWS (provider 5.100), so the live
+  # service has no custom health check and every plan wants to replace it.
+  # Apply A (this commit) ignores that and deregisters Ace first; apply B
+  # sets failure_threshold = 1 and recreates the service.
   health_check_custom_config {}
+
+  lifecycle {
+    ignore_changes = [health_check_custom_config]
+  }
 }
 
 resource "aws_security_group" "ace_ecs" {
@@ -642,7 +654,9 @@ module "ecs_ace" {
   attach_to_alb    = true
   target_group_arn = aws_lb_target_group.ace.arn
 
-  register_in_service_discovery = true
+  # Apply A: off, so Ace deregisters before apply B recreates the Cloud Map
+  # service. Apply B turns it back on.
+  register_in_service_discovery = false
   service_registry_arn          = aws_service_discovery_service.ace.arn
 }
 
