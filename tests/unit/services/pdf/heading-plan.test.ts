@@ -68,6 +68,22 @@ describe('buildHeadingPlan: (a) Contents rows', () => {
     });
   });
 
+  // QC T5: rows read from text-layer geometry rank below the outline and the
+  // tagged H1s, above the plain layout.
+  it('uses Contents rows read from layout only when the outline and tagged H1s give nothing', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.map((n) => `${n} of the World`);
+    const fromLayout = { blocks, contentsRows: rows, contentsLastPage: 3, contentsFromLayout: true };
+
+    expect(buildHeadingPlan(input({ ...fromLayout, taggedHeadings: tagged })).source).toBe('tagged-h1');
+    // The publisher's outline also outranks them: its entries point at the same chapter titles.
+    const outlineTop = RIVERS.map((n, i) => ({ title: `${n} of the World`, page: 5 + i * 4 }));
+    expect(buildHeadingPlan(input({ ...fromLayout, outlineTop })).source).toBe('outline');
+    const plan = buildHeadingPlan(input(fromLayout));
+    expect(plan.source).toBe('contents-layout');
+    expect(plan.openers).toHaveLength(10);
+  });
+
   it('wins over the tagged H1s when it can be read', () => {
     const { blocks, tagged } = tenChapterBook();
     const rows = RIVERS.map((n) => `${n} of the World`);
