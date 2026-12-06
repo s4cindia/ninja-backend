@@ -25,7 +25,9 @@ import { logger } from '../../lib/logger';
 import { pdfParserService } from './pdf-parser.service';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
 import { collectHeadingStyleData, type ExistingHeading, type HeadingStyleCandidate } from './heading-style-classifier';
-import { openerMatchQuality, plannedLevel, type HeadingPlan, type PlannedLevel } from './heading-plan';
+import { headingKey, openerMatchQuality, plannedLevel, type HeadingPlan, type PlannedLevel } from './heading-plan';
+import { decodePageContent } from './pdf-content-stream-io';
+import { pageFontTraits, type FontTraits } from './pdf-font-traits';
 
 const HEADING_ROLE = /^H[1-9]$/;
 
@@ -48,8 +50,87 @@ export type PlannedRename =
   /** Move the label element (by MCID) into the opener element (by MCID). */
   | { page: number; mcid: number; from: 'heading' | 'P'; to: 'join'; intoMcid: number };
 
+/** A heading's typographic style: what tells one heading level from another. */
+export interface HeadingStyle { size: number; bold: boolean; caps: boolean; family: string }
+
+/** Style of the heading whose content has this MCID on this page; null when unknown. */
+export type StyleOf = (page: number, mcid: number, text: string, fontSize: number) => HeadingStyle | null;
+
+const MAX_HEADING_LEVEL = 6;
+/** A heading text on this many pages or more is a recurring label (a feature-box title). */
+const RECURRING_LABEL_PAGES = 3;
+
+const styleId = (s: HeadingStyle): string => `${Math.round(s.size * 2) / 2}|${s.bold ? 1 : 0}|${s.caps ? 1 : 0}|${s.family}`;
+
+/** Larger first, then bold before regular, then all caps before mixed case, then family. */
+function compareStyles(a: HeadingStyle, b: HeadingStyle): number {
+  const sa = Math.round(a.size * 2) / 2;
+  const sb = Math.round(b.size * 2) / 2;
+  if (sa !== sb) return sb - sa;
+  if (a.bold !== b.bold) return a.bold ? -1 : 1;
+  if (a.caps !== b.caps) return a.caps ? -1 : 1;
+  return a.family < b.family ? -1 : a.family > b.family ? 1 : 0;
+}
+
+/**
+ * Levels for headings below the chapter opener, from their style alone.
+ * Styles are ranked once for the whole document; within each chapter (the
+ * pages from one opener to the next) the styles that chapter uses take
+ * consecutive levels below the opener, H2, H3, ..., so a chapter never skips
+ * a level. A label that recurs on several pages (a feature-box title) gets
+ * one level everywhere: the level most of its occurrences got.
+ *
+ * @returns levels aligned to `entries`.
+ */
+export function rankStyleLevels(
+  openerPages: number[],
+  entries: Array<{ page: number; key: string; style: HeadingStyle }>,
+  chapterLevel: number,
+): number[] {
+  const openers = [...new Set(openerPages)].sort((a, b) => a - b);
+  const chapterOf = (page: number): number => openers.filter((p) => p <= page).length;
+
+  const byChapter = new Map<number, Map<string, HeadingStyle>>();
+  for (const e of entries) {
+    const c = chapterOf(e.page);
+    const styles = byChapter.get(c) ?? new Map<string, HeadingStyle>();
+    styles.set(styleId(e.style), e.style);
+    byChapter.set(c, styles);
+  }
+  const rankIn = new Map<number, Map<string, number>>();
+  for (const [c, styles] of byChapter) {
+    const ordered = [...styles.entries()].sort((a, b) => compareStyles(a[1], b[1]));
+    rankIn.set(c, new Map(ordered.map(([id], i) => [id, i])));
+  }
+  // In reading order, a heading nests under the nearest preceding heading of
+  // a higher-ranked style in its chapter: its level is one below that one's.
+  const levels: number[] = [];
+  let stack: number[] = [];
+  let chapter = -1;
+  for (const e of entries) {
+    const c = chapterOf(e.page);
+    if (c !== chapter) { chapter = c; stack = []; }
+    const rank = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
+    while (stack.length > 0 && stack[stack.length - 1] >= rank) stack.pop();
+    levels.push(Math.min(MAX_HEADING_LEVEL, chapterLevel + 1 + stack.length));
+    stack.push(rank);
+  }
+
+  // One level for a recurring label: its most common level, the higher one on a tie.
+  const byKey = new Map<string, number[]>();
+  entries.forEach((e, i) => { if (e.key) byKey.set(e.key, [...(byKey.get(e.key) ?? []), i]); });
+  for (const idx of byKey.values()) {
+    if (new Set(idx.map((i) => entries[i].page)).size < RECURRING_LABEL_PAGES) continue;
+    const counts = new Map<number, number>();
+    for (const i of idx) counts.set(levels[i], (counts.get(levels[i]) ?? 0) + 1);
+    const level = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0];
+    for (const i of idx) levels[i] = level;
+  }
+  return levels;
+}
+
 /** Pure part: what to rename or join, given the current headings and paragraphs. */
-export function planRenames(plan: HeadingPlan, state: CurrentState): PlannedRename[] {
+export function planRenames(plan: HeadingPlan, state: CurrentState, styleOf?: StyleOf): PlannedRename[] {
   type Item = { page: number; mcid: number; from: 'heading' | 'P'; level?: number; text: string; fontSize: number; target: PlannedLevel | null };
   const items: Item[] = [];
   for (const h of state.headings) {
@@ -77,6 +158,24 @@ export function planRenames(plan: HeadingPlan, state: CurrentState): PlannedRena
     if (it.target?.kind === 'opener' && openerByPage.get(it.page) !== it) {
       it.target = plannedLevel(plan, it, { skipOpeners: true });
     }
+  }
+
+  // A source with no headings of its own (an untagged original, tagged by
+  // Seam-C) has only font size to go on, and every size cluster takes a
+  // level, so real minor headings sank to H6. Rank their styles instead.
+  if (styleOf && plan.sourceHeadings.length === 0) {
+    const sized: Array<{ it: Item; style: HeadingStyle }> = [];
+    for (const it of items) {
+      if (it.from !== 'heading' || it.target?.kind !== 'size') continue;
+      const style = styleOf(it.page, it.mcid, it.text, it.fontSize);
+      if (style) sized.push({ it, style });
+    }
+    const levels = rankStyleLevels(
+      plan.openers.map((o) => o.page),
+      sized.map(({ it, style }) => ({ page: it.page, key: headingKey(it.text), style })),
+      plan.chapterLevel,
+    );
+    sized.forEach(({ it }, i) => { it.target = { kind: 'size', level: levels[i] }; });
   }
 
   const out: PlannedRename[] = [];
@@ -111,7 +210,7 @@ export async function applyHeadingPlan(doc: PDFDocument, plan: HeadingPlan, file
     await pdfParserService.close(parsed).catch(() => undefined);
   }
 
-  for (const r of planRenames(plan, state)) {
+  for (const r of planRenames(plan, state, contentStyleOf(doc))) {
     const accept = r.from === 'P' ? (role: string) => role === 'P' : (role: string) => HEADING_ROLE.test(role);
     const el = pdfStructureWriterService.resolveStructElementForMcid(doc, r.page, r.mcid, accept);
     if ('intoMcid' in r) {
@@ -166,4 +265,36 @@ export async function rebuildOutlineFromHeadings(
   } finally {
     await pdfParserService.close(parsed).catch(() => undefined);
   }
+}
+
+const TF_OPERATOR = /\/([^\s/<>[\]()]+)\s+[-+\d.]+\s+Tf\b/g;
+
+/** The font resource name in effect for an MCID's content: the first Tf
+ *  inside its marked content, else the last Tf before it. */
+export function fontForMcid(content: string, mcid: number): string | null {
+  const open = new RegExp(`<<[^<>]*?/MCID\\s+${mcid}\\b[^<>]*>>\\s*BDC`).exec(content);
+  if (!open) return null;
+  const start = open.index + open[0].length;
+  const close = content.indexOf('EMC', start);
+  const inside = [...content.slice(start, close < 0 ? content.length : close).matchAll(TF_OPERATOR)];
+  if (inside.length > 0) return inside[0][1];
+  const before = [...content.slice(0, open.index).matchAll(TF_OPERATOR)];
+  return before.length > 0 ? before[before.length - 1][1] : null;
+}
+
+/** HeadingStyle from the page's content stream and font dictionaries (pdf-lib), cached per page. */
+function contentStyleOf(doc: PDFDocument): StyleOf {
+  const pages = new Map<number, { content: string | null; traits: (name: string) => FontTraits }>();
+  return (page, mcid, text, fontSize) => {
+    let p = pages.get(page);
+    if (!p) {
+      if (page < 1 || page > doc.getPageCount()) return null;
+      p = { content: decodePageContent(doc, page), traits: pageFontTraits(doc.getPage(page - 1)) };
+      pages.set(page, p);
+    }
+    if (!p.content || !(fontSize > 0)) return null;
+    const font = fontForMcid(p.content, mcid);
+    const traits = font ? p.traits(font) : { bold: false, simple: true, family: '' };
+    return { size: fontSize, bold: traits.bold, caps: /[A-Z]/.test(text) && text === text.toUpperCase(), family: traits.family };
+  };
 }
