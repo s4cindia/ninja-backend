@@ -304,3 +304,17 @@ describe('rankStyleLevels: a banner label in another family', () => {
     expect(levels).toEqual([2, 3, 3]);
   });
 });
+
+describe('rankStyleLevels: recurring labels', () => {
+  const st = (size: number): HeadingStyle => ({ size, bold: true, caps: false, family: 'Sans' });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+
+  it('does not treat the same word in a different style as the same label', () => {
+    const levels = rankStyleLevels([1], [
+      e(2, 'big', st(18)), e(2, 'word', st(18)),
+      e(3, 'word', st(18)),
+      e(4, 'section', st(15)), e(4, 'cat', st(12)), e(4, 'word', st(11)),
+    ], 1);
+    expect(levels[5]).toBe(5);   // H2 > H3 > H4 > H5 under its own section, not pulled up to H2
+  });
+});

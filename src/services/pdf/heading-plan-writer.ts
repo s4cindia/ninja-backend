@@ -126,7 +126,13 @@ export function rankStyleLevels(
 
   // One level for a recurring label: its most common level, the higher one on a tie.
   const byKey = new Map<string, number[]>();
-  entries.forEach((e, i) => { if (e.key) byKey.set(e.key, [...(byKey.get(e.key) ?? []), i]); });
+  // Same text in the same style: a word that is also a larger heading
+  // elsewhere is not the same label.
+  entries.forEach((e, i) => {
+    if (!e.key) return;
+    const id = `${e.key}|${styleId(e.style)}`;
+    byKey.set(id, [...(byKey.get(id) ?? []), i]);
+  });
   for (const idx of byKey.values()) {
     if (new Set(idx.map((i) => entries[i].page)).size < RECURRING_LABEL_PAGES) continue;
     const counts = new Map<number, number>();
