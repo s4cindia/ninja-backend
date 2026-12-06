@@ -75,7 +75,7 @@ import { getEffectiveAiRemediationConfig } from '../../../../src/services/pdf/ai
 import { pdfReauditService } from '../../../../src/services/pdf/pdf-reaudit.service';
 import { remediationCycleLockService } from '../../../../src/services/pdf/remediation-cycle-lock.service';
 import { notificationService } from '../../../../src/services/notification/notification.service';
-import { remediationCycleHistoryService } from '../../../../src/services/pdf/remediation-cycle-history.service';
+import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 
 function makeTrial(overrides: Record<string, unknown> = {}) {
@@ -1034,17 +1034,60 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     expect(prisma.aiAnalysis.count).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          suggestionType: { not: 'alt-text-decorative' },
+          suggestionType: { notIn: ['alt-text-decorative'] },
           status: { in: ['pending', 'approved'] },
         }),
       })
     );
     expect(prisma.aiAnalysis.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ suggestionType: { not: 'alt-text-decorative' }, status: 'pending' }),
+        where: expect.objectContaining({ suggestionType: { notIn: ['alt-text-decorative'] }, status: 'pending' }),
         data: { status: 'approved', approvedBy: 'auto-mode' },
       })
     );
+  });
+
+  // autoSkipStuckSuggestionTypesDefault (OFF by default -- see
+  // ai-remediation-tenant-config.service.ts): when a tenant turns it on,
+  // a suggestionType computeStuckSuggestionTypes reports as stuck is
+  // excluded from this round's own actionable-count and auto-approve
+  // queries, the same way ALWAYS_MANUAL_SUGGESTION_TYPE already is.
+  describe('autoSkipStuckSuggestionTypesDefault', () => {
+    it('does not query computeStuckSuggestionTypes at all when the setting is off (default)', async () => {
+      vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ autoEscalateOnStallDefault: false, autoSkipStuckSuggestionTypesDefault: false } as any);
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial() as any);
+      mockLockAcquired();
+      mockProductiveRound(1, 0);
+      mockEmptyRound();
+
+      await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+      expect(computeStuckSuggestionTypes).not.toHaveBeenCalled();
+    });
+
+    it('excludes a type computeStuckSuggestionTypes reports as stuck from both the actionable-count query and the auto-approve update, when the setting is on', async () => {
+      vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ autoEscalateOnStallDefault: false, autoSkipStuckSuggestionTypesDefault: true } as any);
+      vi.mocked(computeStuckSuggestionTypes).mockResolvedValueOnce(['placedpdf-retag-fix']);
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial() as any);
+      mockLockAcquired();
+      mockProductiveRound(1, 0);
+      mockEmptyRound();
+
+      await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+      expect(computeStuckSuggestionTypes).toHaveBeenCalledWith('job-1');
+      expect(prisma.aiAnalysis.count).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ suggestionType: { notIn: ['alt-text-decorative', 'placedpdf-retag-fix'] } }),
+        })
+      );
+      expect(prisma.aiAnalysis.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ suggestionType: { notIn: ['alt-text-decorative', 'placedpdf-retag-fix'] } }),
+        })
+      );
+      expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('skipping retry this round for stuck suggestion type(s)'));
+    });
   });
 
   it('stops at the round ceiling when suggestions never run out', async () => {
@@ -2719,6 +2762,7 @@ describe('autoRemediationLoopService.startAutoLoop -- not-applicable rows (QC Th
       if (k === 'jobId') return true;
       const v = (row as any)[k];
       if (cond && typeof cond === 'object' && 'in' in cond) return cond.in.includes(v);
+      if (cond && typeof cond === 'object' && 'notIn' in cond) return !cond.notIn.includes(v);
       if (cond && typeof cond === 'object' && 'not' in cond) return v !== cond.not;
       return v === cond;
     });

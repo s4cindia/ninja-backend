@@ -43,7 +43,7 @@ import { fileStorageService } from '../../../../src/services/storage/file-storag
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
 import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
-import { remediationCycleHistoryService } from '../../../../src/services/pdf/remediation-cycle-history.service';
+import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { logger } from '../../../../src/lib/logger';
 
 const jobRow = { id: 'job-1', output: { fileName: 'doc.pdf', auditReport: { issues: [] } } };
@@ -52,6 +52,10 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow as any);
+    // Auto-mocked module default (undefined) would make every success-path
+    // apply throw on `.length` below -- the "stuck suggestion type"
+    // detection itself is covered by its own describe block further down.
+    vi.mocked(computeStuckSuggestionTypes).mockResolvedValue([]);
   });
 
   it('returns applied:0/failed:0 with no PDF load and no history log when nothing is eligible', async () => {
@@ -381,6 +385,50 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
       expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
         expect.objectContaining({ applyErrorsJson: undefined, suggestionTypeBreakdown: { 'alt-text': { applied: 1, failed: 0 } } })
+      );
+    });
+  });
+
+  describe('stuckSuggestionTypes', () => {
+    const applySingleAltText = async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-1', suggestionType: 'alt-text', value: 'A red apple' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+      return aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+    };
+
+    it("passes this round's own suggestionTypeBreakdown through to computeStuckSuggestionTypes", async () => {
+      vi.mocked(computeStuckSuggestionTypes).mockResolvedValue([]);
+
+      await applySingleAltText();
+
+      expect(computeStuckSuggestionTypes).toHaveBeenCalledWith('job-1', { 'alt-text': { applied: 1, failed: 0 } });
+    });
+
+    it('includes a non-empty stuckSuggestionTypes in the logged event and warns, when detection flags one', async () => {
+      vi.mocked(computeStuckSuggestionTypes).mockResolvedValue(['alt-text']);
+
+      await applySingleAltText();
+
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ stuckSuggestionTypes: ['alt-text'] })
+      );
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('stuck suggestion type(s)'));
+    });
+
+    it('omits stuckSuggestionTypes (undefined, not an empty array) when nothing is stuck', async () => {
+      vi.mocked(computeStuckSuggestionTypes).mockResolvedValue([]);
+
+      await applySingleAltText();
+
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ stuckSuggestionTypes: undefined })
       );
     });
   });

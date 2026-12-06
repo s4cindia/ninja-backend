@@ -35,6 +35,18 @@ export const DEFAULT_AI_REMEDIATION_CONFIG = {
   // apply-to-pdf for one more pass before actually stopping. See
   // resolveEscalateOnStall in auto-remediation-loop.service.ts.
   autoEscalateOnStallDefault: false,
+  // Tenant-wide default for "skip retrying stuck suggestion types" -- when
+  // true, an Auto Mode round excludes any suggestionType whose applied
+  // count has been identical and non-zero for
+  // STUCK_SUGGESTION_TYPE_ROUND_LIMIT consecutive prior rounds (never
+  // resolving despite reapplying) from that round's own actionable/approve
+  // queries, instead of retrying it again. OFF by default -- detection
+  // (the stuckSuggestionTypes round-report field + log line) always runs
+  // regardless of this setting; this only controls whether the loop acts
+  // on it. See computeStuckSuggestionTypes in
+  // remediation-cycle-history.service.ts and its use in
+  // auto-remediation-loop.service.ts's runRound.
+  autoSkipStuckSuggestionTypesDefault: false,
   // Tenant-wide default for "Full QC" -- when true, the page-by-page
   // structure-tag review mode (GET/PATCH /pdf/:jobId/structure-tags) is
   // visible on a job's Audit Results page unless the individual file's own

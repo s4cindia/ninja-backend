@@ -85,6 +85,11 @@ export interface LogCycleEventInput {
    * already inside tagged content) -- only ever populated on
    * 'apply_fixes'. See the Prisma field's own doc comment. */
   alreadyTaggedSkippedByType?: Record<string, number>;
+  /** suggestionTypes whose applied count has been identical and non-zero
+   * for STUCK_SUGGESTION_TYPE_ROUND_LIMIT consecutive apply_fixes rounds
+   * (see computeStuckSuggestionTypes below) -- only ever populated on
+   * 'apply_fixes'. */
+  stuckSuggestionTypes?: string[];
 }
 
 class RemediationCycleHistoryService {
@@ -110,6 +115,63 @@ class RemediationCycleHistoryService {
 }
 
 export const remediationCycleHistoryService = new RemediationCycleHistoryService();
+
+/** A suggestionType's applied count must repeat, unchanged and non-zero,
+ * across this many consecutive apply_fixes rounds before it counts as
+ * "stuck" -- see computeStuckSuggestionTypes below. */
+export const STUCK_SUGGESTION_TYPE_ROUND_LIMIT = 3;
+
+/**
+ * Finds suggestionTypes whose apply_fixes `applied` count has stayed
+ * identical and non-zero for STUCK_SUGGESTION_TYPE_ROUND_LIMIT consecutive
+ * rounds -- real T4 QC-regression evidence, 2026-12: a structural
+ * fix (placedpdf-retag-fix) applied the exact same count every round from
+ * round 4 onward through the end of both an 8-round and a 10-round run,
+ * never once resolving, while an unrelated type (color-contrast-fix) kept
+ * making just enough real net progress each round to keep the EXISTING
+ * round-level stall check (auto-remediation-loop.service.ts's
+ * `resolvedCount - regressionCount <= 0`) from ever tripping.
+ *
+ * Deliberately NOT the same signal as `appliedButUnresolved`
+ * (ai-analysis.service.ts's resolveSuggestionStatus): that flag is scoped
+ * to one AiAnalysis row's own issueFingerprint persisting unchanged across
+ * a re-audit, so it never fires when the *specific* stuck items differ
+ * round to round (a fresh set of rows, same type, same total count) --
+ * exactly the shape this type-level, count-only check is for.
+ *
+ * `currentBreakdown`, when given, is this round's own in-memory
+ * suggestionTypeBreakdown, used before it has been persisted as this
+ * round's own apply_fixes event (so only the 2 prior *persisted* rounds
+ * are read from history); omitted, this checks whether the last
+ * STUCK_SUGGESTION_TYPE_ROUND_LIMIT *persisted* rounds alone already show
+ * the pattern (used by the pre-round skip-retry gate, which runs before
+ * the round it's deciding for has applied anything).
+ */
+export async function computeStuckSuggestionTypes(
+  jobId: string,
+  currentBreakdown?: Record<string, { applied: number; failed: number }>
+): Promise<string[]> {
+  const events = await remediationCycleHistoryService.listForJob(jobId);
+  const priorApplyEvents = events.filter((e) => e.action === 'apply_fixes' && e.status === 'completed');
+  const priorNeeded = currentBreakdown ? STUCK_SUGGESTION_TYPE_ROUND_LIMIT - 1 : STUCK_SUGGESTION_TYPE_ROUND_LIMIT;
+  const recent = priorApplyEvents.slice(-priorNeeded);
+  if (recent.length < priorNeeded) return [];
+
+  const windows: Array<Record<string, { applied: number }> | null> = recent.map(
+    (e) => e.suggestionTypeBreakdown as Record<string, { applied: number }> | null
+  );
+  if (currentBreakdown) windows.push(currentBreakdown);
+
+  const latest = windows[windows.length - 1];
+  const earlierWindows = windows.slice(0, -1);
+  const stuck: string[] = [];
+  for (const [type, counts] of Object.entries(latest ?? {})) {
+    const applied = counts?.applied ?? 0;
+    if (applied <= 0) continue;
+    if (earlierWindows.every((w) => w?.[type]?.applied === applied)) stuck.push(type);
+  }
+  return stuck.sort();
+}
 
 /**
  * Derives a job's real cumulative auto-fix counts from its remediation

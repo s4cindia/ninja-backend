@@ -49,7 +49,7 @@ import { fontToUnicodeService } from './font-tounicode.service';
 import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from './pdf-content-stream-io';
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
 import { pdfContrastWriterService, resolveColorContrastTargets } from './pdf-contrast-writer.service';
-import { remediationCycleHistoryService } from './remediation-cycle-history.service';
+import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
 import { AppError } from '../../utils/app-error';
 import { pdfComprehensiveParserService } from './pdf-comprehensive-parser.service';
@@ -7959,6 +7959,22 @@ class AiAnalysisService {
 
     applyEventLoopDelay.disable();
     const maxEventLoopLagMs = Math.round(applyEventLoopDelay.max / 1e6);
+
+    // Real T4 QC-regression evidence, 2026-12: a structural fix
+    // (placedpdf-retag-fix) applied the exact same non-zero count every
+    // round from round 4 onward, never resolving, while an unrelated type's
+    // own real net progress kept the round-level stall check (this file's
+    // caller, auto-remediation-loop.service.ts) from ever tripping. See
+    // computeStuckSuggestionTypes' own doc comment for why this is a
+    // distinct signal from appliedButUnresolved, not a duplicate of it.
+    const stuckSuggestionTypes = await computeStuckSuggestionTypes(jobId, suggestionTypeBreakdown);
+    if (stuckSuggestionTypes.length > 0) {
+      logger.warn(
+        `[AiAnalysis] applyApprovedSuggestions: stuck suggestion type(s) for job ${jobId} cycle ${cycleNumber} -- ` +
+        `${stuckSuggestionTypes.join(', ')} applied the same non-zero count for ${STUCK_SUGGESTION_TYPE_ROUND_LIMIT}+ consecutive rounds without resolving`
+      );
+    }
+
     await remediationCycleHistoryService.logEvent({
       jobId,
       cycleNumber,
@@ -7979,6 +7995,7 @@ class AiAnalysisService {
       concurrentSuggestionTypes,
       declinedExistingContentByType,
       alreadyTaggedSkippedByType,
+      stuckSuggestionTypes: stuckSuggestionTypes.length > 0 ? stuckSuggestionTypes : undefined,
     });
 
     return { applied, failed, errors, modifiedBuffer, fileName };
