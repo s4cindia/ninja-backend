@@ -1,22 +1,31 @@
 // CI backstop for the local pre-push leak-check hook (see
 // C:\Users\avrve\.git-hooks-shared\README.md for the full mechanism
 // this is paired with). Scans the PR's added lines and commit
-// messages for any whole-word token OR consecutive-word phrase (up to
-// MAX_PHRASE_WORDS long -- a leak-names.txt entry can be a single
-// surname or a multi-word title/series name) whose HMAC-SHA256 hash
-// matches an entry in the LEAK_NAME_HASHES secret. This process never
-// has the plain names available -- only their hashes and the HMAC key
-// -- and on a match it prints only the location, never the matched
-// text, so a hit can't itself leak the name into CI logs.
+// messages for:
+//  - any whole-word token OR consecutive-word phrase (up to
+//    MAX_PHRASE_WORDS long -- a leak-names.txt entry can be a single
+//    surname or a multi-word title/series name) whose HMAC-SHA256
+//    hash matches an entry in the LEAK_NAME_HASHES secret. This
+//    process never has the plain names available -- only their
+//    hashes and the HMAC key -- and on a match it prints only the
+//    location, never the matched text, so a hit can't itself leak
+//    the name into CI logs.
+//  - any ISBN-13-shaped digit run (978/979 prefix), unconditionally --
+//    no names list needed, so this still runs even if the hash
+//    secret above is missing.
 import { execFileSync } from 'node:child_process';
-import { hmacHex, requireHmacKey, MAX_PHRASE_WORDS } from './hmac';
+import { requireHmacKey, matchesPhraseWindow } from './hmac';
+import { containsIsbn13 } from './match';
 
 function git(args: string[]): string {
   return execFileSync('git', args, { encoding: 'utf-8', maxBuffer: 1024 * 1024 * 64 });
 }
 
 function loadHashSet(): Set<string> {
-  const raw = process.env.LEAK_NAME_HASHES ?? '';
+  // Trimmed defensively -- a secret loaded via `Get-Content -Raw | gh
+  // secret set` can carry a trailing newline the GitHub secret then
+  // stores verbatim.
+  const raw = (process.env.LEAK_NAME_HASHES ?? '').trim();
   return new Set(
     raw
       .split(/[\n,]/)
@@ -26,24 +35,6 @@ function loadHashSet(): Set<string> {
 }
 
 function main(): number {
-  const hashSet = loadHashSet();
-  if (hashSet.size === 0) {
-    console.error(
-      'leak-check: LEAK_NAME_HASHES secret is empty or unset -- refusing to pass until it is ' +
-        'configured. Generate it with scripts/leak-check/hash-names.ts against the real names ' +
-        'file (see C:\\Users\\avrve\\.git-hooks-shared\\README.md).',
-    );
-    return 1;
-  }
-
-  let hmacKey: string;
-  try {
-    hmacKey = requireHmacKey();
-  } catch (err) {
-    console.error(`leak-check: ${(err as Error).message}`);
-    return 1;
-  }
-
   const baseSha = process.env.BASE_SHA;
   const headSha = process.env.HEAD_SHA;
   if (!baseSha || !headSha) {
@@ -55,27 +46,51 @@ function main(): number {
   const range = `${mergeBase}..${headSha}`;
 
   let fail = false;
-  const flag = (location: string) => {
-    console.error(`::error::leak-check: possible corpus-name match at ${location} (hash match, content withheld)`);
+  const flag = (reason: string, location: string) => {
+    console.error(`::error::leak-check: ${reason} at ${location} (content withheld)`);
     fail = true;
   };
+
+  // Hash-based name check -- fails closed if unconfigured, but that
+  // alone doesn't skip the unconditional ISBN check below.
+  const hashSet = loadHashSet();
+  let hmacKey: string | null = null;
+  if (hashSet.size === 0) {
+    console.error(
+      'leak-check: LEAK_NAME_HASHES secret is empty or unset -- refusing to pass until it is ' +
+        'configured. Generate it with scripts/leak-check/hash-names.ts against the real names ' +
+        'file (see C:\\Users\\avrve\\.git-hooks-shared\\README.md).',
+    );
+    fail = true;
+  } else {
+    try {
+      hmacKey = requireHmacKey();
+    } catch (err) {
+      console.error(`leak-check: ${(err as Error).message}`);
+      fail = true;
+    }
+  }
 
   // Checks every contiguous word-window up to MAX_PHRASE_WORDS long in
   // one line of text, so a multi-word leak-names.txt entry (a title or
   // series name) is caught the same as a single-word one (a surname),
   // without ever knowing which length a given secret hash is for.
-  const checkLine = (content: string, location: string) => {
-    const words = content.match(/[A-Za-z]+/g) ?? [];
-    for (let start = 0; start < words.length; start++) {
-      for (let len = 1; len <= MAX_PHRASE_WORDS && start + len <= words.length; len++) {
-        const phrase = words.slice(start, start + len).join(' ');
-        if (len === 1 && phrase.length < 3) continue; // skip 1-2 letter single words
-        if (hashSet.has(hmacHex(hmacKey, phrase))) {
-          flag(location);
-          return; // one flag per location is enough
-        }
-      }
+  const checkNameMatch = (content: string, location: string) => {
+    if (!hmacKey) return;
+    if (matchesPhraseWindow(hashSet, hmacKey, content)) {
+      flag('possible corpus-name match (hash match)', location);
     }
+  };
+
+  const checkIsbn = (content: string, location: string) => {
+    if (containsIsbn13(content)) {
+      flag('possible ISBN-13 (978/979 prefix)', location);
+    }
+  };
+
+  const checkLine = (content: string, location: string) => {
+    checkNameMatch(content, location);
+    checkIsbn(content, location);
   };
 
   const commitShas = git(['rev-list', range]).trim().split('\n').filter(Boolean);
@@ -105,13 +120,14 @@ function main(): number {
 
   if (fail) {
     console.error(
-      '\nPR check failed: a hash-matched corpus name appears above. Use the anonymous T-id ' +
-        'instead, fix it (amending history if already committed), and push again.',
+      '\nPR check failed: a hash-matched corpus name or ISBN-shaped number appears above (or the ' +
+        'leak-check secrets are misconfigured). Use the anonymous T-id instead, fix it (amending ' +
+        'history if already committed), and push again.',
     );
     return 1;
   }
 
-  console.log('leak-check: no hash matches found.');
+  console.log('leak-check: no hash matches or ISBNs found.');
   return 0;
 }
 
