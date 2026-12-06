@@ -100,7 +100,7 @@ resource "aws_ecs_service" "this" {
 
   # Cloud Map registration (an A record per task). Updated in place.
   dynamic "service_registries" {
-    for_each = var.service_registry_arn == null ? [] : [1]
+    for_each = var.register_in_service_discovery ? [1] : []
     content {
       registry_arn = var.service_registry_arn
     }

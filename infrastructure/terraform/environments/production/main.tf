@@ -635,7 +635,8 @@ module "ecs_ace" {
   attach_to_alb    = true
   target_group_arn = aws_lb_target_group.ace.arn
 
-  service_registry_arn = aws_service_discovery_service.ace.arn
+  register_in_service_discovery = true
+  service_registry_arn          = aws_service_discovery_service.ace.arn
 }
 
 # --- Origin HTTPS rollout (CloudFront -> ALB over TLS) ---

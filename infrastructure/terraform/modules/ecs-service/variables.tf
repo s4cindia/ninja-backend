@@ -96,8 +96,14 @@ variable "target_group_arn" {
   default = null
 }
 
+variable "register_in_service_discovery" {
+  description = "Register the tasks in the Cloud Map service service_registry_arn. A plain bool, so the plan knows it before the ARN exists."
+  type        = bool
+  default     = false
+}
+
 variable "service_registry_arn" {
-  description = "Cloud Map service ARN to register the tasks in (A records, awsvpc). Null registers nothing."
+  description = "Cloud Map service ARN (A records, awsvpc). Used when register_in_service_discovery is true."
   type        = string
   default     = null
 }
