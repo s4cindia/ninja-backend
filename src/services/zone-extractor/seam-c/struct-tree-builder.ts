@@ -40,6 +40,8 @@ export interface BuildResult {
   runningHeadZones: number;
   /** Figure zones holding body-text prose and no image, tagged P instead. */
   proseFigures: number;
+  /** Section-header zones whose text is body prose, tagged P. */
+  proseHeadings: number;
 }
 
 type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
@@ -342,12 +344,88 @@ export function isBodyProse(stats: ZoneTextStats | undefined, bodySize: number):
   return lines >= PROSE_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS;
 }
 
+// A section-header zone is body prose, not a heading, when its text is set no
+// larger than body type, mostly not bold, and reads like running text: three
+// or more lines, about 12+ words (~60 glyphs), or a sentence ending. A real
+// heading is short, or larger, or bold (QC: one title had 24 of 41 headings
+// of this prose shape; another's 157 deepest headings had 1).
+const PROSE_HEADING_MIN_LINES = 3;
+const SENTENCE_END = new Set(['.', '?', '!']);
+const HEADING_TAG = /^H[1-6]$/;
+
+export interface FontTraits { bold: boolean; simple: boolean }
+
+export function isProseHeading(stats: ZoneTextStats | undefined, bodySize: number, fontTraits: (name: string) => FontTraits): boolean {
+  if (!stats || !(bodySize > 0)) return false;
+  let total = 0;
+  let larger = 0;
+  for (const [size, n] of stats.sizes) { total += n; if (size > bodySize + 0.5) larger += n; }
+  if (total === 0 || larger * 2 >= total) return false;
+  let runs = 0;
+  let bold = 0;
+  let simple = true;
+  for (const [name, n] of stats.fonts ?? []) {
+    const t = fontTraits(name);
+    runs += n;
+    if (t.bold) bold += n;
+    if (!t.simple) simple = false;
+  }
+  if (runs > 0 && bold * 2 >= runs) return false;
+  const ys = [...stats.baselines].sort((a, b) => b - a);
+  let lines = ys.length ? 1 : 0;
+  for (let i = 1; i < ys.length; i++) if (ys[i - 1] - ys[i] > bodySize * 0.5) lines++;
+  // A sentence ending is read from the raw byte only for a one-byte font.
+  const endsSentence = simple && SENTENCE_END.has(stats.lastChar ?? '');
+  return lines >= PROSE_HEADING_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS || endsSentence;
+}
+
+const BOLD_FONT_NAME = /bold|black|heavy|semibold|demi/i;
+const FORCE_BOLD_FLAG = 1 << 18;
+
+/** Bold and one-byte-encoding traits of a page's font resources, by resource name. */
+function pageFontTraits(page: { node: { Resources(): PDFDict | undefined } }): (name: string) => FontTraits {
+  const cache = new Map<string, FontTraits>();
+  let fonts: PDFDict | undefined;
+  try {
+    const f = page.node.Resources()?.lookup(PDFName.of('Font'));
+    fonts = f instanceof PDFDict ? f : undefined;
+  } catch { fonts = undefined; }
+  return (name: string): FontTraits => {
+    const hit = cache.get(name);
+    if (hit) return hit;
+    let traits: FontTraits = { bold: false, simple: true };
+    try {
+      const font = fonts?.lookup(PDFName.of(name));
+      if (font instanceof PDFDict) {
+        const subtype = font.get(PDFName.of('Subtype'))?.toString();
+        let desc = font.lookup(PDFName.of('FontDescriptor'));
+        if (subtype === '/Type0') {
+          const kids = font.lookup(PDFName.of('DescendantFonts'));
+          const kid = kids instanceof PDFArray ? kids.lookup(0) : undefined;
+          if (kid instanceof PDFDict) desc = kid.lookup(PDFName.of('FontDescriptor'));
+        }
+        const base = font.get(PDFName.of('BaseFont'))?.toString() ?? '';
+        let bold = BOLD_FONT_NAME.test(base);
+        if (desc instanceof PDFDict) {
+          const weight = desc.lookup(PDFName.of('FontWeight'));
+          const flags = desc.lookup(PDFName.of('Flags'));
+          if (weight instanceof PDFNumber && weight.asNumber() >= 600) bold = true;
+          if (flags instanceof PDFNumber && (flags.asNumber() & FORCE_BOLD_FLAG) !== 0) bold = true;
+        }
+        traits = { bold, simple: subtype !== '/Type0' };
+      }
+    } catch { /* unreadable font: neither bold nor known multi-byte */ }
+    cache.set(name, traits);
+    return traits;
+  };
+}
+
 export function buildStructTreeFromZones(
   doc: PDFDocument,
   detectedZones: OrderableZone[],
   lang = 'en-US',
 ): BuildResult {
-  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0 };
+  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0, proseHeadings: 0 };
 
   // Seam C only tags GENUINELY untagged PDFs. Running on a doc that already has a
   // /StructTreeRoot (and existing MCID marked content) would create duplicate /
@@ -385,6 +463,8 @@ export function buildStructTreeFromZones(
   const zoneMcids = new Map<number, { pageIdx: number; mcids: number[] }>(); // key = zone index
   // Figure zones whose content is body-text prose with no image, tagged P instead (key = zone index).
   const proseFigureZones = new Set<number>();
+  // Section-header zones whose text is body prose, tagged P instead (key = zone index).
+  const proseHeadingZones = new Set<number>();
   const bodySize = documentBodySize(doc);
   const parentTree = new Map<number, PDFRef[]>();     // pageIdx → [elemRef by mcid]
 
@@ -427,6 +507,7 @@ export function buildStructTreeFromZones(
       continue;
     }
     const { content: initiallyTagged, assignments, zoneText } = tagContentStream(content, bands, 0);
+    const fontTraits = pageFontTraits(page);
 
     // Real bug, 2026-11-25 (see git log): tagContentStream assigns an MCID
     // to a zone whenever ANY marked content falls inside its bbox -- but
@@ -464,6 +545,11 @@ export function buildStructTreeFromZones(
         if (isFigureZone && !hasImageOrVector && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
           for (const m of mcids) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
           proseFigureZones.add(zoneIndex);
+        }
+        const headingTag = zoneIndexToTag.get(zoneIndex) ?? '';
+        if (HEADING_TAG.test(headingTag) && isProseHeading(zoneText.get(zoneIndex), bodySize, fontTraits)) {
+          for (const m of mcids) tagged2 = tagged2.replace(`/${headingTag} <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
+          proseHeadingZones.add(zoneIndex);
         }
         continue;
       }
@@ -560,7 +646,7 @@ export function buildStructTreeFromZones(
           // end-to-end in production). Drop the zone instead.
           return null;
         }
-        const tag = node.tag === 'Figure' && proseFigureZones.has(meta.index) ? 'P' : node.tag;
+        const tag = (node.tag === 'Figure' && proseFigureZones.has(meta.index)) || proseHeadingZones.has(meta.index) ? 'P' : node.tag;
         const { ref, dict } = makeElem(tag, parentRef);
         bindLeaf(ref, dict, node.zone);
         if (tag === 'Figure' || tag === 'Formula') setLayoutBBox(dict, node.zone);
@@ -666,5 +752,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, proseFigures: proseFigureZones.size };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, proseFigures: proseFigureZones.size, proseHeadings: proseHeadingZones.size };
 }
