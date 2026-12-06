@@ -504,14 +504,11 @@ resource "aws_service_discovery_service" "ace" {
   force_destroy = true
 
   # ECS reports task health to Cloud Map, so only healthy tasks are returned.
-  # NOTE: an empty block is never sent to AWS (provider 5.100), so the live
-  # service has no custom health check and every plan wants to replace it.
-  # Apply A (this commit) ignores that and deregisters Ace first; apply B
-  # sets failure_threshold = 1 and recreates the service.
-  health_check_custom_config {}
-
-  lifecycle {
-    ignore_changes = [health_check_custom_config]
+  # failure_threshold must be set: an empty block is never sent to AWS
+  # (provider 5.100) and makes every plan want to replace this service. AWS
+  # always uses 1; staging's ace service shows 1.
+  health_check_custom_config {
+    failure_threshold = 1
   }
 }
 
@@ -654,9 +651,7 @@ module "ecs_ace" {
   attach_to_alb    = true
   target_group_arn = aws_lb_target_group.ace.arn
 
-  # Apply A: off, so Ace deregisters before apply B recreates the Cloud Map
-  # service. Apply B turns it back on.
-  register_in_service_discovery = false
+  register_in_service_discovery = true
   service_registry_arn          = aws_service_discovery_service.ace.arn
 }
 
