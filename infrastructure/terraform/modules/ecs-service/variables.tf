@@ -96,6 +96,12 @@ variable "target_group_arn" {
   default = null
 }
 
+variable "service_registry_arn" {
+  description = "Cloud Map service ARN to register the tasks in (A records, awsvpc). Null registers nothing."
+  type        = string
+  default     = null
+}
+
 variable "command" {
   description = "Container command override -- null uses the image's own CMD. Used to compose DATABASE_URL/REDIS_URL from separately-injected pieces at container start, so the root module never has to hand Terraform a combined connection string containing a real password (see root main.tf's own comment on this)."
   type        = list(string)
