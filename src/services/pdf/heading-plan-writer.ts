@@ -63,7 +63,11 @@ const RECURRING_LABEL_PAGES = 3;
 const styleId = (s: HeadingStyle): string => `${Math.round(s.size * 2) / 2}|${s.bold ? 1 : 0}|${s.caps ? 1 : 0}|${s.family}`;
 
 /** Larger first, then bold before regular, then all caps before mixed case, then family. */
-function compareStyles(a: HeadingStyle, b: HeadingStyle): number {
+function compareStyles(a: HeadingStyle, b: HeadingStyle, mainFamily: string): number {
+  // A regular-weight style in another family (a banner label on a box) ranks
+  // below every bold style, so it never parents the bold headings after it.
+  const aside = (s: HeadingStyle): boolean => !s.bold && s.family !== mainFamily;
+  if (aside(a) !== aside(b)) return aside(a) ? 1 : -1;
   const sa = Math.round(a.size * 2) / 2;
   const sb = Math.round(b.size * 2) / 2;
   if (sa !== sb) return sb - sa;
@@ -89,6 +93,10 @@ export function rankStyleLevels(
 ): number[] {
   const openers = [...new Set(openerPages)].sort((a, b) => a - b);
   const chapterOf = (page: number): number => openers.filter((p) => p <= page).length;
+  // The family most headings are set in.
+  const familyCount = new Map<string, number>();
+  for (const e of entries) familyCount.set(e.style.family, (familyCount.get(e.style.family) ?? 0) + 1);
+  const mainFamily = [...familyCount.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0]?.[0] ?? '';
 
   const byChapter = new Map<number, Map<string, HeadingStyle>>();
   for (const e of entries) {
@@ -99,7 +107,7 @@ export function rankStyleLevels(
   }
   const rankIn = new Map<number, Map<string, number>>();
   for (const [c, styles] of byChapter) {
-    const ordered = [...styles.entries()].sort((a, b) => compareStyles(a[1], b[1]));
+    const ordered = [...styles.entries()].sort((a, b) => compareStyles(a[1], b[1], mainFamily));
     rankIn.set(c, new Map(ordered.map(([id], i) => [id, i])));
   }
   // In reading order, a heading nests under the nearest preceding heading of

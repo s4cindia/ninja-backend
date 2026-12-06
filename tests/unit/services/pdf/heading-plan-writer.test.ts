@@ -283,3 +283,24 @@ describe('fontForMcid', () => {
     expect(fontForMcid('/H2 <</MCID 4>> BDC EMC', 9)).toBeNull();
   });
 });
+
+describe('rankStyleLevels: a banner label in another family', () => {
+  const st = (size: number, bold: boolean, family: string): HeadingStyle => ({ size, bold, caps: false, family });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+
+  it('ranks a regular style in another family below the bold styles, so it does not parent them', () => {
+    const levels = rankStyleLevels([1], [
+      e(2, 'section', st(18, true, 'Sans')),
+      e(3, 'banner', st(15, false, 'Display')),   // a box's banner label
+      e(4, 'methods', st(12, true, 'Sans')),       // the outline that follows
+      e(4, 'item', st(11, true, 'Sans')),
+      e(5, 'more', st(12, true, 'Sans')),
+    ], 1);
+    expect(levels).toEqual([2, 3, 3, 4, 3]);
+  });
+
+  it('keeps a regular style in the main family ranked by size', () => {
+    const levels = rankStyleLevels([1], [e(2, 'a', st(15, false, 'Sans')), e(2, 'b', st(12, true, 'Sans')), e(3, 'c', st(12, true, 'Sans'))], 1);
+    expect(levels).toEqual([2, 3, 3]);
+  });
+});
