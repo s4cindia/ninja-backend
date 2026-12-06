@@ -674,7 +674,7 @@ module "ecs_ace" {
 locals {
   api_origin_https_listener = true
   api_origin_hostname       = "api-origin.ninja.s4carlisle.com"
-  api_origin_https_only     = false
+  api_origin_https_only     = true
   alb_http_default_deny     = false
 }
 
