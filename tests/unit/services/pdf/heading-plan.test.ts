@@ -81,7 +81,19 @@ describe('buildHeadingPlan: (a) Contents rows', () => {
     expect(buildHeadingPlan(input({ ...fromLayout, outlineTop })).source).toBe('outline');
     const plan = buildHeadingPlan(input(fromLayout));
     expect(plan.source).toBe('contents-layout');
-    expect(plan.openers).toHaveLength(10);
+    // The ten chapters, plus the Contents page's own title (front matter).
+    expect(plan.openers).toHaveLength(11);
+    expect(plannedLevel(plan, { page: 3, text: 'Contents', fontSize: 20 })).toEqual({ kind: 'opener', level: CHAPTER_LEVEL });
+  });
+
+  // QC T5: the Contents rows list the chapters, not the Contents itself, so a
+  // plan read from them lost the "Contents" title's H1.
+  it('keeps the Contents title as an opener only for Contents read from layout', () => {
+    const { blocks } = tenChapterBook();
+    const rows = RIVERS.map((n) => `${n} of the World`);
+    const tagged = buildHeadingPlan(input({ blocks, contentsRows: rows, contentsLastPage: 3 }));
+    expect(tagged.source).toBe('contents');
+    expect(tagged.openers.some((o) => o.page === 3)).toBe(false);
   });
 
   it('wins over the tagged H1s when it can be read', () => {
