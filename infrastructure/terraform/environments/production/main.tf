@@ -275,8 +275,9 @@ locals {
     { name = "REDIS_HOST", value = module.redis.primary_endpoint },
     { name = "REDIS_PORT", value = tostring(module.redis.port) },
     # Phase 8 -- the ACE microservice, by its Cloud Map name inside the VPC
-    # (as staging: http://ace.ninja.local:3001). Takes effect when web and
-    # worker next deploy (their services ignore task_definition changes).
+    # (http://ace.ninja-production.local:3001). Takes effect when web and
+    # worker next deploy (their services ignore task_definition changes;
+    # the deploy workflows start from the latest revision).
     { name = "ACE_SERVICE_URL", value = local.ace_service_url },
     # Phase 9 -- the frontend's custom domain, plus its raw CloudFront
     # domain kept alongside it during cutover (CloudFront keeps serving the
@@ -465,11 +466,17 @@ data "aws_ecr_repository" "ace" {
 }
 
 # --- ACE service discovery (Cloud Map) ---
-# web/worker reach Ace as ace.<namespace>:3001 inside the VPC, as on
-# staging. Must be applied, and web/worker deployed with the new
-# ACE_SERVICE_URL, before origin HTTPS step 3.
+# web/worker reach Ace as ace.<namespace>:3001 inside the VPC, as staging
+# does with ace.ninja.local. Production uses its own namespace name rather
+# than reusing staging's. Must be applied, and web/worker deployed with the
+# new ACE_SERVICE_URL, before origin HTTPS step 3.
+#
+# Production deploy workflows (deploy-backend*-production.yml) copy the
+# family's latest ACTIVE task definition and change only the image, so
+# ACE_SERVICE_URL comes from the revision Terraform registers here, not from
+# the ACE_SERVICE_URL repo secret (staging workflows only).
 locals {
-  service_discovery_namespace = "ninja.local"
+  service_discovery_namespace = "ninja-production.local"
   ace_service_url             = "http://ace.${local.service_discovery_namespace}:3001"
 }
 
