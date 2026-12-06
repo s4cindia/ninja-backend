@@ -130,6 +130,15 @@ const REGRESSION_METRICS = [
   // skipped -- when the outline and heading list are too long to compare.
   // bookmarks_top_level stays structural (exact-match), not a direction.
   'outline_heading_mismatch',
+  // measure.py v0.7: non-blank text inside /Artifact whose position lies
+  // in the header/footer margin bands -- body text, a title, or an index
+  // entry hidden from assistive tech as if it were a running head or page
+  // number. Was informational-only (no baseline carried the key yet); now
+  // gated ahead of the second baseline capture (2026-12-06), per the
+  // README's own note that it can join this list once baselines do.
+  // artifact_body_text_pages stays informational -- only the run count is
+  // gated here.
+  'artifact_body_text_runs',
 ] as const;
 
 // Every other metric in measure.py's own output is informational (reported
