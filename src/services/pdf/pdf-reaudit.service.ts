@@ -231,7 +231,14 @@ class PdfReauditService {
               onValidatorComplete,
               onAltTextImageProgress,
               onContrastPageProgress,
-              onParseComplete
+              onParseComplete,
+              // Detect-only: re-audit's own comparison (resolved/remaining/
+              // regressions) only needs to know an alt-text issue still
+              // exists, never a freshly-drafted AI suggestion -- see
+              // pdf-audit.service.ts's altTextDetectOnly doc comment for
+              // the real incident (T6, 2026-12-06, 53 redundant Gemini
+              // calls in one re-audit pass).
+              true
             );
             break;
           } catch (auditError) {

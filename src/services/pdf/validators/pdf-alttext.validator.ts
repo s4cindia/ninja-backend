@@ -163,7 +163,21 @@ class PDFAltTextValidator {
   async validate(
     parsedPdf: ParsedPDF,
     useAI: boolean = true,
-    onProgress?: (completed: number, total: number) => void | Promise<void>
+    onProgress?: (completed: number, total: number) => void | Promise<void>,
+    // CodeRabbit finding on PR #992, confirmed real: re-audit originally
+    // passed useAI=false wholesale to stop drafting redundant AI alt-text
+    // suggestions, but useAI ALSO gates assessAltTextQuality's AI-based
+    // match check below (validateImage, "Use AI to verify alt text
+    // matches image content") -- that is genuine DETECTION (is the alt
+    // text round 1 just applied actually correct?), not drafting, and
+    // disabling it would have let compareAuditResults mark a still-wrong
+    // ALT-TEXT-QUALITY issue as resolved. This flag ONLY suppresses
+    // classifyAndGenerateAltText (drafting a brand-new suggestion for an
+    // image that still has no alt text at all -- nothing exists yet to
+    // verify, so nothing is lost by skipping that call). Quality
+    // verification for images that DO have alt text always runs as long
+    // as the outer useAI is true, regardless of this flag.
+    draftSuggestionsForMissingAltText: boolean = true
   ): Promise<AltTextValidationResult> {
     this.issueCounter = 0;
     const issues: AuditIssue[] = [];
@@ -273,7 +287,7 @@ class PDFAltTextValidator {
         const i = nextIndex++;
         if (i >= allImages.length) return;
         const { image, pageSize, groupImageIds } = allImages[i];
-        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds);
+        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds, draftSuggestionsForMissingAltText);
         // +groupImageIds.length, not +1 -- a merged shared-Figure entry is
         // one work unit but covers several real images, and totalImages
         // above is the real per-image count (documentImages.totalImages),
@@ -335,7 +349,8 @@ class PDFAltTextValidator {
     image: ImageInfo,
     useAI: boolean,
     pageSize: { width: number; height: number },
-    groupImageIds: string[] = [image.id]
+    groupImageIds: string[] = [image.id],
+    draftSuggestionsForMissingAltText: boolean = true
   ): Promise<AuditIssue[]> {
     const issues: AuditIssue[] = [];
 
@@ -373,7 +388,7 @@ class PDFAltTextValidator {
       let suggestion: string;
       let triage: IssueTriage | undefined;
 
-      if (useAI && image.base64 && !isShared) {
+      if (useAI && draftSuggestionsForMissingAltText && image.base64 && !isShared) {
         const classified = await this.classifyAndGenerateAltText(image);
         if (classified.blocked) {
           // Content flagged by Gemini's safety filter -- no classification
