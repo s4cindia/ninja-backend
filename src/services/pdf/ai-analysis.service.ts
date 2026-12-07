@@ -2069,7 +2069,10 @@ class AiAnalysisService {
     tableFixMode: 'apply-to-pdf' | 'guidance-only' | 'summaries-to-pdf-headers-as-guidance';
   } | null> {
     const job = await prisma.job.findUnique({ where: { id: jobId } });
-    if (!job || job.status !== 'COMPLETED') return null;
+    if (!job || job.status !== 'COMPLETED') {
+      logger.info(`[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: job ${!job ? 'not found' : `status is ${job.status}, expected COMPLETED`}`);
+      return null;
+    }
 
     const tenantSettings = await this.getTenantConfig(tenantId);
     const config: AiRemediationConfig = { ...DEFAULT_CONFIG, ...tenantSettings, ...sessionOverrides };
@@ -2078,7 +2081,11 @@ class AiAnalysisService {
     const auditReport = output?.auditReport as Record<string, unknown> | undefined;
     const issues = (auditReport?.issues as AuditIssue[] | undefined) ?? [];
     const fileName = (output?.fileName as string | undefined) ?? 'document.pdf';
-    if (issues.length === 0) return null; // let analyzeJob's own (cheap) zero-issues path run as normal
+    if (issues.length === 0) {
+      // let analyzeJob's own (cheap) zero-issues path run as normal
+      logger.info(`[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: zero issues on the upload-time audit report`);
+      return null;
+    }
 
     // Same untagged-PDF downgrade analyzeJob itself applies, via the SAME
     // lightweight parse getOriginalFileBodyMedianFontSize already uses
@@ -2086,7 +2093,10 @@ class AiAnalysisService {
     // extraction, table lookup), which this check has no use for.
     const remediatedBuffer = await fileStorageService.getRemediatedFile(jobId, fileName);
     const buffer = remediatedBuffer ?? await fileStorageService.getFile(jobId, fileName);
-    if (!buffer) return null;
+    if (!buffer) {
+      logger.info(`[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: no remediated or original file found in storage for "${fileName}"`);
+      return null;
+    }
     let parsedLight: ParsedPDF | null = null;
     try {
       parsedLight = await pdfParserService.parseBuffer(buffer, fileName);
@@ -2094,8 +2104,10 @@ class AiAnalysisService {
         config.altTextMode = 'guidance-only';
         config.tableFixMode = 'guidance-only';
       }
-    } catch {
-      return null; // can't confirm isTagged safely -- fall back to a real analyzeJob call
+    } catch (err) {
+      // can't confirm isTagged safely -- fall back to a real analyzeJob call
+      logger.info(`[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: lightweight parse failed (${err instanceof Error ? err.message : String(err)})`);
+      return null;
     } finally {
       if (parsedLight) await pdfParserService.close(parsedLight).catch(() => {});
     }
@@ -2126,7 +2138,13 @@ class AiAnalysisService {
       storedModes.bookmarkMode !== config.bookmarkMode ||
       storedModes.tableFixMode !== config.tableFixMode
     ) {
-      return null; // modes differ (or predate this field entirely) -- fall back to a real analyzeJob call
+      // modes differ (or predate this field entirely) -- fall back to a real analyzeJob call
+      logger.info(
+        `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: mode mismatch -- ` +
+        `stored=${storedModes ? JSON.stringify(storedModes) : 'none (predates effectiveAiRemediationModes)'} ` +
+        `current=${JSON.stringify({ colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode })}`
+      );
+      return null;
     }
 
     const existingRows = await prisma.aiAnalysis.findMany({
@@ -2136,7 +2154,14 @@ class AiAnalysisService {
     const existingFingerprints = new Set(existingRows.map(r => r.issueFingerprint));
 
     for (const issue of issues) {
-      if (!existingFingerprints.has(buildIssueFingerprint(issue))) return null; // one gap disqualifies the whole round
+      if (!existingFingerprints.has(buildIssueFingerprint(issue))) {
+        // one gap disqualifies the whole round
+        logger.info(
+          `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: issue "${issue.id}" (code=${issue.code}) ` +
+          `has no matching AiAnalysis row -- ${existingFingerprints.size} stored fingerprint(s), ${issues.length} issue(s) on the audit report`
+        );
+        return null;
+      }
     }
 
     try {

@@ -307,7 +307,17 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     customValidators?: ValidatorType[],
     onValidatorComplete?: (label: string, issuesFound: number, completed: number, total: number, startedAt: Date) => void,
     onAltTextImageProgress?: (completed: number, total: number) => void,
-    onContrastPageProgress?: (completed: number, total: number) => void
+    onContrastPageProgress?: (completed: number, total: number) => void,
+    // Real incident, 2026-12-06 (T6, second-baseline capture): a re-audit
+    // pass drafted 53 real AI alt-text suggestions via Gemini, at real
+    // per-round cost, purely to report whether an alt-text issue still
+    // exists -- re-audit's own comparison (resolved/remaining/regressions)
+    // only needs detection, never a fresh drafted suggestion string, which
+    // the NEXT round's real analyzeJob call drafts again anyway. Detect-only
+    // skips base64 extraction and every generateAltTextSuggestion call in
+    // PdfAltTextValidator, same false value as useAI there. Defaults false
+    // so every existing caller (the real initial audit) keeps drafting.
+    altTextDetectOnly: boolean = false
   ): Promise<PdfValidationResult> {
     logger.info(`[PdfAudit] Running validators...`);
 
@@ -734,7 +744,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
           const altTextStart = new Date();
           try {
             logger.info(`[PdfAudit] Running PdfAltTextValidator...`);
-            const altTextResult = await pdfAltTextValidator.validate(parsedPdf, true, onAltTextImageProgress);
+            const altTextResult = await pdfAltTextValidator.validate(parsedPdf, !altTextDetectOnly, onAltTextImageProgress);
             result.altTextIssues.push(...altTextResult.issues);
             result.issues.push(...altTextResult.issues);
             logger.info(`[PdfAudit] PdfAltTextValidator found ${altTextResult.issues.length} issues`);
@@ -915,53 +925,64 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
           // 5b. Link Completeness Validator -- URL-shaped plain text with no
           // real Link annotation at all (distinct from PdfLinkValidator above,
           // which only judges the text quality of links that already exist).
-          // No onValidatorComplete call, same convention as the other
-          // sub-validators sharing an existing category slot (e.g. 1b/1c
-          // above) -- totalValidators counts one unit per category, not per
-          // validator within it.
-          try {
-            logger.info(`[PdfAudit] Running PdfLinkCompletenessValidator...`);
-            const linkCompletenessIssues = await pdfLinkCompletenessValidator.validate(parsed);
-            result.linkIssues.push(...linkCompletenessIssues);
-            result.issues.push(...linkCompletenessIssues);
-            logger.info(`[PdfAudit] PdfLinkCompletenessValidator found ${linkCompletenessIssues.length} issues`);
-          } catch (error) {
-            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-            logger.error(`[PdfAudit] PdfLinkCompletenessValidator failed:`, error);
-            result.validatorErrors.push({ validator: 'PdfLinkCompletenessValidator', error: errorMessage });
+          // Still no onValidatorComplete call -- totalValidators/
+          // completedValidators count one unit per CATEGORY, not per
+          // validator within it, and this sub-validator doesn't get its own
+          // category slot. It DOES get its own Date.now() start/finish
+          // timing logged directly (real gap found 2026-12-06, T6 reaudit
+          // hang investigation: "list every lane and whether it logs on
+          // completion" -- 5b/5c/5d previously had no individual timing at
+          // all, only the lane's own aggregate via 5a's onValidatorComplete).
+          {
+            const linkCompletenessStart = Date.now();
+            try {
+              logger.info(`[PdfAudit] Running PdfLinkCompletenessValidator...`);
+              const linkCompletenessIssues = await pdfLinkCompletenessValidator.validate(parsed);
+              result.linkIssues.push(...linkCompletenessIssues);
+              result.issues.push(...linkCompletenessIssues);
+              logger.info(`[PdfAudit] PdfLinkCompletenessValidator found ${linkCompletenessIssues.length} issues (${Date.now() - linkCompletenessStart}ms)`);
+            } catch (error) {
+              const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+              logger.error(`[PdfAudit] PdfLinkCompletenessValidator failed (${Date.now() - linkCompletenessStart}ms):`, error);
+              result.validatorErrors.push({ validator: 'PdfLinkCompletenessValidator', error: errorMessage });
+            }
           }
 
           // 5c. TOC Validator -- a TOC page's own entries tagged as plain
           // paragraphs instead of /TOC/TOCI (detect-only), and each entry's
           // own trailing page-number label missing a Link to its target
           // section (auto-fixable where the label resolves unambiguously
-          // via this document's own /PageLabels). Same no-onValidatorComplete
-          // convention as 5b above.
-          try {
-            logger.info(`[PdfAudit] Running PdfTocValidator...`);
-            const tocIssues = await pdfTocValidator.validate(parsed);
-            result.linkIssues.push(...tocIssues);
-            result.issues.push(...tocIssues);
-            logger.info(`[PdfAudit] PdfTocValidator found ${tocIssues.length} issues`);
-          } catch (error) {
-            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-            logger.error(`[PdfAudit] PdfTocValidator failed:`, error);
-            result.validatorErrors.push({ validator: 'PdfTocValidator', error: errorMessage });
+          // via this document's own /PageLabels). Same no-category-slot
+          // convention as 5b above, same own-timing fix.
+          {
+            const tocStart = Date.now();
+            try {
+              logger.info(`[PdfAudit] Running PdfTocValidator...`);
+              const tocIssues = await pdfTocValidator.validate(parsed);
+              result.linkIssues.push(...tocIssues);
+              result.issues.push(...tocIssues);
+              logger.info(`[PdfAudit] PdfTocValidator found ${tocIssues.length} issues (${Date.now() - tocStart}ms)`);
+            } catch (error) {
+              const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+              logger.error(`[PdfAudit] PdfTocValidator failed (${Date.now() - tocStart}ms):`, error);
+              result.validatorErrors.push({ validator: 'PdfTocValidator', error: errorMessage });
+            }
           }
 
           // 5d. Link Destination Validator -- a Link annotation that
           // already exists but has no /A and no /Dest, so activating it
-          // does nothing. Same no-onValidatorComplete convention as 5b/5c
-          // above.
+          // does nothing. Same no-category-slot convention as 5b/5c above,
+          // same own-timing fix.
+          const linkDestinationStart = Date.now();
           try {
             logger.info(`[PdfAudit] Running PdfLinkDestinationValidator...`);
             const linkDestinationResult = await pdfLinkDestinationValidator.validate(parsedPdf);
             result.linkIssues.push(...linkDestinationResult.issues);
             result.issues.push(...linkDestinationResult.issues);
-            logger.info(`[PdfAudit] PdfLinkDestinationValidator found ${linkDestinationResult.issues.length} issues`);
+            logger.info(`[PdfAudit] PdfLinkDestinationValidator found ${linkDestinationResult.issues.length} issues (${Date.now() - linkDestinationStart}ms)`);
           } catch (error) {
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-            logger.error(`[PdfAudit] PdfLinkDestinationValidator failed:`, error);
+            logger.error(`[PdfAudit] PdfLinkDestinationValidator failed (${Date.now() - linkDestinationStart}ms):`, error);
             result.validatorErrors.push({ validator: 'PdfLinkDestinationValidator', error: errorMessage });
           }
         }
@@ -1806,7 +1827,12 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // missing parse-side half of the same picture, same "new callback per
     // new timing need" convention onAltTextImageProgress/
     // onContrastPageProgress already established.
-    onParseComplete?: (durationMs: number) => void
+    onParseComplete?: (durationMs: number) => void,
+    // Threaded straight through to validate()'s own altTextDetectOnly --
+    // see that parameter's doc comment for the incident. Defaults false so
+    // every existing caller (none of which pass this) keeps today's
+    // behavior; only pdf-reaudit.service.ts's call passes true.
+    altTextDetectOnly: boolean = false
   ): Promise<AuditReport> {
     let parsed: PdfParseResult | null = null;
     let externalValidatorTempDir: string | null = null;
@@ -1867,7 +1893,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
 
         // Validate
         logger.info(`[PdfAudit] Validating with ${scanLevel} scan level...`);
-        const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress);
+        const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress, altTextDetectOnly);
         logger.info(`[PdfAudit] Validation complete`);
 
         // Generate report

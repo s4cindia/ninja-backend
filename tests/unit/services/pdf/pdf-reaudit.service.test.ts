@@ -413,7 +413,12 @@ describe('PdfReauditService', () => {
         expect.any(Function),
         expect.any(Function),
         expect.any(Function),
-        expect.any(Function)
+        expect.any(Function),
+        // altTextDetectOnly: re-audit's own comparison only needs to know
+        // an alt-text issue still exists, never a freshly-drafted AI
+        // suggestion -- see pdf-audit.service.ts's altTextDetectOnly doc
+        // comment for the real incident (T6, 2026-12-06).
+        true
       );
     });
 
