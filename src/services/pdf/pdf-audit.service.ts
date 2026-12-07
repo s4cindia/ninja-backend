@@ -309,14 +309,19 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     onAltTextImageProgress?: (completed: number, total: number) => void,
     onContrastPageProgress?: (completed: number, total: number) => void,
     // Real incident, 2026-12-06 (T6, second-baseline capture): a re-audit
-    // pass drafted 53 real AI alt-text suggestions via Gemini, at real
-    // per-round cost, purely to report whether an alt-text issue still
-    // exists -- re-audit's own comparison (resolved/remaining/regressions)
-    // only needs detection, never a fresh drafted suggestion string, which
-    // the NEXT round's real analyzeJob call drafts again anyway. Detect-only
-    // skips base64 extraction and every generateAltTextSuggestion call in
-    // PdfAltTextValidator, same false value as useAI there. Defaults false
-    // so every existing caller (the real initial audit) keeps drafting.
+    // pass drafted a brand-new AI alt-text suggestion, at real per-round
+    // cost, for every image still missing alt text entirely -- re-audit's
+    // own comparison (resolved/remaining/regressions) only needs to know
+    // such an issue still exists, never a freshly-drafted suggestion
+    // string, which the NEXT round's real analyzeJob call drafts again
+    // anyway. CodeRabbit finding on PR #992, confirmed real: this must NOT
+    // also suppress assessAltTextQuality's AI-based check for images that
+    // DO have alt text (does round 1's applied fix actually match the
+    // image?) -- that is genuine detection, not drafting, and disabling it
+    // would let a still-wrong ALT-TEXT-QUALITY issue be marked resolved.
+    // See pdf-alttext.validator.ts's own validate() doc comment for the
+    // exact split. Defaults false so every existing caller (the real
+    // initial audit) keeps drafting.
     altTextDetectOnly: boolean = false
   ): Promise<PdfValidationResult> {
     logger.info(`[PdfAudit] Running validators...`);
@@ -744,7 +749,13 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
           const altTextStart = new Date();
           try {
             logger.info(`[PdfAudit] Running PdfAltTextValidator...`);
-            const altTextResult = await pdfAltTextValidator.validate(parsedPdf, !altTextDetectOnly, onAltTextImageProgress);
+            // useAI stays true regardless of altTextDetectOnly -- quality
+            // verification for images that already have alt text is real
+            // detection, not drafting, and must keep running during
+            // re-audit. Only the 4th arg (draftSuggestionsForMissingAltText)
+            // is gated: see pdf-alttext.validator.ts's own doc comment on
+            // validate() for the CodeRabbit finding this fixes.
+            const altTextResult = await pdfAltTextValidator.validate(parsedPdf, true, onAltTextImageProgress, !altTextDetectOnly);
             result.altTextIssues.push(...altTextResult.issues);
             result.issues.push(...altTextResult.issues);
             logger.info(`[PdfAudit] PdfAltTextValidator found ${altTextResult.issues.length} issues`);

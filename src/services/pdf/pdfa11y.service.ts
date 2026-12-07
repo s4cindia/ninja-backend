@@ -119,6 +119,16 @@ class Pdfa11yService {
         return { ran: false, failures: [] };
       }
 
+      // Same fix as verapdf.service.ts (CodeRabbit finding on PR #992):
+      // truncated stdout could still start with '[' or '{' while missing
+      // its closing structure -- check the explicit flag rather than
+      // relying on parseJsonReport's malformed-JSON detection to catch it
+      // by accident.
+      if (result.truncated) {
+        logger.warn(`[pdfa11y] Output exceeded the buffer cap and was truncated — skipping: ${filePath}`);
+        return { ran: false, failures: [] };
+      }
+
       if (result.code === 0) {
         stdout = result.stdout;
       } else {

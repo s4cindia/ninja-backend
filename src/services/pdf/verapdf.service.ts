@@ -96,6 +96,17 @@ class VeraPdfService {
         return { ran: false, failures: [] };
       }
 
+      // CodeRabbit finding on PR #992, confirmed real: truncated stdout
+      // can still happen to contain "<report" (it's near the start of the
+      // document) while being missing its closing tags -- parseMrrXml's
+      // own malformed-XML detection would likely catch this downstream,
+      // but checking the explicit flag here is the honest, intentional
+      // signal rather than relying on that as an accident of XML structure.
+      if (result.truncated) {
+        logger.warn(`[veraPDF] Output exceeded the buffer cap and was truncated — skipping: ${filePath}`);
+        return { ran: false, failures: [] };
+      }
+
       if (result.code === 0) {
         stdout = result.stdout;
       } else {

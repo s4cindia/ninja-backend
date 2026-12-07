@@ -99,6 +99,12 @@ export function execExternalChecker(
       detached: process.platform !== 'win32',
     });
 
+    // Per-stream, stateful decoders -- a plain chunk.toString() can split a
+    // multi-byte UTF-8 character across two 'data' events and mangle it.
+    // CodeRabbit finding on PR #992, confirmed real.
+    const stdoutDecoder = new TextDecoder('utf-8');
+    const stderrDecoder = new TextDecoder('utf-8');
+
     let stdout = '';
     let stderr = '';
     let stdoutBytes = 0;
@@ -106,6 +112,20 @@ export function execExternalChecker(
     let truncated = false;
     let timedOut = false;
     let settled = false;
+    let stdoutEnded = !child.stdout;
+    let stderrEnded = !child.stderr;
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    let graceTimer: NodeJS.Timeout | null = null;
+
+    // Bounded grace period after the direct child's own 'exit' fires.
+    // CodeRabbit finding on PR #992, confirmed real: 'exit' can fire before
+    // trailing, already-buffered 'data' on the child's OWN stdout/stderr
+    // has been delivered, so resolving the instant 'exit' fires risked
+    // returning truncated output even for a normal, fast-exiting process.
+    // Bounded (not "wait for stdio close") so a grandchild still holding an
+    // inherited fd open cannot extend this past GRACE_MS -- that is exactly
+    // the hang this file exists to avoid. See header comment.
+    const GRACE_MS = 2000;
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -113,45 +133,76 @@ export function execExternalChecker(
       if (child.pid) killProcessTree(child.pid, label);
     }, opts.timeoutMs);
 
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (!truncated) {
+        // Flush any remaining buffered bytes (e.g. the tail of a
+        // multi-byte character split across the last two chunks).
+        stdout += stdoutDecoder.decode();
+        stderr += stderrDecoder.decode();
+      }
+      const durationMs = Date.now() - startedAt;
+      logger.info(
+        `[ExternalChecker] ${label} finished in ${durationMs}ms (code=${exitInfo?.code ?? null}, signal=${exitInfo?.signal ?? null}, timedOut=${timedOut}, truncated=${truncated})`
+      );
+      resolve({ code: exitInfo?.code ?? null, signal: exitInfo?.signal ?? null, stdout, stderr, timedOut, truncated, pid: child.pid });
+    };
+
+    const maybeFinishAfterExit = (): void => {
+      if (!exitInfo || settled) return;
+      if (stdoutEnded && stderrEnded) {
+        finish();
+      } else if (!graceTimer) {
+        graceTimer = setTimeout(finish, GRACE_MS);
+      }
+    };
+
     child.stdout?.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.length;
       if (stdoutBytes <= maxBufferBytes) {
-        stdout += chunk.toString();
+        stdout += stdoutDecoder.decode(chunk, { stream: true });
       } else if (!truncated) {
         truncated = true;
         logger.warn(`[ExternalChecker] ${label}: output exceeded ${maxBufferBytes} bytes, truncating`);
       }
     });
+    child.stdout?.on('end', () => {
+      stdoutEnded = true;
+      maybeFinishAfterExit();
+    });
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrBytes += chunk.length;
       if (stderrBytes <= maxBufferBytes) {
-        stderr += chunk.toString();
+        stderr += stderrDecoder.decode(chunk, { stream: true });
       } else if (!truncated) {
         truncated = true;
         logger.warn(`[ExternalChecker] ${label}: stderr exceeded ${maxBufferBytes} bytes, truncating`);
       }
+    });
+    child.stderr?.on('end', () => {
+      stderrEnded = true;
+      maybeFinishAfterExit();
     });
 
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
       logger.warn(`[ExternalChecker] ${label} failed to start: ${err.message}`);
       reject(err);
     });
 
-    // 'exit' only needs THIS process to die -- unlike 'close', it does not
-    // wait for stdio streams to drain, so a grandchild still holding an
-    // inherited fd open cannot block it. See header comment.
+    // The watchdog timer's only job is to kill a process that hasn't
+    // exited yet -- once it has, clear it immediately rather than leaving
+    // it armed through the stdio-drain grace period below.
     child.on('exit', (code, signal) => {
-      if (settled) return;
-      settled = true;
+      exitInfo = { code, signal };
       clearTimeout(timer);
-      const durationMs = Date.now() - startedAt;
-      logger.info(
-        `[ExternalChecker] ${label} finished in ${durationMs}ms (code=${code}, signal=${signal}, timedOut=${timedOut}, truncated=${truncated})`
-      );
-      resolve({ code, signal, stdout, stderr, timedOut, truncated, pid: child.pid });
+      maybeFinishAfterExit();
     });
   });
 }
