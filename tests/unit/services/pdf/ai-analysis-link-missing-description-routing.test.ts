@@ -91,6 +91,14 @@ function linkCompletenessIssue(): AuditIssue {
   } as AuditIssue;
 }
 
+/** Same native issue, but also carrying the direct /Annots-index reference pdf-link-completeness.validator.ts attaches. */
+function linkCompletenessIssueWithRef(annotIndex: number): AuditIssue {
+  return {
+    ...linkCompletenessIssue(),
+    linkMissingContentsRef: { annotIndex },
+  } as AuditIssue;
+}
+
 describe('dispatchIssue: MATTERHORN-28-004 routing', () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -139,6 +147,37 @@ describe('dispatchIssue: MATTERHORN-28-004 routing', () => {
     expect(matchSpy).toHaveBeenCalledWith(expect.anything(), 4, linkCompletenessIssue().boundingBox);
     // The exactly-1-on-the-page bbox-less fallback is never consulted once a positional match succeeds.
     expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it('resolves via linkMissingContentsRef directly, never calling matchUndescribedLinkByPosition at all, when the ref is present', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const direct = {} as any;
+    const resolveSpy = vi.spyOn(pdfModifierService, 'resolveLinkAnnotationByIndex').mockReturnValue(direct);
+    const matchSpy = vi.spyOn(pdfModifierService, 'matchUndescribedLinkByPosition');
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue('https://example.com/enroll');
+
+    const res = await svc.dispatchIssue(linkCompletenessIssueWithRef(3), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res).not.toBeNull();
+    expect(res.value).toBe('Link to example.com/enroll');
+    expect(resolveSpy).toHaveBeenCalledWith(expect.anything(), 4, 3);
+    // No proximity guess needed at all once a direct reference resolves --
+    // this is the whole point of carrying it (real T6 dense-page gap).
+    expect(matchSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back to positional matching when linkMissingContentsRef.annotIndex no longer resolves', async () => {
+    vi.spyOn(pdfModifierService, 'resolveLinkAnnotationByIndex').mockReturnValue(null);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const matched = {} as any;
+    const matchSpy = vi.spyOn(pdfModifierService, 'matchUndescribedLinkByPosition').mockReturnValue(matched);
+    vi.spyOn(pdfModifierService, 'getLinkUri').mockReturnValue('https://example.com/enroll');
+
+    const res = await svc.dispatchIssue(linkCompletenessIssueWithRef(9), buildParsed(), CONFIG, new Map(), new Map(), new Map());
+
+    expect(res).not.toBeNull();
+    expect(res.value).toBe('Link to example.com/enroll');
+    expect(matchSpy).toHaveBeenCalledWith(expect.anything(), 4, linkCompletenessIssueWithRef(9).boundingBox);
   });
 
   it('declines when the boundingBox has no close/unambiguous positional match, even though undescribed links exist on the page', async () => {

@@ -1581,6 +1581,44 @@ export class PdfModifierService {
         };
       }
 
+      // AuditIssue.linkMissingContentsRef (see its own doc comment): a
+      // direct /Annots-index handle to the EXACT annotation
+      // pdf-link-completeness.validator.ts found at detection time, for
+      // MATTERHORN-28-004 issues from that validator. Tried first, ahead
+      // of both the bbox-less and bbox positional-match branches below --
+      // no proximity guess needed, so a dense page where rows sit inside
+      // the ambiguity margin below no longer blocks the fix. Falls through
+      // to positional matching (not an error) if the index no longer
+      // resolves, e.g. the page's /Annots array changed since detection.
+      if (issue.linkMissingContentsRef) {
+        const direct = this.resolveLinkAnnotationByIndex(doc, targetPage, issue.linkMissingContentsRef.annotIndex);
+        if (direct) {
+          const contentsEntry = direct.get(PDFName.of('Contents'));
+          const before =
+            contentsEntry instanceof PDFString || contentsEntry instanceof PDFHexString
+              ? contentsEntry.decodeText()
+              : 'None';
+          if (before !== 'None' && before.trim().length > 0) {
+            return {
+              success: false,
+              description: 'Existing link description preserved',
+              error: `Link annotation on page ${targetPage} already has an accessible description ("${before}") -- declining to overwrite automatically; needs operator review`,
+            };
+          }
+          direct.set(PDFName.of('Contents'), PDFHexString.fromText(altText));
+          this.trySetLinkStructAlt(doc, direct, altText);
+          logger.info(`[PdfModifier] Set link description on page ${targetPage} (direct annotation reference, no positional match needed)`);
+          return {
+            success: true,
+            description: `Set accessible description on link (page ${targetPage})`,
+            pageNumber: targetPage,
+            before: 'None',
+            after: altText,
+          };
+        }
+        logger.info(`[PdfModifier] linkMissingContentsRef.annotIndex=${issue.linkMissingContentsRef.annotIndex} no longer resolves on page ${targetPage} -- falling back to positional matching`);
+      }
+
       // pdfa11y-sourced issues (e.g. MATTERHORN-28-004) carry no
       // boundingBox at all -- their own context is a struct_path string,
       // not positional data. Fall back to the same single-candidate
@@ -1597,7 +1635,7 @@ export class PdfModifierService {
             error: `Expected exactly 1 Link annotation missing /Contents on page ${targetPage} (no position data to disambiguate), found ${candidates.length} -- refusing to guess`,
           };
         }
-        const best = candidates[0];
+        const best = candidates[0].annot;
         best.set(PDFName.of('Contents'), PDFHexString.fromText(altText));
         this.trySetLinkStructAlt(doc, best, altText);
         logger.info(`[PdfModifier] Set link description on page ${targetPage} (sole undescribed-link match, no position data)`);
@@ -1821,8 +1859,8 @@ export class PdfModifierService {
    * this helper's own detection side (pdf-link-completeness.validator.ts's
    * MATTERHORN-28-004 check) is measured against.
    */
-  findLinksMissingContents(doc: PDFDocument, pageNumber: number): PDFDict[] {
-    const results: PDFDict[] = [];
+  findLinksMissingContents(doc: PDFDocument, pageNumber: number): { annot: PDFDict; annotIndex: number }[] {
+    const results: { annot: PDFDict; annotIndex: number }[] = [];
     let page;
     try {
       page = doc.getPage(pageNumber - 1);
@@ -1842,9 +1880,38 @@ export class PdfModifierService {
       const contentsText =
         contents instanceof PDFString || contents instanceof PDFHexString ? contents.decodeText().trim() : '';
       if (contentsText.length > 0) continue;
-      results.push(annot);
+      results.push({ annot, annotIndex: i });
     }
     return results;
+  }
+
+  /**
+   * Resolves a Link annotation directly by its own /Annots array index --
+   * the counterpart to findLinksMissingContents' positional candidate
+   * search above, for the AuditIssue.linkMissingContentsRef fast path
+   * (see that field's own doc comment). Returns null (never guesses) when
+   * the index is out of range, no longer resolves to a dict, or the
+   * annotation at that index isn't a /Link anymore -- same "decline rather
+   * than guess" convention as every positional match in this file; callers
+   * fall back to their own positional matching in that case.
+   */
+  resolveLinkAnnotationByIndex(doc: PDFDocument, pageNumber: number, annotIndex: number): PDFDict | null {
+    let page;
+    try {
+      page = doc.getPage(pageNumber - 1);
+    } catch {
+      return null;
+    }
+    const annotsRaw = page.node.get(PDFName.of('Annots'));
+    const annots = annotsRaw instanceof PDFArray ? annotsRaw : annotsRaw ? doc.context.lookup(annotsRaw) : null;
+    if (!(annots instanceof PDFArray)) return null;
+    if (annotIndex < 0 || annotIndex >= annots.size()) return null;
+
+    const annotRef = annots.get(annotIndex);
+    const annot = annotRef instanceof PDFRef ? doc.context.lookup(annotRef) : annotRef;
+    if (!(annot instanceof PDFDict)) return null;
+    if (annot.get(PDFName.of('Subtype'))?.toString() !== '/Link') return null;
+    return annot;
   }
 
   /**
@@ -1880,7 +1947,7 @@ export class PdfModifierService {
     let best: PDFDict | null = null;
     let bestDist = Infinity;
     let secondBestDist = Infinity;
-    for (const annot of candidates) {
+    for (const { annot } of candidates) {
       const rect = annot.get(PDFName.of('Rect'));
       if (!(rect instanceof PDFArray) || rect.size() !== 4) continue;
       const coords = [0, 1, 2, 3].map((idx) => {
