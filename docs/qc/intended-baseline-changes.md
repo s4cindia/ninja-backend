@@ -53,6 +53,9 @@ headings between runs, from which headings Gemini promotes, not from their level
 | #984 | T5 | `figures_without_alt` | 40 → 35 | Same PR; see T4's note -- tracks `figures` exactly at this pipeline stage. |
 | #984 | T5 | `artifact_body_text_runs` | 4,526 → 1 | Same PR; see T4's note -- closes nearly the entire gap on T5. |
 | #984 | T5 | `h1` | 9 → 12 | Same PR; one chapter-opener H1 per page plus a merged chapter-number label brings all 12 of T5's planned openers to an H1, up from 9 of 12 after #965. |
+| #1002 | T6 | `h1` | 21 → 15 (16 expected on a real job) | Root-causes the "Follow-up investigations" T6 `h1`=21 entry below: 6 of those 21 were a chapter/part heading nested directly inside T6's own big flow `/P` (invalid structure -- a `/H1-/H6` can never legally sit inside a `/P`), which made the existing heading-plan relevel walk blind to them, so they never got relevelled off H1. Lifting them out (the new `heading-in-paragraph.ts` fixer) and making the relevel walk see a heading nested in a `/P` at all (new, in `heading-style-classifier.ts`) closes 5 of those 6 to a correct lower level in a local simulation (`collectPlanInput`→`buildHeadingPlan`→`applyHeadingPlan`, same technique as #965/#970); the 6th is one of the 16 real chapter/part openers and correctly stays H1 once visible, landing the simulation at 15 (one opener short of the 16-opener target -- that last promotion needs the separate front-matter-title fixer, #996, which a real job runs but this local harness does not). |
+| #1002 | T2 | -- | 6 headings lifted out of an illegal `/P` nesting (H2:2, H3:2, H4:2) | Same root cause and fix as T6's `h1` row above, found on T2 too, but none of T2's 6 instances are H1 -- lifting a heading out of a `/P` never changes its own level, so this has no visible `measure.py` metric delta (`h2`-`h6` counts are unchanged). No existing metric tracks "heading illegally nested in /P" itself (the nearest precedent, `l_illegal_children`/`li_illegal_children`, only covers `/L`/`/LI`); not added here since no `h1`-level count is at stake for T2. |
+| #1002 | T3 | -- | 15 headings lifted out of an illegal `/P` nesting (H4:5, H5:6, H6:4) | Same as T2's row above -- T3's 15 instances are all H4-H6, so this is a real structural fix with no `measure.py`-visible metric delta either. |
 
 Not PR-driven: T3's `artifact_body_text_runs` baseline-vs-original difference (34 in the original source → 25 in
 Ninja's output) is the natural result of Ninja's own pagination/layout differing from the source's, confirmed by
@@ -131,6 +134,12 @@ that a real recapture didn't confirm.
   across both runs); pages 12 and 38 each carry two separate H1s, consistent with this fallback promoting an
   unrelated same-size heading alongside a genuine opener. Doesn't cleanly reconcile to exactly 5 from available
   data -- needs per-page struct-tree detail `measure.py` doesn't expose.
+  **Partly root-caused by #1002** (see that PR's row above): 6 of these 21 were a heading nested directly
+  inside T6's own big flow `/P`, invisible to the relevel walk for that reason alone, not the cluster-match/
+  ratio-fallback mechanism described above. #1002 closes 5 of those 6 to a correct lower level in a local
+  simulation (21 → 15); the 6th is a genuine opener and correctly stays H1. The cluster-match/ratio-fallback
+  mechanism above still stands as a separate, real cause for whatever doesn't reconcile once #1002 lands and
+  a fresh capture confirms the real number -- not fully superseded by this finding.
 - **`font-tounicode-extend-fix` never resolves on T2/T3/T4/T6**: root-caused. Its apply handler
   (`ai-analysis.service.ts`) reports `success: true` unconditionally, even when `extendPartialToUnicode` is a
   genuine no-op (composite/Type0 fonts, or a symbol/math encoding it can't safely re-derive -- by design, per
