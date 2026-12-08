@@ -6,6 +6,7 @@ import { synthesizeReadingOrder, type OrderableZone } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
 import { tagContentStream, findUnzonedTextLines, zoneTexts, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
+import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
 //
@@ -353,7 +354,6 @@ const PROSE_HEADING_MIN_LINES = 3;
 const SENTENCE_END = new Set(['.', '?', '!']);
 const HEADING_TAG = /^H[1-6]$/;
 
-export interface FontTraits { bold: boolean; simple: boolean }
 
 export function isProseHeading(stats: ZoneTextStats | undefined, bodySize: number, fontTraits: (name: string) => FontTraits): boolean {
   if (!stats || !(bodySize > 0)) return false;
@@ -377,47 +377,6 @@ export function isProseHeading(stats: ZoneTextStats | undefined, bodySize: numbe
   // A sentence ending is read from the raw byte only for a one-byte font.
   const endsSentence = simple && SENTENCE_END.has(stats.lastChar ?? '');
   return lines >= PROSE_HEADING_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS || endsSentence;
-}
-
-const BOLD_FONT_NAME = /bold|black|heavy|semibold|demi/i;
-const FORCE_BOLD_FLAG = 1 << 18;
-
-/** Bold and one-byte-encoding traits of a page's font resources, by resource name. */
-function pageFontTraits(page: { node: { Resources(): PDFDict | undefined } }): (name: string) => FontTraits {
-  const cache = new Map<string, FontTraits>();
-  let fonts: PDFDict | undefined;
-  try {
-    const f = page.node.Resources()?.lookup(PDFName.of('Font'));
-    fonts = f instanceof PDFDict ? f : undefined;
-  } catch { fonts = undefined; }
-  return (name: string): FontTraits => {
-    const hit = cache.get(name);
-    if (hit) return hit;
-    let traits: FontTraits = { bold: false, simple: true };
-    try {
-      const font = fonts?.lookup(PDFName.of(name));
-      if (font instanceof PDFDict) {
-        const subtype = font.get(PDFName.of('Subtype'))?.toString();
-        let desc = font.lookup(PDFName.of('FontDescriptor'));
-        if (subtype === '/Type0') {
-          const kids = font.lookup(PDFName.of('DescendantFonts'));
-          const kid = kids instanceof PDFArray ? kids.lookup(0) : undefined;
-          if (kid instanceof PDFDict) desc = kid.lookup(PDFName.of('FontDescriptor'));
-        }
-        const base = font.get(PDFName.of('BaseFont'))?.toString() ?? '';
-        let bold = BOLD_FONT_NAME.test(base);
-        if (desc instanceof PDFDict) {
-          const weight = desc.lookup(PDFName.of('FontWeight'));
-          const flags = desc.lookup(PDFName.of('Flags'));
-          if (weight instanceof PDFNumber && weight.asNumber() >= 600) bold = true;
-          if (flags instanceof PDFNumber && (flags.asNumber() & FORCE_BOLD_FLAG) !== 0) bold = true;
-        }
-        traits = { bold, simple: subtype !== '/Type0' };
-      }
-    } catch { /* unreadable font: neither bold nor known multi-byte */ }
-    cache.set(name, traits);
-    return traits;
-  };
 }
 
 export function buildStructTreeFromZones(

@@ -15,7 +15,7 @@ import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, StandardFonts } from 'pdf-lib';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import type { OrderableZone } from '../../../../src/services/zone-extractor/seam-c/reading-order';
-import { applyHeadingPlan, planRenames } from '../../../../src/services/pdf/heading-plan-writer';
+import { applyHeadingPlan, planRenames, rankStyleLevels, fontForMcid, type HeadingStyle } from '../../../../src/services/pdf/heading-plan-writer';
 import { buildHeadingPlanFromBuffer } from '../../../../src/services/pdf/heading-plan-store';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import type { HeadingPlan } from '../../../../src/services/pdf/heading-plan';
@@ -229,5 +229,92 @@ describe('mergeElementInto', () => {
     expect(pdfStructureWriterService.mergeElementInto(doc, els[0].ref, els[1].ref, 3)).toBe(false);
     expect(tags(doc)).toEqual(before);
     expect(mcidsOf(doc, els[1].dict)).toHaveLength(1);
+  });
+});
+
+describe('rankStyleLevels: levels from heading style for an untagged source', () => {
+  const st = (size: number, bold = true, caps = false, family = 'Sans'): HeadingStyle => ({ size, bold, caps, family });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+
+  it('nests each style one level below the nearest larger one, with no skipped levels', () => {
+    // section 15 bold > category 12 bold caps > item 11 bold, under one chapter opener
+    const levels = rankStyleLevels([10], [
+      e(11, 'a', st(15)), e(11, 'b', st(12, true, true)), e(11, 'c', st(11)), e(11, 'd', st(11)),
+      e(12, 'f', st(12, true, true)), e(12, 'g', st(11)),
+    ], 1);
+    expect(levels).toEqual([2, 3, 4, 4, 3, 4]);
+  });
+
+  it('ranks bold above regular, and all caps above mixed case, at the same size', () => {
+    expect(rankStyleLevels([1], [e(2, 'a', st(12, true)), e(2, 'b', st(12, false))], 1)).toEqual([2, 3]);
+    expect(rankStyleLevels([1], [e(2, 'a', st(12, false, true)), e(2, 'b', st(12, false, false))], 1)).toEqual([2, 3]);
+  });
+
+  it('starts each chapter afresh below its opener', () => {
+    const levels = rankStyleLevels([1, 5], [e(2, 'a', st(16)), e(3, 'b', st(12)), e(6, 'c', st(12))], 1);
+    expect(levels).toEqual([2, 3, 2]);
+  });
+
+  it('gives a label recurring on 3+ pages one level everywhere', () => {
+    const box = st(13, false);
+    const levels = rankStyleLevels([1], [
+      e(2, 'big', st(18)), e(2, 'box', box),
+      e(3, 'big2', st(18)), e(3, 'box', box),
+      e(4, 'box', box),
+    ], 1);
+    expect(new Set([levels[1], levels[3], levels[4]]).size).toBe(1);
+    expect(levels[1]).toBe(3);
+  });
+
+  it('never goes below H6', () => {
+    const levels = rankStyleLevels([1], [20, 18, 16, 14, 13, 12, 11].map((s, i) => e(2, `k${i}`, st(s))), 1);
+    expect(Math.max(...levels)).toBe(6);
+  });
+});
+
+describe('fontForMcid', () => {
+  it('takes the first Tf inside the marked content', () => {
+    expect(fontForMcid('/F1 10 Tf /H2 <</MCID 3>> BDC BT /F7 12 Tf (x) Tj ET EMC', 3)).toBe('F7');
+  });
+  it('falls back to the last Tf before it', () => {
+    expect(fontForMcid('BT /F1 10 Tf /F2 11 Tf /H2 <</MCID 4>> BDC (x) Tj EMC ET', 4)).toBe('F2');
+  });
+  it('returns null for an MCID not on the page', () => {
+    expect(fontForMcid('/H2 <</MCID 4>> BDC EMC', 9)).toBeNull();
+  });
+});
+
+describe('rankStyleLevels: a banner label in another family', () => {
+  const st = (size: number, bold: boolean, family: string): HeadingStyle => ({ size, bold, caps: false, family });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+
+  it('ranks a regular style in another family below the bold styles, so it does not parent them', () => {
+    const levels = rankStyleLevels([1], [
+      e(2, 'section', st(18, true, 'Sans')),
+      e(3, 'banner', st(15, false, 'Display')),   // a box's banner label
+      e(4, 'methods', st(12, true, 'Sans')),       // the outline that follows
+      e(4, 'item', st(11, true, 'Sans')),
+      e(5, 'more', st(12, true, 'Sans')),
+    ], 1);
+    expect(levels).toEqual([2, 3, 3, 4, 3]);
+  });
+
+  it('keeps a regular style in the main family ranked by size', () => {
+    const levels = rankStyleLevels([1], [e(2, 'a', st(15, false, 'Sans')), e(2, 'b', st(12, true, 'Sans')), e(3, 'c', st(12, true, 'Sans'))], 1);
+    expect(levels).toEqual([2, 3, 3]);
+  });
+});
+
+describe('rankStyleLevels: recurring labels', () => {
+  const st = (size: number): HeadingStyle => ({ size, bold: true, caps: false, family: 'Sans' });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+
+  it('does not treat the same word in a different style as the same label', () => {
+    const levels = rankStyleLevels([1], [
+      e(2, 'big', st(18)), e(2, 'word', st(18)),
+      e(3, 'word', st(18)),
+      e(4, 'section', st(15)), e(4, 'cat', st(12)), e(4, 'word', st(11)),
+    ], 1);
+    expect(levels[5]).toBe(5);   // H2 > H3 > H4 > H5 under its own section, not pulled up to H2
   });
 });
