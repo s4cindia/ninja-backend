@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, StandardFonts, PDFName, PDFDict, PDFBool, PDFString, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import { buildStructTreeFromZones, groupUnzonedLines, zoneToDevice, isBodyProse } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { buildStructTreeFromZones, groupUnzonedLines, zoneToDevice, isBodyProse, isProseHeading } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
 import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
@@ -294,7 +294,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
   it('is a no-op for a PDF with no zones', async () => {
     const doc = await PDFDocument.load(await makeUntaggedPdf());
     const result = buildStructTreeFromZones(doc, []);
-    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0 });
+    expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0, proseHeadings: 0 });
     expect(doc.catalog.get(PDFName.of('StructTreeRoot'))).toBeFalsy();
   });
 });
@@ -519,5 +519,68 @@ describe('isBodyProse', () => {
   });
   it('mostly small text is not prose', () => {
     expect(isBodyProse(stats([[11, 1], [7, 3]], [500, 480, 460, 440], 80), 11)).toBe(false);
+  });
+});
+
+describe('a section-header box over body prose (detector false positive)', () => {
+  async function page(lines: string[], size: number, bold = false) {
+    const doc = await PDFDocument.create();
+    const regular = await doc.embedFont(StandardFonts.Helvetica);
+    const heavy = await doc.embedFont(StandardFonts.HelveticaBold);
+    const pg = doc.addPage([400, 600]);
+    // Body text sets the document's body size (11 pt).
+    [0, 1, 2, 3, 4, 5].forEach((i) => pg.drawText(`Ordinary body text line number ${i}.`, { x: 50, y: 300 - i * 14, size: 11, font: regular }));
+    lines.forEach((t, i) => pg.drawText(t, { x: 50, y: 500 - i * 14, size, font: bold ? heavy : regular }));
+    const loaded = await PDFDocument.load(await doc.save());
+    const result = buildStructTreeFromZones(loaded, [
+      { pageNumber: 1, zoneType: 'section-header', bbox: { x: 40, y: 85, w: 320, h: 20 + lines.length * 14 } },
+      { pageNumber: 1, zoneType: 'paragraph', bbox: { x: 40, y: 285, w: 320, h: 90 } },
+    ]);
+    const { tree } = await serializeStructTreeAsync((await loaded.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
+    return { result, tags: (tree[0].children || []).map((c) => c.tag) };
+  }
+  const isHeading = (t: string | undefined) => /^H[1-6]$/.test(t ?? '');
+
+  it('tags three lines of regular body-size text as P', async () => {
+    const { result, tags } = await page(['The detector boxed this paragraph', 'as a section header, but it runs', 'over three lines of body type'], 11);
+    expect(result.proseHeadings).toBe(1);
+    expect(tags.some(isHeading)).toBe(false);
+  });
+
+  it('tags a one-line sentence in regular body type as P', async () => {
+    const { result, tags } = await page(['This line ends like a sentence.'], 11);
+    expect(result.proseHeadings).toBe(1);
+    expect(tags.some(isHeading)).toBe(false);
+  });
+
+  it('keeps a short regular body-size heading', async () => {
+    const { result, tags } = await page(['Key terms'], 11);
+    expect(result.proseHeadings).toBe(0);
+    expect(tags.some(isHeading)).toBe(true);
+  });
+
+  it('keeps a bold heading at body size, even one that ends with a full stop', async () => {
+    const { result, tags } = await page(['Practice what you learned.'], 11, true);
+    expect(result.proseHeadings).toBe(0);
+    expect(tags.some(isHeading)).toBe(true);
+  });
+
+  it('keeps a heading set larger than body type, however long', async () => {
+    const { result, tags } = await page(['A long display heading that wraps', 'onto a second line and then', 'onto a third one as well'], 16);
+    expect(result.proseHeadings).toBe(0);
+    expect(tags.some(isHeading)).toBe(true);
+  });
+});
+
+describe('isProseHeading', () => {
+  const regular = () => ({ bold: false, simple: true });
+  const stats = (lastChar: string, glyphs = 20, baselines = [500]) => ({ sizes: new Map([[11, baselines.length]]), baselines, glyphs, fonts: new Map([['F1', baselines.length]]), lastChar });
+  it('reads a sentence ending only from a one-byte font', () => {
+    expect(isProseHeading(stats('.'), 11, regular)).toBe(true);
+    expect(isProseHeading(stats('.'), 11, () => ({ bold: false, simple: false }))).toBe(false);
+  });
+  it('treats about 12+ words (~60 glyphs) as prose', () => {
+    expect(isProseHeading(stats('s', 60), 11, regular)).toBe(true);
+    expect(isProseHeading(stats('s', 30), 11, regular)).toBe(false);
   });
 });

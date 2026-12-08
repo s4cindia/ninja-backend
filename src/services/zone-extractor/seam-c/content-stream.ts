@@ -39,6 +39,10 @@ export interface ZoneTextStats {
   sizes: Map<number, number>;
   baselines: number[];
   glyphs: number;
+  /** Runs per font resource name (the page /Font key, without the slash). */
+  fonts?: Map<string, number>;
+  /** Last non-space byte of the zone's last run, in content order ('' if none). */
+  lastChar?: string;
 }
 
 export interface TagResult {
@@ -155,6 +159,8 @@ interface TextShow {
   raw: string;
   /** rough glyph count (see glyphCount). */
   glyphs: number;
+  /** font resource name selected by the last Tf (without the slash). */
+  font: string;
 }
 
 interface TextObject { start: number; end: number; shows: TextShow[]; }
@@ -221,6 +227,7 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
   let tld = 0;                // text leading (TL)
   let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
   let fontSize = 0;
+  let fontName = '';
   let depth = 0;              // marked-content depth inside the current text object
   let splitAt: number | null = null;
   let pathStart: number | null = null;
@@ -249,7 +256,12 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
       case 'EMC':
         if (obj && depth > 0) { depth--; splitAt = depth === 0 ? nextStart : null; }
         break;
-      case 'Tf': fontSize = num(operands[operands.length - 1]); break;
+      case 'Tf': {
+        fontSize = num(operands[operands.length - 1]);
+        const nameTok = operands[operands.length - 2];
+        fontName = nameTok?.t === 'name' ? nameTok.v.replace(/^\//, '') : '';
+        break;
+      }
       case 'TL': tld = num(operands[operands.length - 1]); break;
       case 'Td': case 'TD': {
         const tx = num(operands[operands.length - 2]);
@@ -270,7 +282,7 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
           const scale = Math.hypot(m[2], m[3]);
           const size = Math.abs(fontSize) * scale || scale;
           const glyphs = glyphCount(operands);
-          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs });
+          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName });
           if (depth === 0) splitAt = nextStart;
         }
         break;
@@ -500,11 +512,14 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
     let seg: Unit = { start: w.start, end: w.end, band: zoned[0], whole: false };
     const count = (i: number): void => {
       if (!seg.band) return;
-      const st = zoneText.get(seg.band.zoneIndex) ?? { sizes: new Map<number, number>(), baselines: [], glyphs: 0 };
+      const st = zoneText.get(seg.band.zoneIndex) ?? { sizes: new Map<number, number>(), baselines: [], glyphs: 0, fonts: new Map<string, number>(), lastChar: '' };
       const bin = sizeBin(shows[i].size);
       st.sizes.set(bin, (st.sizes.get(bin) ?? 0) + 1);
       st.baselines.push(shows[i].y);
       st.glyphs += shows[i].glyphs;
+      st.fonts?.set(shows[i].font, (st.fonts.get(shows[i].font) ?? 0) + 1);
+      const trimmed = shows[i].raw.trimEnd();
+      if (trimmed) st.lastChar = trimmed[trimmed.length - 1];
       zoneText.set(seg.band.zoneIndex, st);
     };
     count(0);
