@@ -29,7 +29,7 @@ import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } fr
 import { findTitlePageTitle } from './title-page-text';
 import { getHeadingPlan } from './heading-plan-store';
 import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
-import { plannedLevel } from './heading-plan';
+import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -5833,20 +5833,40 @@ class AiAnalysisService {
       // document's own established hierarchy beats a fixed global ratio
       // band. Only falls back to the ratio cutoff when no existing heading
       // is close enough in size to judge from.
+      //
+      // Neither fallback may land on CHAPTER_LEVEL: only a heading-plan
+      // opener (returned above, before either fallback runs) may become H1
+      // -- that's the only promotion this method ever rule-bases rather
+      // than asks the model for, and the only one a heading plan (built
+      // from the ORIGINAL file) has actually vetted against the rest of the
+      // document's real chapter structure. existingHeadings can carry H1s
+      // that are themselves wrong -- a poorly-tagged source's own
+      // mistagging (confirmed live: T6, 74 raw H1-tagged elements against
+      // only 16 real chapter openers in its outline) -- and
+      // clusterMatchedLevel would otherwise copy that mistake onto every
+      // same-sized candidate, compounding it across the document; the ratio
+      // cutoff has no existing-mistag excuse but gets the same floor for
+      // one consistent invariant, including when plan itself is null (the
+      // job's original file is gone, or never found -- see the tests
+      // below): a missing plan is not evidence this candidate is a chapter
+      // opener either.
       const clusterMatchedLevel = planned ? null : findClusterMatchedLevel(existingHeadings, candidate.fontSize);
       const ratio = bodyMedianFontSize > 0 ? candidate.fontSize / bodyMedianFontSize : 0;
-      const level = planned?.level ?? clusterMatchedLevel ?? (ratio >= 2.2 ? 1 : ratio >= 1.8 ? 2 : 3);
+      const rawFallbackLevel = clusterMatchedLevel ?? (ratio >= 2.2 ? 1 : ratio >= 1.8 ? 2 : 3);
+      const level = planned?.level ?? Math.max(CHAPTER_LEVEL + 1, rawFallbackLevel);
+      const floored = level !== rawFallbackLevel;
 
       const penaltyNotes = [
         confirmedElsewhere ? 'this exact font size is already used elsewhere for a confirmed real heading' : null,
         isLargeCluster ? `${clusterSize} other /P elements document-wide share this exact font size` : null,
       ].filter((n): n is string => n !== null);
 
+      const flooredSuffix = floored ? ` (floored to H${level}: only a heading-plan opener may become H1)` : '';
       const levelSourceNote = planned
         ? `level from the document's heading plan (${planned.kind})`
         : clusterMatchedLevel !== null
-          ? `level matched to an existing H${clusterMatchedLevel} at the same font size`
-          : `level from font-size ratio (no existing heading at this size)`;
+          ? `level matched to an existing H${clusterMatchedLevel} at the same font size${flooredSuffix}`
+          : `level from font-size ratio (no existing heading at this size)${flooredSuffix}`;
 
       return {
         suggestionType: 'heading-promote-fix',
