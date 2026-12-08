@@ -5,10 +5,12 @@
  * fixHeadingPromoteFix's own caller depends on. The real pdfjs-walking
  * collectHeadingStyleData is covered end-to-end elsewhere (against a real
  * tagged PDF fixture) in pdf-heading-style-mismatch.validator.test.ts,
- * pdf-structure-writer-heading-promote.test.ts, and
- * ai-analysis-heading-style-mismatch-routing.test.ts -- a synthetic
- * candidate list is enough here since these two functions never touch a
- * document at all.
+ * pdf-structure-writer-heading-promote.test.ts,
+ * ai-analysis-heading-style-mismatch-routing.test.ts, and (for a heading
+ * nested inside a /P -- see heading-in-paragraph.ts's own doc comment)
+ * heading-style-classifier-nested-heading.test.ts -- a synthetic candidate
+ * list is enough here since these two functions never touch a document at
+ * all.
  */
 import { describe, it, expect } from 'vitest';
 import {

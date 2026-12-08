@@ -49,6 +49,7 @@ import { normalizeForComparison } from './validators/pdf-header-footer-content.v
 import { findStructureParentMismatches } from './structure-parent-mismatch';
 import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
 import { findTablesInParagraphs, type TableInParagraph } from './table-in-paragraph';
+import { findHeadingsInParagraphs, type HeadingInParagraph } from './heading-in-paragraph';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { extractTocRowCandidates, type TocRowCandidate } from './toc-entry-extractor';
 import { buildContentIdBBoxMap, type ContentIdMaps } from '../zone-extractor/tagged-pdf-extractor';
@@ -4049,6 +4050,128 @@ export class PdfStructureWriterService {
       success: true,
       before: `/Table nested inside /P (object ${objectNumber})`,
       after: `Paragraph wrapper removed (with its layout-only attributes) -- table directly under /${where}`,
+    };
+  }
+
+  /**
+   * HEADING-IN-PARAGRAPH auto-fix. See heading-in-paragraph.ts's own doc
+   * comment for the full defect and why this differs from
+   * fixTableInParagraph's wrapper-deletion shape: every real instance is a
+   * heading sitting among dozens of a /P's OWN other children, not a /P
+   * that exists solely to hold it, so the /P and its remaining content are
+   * left exactly as they were -- only the heading itself is extracted and
+   * spliced in as the /P's own next sibling.
+   *
+   * Re-runs findHeadingsInParagraphs fresh (never trusts the issue's own
+   * analysis-time snapshot), matching this file's "always re-confirm at
+   * apply time" discipline elsewhere (fixTableInParagraph, fixMcidPageMismatch).
+   *
+   * Anchors on whichever struct element directly follows the /P in the
+   * grandparent's own /K array, skipping forward past any heading already
+   * sitting there (e.g. one extracted from the SAME /P by an earlier call in
+   * this same round) -- so several headings pulled out of one /P in one
+   * round land after it in their original relative (document) order,
+   * PROVIDED this round applies them in that same order (the order
+   * findHeadingsInParagraphs itself returns them in, for headings sharing a
+   * parent -- see its own doc comment). Applied out of that order, each
+   * still ends up directly after the /P (never left nested inside it,
+   * the one safety-critical property), just not necessarily in original
+   * relative order against siblings from the same /P.
+   *
+   * A /P left with no other content once the heading is removed is deleted
+   * too (no real case confirmed yet, but structurally possible) -- only
+   * when it carries nothing that would be lost (/ID, /Lang, /Alt,
+   * /ActualText, /E, /T), the same WRAPPER_KEYS_THAT_MATTER safety
+   * fixTableInParagraph's own wrapper deletion already uses. A wrapper that
+   * carries one of those is left in place, empty but not stripped of
+   * meaning -- the heading has still been correctly extracted either way.
+   */
+  fixHeadingInParagraph(doc: PDFDocument, issue: AuditIssue, precomputed?: HeadingInParagraph[]): FixResult {
+    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
+    const match = issue.element ? /^heading-in-paragraph_r(\d+)$/.exec(issue.element) : null;
+    if (!match) return fail(`Unrecognized element id "${issue.element}"`);
+    const objectNumber = parseInt(match[1], 10);
+
+    const target = (precomputed ?? findHeadingsInParagraphs(doc)).find((v) => v.headingRef.objectNumber === objectNumber);
+    if (!target) return fail(`Could not re-confirm a heading inside a paragraph for object ${objectNumber} -- may already be fixed, or the document changed`);
+    if (!target.autoFixable) return fail(`Not auto-fixable -- /${target.grandparentType ?? 'StructTreeRoot'} cannot hold a heading directly`);
+
+    const paragraph = doc.context.lookup(target.paragraphRef);
+    const grandparent = doc.context.lookup(target.grandparentRef);
+    if (!(paragraph instanceof PDFDict) || !(grandparent instanceof PDFDict)) {
+      return fail('The paragraph or its parent does not resolve to a dictionary');
+    }
+    const heading = doc.context.lookup(target.headingRef);
+    if (!(heading instanceof PDFDict)) return fail('The heading does not resolve to a dictionary');
+
+    if (precomputed) {
+      const k = paragraph.get(PDFName.of('K'));
+      const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+      const stillThere = kResolved instanceof PDFArray
+        ? kResolved.asArray().some((item) => item instanceof PDFRef && item.objectNumber === objectNumber)
+        : k instanceof PDFRef && k.objectNumber === objectNumber;
+      if (!stillThere) return fail(`Stale batch result: heading object ${objectNumber} changed earlier in this round`);
+    }
+
+    // Remove the heading from the paragraph's own /K -- a bare (non-array)
+    // /K matching the heading means it was the paragraph's ONLY child; an
+    // array /K is filtered in place, same two shapes this file's other
+    // K-array mutations (e.g. fixTableInParagraph) already distinguish.
+    const pK = paragraph.get(PDFName.of('K'));
+    const pKResolved = pK instanceof PDFRef ? doc.context.lookup(pK) : pK;
+    let paragraphNowEmpty = false;
+    if (pK instanceof PDFRef && pK.objectNumber === objectNumber) {
+      paragraph.delete(PDFName.of('K'));
+      paragraphNowEmpty = true;
+    } else if (pKResolved instanceof PDFArray) {
+      const idx = pKResolved.asArray().findIndex((item) => item instanceof PDFRef && item.objectNumber === objectNumber);
+      if (idx === -1) return fail("The heading is no longer in the paragraph's /K -- may already be fixed, or the document changed");
+      pKResolved.remove(idx);
+      paragraphNowEmpty = pKResolved.size() === 0;
+    } else {
+      return fail("The paragraph's /K is neither a matching reference nor an array");
+    }
+
+    // Anchor after the /P, skipping any heading(s) already placed there by
+    // an earlier call against the SAME /P this round (see this method's own
+    // doc comment).
+    const gK = grandparent.get(PDFName.of('K'));
+    const gKResolved = gK instanceof PDFRef ? doc.context.lookup(gK) : gK;
+    if (!(gKResolved instanceof PDFArray)) return fail("The paragraph's parent /K is not an array -- cannot position relative to a sibling");
+    const siblings = gKResolved.asArray();
+    let afterIdx = siblings.findIndex((item) => item instanceof PDFRef && item.objectNumber === target.paragraphRef.objectNumber);
+    if (afterIdx === -1) return fail("The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed");
+    while (afterIdx + 1 < siblings.length) {
+      const nextItem = siblings[afterIdx + 1];
+      const nextDict = nextItem instanceof PDFRef ? doc.context.lookup(nextItem) : undefined;
+      const nextTag = nextDict instanceof PDFDict ? nextDict.get(PDFName.of('S'))?.toString().replace(/^\//, '') : undefined;
+      if (!nextTag || !/^H[1-6]$/.test(nextTag)) break;
+      afterIdx++;
+    }
+    // Inserted directly into gKResolved (not via insertIntoKidsAfter) so an
+    // indirect /K array -- gK a PDFRef to a registered PDFArray, same
+    // shape fixTableInParagraph's own K-array mutation already handles --
+    // is mutated in place rather than rejected.
+    gKResolved.insert(afterIdx + 1, target.headingRef);
+    heading.set(PDFName.of('P'), target.grandparentRef);
+
+    const wrapperKeysThatMatter = ['ID', 'Lang', 'Alt', 'ActualText', 'E', 'T'];
+    const wrapperStillMeaningful = wrapperKeysThatMatter.some((k) => paragraph.get(PDFName.of(k)) !== undefined);
+    const wrapperRemoved = paragraphNowEmpty && !wrapperStillMeaningful;
+    if (wrapperRemoved) {
+      this.removeFromKids(doc, target.grandparentRef, target.paragraphRef);
+    }
+
+    const where = target.grandparentType ?? 'StructTreeRoot';
+    logger.info(
+      `[StructureWriter] fixHeadingInParagraph: moved /H${target.headingLevel} (object ${objectNumber}) out of /P ` +
+        `(object ${target.paragraphRef.objectNumber}) to directly under /${where}${wrapperRemoved ? ' (paragraph wrapper left empty and removed)' : ''}`,
+    );
+    return {
+      issueId: issue.id,
+      success: true,
+      before: `/H${target.headingLevel} nested inside /P (object ${target.paragraphRef.objectNumber})`,
+      after: `Moved directly under /${where}, immediately after the paragraph${wrapperRemoved ? ' (which had no other content, and was removed)' : ''}`,
     };
   }
 

@@ -38,6 +38,7 @@ import { pdfStructureParentMismatchValidator } from './validators/pdf-structure-
 import { pdfHeadingStyleMismatchValidator } from './validators/pdf-heading-style-mismatch.validator';
 import { pdfSpanIllegalNestingValidator } from './validators/pdf-span-illegal-nesting.validator';
 import { pdfTableInParagraphValidator } from './validators/pdf-table-in-paragraph.validator';
+import { pdfHeadingInParagraphValidator } from './validators/pdf-heading-in-paragraph.validator';
 import { pdfDuplicateFigureTilesValidator } from './validators/pdf-duplicate-figure-tiles.validator';
 import { pdfHyphenatedLineBreakValidator } from './validators/pdf-hyphenated-line-break.validator';
 import { pdfTableCellTreeValidator } from './validators/pdf-table-cell-tree.validator';
@@ -701,6 +702,23 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
             logger.error(`[PdfAudit] PdfTableInParagraphValidator failed:`, error);
             result.validatorErrors.push({ validator: 'PdfTableInParagraphValidator', error: errorMessage });
+          }
+        }
+
+        // 1l-c. Heading-Inside-Paragraph Validator -- same class of defect
+        // as 1l-b, for /H1-/H6 instead of /Table. See heading-in-paragraph.
+        // ts's own header comment (confirmed real on T2/T3/T6, written by
+        // the reading-order-float fixer before it learned to decline an
+        // illegal destination).
+        if (willRunStructure) {
+          try {
+            const headingInParagraphResult = await pdfHeadingInParagraphValidator.validate(parsedPdf);
+            result.structureIssues.push(...headingInParagraphResult.issues);
+            result.issues.push(...headingInParagraphResult.issues);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfHeadingInParagraphValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfHeadingInParagraphValidator', error: errorMessage });
           }
         }
 
