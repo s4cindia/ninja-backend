@@ -57,7 +57,7 @@ function buildParsed(): PdfParseResult {
 }
 
 describe('dispatchIssue: HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT routing', () => {
-  it('routes to header-footer-varying-artifact-fix, a rule-based apply-to-pdf fix requiring manual review at confidence 0.75', async () => {
+  it('routes to header-footer-varying-artifact-fix, requiring manual review at confidence 0.75 when the issue carries no headerFooterVaryingData (pre-Ambai\'s-decision default)', async () => {
     const parsed = buildParsed();
 
     const res = await svc.dispatchIssue(varyingIssue(), parsed, CONFIG, new Map(), new Map(), new Map());
@@ -70,6 +70,31 @@ describe('dispatchIssue: HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT routing', () =>
     // an exact, provably-unique match, and the fix deletes a struct
     // element rather than renaming/reparenting one.
     expect(res.confidence).toBe(0.75);
+    // No headerFooterVaryingData at all (e.g. an older cached issue,
+    // predating this field) must default to the safe pre-existing
+    // behavior -- manual review, never silently auto-apply.
+    expect(res.requiresManualReview).toBe(true);
+  });
+
+  it('skips the human click (requiresManualReview: false) when the validator marked this issue autoFixEligible (Ambai\'s decision, 2026-12-08)', async () => {
+    const parsed = buildParsed();
+    const issue = varyingIssue({ headerFooterVaryingData: { autoFixEligible: true, cleanPageCount: 67 } });
+
+    const res = await svc.dispatchIssue(issue, parsed, CONFIG, new Map(), new Map(), new Map());
+
+    expect(res).not.toBeNull();
+    expect(res.suggestionType).toBe('header-footer-varying-artifact-fix');
+    expect(res.confidence).toBe(0.75);
+    expect(res.requiresManualReview).toBe(false);
+  });
+
+  it('still requires manual review when headerFooterVaryingData.autoFixEligible is explicitly false', async () => {
+    const parsed = buildParsed();
+    const issue = varyingIssue({ headerFooterVaryingData: { autoFixEligible: false, cleanPageCount: 2 } });
+
+    const res = await svc.dispatchIssue(issue, parsed, CONFIG, new Map(), new Map(), new Map());
+
+    expect(res).not.toBeNull();
     expect(res.requiresManualReview).toBe(true);
   });
 

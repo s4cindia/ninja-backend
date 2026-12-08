@@ -3299,6 +3299,18 @@ model RemediationCycleEvent {
   /// resolving any of them. Only ever populated on 'apply_fixes', and only
   /// when non-empty.
   stuckSuggestionTypes      Json?
+  /// Per-apply_fixes-event summary of header-footer-varying-artifact-fix
+  /// occurrences that auto-applied without a human click (Ambai's decision,
+  /// 2026-12-08: a per-chapter-varying running head may now auto-apply
+  /// under strict conditions -- see pdf-header-footer-content.validator.ts's
+  /// own autoFixEligible comment). Shape: { chapters: [{ pageRangeStart,
+  /// pageRangeEnd }], wordingCount }, one chapters entry per successfully
+  /// auto-applied variant -- page ranges and a wording COUNT only, never
+  /// the recurring text itself, so a human can spot-check what changed
+  /// without this row (or any log line) ever carrying real document text.
+  /// Only ever populated on 'apply_fixes', and only when at least one such
+  /// fix auto-applied this round.
+  headerFooterVaryingAutoFixSummary Json?
 
   @@index([jobId, cycleNumber])
 }

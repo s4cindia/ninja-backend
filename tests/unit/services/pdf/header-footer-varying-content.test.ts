@@ -107,6 +107,25 @@ describe('findVaryingHeaderFooterCandidates', () => {
     expect(await findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
   });
 
+  it('rejects a candidate whose first MCID is inside the header band but a later MCID drifts into the body area (not EVERY text line inside the band)', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([400, 600]);
+    // First mcid at y=550 (header band), second at y=300 (body) -- same
+    // struct element, two lines. Pre-existing region detection used only
+    // the first mcid's box and would have wrongly accepted this.
+    writePageContent(doc, 1, span(0, 50, 550, 'Chapter') + span(1, 50, 300, 'drifted'));
+
+    const candidateRef = doc.context.register(doc.context.obj({
+      S: PDFName.of('Span'),
+      Pg: page.ref,
+      K: doc.context.obj([PDFNumber.of(0), PDFNumber.of(1)]),
+    }));
+    const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: candidateRef }));
+    doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+    expect(await findVaryingHeaderFooterCandidates(doc)).toHaveLength(0);
+  });
+
   it('skips a bare-MCID-only element whose assembled text is empty after trimming', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([400, 600]);

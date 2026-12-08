@@ -65,12 +65,14 @@ export interface VaryingHeaderFooterCandidate {
    * /H1-/H9), OR if ANY ancestor on the path from StructTreeRoot down to
    * this element resolves to a heading (e.g. this candidate is a bare-MCID
    * /Span nested inside a real /H1). Added for the FIXED (single,
-   * unchanging-text) running-head detection pass in
-   * pdf-header-footer-content.validator.ts: that pass auto-applies (no
-   * human click required, unlike the per-chapter-varying pass below), so it
-   * needs to exclude a genuine heading occurrence of the same text (e.g. a
-   * chapter title repeated as its own page's real section heading, not just
-   * as decorative margin furniture) from being swept up and destroyed.
+   * unchanging-text) running-head auto-apply pass in
+   * pdf-header-footer-content.validator.ts, and consulted by the per-
+   * chapter-varying pass's own autoFixEligible decision too (Ambai's
+   * decision, 2026-12-08: a varying running head may now also auto-apply
+   * under strict conditions -- see that pass's own comment) -- either way,
+   * a genuine heading occurrence of the same text (e.g. a chapter title
+   * repeated as its own page's real section heading, not just as
+   * decorative margin furniture) must never be swept up and destroyed.
    */
   isHeadingOccurrence: boolean;
 }
@@ -272,14 +274,28 @@ export async function findVaryingHeaderFooterCandidates(doc: PDFDocument): Promi
         if (content) {
           const text = bareMcids.map((mc) => extractTextForMcid(content, mc)).join('').trim();
           if (text) {
-            const box = locateMcidBoundingBoxes(content, new Set([bareMcids[0]]), { allowSinglePointBoxes: true }).get(bareMcids[0]);
+            // Every one of this element's own MCIDs is boxed, not just the
+            // first -- a candidate that is auto-fix eligible (see the
+            // validator's autoFixEligible, header-footer-content.validator.ts)
+            // must have its ENTIRE text run inside the margin band, not just
+            // its first line/kern-run. An element whose later MCID spills
+            // out of the band (multi-line running head drifting into the
+            // body area) is rejected outright rather than guessed about.
+            const boxes = locateMcidBoundingBoxes(content, new Set(bareMcids), { allowSinglePointBoxes: true });
+            const box = boxes.get(bareMcids[0]);
             if (box) {
               const pageHeight = doc.getPage(page - 1).getSize().height;
               const headerBandStart = pageHeight - pageHeight * HEADER_HEIGHT_RATIO;
               const footerBandEnd = pageHeight * FOOTER_HEIGHT_RATIO;
               const y = box.maxY; // device space is already bottom-left origin
               const region: 'header' | 'footer' | null = y >= headerBandStart ? 'header' : y <= footerBandEnd ? 'footer' : null;
-              if (region) {
+              const inBand = (b: { maxY: number }): boolean =>
+                region === 'header' ? b.maxY >= headerBandStart : region === 'footer' ? b.maxY <= footerBandEnd : false;
+              const allInBand = region !== null && bareMcids.every((mc) => {
+                const b = boxes.get(mc);
+                return b ? inBand(b) : false;
+              });
+              if (region && allInBand) {
                 candidates.push({ ref, page, mcids: bareMcids, text, region, x: box.minX, y: box.maxY, isHeadingOccurrence: isHeadingHere });
               }
             }

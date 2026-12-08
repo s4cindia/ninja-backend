@@ -159,6 +159,28 @@ export interface AuditIssue {
   linkMissingContentsRef?: {
     annotIndex: number;
   };
+  /**
+   * Populated only by PdfHeaderFooterContentValidator for HEADER-FOOTER-
+   * VARYING-TAGGED-AS-CONTENT issues (Ambai's decision, 2026-12-08:
+   * per-chapter-varying running heads may auto-apply under strict
+   * conditions -- every occurrence's own text fully inside the header/
+   * footer margin band, already enforced at candidate-creation time in
+   * header-footer-varying-content.ts, plus the >=3-pages/>=0.4-contiguity
+   * recurrence floor re-checked on the non-heading subset here).
+   * `autoFixEligible` tells ai-analysis.service.ts's dispatch whether to
+   * relax `requiresManualReview` for this specific issue; `cleanPageCount`
+   * is the surviving (non-heading) page count this decision was based on,
+   * for the per-job auto-fix report (see
+   * pdf-structure-writer.service.ts's own fixHeaderFooterVaryingTaggedAsContent).
+   * Any heading occurrence of the same wording is excluded from this
+   * issue's own `context` page list unconditionally, whether or not the
+   * remainder clears the auto-apply bar -- a heading occurrence is never a
+   * defect to fix, only ever noise in the recurrence count.
+   */
+  headerFooterVaryingData?: {
+    autoFixEligible: boolean;
+    cleanPageCount: number;
+  };
 }
 
 /**

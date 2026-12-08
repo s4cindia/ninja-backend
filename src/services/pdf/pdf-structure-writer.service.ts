@@ -119,6 +119,14 @@ export interface FixResult {
   before: string;
   after: string;
   error?: string;
+  /**
+   * The exact page numbers actually fixed, when a caller needs more than
+   * the prose `after` summary -- currently only populated by
+   * fixHeaderFooterVaryingTaggedAsContent, for its own QC spot-check
+   * report (RemediationCycleEvent.headerFooterVaryingAutoFixSummary).
+   * Numbers only, never text.
+   */
+  fixedPages?: number[];
 }
 
 // Shared return contract for reattachFigureCaption's two per-neighbor
@@ -4527,6 +4535,7 @@ export class PdfStructureWriterService {
     }
 
     let pagesFixed = 0;
+    const fixedPages: number[] = [];
     const declines: string[] = [];
     // Review request, 2026-11-29: a precomputed candidate's own BDC span or
     // /ParentTree slot going missing is exactly staleness (an earlier
@@ -4590,6 +4599,7 @@ export class PdfStructureWriterService {
           pageTreeArr.set(mcid, PDFNull);
         }
         pagesFixed++;
+        fixedPages.push(pageNumber);
       } catch (err) {
         writePageContent(doc, pageNumber, originalContent);
         declines.push(`page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);
@@ -4600,6 +4610,7 @@ export class PdfStructureWriterService {
     return {
       issueId: issue.id,
       success,
+      fixedPages,
       before: `Running head/footer "${issue.element}" tagged as real content on ${pages.length} page(s)`,
       after: success
         ? `${pagesFixed} occurrence(s) retagged as /Artifact, removed from the structure tree and /ParentTree`

@@ -1993,6 +1993,22 @@ export class PdfRemediationController {
         select: { issueId: true, suggestionType: true, lastErrorReason: true },
       });
 
+      // Ambai's decision, 2026-12-08: job-wide QC spot-check summary of
+      // every header-footer-varying-artifact-fix occurrence that
+      // auto-applied without a human click, across every round --
+      // page ranges and a wording COUNT only, never the recurring text.
+      // See RemediationCycleEvent.headerFooterVaryingAutoFixSummary's own
+      // doc comment for the per-round shape this aggregates.
+      const cycleEventsWithVaryingAutoFix = await prisma.remediationCycleEvent.findMany({
+        where: { jobId, action: 'apply_fixes', headerFooterVaryingAutoFixSummary: { not: Prisma.JsonNull } },
+        select: { headerFooterVaryingAutoFixSummary: true },
+      });
+      const headerFooterVaryingAutoFixedChapters: Array<{ pageRangeStart: number; pageRangeEnd: number }> = [];
+      for (const row of cycleEventsWithVaryingAutoFix) {
+        const summary = row.headerFooterVaryingAutoFixSummary as { chapters?: Array<{ pageRangeStart: number; pageRangeEnd: number }> } | null;
+        if (summary?.chapters) headerFooterVaryingAutoFixedChapters.push(...summary.chapters);
+      }
+
       interface FailureGroup {
         suggestionType: string;
         reason: string;
@@ -2049,6 +2065,13 @@ export class PdfRemediationController {
           // this was fixed and it wasn't" is the most actionable thing here.
           appliedButUnresolved: { count: appliedButUnresolvedItems.length, items: appliedButUnresolvedItems },
           unresolvedManualReviewFigures: { count: unresolvedManualReviewItems.length, items: unresolvedManualReviewItems },
+          // Ambai's decision, 2026-12-08 -- QC spot-check summary only,
+          // never the recurring text itself (see this field's own
+          // assembly above).
+          headerFooterVaryingAutoFixed: {
+            wordingCount: headerFooterVaryingAutoFixedChapters.length,
+            chapters: headerFooterVaryingAutoFixedChapters,
+          },
         },
         error: { code: null, message: null, details: null },
       });

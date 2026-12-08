@@ -144,6 +144,13 @@ const MIN_VARIANT_PAGES = 3;
 // clear this with room (0.462 and 0.545), while a short two-page coincidence
 // (e.g. a front/back-matter section title recurring at the same slot) does
 // not reliably clear it.
+//
+// Ambai's decision, 2026-12-08: these same two thresholds, re-checked on
+// just the non-heading (clean) subset of a variant's pages, also decide
+// whether that variant's suggestion may skip the human click
+// (headerFooterVaryingData.autoFixEligible, consumed by
+// ai-analysis.service.ts's HEADER_FOOTER_VARYING_CODES dispatch) -- see the
+// issue-building loop below.
 const MIN_VARIANT_CONTIGUITY_RATIO = 0.4;
 
 // FIXED (single, unchanging-text) running-head auto-apply pass -- see this
@@ -553,6 +560,28 @@ class PdfHeaderFooterContentValidator {
           });
           if (alreadyExactMatched) continue;
 
+          // Per-occurrence, not per-slot (same reasoning as the FIXED pass
+          // above): a heading occurrence of this same wording is never
+          // itself a defect, so it's excluded from the fixable page list
+          // unconditionally -- regardless of whether the surviving pages
+          // go on to qualify for auto-apply just below. Band membership is
+          // already enforced per-mcid at candidate-creation time
+          // (findVaryingHeaderFooterCandidates), so it isn't re-checked
+          // here.
+          const cleanPages = sortedPages.filter((p) => !slot.isHeadingByOccurrence.get(`${normalizedText}|${p}`));
+          if (cleanPages.length === 0) continue;
+
+          // Ambai's decision, 2026-12-08: auto-apply (skip the human
+          // click) only when the SURVIVING (non-heading) pages alone still
+          // clear the same >=3-pages/>=0.4-contiguity recurrence floor
+          // used to decide this is a real variant at all -- a variant
+          // whose recurrence evidence depended heavily on heading pages
+          // stays manual-review on its own (now smaller) clean set rather
+          // than being silently dropped.
+          const cleanSpan = cleanPages[cleanPages.length - 1] - cleanPages[0] + 1;
+          const cleanContiguity = cleanPages.length / cleanSpan;
+          const autoFixEligible = cleanPages.length >= MIN_VARIANT_PAGES && cleanContiguity >= MIN_VARIANT_CONTIGUITY_RATIO;
+
           issues.push({
             id: `header-footer-content-${++this.issueCounter}`,
             source: 'pdf-header-footer-content',
@@ -560,19 +589,20 @@ class PdfHeaderFooterContentValidator {
             code: 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT',
             message:
               `A recurring, per-chapter-varying ${slot.region} text ("${normalizedText}") is tagged as real ` +
-              `content on ${pageCount} pages instead of being marked as a PDF Artifact -- this pollutes reading ` +
-              'order and screen-reader output with page furniture that changes per chapter/section.',
+              `content on ${cleanPages.length} pages instead of being marked as a PDF Artifact -- this pollutes ` +
+              'reading order and screen-reader output with page furniture that changes per chapter/section.',
             wcagCriteria: ['1.3.1'],
-            location: `Document-wide (${slot.region} region, varies per chapter/section, recurs on ${pageCount} pages)`,
+            location: `Document-wide (${slot.region} region, varies per chapter/section, recurs on ${cleanPages.length} pages)`,
             suggestion:
               `Ask the author or InDesign operator to mark this recurring ${slot.region} text as a background/` +
               'decorative Artifact (not real content) in the authoring tool\'s export settings, so assistive ' +
               'technology skips it.',
             category: 'structure',
             element: normalizedText,
-            context: `Region: ${slot.region}; Pages: ${sortedPages.join(', ')}`,
+            context: `Region: ${slot.region}; Pages: ${cleanPages.join(', ')}`,
             matterhornCheckpoint: '01-001',
             matterhornHow: 'H',
+            headerFooterVaryingData: { autoFixEligible, cleanPageCount: cleanPages.length },
           });
         }
       }

@@ -3841,14 +3841,25 @@ class AiAnalysisService {
 
     if (HEADER_FOOTER_VARYING_CODES.has(code)) {
       if (!issue.context || !issue.element) return null;
+      // Ambai's decision, 2026-12-08: auto-apply (skip the human click)
+      // only when the validator's own headerFooterVaryingData says the
+      // non-heading, fully-in-band subset of this variant's pages already
+      // clears the >=3-pages/>=0.4-contiguity recurrence floor on its own
+      // (pdf-header-footer-content.validator.ts's autoFixEligible) --
+      // anything else (recurrence evidence that leaned on heading pages,
+      // or didn't survive filtering at all) stays manual-review, same as
+      // before this decision.
+      const autoFixEligible = issue.headerFooterVaryingData?.autoFixEligible ?? false;
       return {
         suggestionType: 'header-footer-varying-artifact-fix',
         guidance: `This recurring, per-chapter-varying running head/footer ("${issue.element}") will be retagged as /Artifact on every confirmed occurrence and removed from the structure tree.`,
         confidence: 0.75,
-        rationale: 'Position + distinct-variant-count + page-contiguity recurrence heuristic (not an exact, provably-unique match) -- re-derives and confirms each occurrence fresh at apply time, declining any page whose occurrence can no longer be unambiguously re-located',
+        rationale: autoFixEligible
+          ? 'Position + distinct-variant-count + page-contiguity recurrence heuristic, with every surviving occurrence confirmed non-heading (own role/RoleMap/ancestor) and fully inside the header/footer margin band, re-checked against the same recurrence floor on just that clean subset -- re-derives and confirms each occurrence fresh at apply time, declining any page whose occurrence can no longer be unambiguously re-located'
+          : 'Position + distinct-variant-count + page-contiguity recurrence heuristic (not an exact, provably-unique match) -- re-derives and confirms each occurrence fresh at apply time, declining any page whose occurrence can no longer be unambiguously re-located',
         model: 'rule-based',
         applyMode: 'apply-to-pdf',
-        requiresManualReview: true,
+        requiresManualReview: !autoFixEligible,
       };
     }
 
@@ -6799,6 +6810,14 @@ class AiAnalysisService {
     const declinedExistingContentByType: Record<string, number> = {};
     const declinedExistingContentIssueIds = new Set<string>();
 
+    // QC spot-check summary for Ambai's 2026-12-08 decision: one entry per
+    // header-footer-varying-artifact-fix occurrence that auto-applied
+    // without a human click (requiresManualReview was false) and
+    // succeeded -- page range only, never the recurring text. See
+    // RemediationCycleEvent.headerFooterVaryingAutoFixSummary's own doc
+    // comment.
+    const headerFooterVaryingAutoFixChapters: Array<{ pageRangeStart: number; pageRangeEnd: number }> = [];
+
     // table-artifact-fix, table-from-layout-fix, table-header-fix, and
     // table-header-fix-column issues all resolve their target /Table struct
     // element positionally (findTargetTable's "Nth /Table on this page"),
@@ -7456,6 +7475,25 @@ class AiAnalysisService {
           // own doc comment for the full algorithm.
           const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue, headerFooterVaryingCandidates);
           modification = { success: result.success, description: result.after, error: result.error };
+          // QC spot-check summary (Ambai's decision, 2026-12-08): only the
+          // per-chapter-varying pass's own auto-applied occurrences
+          // (requiresManualReview was false at dispatch -- see this
+          // suggestion type's own dispatch comment) count here, not every
+          // header-footer-varying-artifact-fix apply (the FIXED/single-
+          // text pass shares this same writer but was never manual-review
+          // in the first place, and a human-clicked manual-review apply
+          // isn't the new auto-apply behavior Ambai wants spot-checked).
+          if (
+            suggestionType === 'header-footer-varying-artifact-fix' &&
+            !analysis.requiresManualReview &&
+            result.fixedPages &&
+            result.fixedPages.length > 0
+          ) {
+            headerFooterVaryingAutoFixChapters.push({
+              pageRangeStart: Math.min(...result.fixedPages),
+              pageRangeEnd: Math.max(...result.fixedPages),
+            });
+          }
         } else if (suggestionType === 'footnote-structure-fix') {
           // Struct-tree-only (no content-stream bytes touched, no new MCIDs;
           // the content stream is only ever READ to decide whether a /Lbl
@@ -7957,6 +7995,15 @@ class AiAnalysisService {
     // round's own wall-clock span.
     const concurrentSuggestionTypes = colorContrastSuggestions.length > 0 ? ['color-contrast-fix'] : [];
 
+    // See RemediationCycleEvent.headerFooterVaryingAutoFixSummary's own
+    // doc comment -- undefined (not an empty object) when nothing
+    // auto-applied this round, matching every other optional Json? field's
+    // own convention here.
+    const headerFooterVaryingAutoFixSummary =
+      headerFooterVaryingAutoFixChapters.length > 0
+        ? { chapters: headerFooterVaryingAutoFixChapters, wordingCount: headerFooterVaryingAutoFixChapters.length }
+        : undefined;
+
     // Capped so a round with thousands of failures doesn't blow up the
     // history row -- the count is preserved even when the list is cut.
     const APPLY_ERRORS_CAP = 50;
@@ -7987,6 +8034,7 @@ class AiAnalysisService {
         concurrentSuggestionTypes,
         declinedExistingContentByType,
         alreadyTaggedSkippedByType,
+        headerFooterVaryingAutoFixSummary,
       });
       return { applied, failed, errors };
     }
@@ -8057,6 +8105,7 @@ class AiAnalysisService {
       declinedExistingContentByType,
       alreadyTaggedSkippedByType,
       stuckSuggestionTypes: stuckSuggestionTypes.length > 0 ? stuckSuggestionTypes : undefined,
+      headerFooterVaryingAutoFixSummary,
     });
 
     return { applied, failed, errors, modifiedBuffer, fileName };
