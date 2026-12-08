@@ -158,7 +158,15 @@ const REGRESSION_METRICS = [
 // own exact-match gate treated as a real structural mismatch and refused
 // to baseline over -- the same false-alarm shape this whole list exists to
 // avoid for alt_median_chars.
-const NOISE_TOLERANT_METRICS = ['alt_median_chars', 'alt_over_250_chars'] as const;
+// alt_noise_words_new joins 2026-12-08 (second-baseline capture): the
+// README already documented it as informational-only (v0.2+, only computed
+// when --source is given), but it was never actually added to any of the
+// three exemption lists, so it fell into the structural (exact-match)
+// bucket by default and got flagged as a false "concern" on T2's own
+// capture1-vs-capture2 diff (0 -> 1). Tooling bug, not a baseline
+// regression -- see docs/qc/intended-baseline-changes.md's second-baseline
+// section.
+const NOISE_TOLERANT_METRICS = ['alt_median_chars', 'alt_over_250_chars', 'alt_noise_words_new'] as const;
 
 // Formerly quarantined (2026-11-25 - 2026-11-28, see git log): run-to-run
 // instability here was a real PRODUCT BUG, not noise to paper over with a

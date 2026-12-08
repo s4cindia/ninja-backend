@@ -61,3 +61,37 @@ the user 2026-12-04 as expected, not a defect to chase. No PR changes it and non
 #982 (`autoSkipStuckSuggestionTypesDefault`) and #983 (`LINK-ANNOTATION-NO-TARGET`, detect-only, no dispatch fixer)
 land with zero effect on any `measure.py` metric -- the former is off by default, the latter never changes the
 output PDF -- so neither needs a row here. #978 says the same about itself in its own PR body.
+
+## Second baseline capture (2026-12-08) -- confirmed gaps vs. the predictions above
+
+T1-T5 captured at `7f4c2865`; T6 at `30c1fe06` (post-#992, re-audit-only -- output generation unaffected). Five of
+the predictions above did not hold on a real end-to-end recapture; recorded here as known gaps, now the baseline
+floor until each is investigated/fixed:
+
+| Title | Metric | Predicted | Measured | Predicting PR |
+|-------|--------|-----------|----------|----------------|
+| T3 | `pages_running_head_tagged_as_content` | 0 (or near 0) | 19 -- unchanged from pre-fix | #972 |
+| T6 | `pages_running_head_tagged_as_content` | 0 (or near 0) | 37 -- unchanged from pre-fix | #972 |
+| T2 | `artifact_body_text_runs` | ~20 | 77 -- unchanged from pre-fix | #981 |
+| T6 | `links_without_contents` | 27 | 56 | #968 |
+| T6 | `h1` | 17 (simulation) | 21 -- +5 over 16 planned chapter/part openers | #965 |
+| T4 | `outline_heading_mismatch` | 236 (simulation) | 355 | #965 |
+
+T3/T6's `pages_running_head_tagged_as_content` and T2's `artifact_body_text_runs` landing at *exactly* their
+pre-fix values (not partially improved) points at a dispatch/wiring gap rather than a detection-logic error in
+#972/#981 -- under investigation, not yet root-caused. T6's `links_without_contents` and `h1` overages, and T4's
+`outline_heading_mismatch` overage, are also under investigation. None of these five are regressions from any PR
+in this baseline window -- they're predictions (two of them explicit simulations, see the #965/#970 note above)
+that a real recapture didn't confirm.
+
+### Tolerance notes for this capture
+
+- T6's small heading-count variance between this baseline's own two captures (`h3`: 160 vs 161) is accepted as
+  AI chapter/part-promotion variance, not nondeterminism to chase -- already tolerated per-title by
+  `run-corpus.ts`'s existing `knownNondeterminismCause` exception for `HEADING_METRIC_KEYS` ("confirmed on T2
+  and T6"); no code change needed for this.
+- `alt_noise_words_new` is newly added to `NOISE_TOLERANT_METRICS` (`scripts/qc-regression/run-corpus.ts`) --
+  it was always meant to be informational-only per `scripts/qc-regression/README.md`'s own description, but
+  wasn't actually in any of the three exemption lists, so `finalize-baseline` was treating it as a structural
+  exact-match metric by accident (surfaced by T2's capture1-vs-capture2 diff: 0 -> 1). Tooling bug, fixed in
+  this same change, not a baseline regression.
