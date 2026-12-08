@@ -34,6 +34,9 @@
 
 /** The level a chapter opener gets. A single named constant, not a tenant
  *  setting, so the policy is easy to find and change. */
+/** A Contents page's own title (same pattern as title-page-text.ts's CONTENTS_HEADING). */
+const CONTENTS_TITLE = /^\s*(table of )?contents\s*$/i;
+
 export const CHAPTER_LEVEL = 1;
 export const HEADING_PLAN_VERSION = 1;
 
@@ -377,8 +380,18 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
   else if ((found = openersFromTaggedH1s(input))) source = 'tagged-h1';
   else if (contentsFromLayout && (found = openersFromContents(input))) source = 'contents-layout';
   else if ((found = openersFromLayout(input))) source = 'layout';
-  const openers = found?.openers ?? [];
+  const openers = [...(found?.openers ?? [])];
   const labels = found?.labels ?? [];
+  // Front matter: an untagged Contents read from its layout lists the
+  // chapters, not itself, so its own "Contents" title would lose the H1 a
+  // layout-based plan gave it (QC T5). Keep it as an opener.
+  if (source === 'contents-layout') {
+    const title = input.blocks.find((b) => b.page <= input.contentsLastPage && CONTENTS_TITLE.test(b.text));
+    if (title && !openers.some((o) => o.page === title.page)) {
+      openers.push({ page: title.page, text: title.text, size: title.size });
+      openers.sort((a, b) => a.page - b.page);
+    }
+  }
 
   const openerKeys = openers.map((o) => ({ page: o.page, key: headingKey(o.text) }));
   const labelKeys = labels.map((l) => ({ page: l.page, key: headingKey(l.text) }));
