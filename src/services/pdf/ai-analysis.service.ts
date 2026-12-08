@@ -250,6 +250,27 @@ export const isDeclinedExistingOverwrite = (reason: string | undefined): boolean
  *  carries the marker above, so both apply paths end it not-applicable. */
 export const PUBLISHER_OUTLINE_KEPT_REASON = `The publisher's own outline is kept (${DECLINED_EXISTING_ALT_REASON_MARKER})`;
 
+/**
+ * font-tounicode-extend-fix's own no-op marker: extendPartialToUnicode
+ * (font-tounicode.service.ts) legitimately declines per font -- a
+ * composite/Type0 font it never touches, a symbol/math encoding it can't
+ * safely re-derive, an unparseable existing CMap, or no safe insertion
+ * point (see its own doc comment). Before this marker existed, the apply
+ * handler below reported success:true unconditionally even when
+ * fontsExtended was 0, so computeStuckSuggestionTypes
+ * (remediation-cycle-history.service.ts) saw the SAME nonzero "applied"
+ * count every round for a permanently-unfixable font and flagged it stuck
+ * forever (real T2/T3/T4/T6 QC-regression evidence, 2026-12-08). Routes to
+ * terminal NOT_APPLICABLE_STATUS like isDeclinedExistingOverwrite above,
+ * not 'failed': a no-op is neither the circuit breaker's nor
+ * recordApplyFailure's concern, and the row must not stay 'approved'
+ * either (Auto Mode's convergence check would count it as outstanding
+ * work and never converge).
+ */
+export const FONT_TOUNICODE_EXTEND_NO_OP_MARKER = 'no font had a /ToUnicode CMap needing extension';
+export const isFontToUnicodeExtendNoOp = (reason: string | undefined): boolean =>
+  reason?.includes(FONT_TOUNICODE_EXTEND_NO_OP_MARKER) ?? false;
+
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
 const ALT_TEXT_MISSING_CODES = new Set(['MATTERHORN-13-001', 'MATTERHORN-13-002', 'ALT-TEXT-MISSING']);
@@ -7627,14 +7648,13 @@ class AiAnalysisService {
           };
         } else if (suggestionType === 'font-tounicode-extend-fix') {
           // Whole-document, same convention as font-tounicode-synthesis-fix
-          // above -- one call covers every font with a partial CMap.
+          // above -- one call covers every font with a partial CMap. Unlike
+          // synthesis-fix, a zero-extended result must NOT report success --
+          // see FONT_TOUNICODE_EXTEND_NO_OP_MARKER's own comment.
           const r = fontToUnicodeService.extendPartialToUnicode(doc);
-          modification = {
-            success: true,
-            description: r.fontsExtended > 0
-              ? `Extended ${r.fontsExtended} partial /ToUnicode CMap(s) (${r.codesAdded} code(s) added)`
-              : 'No fonts had a partial /ToUnicode CMap needing extension',
-          };
+          modification = r.fontsExtended > 0
+            ? { success: true, description: `Extended ${r.fontsExtended} partial /ToUnicode CMap(s) (${r.codesAdded} code(s) added)` }
+            : { success: false, error: `Not applicable: ${FONT_TOUNICODE_EXTEND_NO_OP_MARKER} (composite font, unmappable symbol/math encoding, unparseable CMap, or no safe insertion point)` };
         } else if (suggestionType === 'color-contrast-fix') {
           if (originalIssue.pageNumber !== undefined && pagesRewrittenSincePreResolve.has(originalIssue.pageNumber)) {
             preResolvedContrastMatches = resolveColorContrastTargets(doc, colorContrastIssues);
@@ -7716,11 +7736,13 @@ class AiAnalysisService {
             // human reject does.
             data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
           });
-        } else if (isDeclinedExistingOverwrite(modification.error)) {
-          // setAltText/setLinkAltText correctly declined: a real, non-generic
+        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error)) {
+          // setAltText/setLinkAltText correctly declined (a real, non-generic
           // alt/link-description already exists and the guard refused to
-          // silently replace it. Neither applied nor failed, same no-op shape
-          // as the alreadyTaggedImageIds pre-pass above -- not counted by the
+          // silently replace it), OR font-tounicode-extend-fix genuinely had
+          // no font it could safely extend (FONT_TOUNICODE_EXTEND_NO_OP_MARKER
+          // above). Neither applied nor failed, same no-op shape as the
+          // alreadyTaggedImageIds pre-pass above -- not counted by the
           // circuit breaker or the retry cap, and NOT left 'approved' (which
           // Auto Mode's convergence check would otherwise count as
           // outstanding work, stalling the job on something it will never

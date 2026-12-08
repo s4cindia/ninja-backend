@@ -21,6 +21,7 @@ vi.mock('../../../../src/services/storage/file-storage.service');
 vi.mock('../../../../src/services/pdf/pdf-modifier.service');
 vi.mock('../../../../src/services/pdf/pdf-structure-writer.service');
 vi.mock('../../../../src/services/pdf/pdf-contrast-writer.service');
+vi.mock('../../../../src/services/pdf/font-tounicode.service');
 vi.mock('../../../../src/services/pdf/remediation-cycle-history.service');
 vi.mock('../../../../src/services/pdf/pdf-comprehensive-parser.service');
 vi.mock('../../../../src/services/pdf/pdf-parser.service');
@@ -44,6 +45,7 @@ import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.se
 import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
+import { fontToUnicodeService } from '../../../../src/services/pdf/font-tounicode.service';
 import { logger } from '../../../../src/lib/logger';
 
 const jobRow = { id: 'job-1', output: { fileName: 'doc.pdf', auditReport: { issues: [] } } };
@@ -681,6 +683,56 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
         expect.objectContaining({ declinedExistingContentByType: { 'alt-text-improvement': 25 } })
       );
+    });
+  });
+
+  describe('font-tounicode-extend-fix: genuine no-op vs. real extension', () => {
+    // Real T2/T3/T4/T6 QC-regression evidence, 2026-12-08: extendPartialToUnicode
+    // (font-tounicode.service.ts) legitimately returns fontsExtended: 0 for a
+    // font it can never safely touch (composite/Type0, unmappable symbol/math
+    // encoding, unparseable CMap, or no safe insertion point), but the apply
+    // handler reported success:true unconditionally anyway -- so
+    // computeStuckSuggestionTypes saw the SAME nonzero "applied" count every
+    // round and flagged a permanently-unfixable font stuck forever.
+    it('reports not-applicable (not applied, not failed) when fontsExtended is 0', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'noop-1', suggestionType: 'font-tounicode-extend-fix', value: null, issueFingerprint: 'MATTERHORN-10-001:font1' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(fontToUnicodeService.extendPartialToUnicode).mockReturnValue({ fontsExtended: 0, codesAdded: 0 } as any);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.applied).toBe(0);
+      expect(result.failed).toBe(0);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('circuit breaker tripped'));
+      const update = vi.mocked(prisma.aiAnalysis.update).mock.calls.find(
+        call => call[0].where.jobId_issueId.issueId === 'noop-1'
+      );
+      expect(update?.[0].data).toEqual({
+        status: 'not-applicable',
+        lastErrorReason: expect.stringContaining('no font had a /ToUnicode CMap needing extension'),
+        updatedAt: expect.any(Date),
+      });
+    });
+
+    it('still reports applied when a font is genuinely extended', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'real-1', suggestionType: 'font-tounicode-extend-fix', value: null, issueFingerprint: 'MATTERHORN-10-001:font1' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(fontToUnicodeService.extendPartialToUnicode).mockReturnValue({ fontsExtended: 1, codesAdded: 4 } as any);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.applied).toBe(1);
+      expect(result.failed).toBe(0);
+      const update = vi.mocked(prisma.aiAnalysis.update).mock.calls.find(
+        call => call[0].where.jobId_issueId.issueId === 'real-1'
+      );
+      expect(update?.[0].data).toMatchObject({ status: 'applied' });
     });
   });
 
