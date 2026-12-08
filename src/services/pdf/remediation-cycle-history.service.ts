@@ -90,6 +90,16 @@ export interface LogCycleEventInput {
    * (see computeStuckSuggestionTypes below) -- only ever populated on
    * 'apply_fixes'. */
   stuckSuggestionTypes?: string[];
+  /** QC spot-check summary of header-footer-varying-artifact-fix
+   * occurrences that auto-applied without a human click this round
+   * (Ambai's decision, 2026-12-08) -- page ranges and a wording COUNT
+   * only, never the recurring text. Only ever populated on 'apply_fixes',
+   * and only when at least one such fix auto-applied. See the Prisma
+   * field's own doc comment. */
+  headerFooterVaryingAutoFixSummary?: {
+    chapters: Array<{ pageRangeStart: number; pageRangeEnd: number }>;
+    wordingCount: number;
+  };
 }
 
 class RemediationCycleHistoryService {

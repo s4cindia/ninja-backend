@@ -200,7 +200,7 @@ describe('PdfHeaderFooterContentValidator', () => {
     // pad out totalPages so a variant's own page count stays below the
     // sibling exact-match loop's 50%-of-document floor without changing
     // which pages actually carry recurring text at the slot under test.
-    async function buildVaryingHeaderFooterDoc(pageTexts: Array<string | null>, x: number, y: number): Promise<PDFDocument> {
+    async function buildVaryingHeaderFooterDoc(pageTexts: Array<string | null>, x: number, y: number, headingPages: Set<number> = new Set()): Promise<PDFDocument> {
       const src = await PDFDocument.create();
       const font = await src.embedFont(StandardFonts.Helvetica);
       for (const text of pageTexts) {
@@ -221,7 +221,13 @@ describe('PdfHeaderFooterContentValidator', () => {
         const end = raw.indexOf('ET', markerPos) + 'ET'.length;
         const wrapped = `${raw.slice(0, start)}/Span <</MCID 0>> BDC\n${raw.slice(start, end)}\nEMC\n${raw.slice(end)}`;
         writePageContent(doc, pageNumber, wrapped);
-        return [doc.context.register(doc.context.obj({ S: PDFName.of('Span'), Pg: doc.getPage(i).ref, K: PDFNumber.of(0) }))];
+        // headingPages: this page's occurrence is a genuine heading (own
+        // /S is /H1, not just an ancestor) -- same real shape as T1's own
+        // "chapter title also opens that chapter as a real section
+        // heading" case. Everywhere else stays plain /Span, matching the
+        // pre-existing fixture exactly.
+        const ownRole = headingPages.has(pageNumber) ? PDFName.of('H1') : PDFName.of('Span');
+        return [doc.context.register(doc.context.obj({ S: ownRole, Pg: doc.getPage(i).ref, K: PDFNumber.of(0) }))];
       });
 
       const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj(candidateRefs) }));
@@ -290,6 +296,83 @@ describe('PdfHeaderFooterContentValidator', () => {
 
       const varyingOnly = issues.find((i) => i.code === 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT' && i.element === 'only varying qualifies');
       expect(varyingOnly).toBeDefined();
+    });
+
+    // Ambai's decision, 2026-12-08: a per-chapter-varying running head may
+    // auto-apply (skip the human click) when every surviving (non-heading)
+    // occurrence clears the same >=3-pages/>=0.4-contiguity floor on its
+    // own. headerFooterVaryingData is this pass's own per-issue signal for
+    // that decision -- see ai-analysis.service.ts's HEADER_FOOTER_VARYING_CODES
+    // dispatch, which reads it to set requiresManualReview.
+    describe('autoFixEligible (Ambai\'s decision, 2026-12-08)', () => {
+      // A slot with only ONE distinct variant is the FIXED (single-text)
+      // pass's own case (slot.variants.size === 1, see the validator's own
+      // third-pass comment above) -- it never even reaches this loop. Every
+      // fixture below keeps the same "Chapter One" (6 pages) + "Chapter Two"
+      // (3 pages) + 10-page padding shape as the "flags two distinct,
+      // independently-qualifying variants" test above specifically so
+      // slot.variants.size === 2 and both of this pass's own thresholds
+      // are exercised, not the FIXED pass's.
+      function twoVariantPageTexts(): Array<string | null> {
+        return [
+          ...Array.from({ length: 6 }, () => 'Chapter One'),
+          ...Array.from({ length: 3 }, () => 'Chapter Two'),
+          ...Array.from({ length: 10 }, () => null),
+        ];
+      }
+
+      it('marks a clean variant (no heading occurrences) auto-fix eligible', async () => {
+        const doc = await buildVaryingHeaderFooterDoc(twoVariantPageTexts(), 60, HEADER_Y);
+
+        const issues = await parseAndRun(doc);
+        const issue = issues.find((i) => i.code === 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT' && i.element === 'chapter one');
+
+        expect(issue?.headerFooterVaryingData).toEqual({ autoFixEligible: true, cleanPageCount: 6 });
+        expect(issue?.context).toBe('Region: header; Pages: 1, 2, 3, 4, 5, 6');
+      });
+
+      it('excludes a heading-tainted occurrence from the fixable page list, but still auto-applies on the surviving pages when they alone clear the threshold', async () => {
+        // Page 1's occurrence is a genuine /H1 -- e.g. the chapter-opener
+        // page where this same wording ALSO opens the chapter as a real
+        // heading. The other 5 "Chapter One" pages stay plain decorative
+        // /Span; "Chapter Two" is untouched (not this variant's own taint).
+        const doc = await buildVaryingHeaderFooterDoc(twoVariantPageTexts(), 60, HEADER_Y, new Set([1]));
+
+        const issues = await parseAndRun(doc);
+        const issue = issues.find((i) => i.code === 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT' && i.element === 'chapter one');
+
+        // Page 1 is never a defect to fix at all, auto or manual.
+        expect(issue?.context).toBe('Region: header; Pages: 2, 3, 4, 5, 6');
+        // 5 surviving pages, contiguous (span 5, ratio 1.0) -- still clears
+        // MIN_VARIANT_PAGES(3)/MIN_VARIANT_CONTIGUITY_RATIO(0.4) on its own.
+        expect(issue?.headerFooterVaryingData).toEqual({ autoFixEligible: true, cleanPageCount: 5 });
+      });
+
+      it('falls back to manual review when the surviving (non-heading) pages alone no longer clear the recurrence floor', async () => {
+        // 4 of "Chapter One"'s own 6 pages are genuine headings, leaving
+        // only 2 clean -- below MIN_VARIANT_PAGES(3). The raw 6-page/
+        // contiguous set still qualifies this as a real variant at all
+        // (never silently dropped), just not auto-apply eligible.
+        const doc = await buildVaryingHeaderFooterDoc(twoVariantPageTexts(), 60, HEADER_Y, new Set([1, 2, 3, 4]));
+
+        const issues = await parseAndRun(doc);
+        const issue = issues.find((i) => i.code === 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT' && i.element === 'chapter one');
+
+        expect(issue).toBeDefined();
+        expect(issue?.context).toBe('Region: header; Pages: 5, 6');
+        expect(issue?.headerFooterVaryingData).toEqual({ autoFixEligible: false, cleanPageCount: 2 });
+      });
+
+      it('drops the variant entirely when EVERY occurrence is a genuine heading (nothing left to fix), without disturbing its slot sibling', async () => {
+        const doc = await buildVaryingHeaderFooterDoc(twoVariantPageTexts(), 60, HEADER_Y, new Set([1, 2, 3, 4, 5, 6]));
+
+        const issues = await parseAndRun(doc);
+        expect(issues.find((i) => i.code === 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT' && i.element === 'chapter one')).toBeUndefined();
+        // "Chapter Two" is a different variant at the same slot, untouched
+        // by "Chapter One"'s own heading taint -- confirms the whole slot
+        // wasn't dropped, just this one variant.
+        expect(issues.find((i) => i.code === 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT' && i.element === 'chapter two')).toBeDefined();
+      });
     });
   });
 });
