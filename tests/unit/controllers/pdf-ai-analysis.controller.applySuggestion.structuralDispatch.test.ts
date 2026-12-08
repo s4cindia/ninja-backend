@@ -69,6 +69,8 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'already tagged',
   isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
+  isFontToUnicodeExtendNoOp: (reason: string | undefined) => reason?.includes('no font had a /ToUnicode CMap needing extension') ?? false,
+  FONT_TOUNICODE_EXTEND_NO_OP_MARKER: 'no font had a /ToUnicode CMap needing extension',
   PUBLISHER_OUTLINE_KEPT_REASON: "The publisher's own outline is kept (declining to overwrite automatically)",
 }));
 
@@ -108,10 +110,16 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
 vi.mock('../../../src/services/pdf/heading-plan-store', () => ({
   getHeadingPlan: vi.fn().mockResolvedValue({ sourceHasOutline: true }),
 }));
+vi.mock('../../../src/services/pdf/font-tounicode.service', () => ({
+  fontToUnicodeService: {
+    extendPartialToUnicode: vi.fn().mockReturnValue({ fontsExtended: 1, codesAdded: 1 }),
+  },
+}));
 
 import prisma from '../../../src/lib/prisma';
 import { pdfStructureWriterService } from '../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfModifierService } from '../../../src/services/pdf/pdf-modifier.service';
+import { fontToUnicodeService } from '../../../src/services/pdf/font-tounicode.service';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
 
 function makeRes(): Response {
@@ -248,6 +256,28 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
 
     expect(next).not.toHaveBeenCalled();
     expect(pdfStructureWriterService.generateBookmarksFromHeadings).toHaveBeenCalledTimes(1);
+  });
+
+  it('declines font-tounicode-extend-fix as not-applicable when no font could be extended (single-apply parity with the bulk path)', async () => {
+    vi.mocked(fontToUnicodeService.extendPartialToUnicode).mockReturnValueOnce({ fontsExtended: 0, codesAdded: 0 } as any);
+    const { res, next } = await run('font-tounicode-extend-fix', null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: expect.stringContaining('no font had a /ToUnicode CMap needing extension') }),
+    }));
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+  });
+
+  it('dispatches font-tounicode-extend-fix as applied when a font is genuinely extended', async () => {
+    vi.mocked(fontToUnicodeService.extendPartialToUnicode).mockReturnValueOnce({ fontsExtended: 2, codesAdded: 5 } as any);
+    const { res, next } = await run('font-tounicode-extend-fix', null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'applied' }),
+    }));
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 
   it('dispatches table-in-paragraph-fix (QC F-15) without a value', async () => {
