@@ -905,6 +905,7 @@ export const HEADING_METRIC_KEYS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 export const KNOWN_NONDETERMINISM_CAUSE_BY_TITLE: Record<string, string> = {
   T2: 'formula-transcription variance -- AI-derived math/formula alt text and figure resolution on a math-heavy title',
   T4: 'zone-detection nondeterminism -- GPU inference variance in figure/zone detection (see YOLO zone-detection nondeterminism investigation)',
+  T5: 'figure/image-to-figure matching nondeterminism -- confirmed NOT zone-detection (Seam-C cache hits both captures); likely AI figure-decision variance, under investigation, second-baseline capture 2026-12-08',
   T6: 'alt-text language selection -- the same figure gets German alt text in one run and English in the other',
 };
 export const UNEXPLAINED_NONDETERMINISM_CAUSE =

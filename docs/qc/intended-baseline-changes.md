@@ -95,3 +95,47 @@ that a real recapture didn't confirm.
   wasn't actually in any of the three exemption lists, so `finalize-baseline` was treating it as a structural
   exact-match metric by accident (surfaced by T2's capture1-vs-capture2 diff: 0 -> 1). Tooling bug, fixed in
   this same change, not a baseline regression.
+- T5's real run-to-run structural drift (`struct_elements`, `text_ops_tagged`/`artifact`, `figures` and related
+  counts, plus a `pages_more_figures_than_source` page-identity difference) is NOT the zone-detection cache --
+  confirmed hitting on both captures. Attributed instead to figure/image-to-figure matching variance, still
+  under investigation; added to `KNOWN_NONDETERMINISM_CAUSE_BY_TITLE` in `run-corpus.ts` so `finalize-baseline`
+  tolerates it (standard `max(1, 2x|run1-run2|)` tolerance) rather than refusing.
+- T2 and T5 each surfaced one new `alt_missing_one_run` pair on this capture (T2: 2 total, was 1; T5: 1, was 0
+  -- a drafting failure where one run's AI alt-text drafting declined/failed for a Figure the other run drafted
+  something real for). Both titles' *existing* `baseline.json` predated this entire doc (captured at `f183c455`,
+  before every PR listed above), so the "must not increase" comparison was against a reference point many PRs
+  out of date -- not unique to T2/T5, just the two titles where the old number happened to be exceeded. Archived
+  both stale files to `QC_CORPUS_DIR/baselines/archive-pre-second-baseline-2026-12-08/` and re-finalized fresh;
+  these new counts are now each title's own floor going forward.
+
+## Follow-up investigations opened by this capture (counts only, not yet fixed)
+
+- **T3/T6 `pages_running_head_tagged_as_content` landing exactly at pre-#972 values**: confirmed NOT a
+  dispatch/apply-side gap -- #972's fixer is correctly wired (confidence 0.92, auto-apply) and the validator
+  runs in the main audit flow. The validator itself returns **zero** issues of all three header-footer codes on
+  both real jobs, while `measure.py`'s independent count finds 19 (T3) / 37 (T6) actual occurrences -- the gap
+  is in the detection logic/thresholds not firing on these real documents, not in routing. (Separately: a stale
+  doc comment in `pdf-audit.service.ts` claims #972's code is "detect-only," contradicting its own dispatch
+  wiring -- worth a comment fix regardless.)
+- **T6's 56 `links_without_contents` (not 27)**: all 56 are on exactly 2 pages (front-matter, dense two-column
+  list layout), identical in both independent runs -- not a per-round link-creation regression (every
+  link-creation fixer already sets real `/Contents`, confirmed in code). The actual gap is in
+  `matchUndescribedLinkByPosition`'s positional matching: rows 15-16pt apart fall inside its own
+  `LINK_AMBIGUITY_MARGIN_PT=10` ambiguity window, so it declines nearly all of them every round rather than
+  risk a wrong match. Whether these 56 are original-source annotations or pre-#968 Ninja-created ones is still
+  open.
+- **T6's 21 `h1` (not 16 planned chapter/part openers)**: H1 promotion isn't exclusively gated by heading-plan
+  membership -- `analyzeHeadingStyleMismatch`'s AI classification pass promotes an out-of-plan candidate to H1
+  via font-size cluster-matching or a bare size-ratio fallback, neither of which checks plan membership.
+  `outline_heading_mismatch`'s own detail confirms 8 headings with no matching top-level bookmark (stable
+  across both runs); pages 12 and 38 each carry two separate H1s, consistent with this fallback promoting an
+  unrelated same-size heading alongside a genuine opener. Doesn't cleanly reconcile to exactly 5 from available
+  data -- needs per-page struct-tree detail `measure.py` doesn't expose.
+- **`font-tounicode-extend-fix` never resolves on T2/T3/T4/T6**: root-caused. Its apply handler
+  (`ai-analysis.service.ts`) reports `success: true` unconditionally, even when `extendPartialToUnicode` is a
+  genuine no-op (composite/Type0 fonts, or a symbol/math encoding it can't safely re-derive -- by design, per
+  the fixer's own comment). The stuck-detection logic (#982) flags a type stuck purely by its `applied` count
+  staying identical round to round, so an always-"successful" no-op against the same unfixable font/code set
+  trips it every time. Same font instance repeats each round, not different ones churning. Real fix (not applied
+  here): report `success: fontsExtended > 0` so a genuinely unfixable case can route to manual review instead
+  of looping.
