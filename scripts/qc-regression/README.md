@@ -174,7 +174,7 @@ saved capture PDFs with v0.6 (no new staging run).
 
 | Metric | Counts | Gating |
 | --- | --- | --- |
-| `artifact_body_text_runs` | non-blank text shows inside `/Artifact` whose baseline lies between the header and footer bands (`MARGIN_BAND`, 10% top and bottom) | informational |
+| `artifact_body_text_runs` | non-blank text shows inside `/Artifact` whose baseline lies between the header and footer bands (`MARGIN_BAND`, 10% top and bottom) | regression (2026-12-06) |
 | `artifact_body_text_pages` | pages with at least one such show | informational |
 
 An artifact is decoration that assistive technology skips. Running heads and
@@ -182,8 +182,9 @@ page numbers belong there; body text, titles and index entries don't. Positions
 use the full transform (`cm` with `q`/`Q`, `Tm`, `Td`/`TD`/`T*`), the same
 tracking as the margin-line metrics. Form XObject contents aren't descended
 into, as elsewhere in the page scan. `details.artifact_body_text_runs_pages`
-lists `{page, runs}`, most first (no text). Informational until baselines carry
-the key; it can join `REGRESSION_METRICS` after the next re-capture.
+lists `{page, runs}`, most first (no text). `artifact_body_text_runs` moved
+into `REGRESSION_METRICS` ahead of the second baseline capture (2026-12-06);
+`artifact_body_text_pages` stays informational.
 
 ## `alt_cross_run_divergent` / `alt_missing_one_run` -- catching ungrounded fabrication
 

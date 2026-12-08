@@ -46,15 +46,16 @@ describe('knownNondeterminismCause', () => {
     }
   });
 
-  it('attributes T4, T6, T2 non-heading metrics to their own recorded cause', () => {
+  it('attributes T4, T6, T2, T5 non-heading metrics to their own recorded cause', () => {
     expect(mod.knownNondeterminismCause('T4', 'pages_more_figures_than_source')).toMatch(/zone-detection/);
     expect(mod.knownNondeterminismCause('T6', 'figures_with_alt')).toMatch(/alt-text language/);
     expect(mod.knownNondeterminismCause('T2', 'struct_elements')).toMatch(/formula-transcription/);
+    expect(mod.knownNondeterminismCause('T5', 'figures')).toMatch(/figure\/image-to-figure matching/);
   });
 
   it('returns null (not a fabricated cause) for a title/metric with no recorded finding', () => {
     expect(mod.knownNondeterminismCause('T1', 'figures')).toBeNull();
-    expect(mod.knownNondeterminismCause('T5', 'bookmarks')).toBeNull();
+    expect(mod.knownNondeterminismCause('T3', 'bookmarks')).toBeNull();
   });
 });
 
