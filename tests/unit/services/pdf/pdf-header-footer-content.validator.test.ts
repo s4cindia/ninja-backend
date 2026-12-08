@@ -89,21 +89,39 @@ describe('PdfHeaderFooterContentValidator', () => {
     expect(issues.find((i) => i.element === 'four pager')).toBeUndefined();
   });
 
-  it('flags a footer recurring on exactly the 50% ratio minimum, but not one on 5-of-12 pages (both >=5 pages absolute)', async () => {
+  it('flags a footer recurring on exactly the 35% ratio minimum, but not one on 6-of-20 pages (both >=5 pages absolute)', async () => {
     const doc = await PDFDocument.create();
     const font = await doc.embedFont(StandardFonts.Helvetica);
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 20; i++) {
       const page = addPage(doc);
-      if (i < 6) draw(page, 'Half Match', 60, FOOTER_Y, font);
-      if (i < 5) draw(page, 'Five Of Twelve', 250, FOOTER_Y, font);
+      if (i < 7) draw(page, 'Seven Of Twenty', 60, FOOTER_Y, font);
+      if (i < 6) draw(page, 'Six Of Twenty', 250, FOOTER_Y, font);
     }
 
     const issues = await parseAndRun(doc);
 
-    // 6/12 = 50% exactly, and 6 >= 5 -- passes both conditions.
-    expect(issues.find((i) => i.element === 'half match')).toBeDefined();
-    // 5 >= 5 (absolute minimum met) but 5/12 ≈ 41.7% (fails the 50% ratio).
-    expect(issues.find((i) => i.element === 'five of twelve')).toBeUndefined();
+    // 7/20 = 35% exactly, and 7 >= 5 -- passes both conditions.
+    expect(issues.find((i) => i.element === 'seven of twenty')).toBeDefined();
+    // 6 >= 5 (absolute minimum met) but 6/20 = 30% (fails the 35% ratio).
+    expect(issues.find((i) => i.element === 'six of twenty')).toBeUndefined();
+  });
+
+  it('flags a running title that recurs on 42% of a long document -- real T3/T6 QC corpus shape: a running head applied with total consistency on the pages it is meant for, but absent from chapter-opener/front-matter/full-page-figure pages that are the rest of the book, never reaching a literal 50% majority', async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    for (let i = 0; i < 40; i++) {
+      const page = addPage(doc);
+      if (i < 17) draw(page, 'Running Title', 60, HEADER_Y, font);
+    }
+
+    const issues = await parseAndRun(doc);
+
+    // 17/40 = 42.5%: below the old 50% floor (would have been silently
+    // invisible to this validator), above the new 35% floor and the >=5
+    // absolute-pages floor -- now correctly flagged.
+    const recurring = issues.find((i) => i.element === 'running title');
+    expect(recurring).toBeDefined();
+    expect(recurring?.code).toBe('HEADER-FOOTER-TAGGED-AS-CONTENT');
   });
 
   it('catches a plain running page number (digit-collapse case) with the [page-number pattern] wording', async () => {
@@ -238,8 +256,8 @@ describe('PdfHeaderFooterContentValidator', () => {
       const pageTexts: Array<string | null> = [
         ...Array.from({ length: 6 }, () => 'Chapter One'),
         ...Array.from({ length: 2 }, () => 'Chapter Two'), // only 2 pages -- below MIN_VARIANT_PAGES
-        // Padding, same reasoning as the test above (6/13 ≈ 46% < 50%).
-        ...Array.from({ length: 5 }, () => null),
+        // Padding, same reasoning as the test above (6/20 = 30% < 35%).
+        ...Array.from({ length: 12 }, () => null),
       ];
       const doc = await buildVaryingHeaderFooterDoc(pageTexts, 60, HEADER_Y);
 

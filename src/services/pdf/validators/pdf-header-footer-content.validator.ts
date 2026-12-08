@@ -31,11 +31,20 @@
  * within an ~8pt tolerance on both axes -- a tolerance WINDOW anchored to
  * each group's first-seen position, not a fixed rounding grid, so jitter
  * straddling a grid boundary can't split one real recurring element into
- * two groups). A group is flagged only when it recurs on BOTH >=50% of the
+ * two groups). A group is flagged only when it recurs on BOTH >=35% of the
  * document's (audited) pages AND an absolute minimum of >=5 pages -- the
- * dual condition avoids false positives on short documents (where 50% is a
+ * dual condition avoids false positives on short documents (where 35% is a
  * tiny absolute count) and avoids flagging genuinely-coincidental short
- * matches on long documents.
+ * matches on long documents. The ratio was originally 50%, lowered after a
+ * real T3/T6 QC corpus measurement: on both real multi-chapter books, the
+ * single most page-covering candidate (book title or running page number)
+ * tops out at ~40-46% of total pages, not >=50% -- chapter-opener pages,
+ * full-page figures, and front/back matter routinely carry no running
+ * head/page-number at all, so even a running head applied with total
+ * consistency everywhere it's supposed to appear never reaches a literal
+ * majority of a real book's pages. 35% keeps a wide margin above that
+ * measured ceiling while remaining far above anything coincidental on a
+ * long document (35% of a 300+ page book is 100+ pages).
  *
  * Each PdfTextContent item (not a reconstructed multi-item line) is its
  * own candidate -- the overwhelmingly common real case of a running
@@ -107,8 +116,9 @@ import { findVaryingHeaderFooterCandidates } from '../header-footer-varying-cont
 type Token = ReturnType<typeof tokenize>[number];
 
 // A recurring group must appear on at least this fraction of the
-// document's (audited) pages...
-const MIN_RECURRENCE_RATIO = 0.5;
+// document's (audited) pages -- see this file's own header comment for the
+// real T3/T6 measurement behind lowering this from 0.5 to 0.35...
+const MIN_RECURRENCE_RATIO = 0.35;
 // ...AND on at least this many pages, absolute -- see this file's own
 // header comment for why BOTH conditions are required.
 const MIN_RECURRENCE_ABSOLUTE_PAGES = 5;
