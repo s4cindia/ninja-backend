@@ -5372,6 +5372,20 @@ class AiAnalysisService {
   private analyzeLinkMissingContents(issue: AuditIssue, doc: PDFDocument): AiSuggestionResult | null {
     if (issue.pageNumber === undefined) return null;
 
+    // issue.linkMissingContentsRef (see its own doc comment): a direct
+    // /Annots-index handle to the EXACT annotation the validator found at
+    // detection time. Tried first -- no proximity guess needed, so a dense
+    // page where rows sit inside matchUndescribedLinkByPosition's own
+    // ambiguity margin below no longer blocks drafting a description at
+    // all. Falls through (not an error) if the index no longer resolves.
+    if (issue.linkMissingContentsRef) {
+      const direct = pdfModifierService.resolveLinkAnnotationByIndex(doc, issue.pageNumber, issue.linkMissingContentsRef.annotIndex);
+      if (direct) {
+        return this.buildLinkMissingContentsResult(doc, direct, issue.pageNumber);
+      }
+      logger.info(`[AiAnalysis] analyzeLinkMissingContents: linkMissingContentsRef no longer resolves on page ${issue.pageNumber} -- falling back to positional matching`);
+    }
+
     // pdf-link-completeness.validator.ts attaches a real boundingBox (from
     // the annotation's own /Rect) to every issue it creates, so most pages
     // with several undescribed links can still be resolved exactly --
@@ -5395,7 +5409,7 @@ class AiAnalysisService {
       logger.info(`[AiAnalysis] analyzeLinkMissingContents: ${candidates.length} undescribed Link annotation(s) on page ${issue.pageNumber}, no position data -- declining (need exactly 1)`);
       return null;
     }
-    return this.buildLinkMissingContentsResult(doc, candidates[0], issue.pageNumber);
+    return this.buildLinkMissingContentsResult(doc, candidates[0].annot, issue.pageNumber);
   }
 
   private buildLinkMissingContentsResult(doc: PDFDocument, annot: PDFDict, pageNumber: number): AiSuggestionResult | null {

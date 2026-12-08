@@ -214,8 +214,8 @@ class PdfLinkCompletenessValidator {
         }
 
         if (parsed.parsedPdf?.pdfLibDoc) {
-          for (const annot of pdfModifierService.findLinksMissingContents(parsed.parsedPdf.pdfLibDoc, page.pageNumber)) {
-            const issue = this.createLinkMissingContentsIssue(annot, page.pageNumber, page.width, page.height);
+          for (const { annot, annotIndex } of pdfModifierService.findLinksMissingContents(parsed.parsedPdf.pdfLibDoc, page.pageNumber)) {
+            const issue = this.createLinkMissingContentsIssue(annot, annotIndex, page.pageNumber, page.width, page.height);
             if (issue) issues.push(issue);
           }
         }
@@ -528,7 +528,13 @@ class PdfLinkCompletenessValidator {
    * a Link this can't position is still reachable via the bbox-less
    * fallback at apply time regardless.
    */
-  private createLinkMissingContentsIssue(annot: PDFDict, pageNumber: number, pageWidth: number, pageHeight: number): AuditIssue | null {
+  private createLinkMissingContentsIssue(
+    annot: PDFDict,
+    annotIndex: number,
+    pageNumber: number,
+    pageWidth: number,
+    pageHeight: number
+  ): AuditIssue | null {
     const rect = annot.get(PDFName.of('Rect'));
     if (!(rect instanceof PDFArray) || rect.size() !== 4) return null;
     const coords = [0, 1, 2, 3].map((idx) => {
@@ -558,6 +564,10 @@ class PdfLinkCompletenessValidator {
         'Set the link annotation\'s /Contents to a meaningful accessible description of its destination (e.g. "Link to https://example.com" or "Link to page 12").',
       pageNumber,
       boundingBox: { ...box, pageWidth, pageHeight },
+      // Direct /Annots-index handle to this exact annotation -- see
+      // AuditIssue.linkMissingContentsRef's own doc comment. Lets
+      // analysis/apply skip positional re-matching entirely.
+      linkMissingContentsRef: { annotIndex },
     };
   }
 

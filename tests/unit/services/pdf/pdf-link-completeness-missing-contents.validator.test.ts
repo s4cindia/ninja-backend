@@ -44,6 +44,9 @@ describe('PdfLinkCompletenessValidator -- MATTERHORN-28-004 (existing Link, no /
     // 600pt-tall page -> x:100, y:600-420=180, width:200, height:20 (same
     // y-flip convention setLinkAltText's own positional match inverts).
     expect(issues[0].boundingBox).toMatchObject({ x: 100, y: 180, width: 200, height: 20, pageWidth: 400, pageHeight: 600 });
+    // Sole /Annots entry -> index 0 -- the direct handle setLinkAltText and
+    // analyzeLinkMissingContents resolve by instead of positional matching.
+    expect(issues[0].linkMissingContentsRef).toEqual({ annotIndex: 0 });
   });
 
   it('flags a Link annotation with an empty-string /Contents the same as missing', async () => {
@@ -107,6 +110,12 @@ describe('PdfLinkCompletenessValidator -- MATTERHORN-28-004 (existing Link, no /
     expect(issues.length).toBe(2);
     const ys = issues.map(i => i.boundingBox!.y).sort((a, b) => a - b);
     expect(ys).toEqual([180, 280]);
+    // Each issue's annotIndex matches its own annotation's real position in
+    // /Annots (linkRef1 at index 0, linkRef2 at index 1) -- not interchangeable,
+    // and not just "a" distinct index per issue.
+    const byY = new Map(issues.map(i => [i.boundingBox!.y, i.linkMissingContentsRef?.annotIndex]));
+    expect(byY.get(180)).toBe(0);
+    expect(byY.get(280)).toBe(1);
   });
 
   it('declines (no issue, no crash) when the Link annotation has no /Rect', async () => {

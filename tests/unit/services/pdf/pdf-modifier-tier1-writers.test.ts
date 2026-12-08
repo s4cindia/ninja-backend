@@ -336,6 +336,134 @@ describe('setLinkAltText', () => {
     const structElemDict = doc.context.lookup(linkStructElemRef) as PDFDict;
     expect((structElemDict.get(PDFName.of('Alt')) as PDFHexString).decodeText()).toBe('Publisher-authored link description');
   });
+
+  // The real T6 gap this field exists to close: two undescribed links sit
+  // closer together than LINK_AMBIGUITY_MARGIN_PT, so the bbox branch above
+  // would decline both forever. linkMissingContentsRef skips that proximity
+  // guess entirely -- it already knows exactly which annotation this issue
+  // is about.
+  it('resolves via linkMissingContentsRef.annotIndex even when two undescribed links sit within the positional ambiguity margin', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const nearRef = doc.context.register(
+      doc.context.obj({ Subtype: PDFName.of('Link'), Rect: doc.context.obj([100, 400, 300, 420]) })
+    );
+    const alsoNearRef = doc.context.register(
+      doc.context.obj({ Subtype: PDFName.of('Link'), Rect: doc.context.obj([105, 400, 305, 420]) })
+    );
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([nearRef, alsoNearRef]));
+
+    const issue = baseIssue({
+      code: 'LINK-GENERIC-TEXT',
+      pageNumber: 1,
+      boundingBox: { x: 100, y: 180, width: 200, height: 20, pageWidth: 400, pageHeight: 600 },
+      linkMissingContentsRef: { annotIndex: 1 },
+    });
+
+    const result = await pdfModifierService.setLinkAltText(doc, issue, 'Download the 2024 annual report');
+
+    expect(result.success).toBe(true);
+    expect(((doc.context.lookup(alsoNearRef) as PDFDict).get(PDFName.of('Contents')) as PDFHexString).decodeText()).toBe(
+      'Download the 2024 annual report'
+    );
+    // The OTHER near candidate must stay untouched -- confirms the direct
+    // index picked the exact annotation, not an ambiguous nearby one.
+    expect((doc.context.lookup(nearRef) as PDFDict).get(PDFName.of('Contents'))).toBeUndefined();
+  });
+
+  it('declines via linkMissingContentsRef without overwriting when the referenced annotation already has a real /Contents', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const linkRef = doc.context.register(
+      doc.context.obj({
+        Subtype: PDFName.of('Link'),
+        Rect: doc.context.obj([100, 400, 300, 420]),
+        Contents: PDFHexString.fromText('Read our full privacy policy'),
+      })
+    );
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([linkRef]));
+
+    const issue = baseIssue({
+      code: 'MATTERHORN-28-004',
+      pageNumber: 1,
+      boundingBox: { x: 100, y: 180, width: 200, height: 20, pageWidth: 400, pageHeight: 600 },
+      linkMissingContentsRef: { annotIndex: 0 },
+    });
+
+    const result = await pdfModifierService.setLinkAltText(doc, issue, 'AI-guessed replacement text');
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/already has an accessible description/i);
+    expect(((doc.context.lookup(linkRef) as PDFDict).get(PDFName.of('Contents')) as PDFHexString).decodeText()).toBe(
+      'Read our full privacy policy'
+    );
+  });
+
+  it('falls back to positional matching when linkMissingContentsRef.annotIndex no longer resolves to a Link annotation', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+
+    const linkRef = doc.context.register(
+      doc.context.obj({ Subtype: PDFName.of('Link'), Rect: doc.context.obj([100, 400, 300, 420]) })
+    );
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([linkRef]));
+
+    const issue = baseIssue({
+      code: 'MATTERHORN-28-004',
+      pageNumber: 1,
+      boundingBox: { x: 100, y: 180, width: 200, height: 20, pageWidth: 400, pageHeight: 600 },
+      // Stale/out-of-range index -- e.g. the /Annots array changed since
+      // detection. Must not throw; must fall back to the bbox branch, which
+      // still finds the sole real candidate by position.
+      linkMissingContentsRef: { annotIndex: 7 },
+    });
+
+    const result = await pdfModifierService.setLinkAltText(doc, issue, 'Download the 2024 annual report');
+
+    expect(result.success).toBe(true);
+    expect(((doc.context.lookup(linkRef) as PDFDict).get(PDFName.of('Contents')) as PDFHexString).decodeText()).toBe(
+      'Download the 2024 annual report'
+    );
+  });
+});
+
+describe('resolveLinkAnnotationByIndex', () => {
+  it('returns the Link annotation at the given /Annots index', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    const linkRef = doc.context.register(doc.context.obj({ Subtype: PDFName.of('Link') }));
+    const otherRef = doc.context.register(doc.context.obj({ Subtype: PDFName.of('Widget') }));
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([otherRef, linkRef]));
+
+    expect(pdfModifierService.resolveLinkAnnotationByIndex(doc, 1, 1)).toBe(doc.context.lookup(linkRef));
+  });
+
+  it('returns null for an out-of-range index', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    const linkRef = doc.context.register(doc.context.obj({ Subtype: PDFName.of('Link') }));
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([linkRef]));
+
+    expect(pdfModifierService.resolveLinkAnnotationByIndex(doc, 1, 5)).toBeNull();
+    expect(pdfModifierService.resolveLinkAnnotationByIndex(doc, 1, -1)).toBeNull();
+  });
+
+  it('returns null when the annotation at that index is no longer a Link', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    const widgetRef = doc.context.register(doc.context.obj({ Subtype: PDFName.of('Widget') }));
+    doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([widgetRef]));
+
+    expect(pdfModifierService.resolveLinkAnnotationByIndex(doc, 1, 0)).toBeNull();
+  });
+
+  it('returns null for a page with no /Annots', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    expect(pdfModifierService.resolveLinkAnnotationByIndex(doc, 1, 0)).toBeNull();
+  });
 });
 
 describe('findLinksMissingContents', () => {
@@ -355,7 +483,9 @@ describe('findLinksMissingContents', () => {
     // pdf-lib's context.lookup returns the same canonical object instance
     // for the same ref -- identity comparison confirms it's the undescribed
     // one, not the already-described or Widget sibling.
-    expect(results[0]).toBe(doc.context.lookup(undescribedRef));
+    expect(results[0].annot).toBe(doc.context.lookup(undescribedRef));
+    // undescribedRef is the first entry in the /Annots array set up above.
+    expect(results[0].annotIndex).toBe(0);
   });
 
   it('returns an empty array for a page with no /Annots', async () => {
