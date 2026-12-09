@@ -104,6 +104,12 @@ export interface HeadingPlan {
    *  leaves a publisher's outline alone and rebuilds only its own (QC Theme
    *  C3). Absent on plans stored before this field existed. */
   sourceHasOutline?: boolean;
+  /** Page -> shallowest outline depth (0 = top level) that targets it, read
+   *  once from the ORIGINAL upload's own outline (never a bookmark Ninja
+   *  generated itself -- that would be circular for rankStyleLevels, which
+   *  uses this to correct a style-only level). Absent on plans stored before
+   *  this field existed, and when the page has no bookmark. */
+  outlineDepthByPage?: Record<number, number>;
 }
 
 /** A run of same-size lines on one page, top to bottom in page order. */
@@ -146,6 +152,9 @@ export interface PlanInput {
   outlineTop?: OutlineEntry[];
   /** Whether the source has an outline at all (even one whose entries do not resolve to pages). */
   sourceHasOutline?: boolean;
+  /** Page -> shallowest outline depth (0 = top level) that targets it, across
+   *  the WHOLE outline tree (not just the top level, unlike outlineTop). */
+  outlineDepthByPage?: Record<number, number>;
 }
 
 /** A chapter number or label fused onto the title in a key ("3rivers", "chapter3rivers"). */
@@ -423,6 +432,7 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
     })),
     sizeLevels: buildSizeLevels(input, others, openerFontSize),
     sourceHasOutline: input.sourceHasOutline ?? (input.outlineTop?.length ?? 0) > 0,
+    outlineDepthByPage: input.outlineDepthByPage,
   };
 }
 

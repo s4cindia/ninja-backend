@@ -272,6 +272,35 @@ describe('rankStyleLevels: levels from heading style for an untagged source', ()
   });
 });
 
+describe('rankStyleLevels: a matching source-outline depth overrides the style guess (QC T5)', () => {
+  const st = (size: number): HeadingStyle => ({ size, bold: true, caps: false, family: 'Sans' });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+
+  it('clamps a style-ranked level down to match the source outline depth', () => {
+    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14)), e(4, 'c', st(12))];
+    expect(rankStyleLevels([1], entries, 1)).toEqual([2, 3, 4]);
+    // The source's own outline bookmarks page 3 two levels deeper (depth 3,
+    // H4) than the style ranking alone would give it (H3): the outline wins,
+    // and the later entry's own nesting (still style-ranked) is unaffected.
+    const levels = rankStyleLevels([1], entries, 1, { 3: 3 });
+    expect(levels).toEqual([2, 4, 4]);
+  });
+
+  it('leaves a style-ranked level unchanged when it already matches the outline depth', () => {
+    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14))];
+    // Style ranking alone gives 'b' H3; the outline agrees (depth 2 -> H3).
+    const levels = rankStyleLevels([1], entries, 1, { 3: 2 });
+    expect(levels).toEqual([2, 3]);
+  });
+
+  it('falls back to pure style ranking when no outline entry targets the page', () => {
+    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14)), e(4, 'c', st(12))];
+    const withUnrelatedOutline = rankStyleLevels([1], entries, 1, { 500: 0 });
+    expect(withUnrelatedOutline).toEqual(rankStyleLevels([1], entries, 1));
+    expect(withUnrelatedOutline).toEqual([2, 3, 4]);
+  });
+});
+
 describe('fontForMcid', () => {
   it('takes the first Tf inside the marked content', () => {
     expect(fontForMcid('/F1 10 Tf /H2 <</MCID 3>> BDC BT /F7 12 Tf (x) Tj ET EMC', 3)).toBe('F7');

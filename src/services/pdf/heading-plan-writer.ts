@@ -90,6 +90,7 @@ export function rankStyleLevels(
   openerPages: number[],
   entries: Array<{ page: number; key: string; style: HeadingStyle }>,
   chapterLevel: number,
+  outlineDepthByPage?: Record<number, number>,
 ): number[] {
   const openers = [...new Set(openerPages)].sort((a, b) => a - b);
   const chapterOf = (page: number): number => openers.filter((p) => p <= page).length;
@@ -120,7 +121,15 @@ export function rankStyleLevels(
     if (c !== chapter) { chapter = c; stack = []; }
     const rank = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
     while (stack.length > 0 && stack[stack.length - 1] >= rank) stack.pop();
-    levels.push(Math.min(MAX_HEADING_LEVEL, chapterLevel + 1 + stack.length));
+    // A page the source's own outline bookmarks directly overrides the
+    // style-only guess: the outline is ground truth the style ranking has no
+    // way to see (QC T5 -- rankStyleLevels over-promoted 8 of 12 relevels
+    // relative to the source's own outline depth).
+    const outlineDepth = outlineDepthByPage?.[e.page];
+    const level = outlineDepth === undefined
+      ? chapterLevel + 1 + stack.length
+      : Math.max(chapterLevel + 1, chapterLevel + outlineDepth);
+    levels.push(Math.min(MAX_HEADING_LEVEL, level));
     stack.push(rank);
   }
 
@@ -188,6 +197,7 @@ export function planRenames(plan: HeadingPlan, state: CurrentState, styleOf?: St
       plan.openers.map((o) => o.page),
       sized.map(({ it, style }) => ({ page: it.page, key: headingKey(it.text), style })),
       plan.chapterLevel,
+      plan.outlineDepthByPage,
     );
     sized.forEach(({ it }, i) => { it.target = { kind: 'size', level: levels[i] }; });
   }

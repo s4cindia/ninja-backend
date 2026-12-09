@@ -107,32 +107,57 @@ function readContents(parsed: ParsedPDF, blocks: TextBlock[], runsByPage: Map<nu
   return { rows, lastPage, fromLayout };
 }
 
-interface PdfjsOutlineItem { title?: string; dest?: string | unknown[] | null }
+interface PdfjsOutlineItem { title?: string; dest?: string | unknown[] | null; items?: PdfjsOutlineItem[] }
 
-/** The publisher's top-level bookmarks, resolved to 1-based pages; entries without a page are dropped. */
-async function readOutlineTop(parsed: ParsedPDF): Promise<{ entries: OutlineEntry[]; hasOutline: boolean }> {
+/**
+ * The publisher's own outline/bookmarks, read once from the ORIGINAL upload:
+ * the top-level entries (for openersFromOutline) and, over the WHOLE tree,
+ * the shallowest depth (0 = top level) that targets each page.
+ * rankStyleLevels uses the latter to correct a style-only level -- it must
+ * come from here, the original upload, and never from a bookmark Ninja later
+ * generates itself (that would be circular: correcting a level from a level
+ * derived from it).
+ */
+async function readOutline(parsed: ParsedPDF): Promise<{ entries: OutlineEntry[]; hasOutline: boolean; depthByPage: Record<number, number> }> {
   const pdfjsDoc = parsed.pdfjsDoc;
   let items: PdfjsOutlineItem[] = [];
   try {
     items = ((await pdfjsDoc.getOutline()) ?? []) as PdfjsOutlineItem[];
   } catch (err) {
     logger.debug(`[HeadingPlan] could not read the outline: ${err instanceof Error ? err.message : String(err)}`);
-    return { entries: [], hasOutline: false };
+    return { entries: [], hasOutline: false, depthByPage: {} };
   }
-  const out: OutlineEntry[] = [];
+  const resolvePage = async (item: PdfjsOutlineItem): Promise<number | null> => {
+    let dest = item.dest ?? null;
+    if (typeof dest === 'string') dest = (await pdfjsDoc.getDestination(dest)) as unknown[] | null;
+    if (!Array.isArray(dest) || dest.length === 0) return null;
+    const target = dest[0];
+    const index = typeof target === 'number' ? target : await pdfjsDoc.getPageIndex(target as never);
+    return typeof index === 'number' && index >= 0 ? index + 1 : null;
+  };
+  const entries: OutlineEntry[] = [];
   for (const item of items) {
     try {
-      let dest = item.dest ?? null;
-      if (typeof dest === 'string') dest = (await pdfjsDoc.getDestination(dest)) as unknown[] | null;
-      if (!Array.isArray(dest) || dest.length === 0) continue;
-      const target = dest[0];
-      const index = typeof target === 'number' ? target : await pdfjsDoc.getPageIndex(target as never);
-      if (typeof index === 'number' && index >= 0) out.push({ title: item.title ?? '', page: index + 1 });
+      const page = await resolvePage(item);
+      if (page !== null) entries.push({ title: item.title ?? '', page });
     } catch (err) {
       logger.debug(`[HeadingPlan] could not resolve a bookmark: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return { entries: out, hasOutline: items.length > 0 };
+  const depthByPage: Record<number, number> = {};
+  const visit = async (nodes: PdfjsOutlineItem[], depth: number): Promise<void> => {
+    for (const item of nodes) {
+      try {
+        const page = await resolvePage(item);
+        if (page !== null && (depthByPage[page] === undefined || depth < depthByPage[page])) depthByPage[page] = depth;
+      } catch (err) {
+        logger.debug(`[HeadingPlan] could not resolve a bookmark depth: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (item.items?.length) await visit(item.items, depth + 1);
+    }
+  };
+  await visit(items, 0);
+  return { entries, hasOutline: items.length > 0, depthByPage };
 }
 
 export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
@@ -145,7 +170,7 @@ export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
       .filter((h) => h.pageNumber !== undefined && h.text)
       .map((h) => ({ page: h.pageNumber!, text: h.text!, fontSize: h.fontSize, level: h.level }));
   }
-  const outline = await readOutlineTop(parsed);
+  const outline = await readOutline(parsed);
   return {
     bodyFontSize,
     blocks,
@@ -155,5 +180,6 @@ export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
     contentsFromLayout: contents.fromLayout,
     outlineTop: outline.entries,
     sourceHasOutline: outline.hasOutline,
+    outlineDepthByPage: outline.depthByPage,
   };
 }
