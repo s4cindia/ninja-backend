@@ -288,6 +288,52 @@ describe('fixHeadingInParagraph', () => {
     expect((numsAfter[idx999 + 1] as PDFRef).objectNumber).toBe(newParagraphRef);
   });
 
+  it("copies /Pg from the original /P onto the new /P' so moved bare MCIDs still resolve their page", async () => {
+    const t = await build();
+    const wrapper = t.doc.context.lookup(t.paragraph, PDFDict);
+    const originalPg = wrapper.get(PDFName.of('Pg'));
+    expect(originalPg).toBeDefined(); // build()'s own wrapper always carries /Pg
+    setKids(wrapper, [0, t.heading, 1, 2]); // bare MCID before, two bare MCIDs after
+
+    const r = pdfStructureWriterService.fixHeadingInParagraph(t.doc, issueFor(t.heading));
+
+    expect(r.success).toBe(true);
+    const sectKids = kidObjectNumbers(t.sect);
+    const newParagraphRef = sectKids[3] as number;
+    const newParagraph = t.doc.context.lookup(PDFRef.of(newParagraphRef), PDFDict);
+    expect((newParagraph.get(PDFName.of('Pg')) as PDFRef).objectNumber).toBe((originalPg as PDFRef).objectNumber);
+
+    // Resolving MCIDs 1 and 2 via /P' gives the right page: both slots
+    // now point at /P', and /P' carries the same /Pg as that page.
+    const slots = pageParentTreeSlots(t.doc, t.page);
+    expect((slots.get(1) as PDFRef).objectNumber).toBe(newParagraphRef);
+    expect((slots.get(2) as PDFRef).objectNumber).toBe(newParagraphRef);
+    expect((originalPg as PDFRef).objectNumber).toBe(t.page.ref.objectNumber);
+  });
+
+  it("sets /Pg on the new /P' to the heading's own resolved page when the original /P had no /Pg at all", async () => {
+    const t = await build();
+    const wrapper2 = t.doc.context.obj({ Type: 'StructElem', S: 'P', P: t.sectRef }) as PDFDict; // deliberately no /Pg
+    const wrapper2Ref = t.doc.context.register(wrapper2);
+    const heading2 = el(t.doc, 'H1', wrapper2Ref, { Pg: t.page.ref, K: 6 }); // heading declares its own /Pg directly
+    setKids(wrapper2, [0, heading2.ref, 1, 2]);
+    setKids(t.sect, [t.before, t.paragraph, t.after, wrapper2Ref]);
+    expect(wrapper2.get(PDFName.of('Pg'))).toBeUndefined();
+
+    const r = pdfStructureWriterService.fixHeadingInParagraph(t.doc, issueFor(heading2.ref));
+
+    expect(r.success).toBe(true);
+    const sectKids = kidObjectNumbers(t.sect) as number[];
+    const knownIds = new Set([t.before.objectNumber, t.paragraph.objectNumber, t.after.objectNumber, wrapper2Ref.objectNumber, heading2.ref.objectNumber]);
+    const newParagraphObjNum = sectKids.find((id) => !knownIds.has(id)) as number;
+    const newParagraph = t.doc.context.lookup(PDFRef.of(newParagraphObjNum), PDFDict);
+    expect((newParagraph.get(PDFName.of('Pg')) as PDFRef).objectNumber).toBe(t.page.ref.objectNumber);
+
+    const slots = pageParentTreeSlots(t.doc, t.page);
+    expect((slots.get(1) as PDFRef).objectNumber).toBe(newParagraphObjNum);
+    expect((slots.get(2) as PDFRef).objectNumber).toBe(newParagraphObjNum);
+  });
+
   it('declines the split (and leaves the /P untouched) when the /P carries its own /ActualText', async () => {
     const t = await build();
     const wrapper = t.doc.context.lookup(t.paragraph, PDFDict);

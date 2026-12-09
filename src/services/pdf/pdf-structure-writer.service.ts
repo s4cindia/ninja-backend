@@ -4340,9 +4340,13 @@ export class PdfStructureWriterService {
    * is empty (before.length === 0 reuses /P itself as /P', needing no
    * re-parenting at all -- everything in `after` already correctly
    * points at this same ref). Only the true both-sides-non-empty case
-   * registers a second struct element, copying /Lang (the one attribute
-   * that legitimately describes both halves) and re-parenting every
-   * moved MCID/MCR/OBJR/child via prepareSplitReparent above. A /P
+   * registers a second struct element, copying /Lang, /A, /C and /Pg --
+   * the attributes that legitimately describe both halves, /Pg especially:
+   * a bare integer MCID in `after` resolves its page via the CONTAINING
+   * element's own /Pg, so /P' needs one whenever /P had one, or (/P had
+   * none but still owned such an MCID directly) the heading's own
+   * resolved page -- and re-parenting every moved MCID/MCR/OBJR/child via
+   * prepareSplitReparent above. A /P
    * carrying /Alt, /ActualText, or /ID AND content after the heading is
    * declined outright (flagged for manual review) rather than split --
    * those attributes describe the /P's content as a whole, and splitting
@@ -4454,6 +4458,22 @@ export class PdfStructureWriterService {
     const newParagraph = doc.context.obj({ Type: 'StructElem', S: 'P', P: target.grandparentRef }) as PDFDict;
     const lang = paragraph.get(PDFName.of('Lang'));
     if (lang !== undefined) newParagraph.set(PDFName.of('Lang'), lang);
+    const attrs = paragraph.get(PDFName.of('A'));
+    if (attrs !== undefined) newParagraph.set(PDFName.of('A'), attrs);
+    const classMap = paragraph.get(PDFName.of('C'));
+    if (classMap !== undefined) newParagraph.set(PDFName.of('C'), classMap);
+    // /Pg matters more than the other inheritable attributes: a bare
+    // integer MCID among `after`'s moved kids resolves its page via the
+    // CONTAINING element's own /Pg, so /P' needs one whenever /P had one
+    // (copy it) or whenever /P didn't but still owned a bare MCID
+    // directly (prepareSplitReparent already required that MCID's page
+    // to resolve to target.page, so /P' gets that same page explicitly).
+    const originalPg = paragraph.get(PDFName.of('Pg'));
+    if (originalPg !== undefined) {
+      newParagraph.set(PDFName.of('Pg'), originalPg);
+    } else if (after.some((entry) => entry instanceof PDFNumber) && target.page != null) {
+      newParagraph.set(PDFName.of('Pg'), doc.getPage(target.page - 1).ref);
+    }
     newParagraph.set(PDFName.of('K'), after.length === 1 ? after[0] : doc.context.obj(after));
     const newParagraphRef = doc.context.register(newParagraph);
 
