@@ -117,6 +117,15 @@ export interface FixResult {
    * is already inside tagged content.
    */
   skipped?: boolean;
+  /**
+   * True for a deliberate, permanent no-op this fix won't retry on its own
+   * (always with success: false): the shape is understood but unsafe to
+   * auto-apply (e.g. fixHeadingInParagraph declining to split a /P that
+   * carries its own /Alt, /ActualText, or /ID). Distinct from a plain
+   * failure (stale state, a malformed tree) that a later round might
+   * resolve on its own -- this one needs a human.
+   */
+  declined?: boolean;
   before: string;
   after: string;
   error?: string;
@@ -441,6 +450,28 @@ export class PdfStructureWriterService {
     return k instanceof PDFRef && k.objectNumber === targetRef.objectNumber;
   }
 
+  /**
+   * Same as kContainsChild, but also resolves an INDIRECT /K (a reference
+   * to a registered array, rather than either a bare scalar or an inline
+   * array) before checking membership -- the one shape kContainsChild
+   * itself can't see, since a ref whose object number differs from
+   * targetRef's own just fails its scalar fallback silently. Kept
+   * separate from kContainsChild itself (rather than folded in) because
+   * that would make an indirect ref matching targetRef's OWN object
+   * number ambiguous: is it the array, or the single child? Callers
+   * needing the resolved form always know which one they mean.
+   */
+  private kContainsChildResolved(doc: PDFDocument, k: PDFObject | undefined, targetRef: PDFRef): boolean {
+    if (this.kContainsChild(k, targetRef)) return true;
+    if (k instanceof PDFRef) {
+      const resolved = doc.context.lookup(k);
+      if (resolved instanceof PDFArray) {
+        return resolved.asArray().some(item => item instanceof PDFRef && item.objectNumber === targetRef.objectNumber);
+      }
+    }
+    return false;
+  }
+
   /** Append childRef to the /K array of the element at parentRef. */
   private appendToKids(doc: PDFDocument, parentRef: PDFRef, childRef: PDFRef): void {
     const parent = doc.context.lookup(parentRef);
@@ -489,15 +520,20 @@ export class PdfStructureWriterService {
       parent.set(PDFName.of('K'), doc.context.obj([afterRef, newRef]));
       return;
     }
-    if (!(k instanceof PDFArray)) {
+    // An indirect /K (a reference to a registered array, rather than an
+    // inline array) resolves to the same underlying PDFArray object --
+    // mutating it in place via .insert updates what /K already points
+    // at, with no need to re-point /K itself.
+    const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+    if (!(kResolved instanceof PDFArray)) {
       throw new Error('insertIntoKidsAfter: parent /K is not an array -- cannot position relative to a sibling');
     }
-    const arr = k.asArray();
+    const arr = kResolved.asArray();
     const idx = arr.findIndex(item => item instanceof PDFRef && item.objectNumber === afterRef.objectNumber);
     if (idx === -1) {
       throw new Error('insertIntoKidsAfter: afterRef not found in parent /K array');
     }
-    k.insert(idx + 1, newRef);
+    kResolved.insert(idx + 1, newRef);
   }
 
   /**
@@ -524,15 +560,17 @@ export class PdfStructureWriterService {
       parent.set(PDFName.of('K'), doc.context.obj([newRef, beforeRef]));
       return;
     }
-    if (!(k instanceof PDFArray)) {
+    // See insertIntoKidsAfter's own comment on resolving an indirect /K.
+    const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+    if (!(kResolved instanceof PDFArray)) {
       throw new Error('insertIntoKidsBefore: parent /K is not an array -- cannot position relative to a sibling');
     }
-    const arr = k.asArray();
+    const arr = kResolved.asArray();
     const idx = arr.findIndex(item => item instanceof PDFRef && item.objectNumber === beforeRef.objectNumber);
     if (idx === -1) {
       throw new Error('insertIntoKidsBefore: beforeRef not found in parent /K array');
     }
-    k.insert(idx, newRef);
+    kResolved.insert(idx, newRef);
   }
 
   /** Remove targetRef from the /K array of the element at parentRef. */
@@ -4108,14 +4146,173 @@ export class PdfStructureWriterService {
     }
 
     const lifted = this.liftHeadingOutOfParagraph(doc, target);
-    if (!lifted.success) return fail(lifted.error);
+    if (!lifted.success) return { ...fail(lifted.error), declined: lifted.declined };
 
     const where = target.grandparentType ?? 'StructTreeRoot';
+    const after = lifted.split
+      ? `Moved directly under /${where}; the paragraph's trailing content was split into its own /P${lifted.newParagraphRef ? ` (object ${lifted.newParagraphRef.objectNumber})` : ''} right after the heading`
+      : `Moved directly under /${where}, immediately after the paragraph${lifted.wrapperRemoved ? ' (which had no other content, and was removed)' : ''}`;
     return {
       issueId: issue.id,
       success: true,
       before: `/H${target.headingLevel} nested inside /P (object ${target.paragraphRef.objectNumber})`,
-      after: `Moved directly under /${where}, immediately after the paragraph${lifted.wrapperRemoved ? ' (which had no other content, and was removed)' : ''}`,
+      after,
+    };
+  }
+
+  /**
+   * Validates that every entry in `movedKids` -- the slice of a /P's own
+   * /K moving into a brand-new /P' as part of liftHeadingOutOfParagraph's
+   * real-split case -- can be re-parented onto a new owner, and returns a
+   * `commit` closure that performs the actual mutation once called with
+   * that new owner's ref. Two-phase (validate, then commit) so a decline
+   * never leaves the tree half-edited.
+   *
+   * Each entry is one of:
+   *  - a bare MCID (PDFNumber): assumed to live on `assumedPage` (the
+   *    heading's own resolved page -- in every real shape this fix has
+   *    seen, the same page as its paragraph).
+   *  - an MCR dict ({Type: MCR, Pg, MCID}, or a /MCID-bearing dict without
+   *    an explicit /Type -- same tolerance mergeElementInto's own content
+   *    classification already uses): its own /Pg, when present, must
+   *    match assumedPage -- a /P whose content spans two pages is not a
+   *    shape this codebase has ever confirmed live, and is declined
+   *    rather than guessed at.
+   *  - an OBJR dict ({Type: OBJR, Obj, Pg}): re-parented via the
+   *    annotation object's own /StructParent key, in /StructTreeRoot's
+   *    document-wide standalone-object /ParentTree keyspace -- a
+   *    different number tree from a page's own MCID-indexed one (see
+   *    appendAnnotationParentTreeEntry's own doc comment for the
+   *    distinction).
+   *  - a struct element (has /S): only its own /P pointer needs updating;
+   *    whatever MCIDs it owns further down keep pointing at IT, unaffected
+   *    by where its own /P now points (same shallow treatment
+   *    mergeElementInto's own child handling already uses).
+   * Anything else -- a bare ref resolving to neither, or any other shape
+   * -- declines the whole split rather than silently dropping content.
+   */
+  private prepareSplitReparent(
+    doc: PDFDocument,
+    movedKids: PDFObject[],
+    assumedPage: number | null,
+  ): { ok: true; commit: (newParentRef: PDFRef) => void } | { ok: false; error: string } {
+    const mcids: number[] = [];
+    const objrKeys: number[] = [];
+    const structChildren: PDFDict[] = [];
+
+    let pageRef: PDFRef | null = null;
+    if (assumedPage != null) {
+      try { pageRef = doc.getPage(assumedPage - 1).ref; } catch { pageRef = null; }
+    }
+    const onAssumedPage = (pg: PDFObject | undefined): boolean =>
+      pg === undefined || (pg instanceof PDFRef && pageRef != null && pg.objectNumber === pageRef.objectNumber);
+
+    for (const entry of movedKids) {
+      if (entry instanceof PDFNumber) {
+        if (pageRef == null) return { ok: false, error: 'A moved MCID has no resolvable page to re-parent its /ParentTree slot on' };
+        mcids.push(entry.asNumber());
+        continue;
+      }
+      // An MCR/OBJR dict may legitimately be direct (inline in the /K
+      // array) rather than indirect -- same tolerance mergeElementInto's
+      // own content classification already applies, since real producers
+      // use both. A struct-element child, below, still requires a real
+      // reference: there's no sensible shape for one inline here.
+      const resolved = entry instanceof PDFRef ? doc.context.lookup(entry) : entry;
+      if (!(resolved instanceof PDFDict)) return { ok: false, error: 'Unrecognized child shape in the paragraph /K -- declining rather than guessing' };
+
+      const typeTag = resolved.get(PDFName.of('Type'))?.toString().replace(/^\//, '');
+      if (typeTag === 'OBJR') {
+        const objRef = resolved.get(PDFName.of('Obj'));
+        if (!(objRef instanceof PDFRef)) return { ok: false, error: 'An OBJR child is missing its own /Obj' };
+        const annot = doc.context.lookup(objRef);
+        if (!(annot instanceof PDFDict)) return { ok: false, error: "An OBJR child's own /Obj does not resolve to a dictionary" };
+        const sp = annot.get(PDFName.of('StructParent'));
+        if (!(sp instanceof PDFNumber)) return { ok: false, error: "An OBJR child's annotation has no /StructParent key to re-parent" };
+        objrKeys.push(sp.asNumber());
+        continue;
+      }
+      const mcidField = resolved.get(PDFName.of('MCID'));
+      if (typeTag === 'MCR' || mcidField instanceof PDFNumber) {
+        if (!(mcidField instanceof PDFNumber)) return { ok: false, error: 'An MCR child is missing its own /MCID' };
+        if (!onAssumedPage(resolved.get(PDFName.of('Pg')))) {
+          return { ok: false, error: "An MCR child's own /Pg does not match the heading's page -- declining a cross-page split rather than guessing" };
+        }
+        mcids.push(mcidField.asNumber());
+        continue;
+      }
+      if (entry instanceof PDFRef && resolved.get(PDFName.of('S')) !== undefined) {
+        structChildren.push(resolved);
+        continue;
+      }
+      return { ok: false, error: 'Unrecognized child shape in the paragraph /K -- declining rather than guessing' };
+    }
+
+    // Resolve (but don't yet mutate) the page-scoped /ParentTree slots
+    // array every moved MCID lands in -- the same leaf lookup
+    // mergeElementInto's own MCID moves already rely on.
+    let pageSlots: PDFArray | null = null;
+    if (mcids.length > 0) {
+      if (pageRef == null || assumedPage == null) return { ok: false, error: 'No page to resolve a /ParentTree slot on' };
+      const page = doc.getPage(assumedPage - 1);
+      const spRaw = page.node.get(PDFName.of('StructParents'));
+      const sp = spRaw instanceof PDFRef ? doc.context.lookup(spRaw) : spRaw;
+      if (!(sp instanceof PDFNumber)) return { ok: false, error: 'The page has no /StructParents entry' };
+      const structRoot = this.getStructTreeRoot(doc);
+      const ptRaw = structRoot?.get(PDFName.of('ParentTree'));
+      const pt = ptRaw instanceof PDFRef ? doc.context.lookup(ptRaw) : ptRaw;
+      if (!(pt instanceof PDFDict)) return { ok: false, error: 'No /ParentTree to re-parent a moved MCID on' };
+      try {
+        const leaf = this.findParentTreeLeafNums(doc, pt, sp.asNumber());
+        const raw = leaf.asArray();
+        for (let i = 0; i < raw.length; i += 2) {
+          const k = raw[i] instanceof PDFRef ? doc.context.lookup(raw[i] as PDFRef) : raw[i];
+          if (k instanceof PDFNumber && k.asNumber() === sp.asNumber()) {
+            const v = raw[i + 1] instanceof PDFRef ? doc.context.lookup(raw[i + 1] as PDFRef) : raw[i + 1];
+            if (v instanceof PDFArray) pageSlots = v;
+            break;
+          }
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      if (!pageSlots || mcids.some((m) => m >= pageSlots!.size())) {
+        return { ok: false, error: "The page's /ParentTree array has no slot for one or more moved MCIDs" };
+      }
+    }
+
+    // Resolve (but don't yet mutate) each OBJR's standalone-keyspace
+    // /ParentTree leaf and the exact index of its value within it.
+    const objrSlots: Array<{ leaf: PDFArray; valueIndex: number }> = [];
+    if (objrKeys.length > 0) {
+      const structRoot = this.getStructTreeRoot(doc);
+      const ptRaw = structRoot?.get(PDFName.of('ParentTree'));
+      const pt = ptRaw instanceof PDFRef ? doc.context.lookup(ptRaw) : ptRaw;
+      if (!(pt instanceof PDFDict)) return { ok: false, error: 'No /ParentTree to re-parent a moved annotation on' };
+      for (const key of objrKeys) {
+        try {
+          const leaf = this.findParentTreeLeafNums(doc, pt, key);
+          const raw = leaf.asArray();
+          let valueIndex = -1;
+          for (let i = 0; i < raw.length; i += 2) {
+            const k = raw[i] instanceof PDFRef ? doc.context.lookup(raw[i] as PDFRef) : raw[i];
+            if (k instanceof PDFNumber && k.asNumber() === key) { valueIndex = i + 1; break; }
+          }
+          if (valueIndex === -1) return { ok: false, error: `No /ParentTree entry for a moved annotation's /StructParent key ${key}` };
+          objrSlots.push({ leaf, valueIndex });
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      commit: (newParentRef: PDFRef) => {
+        if (pageSlots) for (const m of mcids) pageSlots.set(m, newParentRef);
+        for (const { leaf, valueIndex } of objrSlots) leaf.set(valueIndex, newParentRef);
+        for (const child of structChildren) child.set(PDFName.of('P'), newParentRef);
+      },
     };
   }
 
@@ -4130,8 +4327,31 @@ export class PdfStructureWriterService {
    * catch -- see that function's own doc comment), and
    * liftAllHeadingsFromParagraphs below (the final-pass backstop for
    * whatever the source-side lift still misses).
+   *
+   * SPLITS rather than appends (2026-12-10, second follow-up): the
+   * original version always moved the heading to right after the WHOLE
+   * /P, which is only correct when nothing in the /P comes after the
+   * heading -- otherwise it puts the heading after content that should
+   * still read before it. Content AFTER the heading moves into a brand
+   * new /P' instead, inserted right after the heading:
+   *   /P[before..., H, after...]  ->  /P[before...], H, /P'[after...]
+   * An empty side never gets its own (pointless) wrapper: the ORIGINAL
+   * /P object is reused for whichever side is non-empty when the other
+   * is empty (before.length === 0 reuses /P itself as /P', needing no
+   * re-parenting at all -- everything in `after` already correctly
+   * points at this same ref). Only the true both-sides-non-empty case
+   * registers a second struct element, copying /Lang (the one attribute
+   * that legitimately describes both halves) and re-parenting every
+   * moved MCID/MCR/OBJR/child via prepareSplitReparent above. A /P
+   * carrying /Alt, /ActualText, or /ID AND content after the heading is
+   * declined outright (flagged for manual review) rather than split --
+   * those attributes describe the /P's content as a whole, and splitting
+   * would leave them on only one, now-wrong, half.
    */
-  liftHeadingOutOfParagraph(doc: PDFDocument, target: HeadingInParagraph): { success: true; wrapperRemoved: boolean } | { success: false; error: string } {
+  liftHeadingOutOfParagraph(
+    doc: PDFDocument,
+    target: HeadingInParagraph,
+  ): { success: true; wrapperRemoved: boolean; split: boolean; newParagraphRef?: PDFRef } | { success: false; error: string; declined?: boolean } {
     const paragraph = doc.context.lookup(target.paragraphRef);
     const grandparent = doc.context.lookup(target.grandparentRef);
     if (!(paragraph instanceof PDFDict) || !(grandparent instanceof PDFDict)) {
@@ -4142,61 +4362,112 @@ export class PdfStructureWriterService {
 
     const objectNumber = target.headingRef.objectNumber;
 
-    // Remove the heading from the paragraph's own /K -- a bare (non-array)
-    // /K matching the heading means it was the paragraph's ONLY child; an
-    // array /K is filtered in place, same two shapes this file's other
-    // K-array mutations (e.g. fixTableInParagraph) already distinguish.
+    // Normalize the paragraph's /K into an entries array, locating the
+    // heading within it -- a bare (non-array) /K matching the heading
+    // means it was the paragraph's ONLY child, same two shapes this
+    // file's other K-array mutations (e.g. fixTableInParagraph) already
+    // distinguish.
     const pK = paragraph.get(PDFName.of('K'));
     const pKResolved = pK instanceof PDFRef ? doc.context.lookup(pK) : pK;
-    let paragraphNowEmpty = false;
+    let entries: PDFObject[];
     if (pK instanceof PDFRef && pK.objectNumber === objectNumber) {
-      paragraph.delete(PDFName.of('K'));
-      paragraphNowEmpty = true;
+      entries = [pK];
     } else if (pKResolved instanceof PDFArray) {
-      const idx = pKResolved.asArray().findIndex((item) => item instanceof PDFRef && item.objectNumber === objectNumber);
-      if (idx === -1) return { success: false, error: "The heading is no longer in the paragraph's /K -- may already be fixed, or the document changed" };
-      pKResolved.remove(idx);
-      paragraphNowEmpty = pKResolved.size() === 0;
+      entries = pKResolved.asArray();
     } else {
       return { success: false, error: "The paragraph's /K is neither a matching reference nor an array" };
     }
+    const idx = entries.findIndex((item) => item instanceof PDFRef && item.objectNumber === objectNumber);
+    if (idx === -1) return { success: false, error: "The heading is no longer in the paragraph's /K -- may already be fixed, or the document changed" };
+    const before = entries.slice(0, idx);
+    const after = entries.slice(idx + 1);
 
-    // Anchor after the /P, skipping any heading(s) already placed there by
-    // an earlier call against the SAME /P this round (see
-    // fixHeadingInParagraph's own doc comment).
-    const gK = grandparent.get(PDFName.of('K'));
-    const gKResolved = gK instanceof PDFRef ? doc.context.lookup(gK) : gK;
-    if (!(gKResolved instanceof PDFArray)) return { success: false, error: "The paragraph's parent /K is not an array -- cannot position relative to a sibling" };
-    const siblings = gKResolved.asArray();
-    let afterIdx = siblings.findIndex((item) => item instanceof PDFRef && item.objectNumber === target.paragraphRef.objectNumber);
-    if (afterIdx === -1) return { success: false, error: "The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed" };
-    while (afterIdx + 1 < siblings.length) {
-      const nextItem = siblings[afterIdx + 1];
-      const nextDict = nextItem instanceof PDFRef ? doc.context.lookup(nextItem) : undefined;
-      const nextTag = nextDict instanceof PDFDict ? nextDict.get(PDFName.of('S'))?.toString().replace(/^\//, '') : undefined;
-      if (!nextTag || !/^H[1-6]$/.test(nextTag)) break;
-      afterIdx++;
+    // Pre-flight the one remaining precondition before any mutation: the
+    // paragraph must still be a direct child of its own recorded
+    // grandparent. Checked once, up front, so every branch below can call
+    // insertIntoKidsAfter/insertIntoKidsBefore (which re-check the same
+    // thing and throw) without a mutation already half-applied.
+    if (!this.kContainsChildResolved(doc, grandparent.get(PDFName.of('K')), target.paragraphRef)) {
+      return { success: false, error: "The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed" };
     }
-    // Inserted directly into gKResolved (not via insertIntoKidsAfter) so an
-    // indirect /K array -- gK a PDFRef to a registered PDFArray, same
-    // shape fixTableInParagraph's own K-array mutation already handles --
-    // is mutated in place rather than rejected.
-    gKResolved.insert(afterIdx + 1, target.headingRef);
-    heading.set(PDFName.of('P'), target.grandparentRef);
 
-    const wrapperKeysThatMatter = ['ID', 'Lang', 'Alt', 'ActualText', 'E', 'T'];
-    const wrapperStillMeaningful = wrapperKeysThatMatter.some((k) => paragraph.get(PDFName.of(k)) !== undefined);
-    const wrapperRemoved = paragraphNowEmpty && !wrapperStillMeaningful;
-    if (wrapperRemoved) {
-      this.removeFromKids(doc, target.grandparentRef, target.paragraphRef);
+    if (after.length > 0) {
+      const declineKey = (['Alt', 'ActualText', 'ID'] as const).find((k) => paragraph.get(PDFName.of(k)) !== undefined);
+      if (declineKey) {
+        return {
+          success: false,
+          declined: true,
+          error: `The /P carries its own /${declineKey}, describing content that includes text after the heading -- splitting it would orphan that meaning. Left in place for manual review.`,
+        };
+      }
     }
 
     const where = target.grandparentType ?? 'StructTreeRoot';
+
+    // Case 1: nothing after the heading -- no split needed. Exactly the
+    // original behavior: trim (or empty) the /P, splice the heading in
+    // right after it.
+    if (after.length === 0) {
+      if (before.length === 0) paragraph.delete(PDFName.of('K'));
+      else paragraph.set(PDFName.of('K'), before.length === 1 ? before[0] : doc.context.obj(before));
+
+      this.insertIntoKidsAfter(doc, target.grandparentRef, target.paragraphRef, target.headingRef);
+      heading.set(PDFName.of('P'), target.grandparentRef);
+
+      const wrapperKeysThatMatter = ['ID', 'Lang', 'Alt', 'ActualText', 'E', 'T'];
+      const wrapperStillMeaningful = wrapperKeysThatMatter.some((k) => paragraph.get(PDFName.of(k)) !== undefined);
+      const wrapperRemoved = before.length === 0 && !wrapperStillMeaningful;
+      if (wrapperRemoved) this.removeFromKids(doc, target.grandparentRef, target.paragraphRef);
+
+      logger.info(
+        `[StructureWriter] fixHeadingInParagraph: moved /H${target.headingLevel} (object ${objectNumber}) out of /P ` +
+          `(object ${target.paragraphRef.objectNumber}) to directly under /${where}${wrapperRemoved ? ' (paragraph wrapper left empty and removed)' : ''}`,
+      );
+      return { success: true, wrapperRemoved, split: false };
+    }
+
+    // Case 2: content after the heading, nothing before -- reuse the
+    // ORIGINAL /P object as the trailing piece (no new object, no
+    // re-parenting: everything in `after` already correctly points at
+    // this same ref) and splice the heading in right before it.
+    if (before.length === 0) {
+      paragraph.set(PDFName.of('K'), after.length === 1 ? after[0] : doc.context.obj(after));
+      this.insertIntoKidsBefore(doc, target.grandparentRef, target.paragraphRef, target.headingRef);
+      heading.set(PDFName.of('P'), target.grandparentRef);
+
+      logger.info(
+        `[StructureWriter] fixHeadingInParagraph: moved /H${target.headingLevel} (object ${objectNumber}) out of /P ` +
+          `(object ${target.paragraphRef.objectNumber}) to directly under /${where}, before the paragraph's remaining (trailing) content`,
+      );
+      return { success: true, wrapperRemoved: false, split: true };
+    }
+
+    // Case 3: real content on both sides -- the /P keeps `before`; a
+    // brand-new /P' takes `after`, inserted as the heading's own next
+    // sibling. Validate every re-parenting target BEFORE registering or
+    // mutating anything, so a decline never leaves a half-edited tree.
+    const prepared = this.prepareSplitReparent(doc, after, target.page);
+    if (!prepared.ok) return { success: false, error: `Declining the split -- ${prepared.error}` };
+
+    paragraph.set(PDFName.of('K'), before.length === 1 ? before[0] : doc.context.obj(before));
+
+    const newParagraph = doc.context.obj({ Type: 'StructElem', S: 'P', P: target.grandparentRef }) as PDFDict;
+    const lang = paragraph.get(PDFName.of('Lang'));
+    if (lang !== undefined) newParagraph.set(PDFName.of('Lang'), lang);
+    newParagraph.set(PDFName.of('K'), after.length === 1 ? after[0] : doc.context.obj(after));
+    const newParagraphRef = doc.context.register(newParagraph);
+
+    prepared.commit(newParagraphRef);
+
+    this.insertIntoKidsAfter(doc, target.grandparentRef, target.paragraphRef, target.headingRef);
+    this.insertIntoKidsAfter(doc, target.grandparentRef, target.headingRef, newParagraphRef);
+    heading.set(PDFName.of('P'), target.grandparentRef);
+
     logger.info(
-      `[StructureWriter] fixHeadingInParagraph: moved /H${target.headingLevel} (object ${objectNumber}) out of /P ` +
-        `(object ${target.paragraphRef.objectNumber}) to directly under /${where}${wrapperRemoved ? ' (paragraph wrapper left empty and removed)' : ''}`,
+      `[StructureWriter] fixHeadingInParagraph: split /P (object ${target.paragraphRef.objectNumber}) around /H${target.headingLevel} ` +
+        `(object ${objectNumber}) -- trailing content moved to a new /P (object ${newParagraphRef.objectNumber}) directly under /${where}`,
     );
-    return { success: true, wrapperRemoved };
+    return { success: true, wrapperRemoved: false, split: true, newParagraphRef };
   }
 
   /**
@@ -4212,20 +4483,37 @@ export class PdfStructureWriterService {
    * source fix only ever runs for a /P->H promotion, not every possible
    * route a heading could end up re-parented under a /P.
    *
-   * A sequential loop over one findHeadingsInParagraphs scan is safe even
-   * when two entries share the same /P (two headings pulled from the same
-   * paragraph): each lift re-resolves its own paragraph/grandparent /K from
-   * the live, already-mutated document rather than a cached snapshot, and
-   * findHeadingsInParagraphs returns results in document order, the same
-   * forward-order precondition fixHeadingInParagraph's own doc comment
-   * already requires for correct relative ordering among siblings pulled
-   * from one /P.
+   * Re-scans between EVERY lift, rather than looping over one cached scan
+   * (a safe shortcut for the original append-only lift, since it never
+   * changed WHICH /P a different heading was nested in) -- the split case
+   * (2026-12-10, second follow-up) can: splitting a /P around an earlier
+   * heading moves everything after it, including a second heading from
+   * the SAME /P, into a brand-new /P'. A cached scan's `paragraphRef` for
+   * that second heading would still point at the original /P, which no
+   * longer contains it -- re-scanning fresh each time instead means each
+   * heading is always found in whatever currently, really holds it.
+   * `declined` tracks headings liftHeadingOutOfParagraph won't fix (e.g.
+   * a /P with its own /ActualText) so they're skipped on the next
+   * iteration rather than re-selected forever; MAX_ITER is a generous
+   * ceiling no real document's heading-in-/P count should ever approach,
+   * guarding only against an unexpected infinite loop.
    */
   liftAllHeadingsFromParagraphs(doc: PDFDocument): number {
     let lifted = 0;
-    for (const target of findHeadingsInParagraphs(doc)) {
-      if (!target.autoFixable) continue;
-      if (this.liftHeadingOutOfParagraph(doc, target).success) lifted++;
+    const declined = new Set<number>();
+    const MAX_ITER = 500;
+    for (let i = 0; i < MAX_ITER; i++) {
+      const target = findHeadingsInParagraphs(doc).find((h) => h.autoFixable && !declined.has(h.headingRef.objectNumber));
+      if (!target) break;
+      const result = this.liftHeadingOutOfParagraph(doc, target);
+      if (result.success) {
+        lifted++;
+        continue;
+      }
+      declined.add(target.headingRef.objectNumber);
+      if (result.declined) {
+        logger.warn(`[StructureWriter] heading-in-paragraph split declined for manual review (object ${target.headingRef.objectNumber}): ${result.error}`);
+      }
     }
     return lifted;
   }
