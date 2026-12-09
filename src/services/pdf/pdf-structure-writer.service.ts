@@ -4096,15 +4096,9 @@ export class PdfStructureWriterService {
     if (!target) return fail(`Could not re-confirm a heading inside a paragraph for object ${objectNumber} -- may already be fixed, or the document changed`);
     if (!target.autoFixable) return fail(`Not auto-fixable -- /${target.grandparentType ?? 'StructTreeRoot'} cannot hold a heading directly`);
 
-    const paragraph = doc.context.lookup(target.paragraphRef);
-    const grandparent = doc.context.lookup(target.grandparentRef);
-    if (!(paragraph instanceof PDFDict) || !(grandparent instanceof PDFDict)) {
-      return fail('The paragraph or its parent does not resolve to a dictionary');
-    }
-    const heading = doc.context.lookup(target.headingRef);
-    if (!(heading instanceof PDFDict)) return fail('The heading does not resolve to a dictionary');
-
     if (precomputed) {
+      const paragraph = doc.context.lookup(target.paragraphRef);
+      if (!(paragraph instanceof PDFDict)) return fail('The paragraph does not resolve to a dictionary');
       const k = paragraph.get(PDFName.of('K'));
       const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
       const stillThere = kResolved instanceof PDFArray
@@ -4112,6 +4106,41 @@ export class PdfStructureWriterService {
         : k instanceof PDFRef && k.objectNumber === objectNumber;
       if (!stillThere) return fail(`Stale batch result: heading object ${objectNumber} changed earlier in this round`);
     }
+
+    const lifted = this.liftHeadingOutOfParagraph(doc, target);
+    if (!lifted.success) return fail(lifted.error);
+
+    const where = target.grandparentType ?? 'StructTreeRoot';
+    return {
+      issueId: issue.id,
+      success: true,
+      before: `/H${target.headingLevel} nested inside /P (object ${target.paragraphRef.objectNumber})`,
+      after: `Moved directly under /${where}, immediately after the paragraph${lifted.wrapperRemoved ? ' (which had no other content, and was removed)' : ''}`,
+    };
+  }
+
+  /**
+   * The actual struct-tree surgery fixHeadingInParagraph performs, factored
+   * out so a caller with its own already-confirmed HeadingInParagraph
+   * target -- no AuditIssue, no precomputed-batch staleness concern -- can
+   * reuse the exact same lift instead of a parallel reimplementation. Two
+   * such callers (2026-12-10 follow-up to #1002): heading-plan-writer.ts's
+   * applyHeadingPlan, inline right after a /P->H opener promotion (the
+   * SOURCE of most of the residual heading-in-/P damage #1002 itself didn't
+   * catch -- see that function's own doc comment), and
+   * liftAllHeadingsFromParagraphs below (the final-pass backstop for
+   * whatever the source-side lift still misses).
+   */
+  liftHeadingOutOfParagraph(doc: PDFDocument, target: HeadingInParagraph): { success: true; wrapperRemoved: boolean } | { success: false; error: string } {
+    const paragraph = doc.context.lookup(target.paragraphRef);
+    const grandparent = doc.context.lookup(target.grandparentRef);
+    if (!(paragraph instanceof PDFDict) || !(grandparent instanceof PDFDict)) {
+      return { success: false, error: 'The paragraph or its parent does not resolve to a dictionary' };
+    }
+    const heading = doc.context.lookup(target.headingRef);
+    if (!(heading instanceof PDFDict)) return { success: false, error: 'The heading does not resolve to a dictionary' };
+
+    const objectNumber = target.headingRef.objectNumber;
 
     // Remove the heading from the paragraph's own /K -- a bare (non-array)
     // /K matching the heading means it was the paragraph's ONLY child; an
@@ -4125,22 +4154,22 @@ export class PdfStructureWriterService {
       paragraphNowEmpty = true;
     } else if (pKResolved instanceof PDFArray) {
       const idx = pKResolved.asArray().findIndex((item) => item instanceof PDFRef && item.objectNumber === objectNumber);
-      if (idx === -1) return fail("The heading is no longer in the paragraph's /K -- may already be fixed, or the document changed");
+      if (idx === -1) return { success: false, error: "The heading is no longer in the paragraph's /K -- may already be fixed, or the document changed" };
       pKResolved.remove(idx);
       paragraphNowEmpty = pKResolved.size() === 0;
     } else {
-      return fail("The paragraph's /K is neither a matching reference nor an array");
+      return { success: false, error: "The paragraph's /K is neither a matching reference nor an array" };
     }
 
     // Anchor after the /P, skipping any heading(s) already placed there by
-    // an earlier call against the SAME /P this round (see this method's own
-    // doc comment).
+    // an earlier call against the SAME /P this round (see
+    // fixHeadingInParagraph's own doc comment).
     const gK = grandparent.get(PDFName.of('K'));
     const gKResolved = gK instanceof PDFRef ? doc.context.lookup(gK) : gK;
-    if (!(gKResolved instanceof PDFArray)) return fail("The paragraph's parent /K is not an array -- cannot position relative to a sibling");
+    if (!(gKResolved instanceof PDFArray)) return { success: false, error: "The paragraph's parent /K is not an array -- cannot position relative to a sibling" };
     const siblings = gKResolved.asArray();
     let afterIdx = siblings.findIndex((item) => item instanceof PDFRef && item.objectNumber === target.paragraphRef.objectNumber);
-    if (afterIdx === -1) return fail("The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed");
+    if (afterIdx === -1) return { success: false, error: "The paragraph is no longer in its parent's /K -- may already be fixed, or the document changed" };
     while (afterIdx + 1 < siblings.length) {
       const nextItem = siblings[afterIdx + 1];
       const nextDict = nextItem instanceof PDFRef ? doc.context.lookup(nextItem) : undefined;
@@ -4167,12 +4196,38 @@ export class PdfStructureWriterService {
       `[StructureWriter] fixHeadingInParagraph: moved /H${target.headingLevel} (object ${objectNumber}) out of /P ` +
         `(object ${target.paragraphRef.objectNumber}) to directly under /${where}${wrapperRemoved ? ' (paragraph wrapper left empty and removed)' : ''}`,
     );
-    return {
-      issueId: issue.id,
-      success: true,
-      before: `/H${target.headingLevel} nested inside /P (object ${target.paragraphRef.objectNumber})`,
-      after: `Moved directly under /${where}, immediately after the paragraph${wrapperRemoved ? ' (which had no other content, and was removed)' : ''}`,
-    };
+    return { success: true, wrapperRemoved };
+  }
+
+  /**
+   * Final-pass backstop (2026-12-10 follow-up to #1002): scans fresh for
+   * every heading STILL directly nested in a /P and lifts each one via
+   * liftHeadingOutOfParagraph. Meant to run once after a round's last
+   * applyHeadingPlan/outline rebuild, catching whatever the source-side fix
+   * in applyHeadingPlan (its own inline lift right after a P->H promotion)
+   * didn't -- in practice that should be ~0 when the source fix is doing
+   * its job; this exists because a round can still create one of this
+   * shape some other way (e.g. a future writer bug, the same class #1002's
+   * own reading-order-float.ts gate closed for ITS writer), and because the
+   * source fix only ever runs for a /P->H promotion, not every possible
+   * route a heading could end up re-parented under a /P.
+   *
+   * A sequential loop over one findHeadingsInParagraphs scan is safe even
+   * when two entries share the same /P (two headings pulled from the same
+   * paragraph): each lift re-resolves its own paragraph/grandparent /K from
+   * the live, already-mutated document rather than a cached snapshot, and
+   * findHeadingsInParagraphs returns results in document order, the same
+   * forward-order precondition fixHeadingInParagraph's own doc comment
+   * already requires for correct relative ordering among siblings pulled
+   * from one /P.
+   */
+  liftAllHeadingsFromParagraphs(doc: PDFDocument): number {
+    let lifted = 0;
+    for (const target of findHeadingsInParagraphs(doc)) {
+      if (!target.autoFixable) continue;
+      if (this.liftHeadingOutOfParagraph(doc, target).success) lifted++;
+    }
+    return lifted;
   }
 
   /**
