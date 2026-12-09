@@ -252,6 +252,25 @@ export const isDeclinedExistingOverwrite = (reason: string | undefined): boolean
 export const PUBLISHER_OUTLINE_KEPT_REASON = `The publisher's own outline is kept (${DECLINED_EXISTING_ALT_REASON_MARKER})`;
 
 /**
+ * resolveIssue's rejected case (ai-analysis.service.ts, applyApprovedSuggestions):
+ * a suggestion's stored issueId coincidentally matched a DIFFERENT, unrelated
+ * issue in the current audit pass (issueId is a per-audit sequential counter,
+ * reassigned fresh on every re-audit), and no fingerprint-matched fallback
+ * exists either -- nothing can be resolved without risking a misapplication
+ * to the wrong target. Terminal NOT_APPLICABLE_STATUS, not 'failed' and not
+ * left 'approved': the same reasoning as ALREADY_TAGGED_REASON above applies
+ * -- neither the circuit breaker nor recordApplyFailure's retry cap should
+ * ever see this (retrying against the same stale issueId would just hit the
+ * same rejection every round), and a row stuck 'approved' forever would stall
+ * Auto Mode's convergence check. A fresh re-audit naturally gives the
+ * underlying finding, if still real, a new suggestion row with a fingerprint
+ * that resolves cleanly.
+ */
+export const ISSUE_ID_REASSIGNED_REASON =
+  "Not applicable: issue-id-reassigned-no-fingerprint-match -- a later audit pass reassigned this suggestion's " +
+  'issueId to a different issue, and no fingerprint-matched fallback exists; needs a fresh audit pass to re-resolve';
+
+/**
  * font-tounicode-extend-fix's own no-op marker: extendPartialToUnicode
  * (font-tounicode.service.ts) legitimately declines per font -- a
  * composite/Type0 font it never touches, a symbol/math encoding it can't
@@ -6863,7 +6882,6 @@ class AiAnalysisService {
 
     const auditReport = (output.auditReport ?? {}) as Record<string, unknown>;
     const auditIssues = (auditReport.issues ?? []) as AuditIssue[];
-    const elementById = new Map(auditIssues.map(i => [i.id, i.element ?? i.id]));
     const issueById = new Map(auditIssues.map(i => [i.id, i]));
     // A suggestion's issueId is a per-audit sequential counter that gets
     // reassigned whenever a re-audit replaces the audit report (see
@@ -6876,6 +6894,76 @@ class AiAnalysisService {
     // suggestion dedup -- see resolveIssue below.
     const issueByFingerprint = new Map(auditIssues.map(i => [buildIssueFingerprint(i), i]));
 
+    // issueById.get(issueId) misses whenever this suggestion's issueId
+    // predates the job's most recent re-audit (see issueByFingerprint's own
+    // comment above) -- issueFingerprint re-resolves the same real finding
+    // under its current id before giving up and returning a bare
+    // {id: issueId} placeholder, which every structure-writer fix rejects
+    // immediately with "Issue has no pageNumber" since it carries no
+    // pageNumber/element at all. Confirmed live on a staging corpus job: 9
+    // of 11 placedpdf-retag-fix/artifact-unwrap-complex-fix suggestions hit
+    // exactly this, all pre-dating the job's latest re-audit.
+    //
+    // A separate, more dangerous risk than a plain miss: issueId is a
+    // per-audit sequential counter reassigned fresh on every re-audit, so a
+    // stored row's id=N can coincidentally still be a valid key in a LATER
+    // pass -- now pointing at a totally different, unrelated issue that
+    // also happens to be N this time. issueById.get(id) alone can't tell
+    // "still the same issue" apart from "coincidental id reuse", so an id
+    // hit is only trusted once its OWN fingerprint is confirmed to match
+    // the row's stored one (a null stored fingerprint means none was ever
+    // captured for this row -- nothing to cross-check, so the id hit is
+    // used as-is, same as before this guard existed). idFingerprintMismatches
+    // below is the canary for this exact collision: it should read 0 in
+    // every real round; a nonzero count means a suggestion is actually
+    // being resolved against the wrong issue.
+    //
+    // Returns {trusted, rejected} rather than just the resolved issue so
+    // EVERY caller -- not just this function's own internal logic -- can
+    // tell "safe to use" apart from "coincidental id match, discard". Moved
+    // above the Figure pre-pass below (it used to live further down, after
+    // the main per-suggestion loop was defined) specifically so that pre-pass
+    // can run every lookup through the same guard too -- a second,
+    // independent elementById.get(issueId)-style lookup there would silently
+    // reintroduce the exact risk this guard exists to close (real review
+    // finding on PR #1008: the pre-pass, and two other callers below, each
+    // had their own unguarded elementById.get(issueId) fallback that bypassed
+    // this guard entirely once resolveIssue itself rejected a mismatch).
+    let idFingerprintMismatches = 0;
+    const resolveIssue = (
+      id: string,
+      fingerprint: string | null,
+      suggestionType?: string,
+    ): { issue: AuditIssue; trusted: boolean; rejected: boolean } => {
+      const byId = issueById.get(id);
+      if (byId && (!fingerprint || buildIssueFingerprint(byId) === fingerprint)) {
+        return { issue: byId, trusted: true, rejected: false };
+      }
+      if (byId) {
+        idFingerprintMismatches++;
+        logger.warn(
+          `[AiAnalysis] applyApprovedSuggestions: issueId ${id} (${suggestionType ?? 'unknown type'}) now resolves to a ` +
+          `different issue than the one this suggestion was approved against (fingerprint mismatch) -- job ${jobId}, ` +
+          'falling back to fingerprint lookup'
+        );
+      }
+      const byFingerprint = fingerprint ? issueByFingerprint.get(fingerprint) : undefined;
+      if (byFingerprint) return { issue: byFingerprint, trusted: true, rejected: false };
+      if (byId) {
+        logger.warn(
+          `[AiAnalysis] applyApprovedSuggestions: issueId ${id} (${suggestionType ?? 'unknown type'}) fingerprint mismatch ` +
+          `with no fingerprint-based fallback match -- job ${jobId}, rejecting rather than risk misapplying`
+        );
+        return { issue: { id } as AuditIssue, trusted: false, rejected: true };
+      }
+      // byId was never found at all (the plain-miss case from this
+      // function's own first comment above) -- no coincidental wrong-match
+      // risk here, since there was nothing for the id to coincide WITH.
+      // Not trusted (no real issue resolved), but not rejected either --
+      // existing callers already handle this bare placeholder safely.
+      return { issue: { id } as AuditIssue, trusted: false, rejected: false };
+    };
+
     // Build every missing Figure this approval run's alt-text suggestions
     // need FIRST, before any other batch below touches doc -- see
     // ensureFigureForImages's own doc comment for why running it first
@@ -6884,10 +6972,17 @@ class AiAnalysisService {
     // exists, setAltText's own existing MCID-exact resolution (unchanged)
     // finds it naturally in the main per-suggestion loop further below --
     // this call's only job is making the Figure exist.
+    //
+    // Routed through resolveIssue's guard (not a direct elementById.get(
+    // a.issueId) lookup) -- a rejected row is excluded entirely rather than
+    // building a Figure against whatever element a coincidentally-reused
+    // issueId happens to belong to this audit pass.
     const ALT_TEXT_FIGURE_TYPES = new Set(['alt-text', 'alt-text-improvement', 'alt-text-decorative']);
     const altTextImageIds = approved
       .filter(a => ALT_TEXT_FIGURE_TYPES.has(a.suggestionType))
-      .map(a => elementById.get(a.issueId) ?? a.issueId);
+      .map(a => ({ a, resolved: resolveIssue(a.issueId, a.issueFingerprint ?? null, a.suggestionType) }))
+      .filter(({ resolved }) => !resolved.rejected)
+      .map(({ a, resolved }) => (resolved.trusted ? resolved.issue.element ?? a.issueId : a.issueId));
     // Images already inside tagged content (QC Theme E, item 7): their
     // alt-text suggestions are skipped below as no-ops -- not applied, not
     // failed, not counted by the circuit breaker or the retry cap.
@@ -6902,6 +6997,15 @@ class AiAnalysisService {
     // not counted by the circuit breaker or the retry cap.
     const declinedExistingContentByType: Record<string, number> = {};
     const declinedExistingContentIssueIds = new Set<string>();
+    // resolveIssue rejected this row (coincidental issueId reuse in the
+    // current audit pass, no fingerprint-matched fallback) -- same no-op
+    // shape as the two Sets above: not applied, not failed, not counted by
+    // the circuit breaker or the retry cap. idFingerprintRejectedByType is
+    // declared here (not alongside idFingerprintMismatches above) since it
+    // tracks only the terminal/rejected subset, used for both the round
+    // summary log and excluding these rows from suggestionTypeBreakdown.
+    const idFingerprintRejectedByType: Record<string, number> = {};
+    const idFingerprintRejectedIssueIds = new Set<string>();
 
     // table-artifact-fix, table-from-layout-fix, table-header-fix, and
     // table-header-fix-column issues all resolve their target /Table struct
@@ -7317,20 +7421,6 @@ class AiAnalysisService {
       }, job.tenantId ?? undefined);
     };
 
-    // issueById.get(issueId) misses whenever this suggestion's issueId
-    // predates the job's most recent re-audit (see issueByFingerprint's own
-    // comment above) -- issueFingerprint re-resolves the same real finding
-    // under its current id before giving up and returning a bare
-    // {id: issueId} placeholder, which every structure-writer fix rejects
-    // immediately with "Issue has no pageNumber" since it carries no
-    // pageNumber/element at all. Confirmed live on Txy95HNmrAcanUAR0yctt: 9
-    // of 11 placedpdf-retag-fix/artifact-unwrap-complex-fix suggestions hit
-    // exactly this, all pre-dating the job's latest re-audit.
-    const resolveIssue = (id: string, fingerprint: string | null): AuditIssue =>
-      issueById.get(id)
-      ?? (fingerprint ? issueByFingerprint.get(fingerprint) : undefined)
-      ?? ({ id } as AuditIssue);
-
     // Extracted from the former single sequential loop so the same
     // per-suggestion dispatch body can be reused for both the sequential
     // document-global pass and the page-grouped concurrent color-contrast
@@ -7338,26 +7428,51 @@ class AiAnalysisService {
     const applyOneSuggestion = async (analysis: (typeof approved)[number]): Promise<void> => {
       const { suggestionType, value, issueId, issueFingerprint } = analysis;
 
+      // Resolved ONCE per suggestion and reused for both the already-tagged
+      // check below and the main dispatch further down -- resolveIssue is
+      // the single guarded path (see its own doc comment, above the Figure
+      // pre-pass); no caller here may fall back to elementById.get(issueId)
+      // on its own, since that map is keyed by the exact same possibly-stale
+      // issueId and reintroduces the identical coincidental-match risk one
+      // level down (real review finding on PR #1008).
+      const resolved = resolveIssue(issueId, issueFingerprint, suggestionType);
+      if (resolved.rejected) {
+        idFingerprintRejectedByType[suggestionType] = (idFingerprintRejectedByType[suggestionType] ?? 0) + 1;
+        idFingerprintRejectedIssueIds.add(issueId);
+        await prisma.aiAnalysis.update({
+          where: { jobId_issueId: { jobId, issueId } },
+          data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ISSUE_ID_REASSIGNED_REASON, updatedAt: new Date() },
+        });
+        broadcastApplyProgress();
+        return;
+      }
+      const originalIssue = resolved.issue;
+      // issueId (this row's OWN original id), not elementById.get(issueId) --
+      // that map is keyed the same stale way resolveIssue just guarded
+      // against. Only reachable here when resolved.trusted is false AND
+      // resolved.rejected is false, i.e. the plain-miss case (predates the
+      // most recent re-audit, no coincidental-match risk since nothing
+      // exists for issueId to coincide with) -- same terminal placeholder
+      // behavior as before this guard existed.
+      const elementId = resolved.trusted ? (originalIssue.element ?? issueId) : issueId;
+
       // Checked before the circuit breaker: a no-op is never a failure, even
-      // after the breaker has tripped for this type. Matched on both the id
-      // the Figure pre-pass used and the element id the branch below would
-      // use (they differ only for a fingerprint-resolved issue). The row
-      // becomes terminal NOT_APPLICABLE_STATUS with the reason: left
+      // after the breaker has tripped for this type. Matched on the SAME
+      // elementId the Figure pre-pass and the main dispatch below both now
+      // resolve via the identical guarded path, so they always agree. The
+      // row becomes terminal NOT_APPLICABLE_STATUS with the reason: left
       // 'approved' it would still count as outstanding work in Auto Mode's
       // convergence check (pending+approved apply-to-pdf rows), so the loop
       // would stall instead of converging.
-      if (alreadyTaggedImageIds.size > 0 && ALT_TEXT_FIGURE_TYPES.has(suggestionType)) {
-        const element = resolveIssue(issueId, issueFingerprint).element ?? elementById.get(issueId) ?? issueId;
-        if (alreadyTaggedImageIds.has(element) || alreadyTaggedImageIds.has(elementById.get(issueId) ?? issueId)) {
-          alreadyTaggedSkippedByType[suggestionType] = (alreadyTaggedSkippedByType[suggestionType] ?? 0) + 1;
-          alreadyTaggedIssueIds.add(issueId);
-          await prisma.aiAnalysis.update({
-            where: { jobId_issueId: { jobId, issueId } },
-            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ALREADY_TAGGED_REASON, updatedAt: new Date() },
-          });
-          broadcastApplyProgress();
-          return;
-        }
+      if (alreadyTaggedImageIds.size > 0 && ALT_TEXT_FIGURE_TYPES.has(suggestionType) && alreadyTaggedImageIds.has(elementId)) {
+        alreadyTaggedSkippedByType[suggestionType] = (alreadyTaggedSkippedByType[suggestionType] ?? 0) + 1;
+        alreadyTaggedIssueIds.add(issueId);
+        await prisma.aiAnalysis.update({
+          where: { jobId_issueId: { jobId, issueId } },
+          data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: ALREADY_TAGGED_REASON, updatedAt: new Date() },
+        });
+        broadcastApplyProgress();
+        return;
       }
 
       if (circuitBrokenTypes.has(suggestionType)) {
@@ -7378,12 +7493,6 @@ class AiAnalysisService {
 
       try {
         let modification;
-        const originalIssue = resolveIssue(issueId, issueFingerprint);
-        // Resolved the same way as originalIssue above -- a fingerprint-
-        // matched issue's own (current) element must be used here too, not
-        // elementById's lookup by the suggestion's stale issueId, which would
-        // miss for exactly the same reason originalIssue did.
-        const elementId = originalIssue.element ?? elementById.get(issueId) ?? issueId;
 
         if (suggestionType === 'heading-fix') {
           const results = pdfStructureWriterService.fixHeadingHierarchy(doc, [originalIssue]);
@@ -8043,6 +8152,7 @@ class AiAnalysisService {
     for (const analysis of approved) {
       if (alreadyTaggedIssueIds.has(analysis.issueId)) continue; // a no-op skip is neither
       if (declinedExistingContentIssueIds.has(analysis.issueId)) continue; // same -- correctly declined, not applied or failed
+      if (idFingerprintRejectedIssueIds.has(analysis.issueId)) continue; // same -- rejected before any apply attempt, not applied or failed
       const entry = suggestionTypeBreakdown[analysis.suggestionType] ?? { applied: 0, failed: 0 };
       if (failedIssueIds.has(analysis.issueId)) entry.failed += 1;
       else entry.applied += 1;
@@ -8058,6 +8168,16 @@ class AiAnalysisService {
     }
     if (Object.keys(declinedExistingContentByType).length > 0) {
       logger.info(`[AiAnalysis] applyApprovedSuggestions: declinedExistingContent=${JSON.stringify(declinedExistingContentByType)}`);
+    }
+    // Canary for the issueId/fingerprint collision resolveIssue now guards
+    // against -- see its own doc comment. Expected to be 0 every round; a
+    // nonzero count means a suggestion's stored issueId coincidentally
+    // matched an unrelated issue in this audit pass.
+    if (idFingerprintMismatches > 0) {
+      logger.warn(`[AiAnalysis] applyApprovedSuggestions: idFingerprintMismatches=${idFingerprintMismatches} for job ${jobId} cycle ${cycleNumber}`);
+    }
+    if (Object.keys(idFingerprintRejectedByType).length > 0) {
+      logger.warn(`[AiAnalysis] applyApprovedSuggestions: idFingerprintRejected=${JSON.stringify(idFingerprintRejectedByType)}`);
     }
 
     // See RemediationCycleEvent.concurrentSuggestionTypes' own doc comment:

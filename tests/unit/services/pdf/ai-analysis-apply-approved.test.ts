@@ -1503,7 +1503,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
    * underlying finding (same page, same defect) still does, just under a
    * new id. Falling straight back to a bare {id: issueId} placeholder with
    * no pageNumber made every structure-writer fix reject it immediately --
-   * confirmed live on Txy95HNmrAcanUAR0yctt (9 of 11 placedpdf-retag-fix/
+   * confirmed live on a staging corpus job (9 of 11 placedpdf-retag-fix/
    * artifact-unwrap-complex-fix suggestions, all pre-dating the job's most
    * recent re-audit, all failing with "Issue has no pageNumber"). This
    * re-resolves the same real issue via issueFingerprint before giving up.
@@ -1965,6 +1965,252 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
         .filter(call => call[0].where.jobId_issueId.issueId === 'bg-1');
       expect(declined.at(-1)?.[0].data).toMatchObject({ status: 'not-applicable' });
       vi.mocked(pdfStructureWriterService.isPublisherOutline).mockReset();
+    });
+  });
+
+  // #999 follow-up: issueId is a per-audit sequential counter reassigned
+  // fresh on every re-audit, so a suggestion row's stored issueId can
+  // coincidentally still be a valid key in a LATER audit pass -- now
+  // pointing at a totally different, unrelated issue that also happens to
+  // get that id this time. resolveIssue only trusts an issueById hit once
+  // its own (current) fingerprint is confirmed to match the row's stored
+  // issueFingerprint; a mismatch falls through to issueByFingerprint, and
+  // only a bare {id} placeholder if that also misses -- it must never
+  // silently return the coincidentally-id-matched wrong issue. Exercised
+  // via link-text/setLinkAltText, which (unlike setAltText) receives the
+  // fully resolved issue object directly, making the wrong-vs-right issue
+  // distinguishable in the assertion. 'TEST-GENERIC-CODE' is a fictional
+  // code outside every special-cased Set in buildIssueFingerprint, so these
+  // tests exercise the plain `${code}:${element}` fallback every ordinary
+  // suggestionType uses -- proving the guard is generic, not link-text-specific.
+  describe('resolveIssue: issueId/fingerprint cross-audit collision guard', () => {
+    const jobWithCurrentIssues = (issues: Array<{ id: string; code: string; element: string; pageNumber: number }>) => ({
+      id: 'job-1',
+      output: { fileName: 'doc.pdf', auditReport: { issues } },
+    });
+
+    it('uses the issueById hit directly when its fingerprint matches the stored one (no mismatch, no fallback)', async () => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(
+        jobWithCurrentIssues([{ id: 'issue-1', code: 'TEST-GENERIC-CODE', element: 'el-A', pageNumber: 2 }]) as any,
+      );
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-1', suggestionType: 'link-text', value: 'Download the report', issueFingerprint: 'TEST-GENERIC-CODE:el-A' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.setLinkAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.applied).toBe(1);
+      expect(pdfModifierService.setLinkAltText).toHaveBeenCalledWith(
+        {},
+        expect.objectContaining({ id: 'issue-1', element: 'el-A' }),
+        'Download the report',
+      );
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('fingerprint mismatch'));
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('idFingerprintMismatches'));
+    });
+
+    it('falls through to the fingerprint-matched issue -- not the coincidental id match -- when a later audit pass reassigns the stored issueId to a different issue', async () => {
+      // Current (re-audited) pass: id 'issue-5' now belongs to an unrelated
+      // issue B (element el-B); the real issue A this suggestion was drafted
+      // against still exists, just reassigned to id 'issue-9' this pass.
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(
+        jobWithCurrentIssues([
+          { id: 'issue-5', code: 'TEST-GENERIC-CODE', element: 'el-B', pageNumber: 99 },
+          { id: 'issue-9', code: 'TEST-GENERIC-CODE', element: 'el-A', pageNumber: 2 },
+        ]) as any,
+      );
+      // This row's issueId ('issue-5') and issueFingerprint were captured
+      // when issue A itself held id 'issue-5', in an earlier audit pass.
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-5', suggestionType: 'link-text', value: 'Download the report', issueFingerprint: 'TEST-GENERIC-CODE:el-A' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.setLinkAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.applied).toBe(1);
+      // Resolved to issue A (now id 'issue-9', element 'el-A') via the
+      // fingerprint fallback -- never issue B (id 'issue-5', element 'el-B'),
+      // which is what the old `issueById.get(id) ?? ...` logic would have
+      // silently returned.
+      expect(pdfModifierService.setLinkAltText).toHaveBeenCalledWith(
+        {},
+        expect.objectContaining({ id: 'issue-9', element: 'el-A' }),
+        'Download the report',
+      );
+      expect(pdfModifierService.setLinkAltText).not.toHaveBeenCalledWith(
+        {},
+        expect.objectContaining({ element: 'el-B' }),
+        expect.anything(),
+      );
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('issueId issue-5'));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('fingerprint mismatch'));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('idFingerprintMismatches=1'));
+    });
+
+    it('rejects the row terminally -- never calling the modifier with the coincidentally id-matched issue -- when no fingerprint-matched fallback exists either', async () => {
+      // Current pass: only the unrelated issue B exists under id 'issue-5'.
+      // Issue A (the real target) is genuinely gone from this pass -- there
+      // is nothing left to fall through to by fingerprint.
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(
+        jobWithCurrentIssues([{ id: 'issue-5', code: 'TEST-GENERIC-CODE', element: 'el-B', pageNumber: 99 }]) as any,
+      );
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-5', suggestionType: 'link-text', value: 'Download the report', issueFingerprint: 'TEST-GENERIC-CODE:el-A' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      // Neither applied nor failed -- a terminal no-op, same shape as
+      // ALREADY_TAGGED_REASON/declinedExistingContent, not a retryable
+      // failure (retrying against the same stale issueId every round would
+      // just hit this identical rejection forever).
+      expect(result.applied).toBe(0);
+      expect(result.failed).toBe(0);
+      // The write path is never reached at all -- proves the wrong element
+      // (issue B's) never gets a chance to be misapplied.
+      expect(pdfModifierService.setLinkAltText).not.toHaveBeenCalled();
+      expect(pdfModifierService.savePDF).not.toHaveBeenCalled();
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-5' } },
+        data: {
+          status: 'not-applicable',
+          lastErrorReason: expect.stringContaining('issue-id-reassigned-no-fingerprint-match'),
+          updatedAt: expect.any(Date),
+        },
+      });
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('issueId issue-5'));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('no fingerprint-based fallback match'));
+      // Round-summary canary, keyed by suggestionType.
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('idFingerprintRejected={"link-text":1}'));
+    });
+
+    it('trusts an issueById hit with no stored fingerprint as-is (old behaviour preserved for rows predating fingerprint capture)', async () => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(
+        jobWithCurrentIssues([{ id: 'issue-1', code: 'TEST-GENERIC-CODE', element: 'el-A', pageNumber: 2 }]) as any,
+      );
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        // No issueFingerprint at all -- nothing to cross-check against, so
+        // the id hit must be trusted exactly as it always was.
+        { issueId: 'issue-1', suggestionType: 'link-text', value: 'Download the report', issueFingerprint: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.setLinkAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.applied).toBe(1);
+      expect(pdfModifierService.setLinkAltText).toHaveBeenCalledWith(
+        {},
+        expect.objectContaining({ id: 'issue-1', element: 'el-A' }),
+        'Download the report',
+      );
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('fingerprint mismatch'));
+    });
+
+    // The Figure pre-pass (ensureFigureForImages, run before the main
+    // per-suggestion loop) used to resolve each alt-text suggestion's image
+    // id via a separate, unguarded elementById.get(issueId) lookup -- its
+    // own independent bypass of this same guard (real review finding on PR
+    // #1008). Proves it now goes through the identical resolveIssue guard:
+    // a fingerprint-resolved target gets its Figure built correctly, and a
+    // rejected (coincidental id reuse, no fallback) suggestion never gets a
+    // Figure built for the WRONG image at all.
+    it('routes the Figure pre-pass through the same guard: builds a Figure for the fingerprint-resolved image, never for a coincidentally id-matched or rejected one', async () => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: 'job-1',
+        output: {
+          fileName: 'doc.pdf',
+          auditReport: {
+            issues: [
+              // Unrelated issue now coincidentally holding id 'issue-5' --
+              // NOT the real target of that suggestion below.
+              { id: 'issue-5', code: 'ALT-TEXT-QUALITY', element: 'img-B', pageNumber: 50 },
+              // The real target of the 'issue-5' suggestion, reassigned to
+              // id 'issue-9' this audit pass.
+              { id: 'issue-9', code: 'ALT-TEXT-QUALITY', element: 'img-A', pageNumber: 2 },
+              // Unrelated issue coincidentally holding id 'issue-20' -- NOT
+              // the real target of that suggestion below, which has no
+              // fingerprint-matched fallback anywhere in this pass either.
+              { id: 'issue-20', code: 'ALT-TEXT-QUALITY', element: 'img-D', pageNumber: 77 },
+            ],
+          },
+        },
+      } as any);
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-5', suggestionType: 'alt-text', value: 'A red apple', issueFingerprint: 'ALT-TEXT-QUALITY:img-A' },
+        { issueId: 'issue-20', suggestionType: 'alt-text', value: 'A green tree', issueFingerprint: 'ALT-TEXT-QUALITY:img-GONE' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      // Force every image into ensureFigureForImages' "missing" branch.
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue(null);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const { pdfParserService } = await import('../../../../src/services/pdf/pdf-parser.service');
+      const { imageExtractorService } = await import('../../../../src/services/pdf/image-extractor.service');
+      const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+      vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ fake: 'parsed' } as any);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined as any);
+      // Images exist in the re-extraction for ALL THREE candidate elements
+      // -- if the pre-pass's guard were bypassed, 'img-B' and/or 'img-D'
+      // would be available to wrongly match.
+      vi.mocked(imageExtractorService.extractImages).mockResolvedValue({
+        pages: [{
+          pageNumber: 1,
+          totalImages: 3,
+          images: [
+            { id: 'img-A', pageNumber: 2, index: 0, position: { x: 0, y: 0, width: 1, height: 1 } },
+            { id: 'img-B', pageNumber: 50, index: 0, position: { x: 0, y: 0, width: 1, height: 1 } },
+            { id: 'img-D', pageNumber: 77, index: 0, position: { x: 0, y: 0, width: 1, height: 1 } },
+          ] as any,
+        }],
+      } as any);
+      vi.mocked(pdfStructureWriterService.buildFigureFromImage).mockResolvedValue([
+        { issueId: 'img-A', success: true, before: 'Untagged', after: 'Built Figure' },
+      ]);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+      // Only img-A (the fingerprint-resolved real target) was ever asked
+      // for -- never img-B (the coincidental id match) or img-D (the
+      // rejected row's coincidental id match).
+      expect(pdfStructureWriterService.buildFigureFromImage).toHaveBeenCalledWith(
+        {}, { fake: 'parsed' },
+        [{ imageId: 'img-A', pageNumber: 2, position: { x: 0, y: 0, width: 1, height: 1 } }],
+      );
+
+      // The trusted suggestion applies against the correct element.
+      expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(1);
+      expect(pdfModifierService.setAltText).toHaveBeenCalledWith({}, 'img-A', 'A red apple', expect.anything());
+
+      // The rejected suggestion is a terminal no-op, never dispatched.
+      expect(result.applied).toBe(1);
+      expect(result.failed).toBe(0);
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-20' } },
+        data: {
+          status: 'not-applicable',
+          lastErrorReason: expect.stringContaining('issue-id-reassigned-no-fingerprint-match'),
+          updatedAt: expect.any(Date),
+        },
+      });
     });
   });
 });
