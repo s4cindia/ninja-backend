@@ -747,7 +747,9 @@ export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'elemen
     FORM_CODES.has(issue.code) ||
     LINK_MISSING_ANNOTATION_CODES.has(issue.code) ||
     CROSS_REFERENCE_MISSING_LINK_CODES.has(issue.code) ||
-    CITATION_MISSING_LINK_CODES.has(issue.code)
+    CITATION_MISSING_LINK_CODES.has(issue.code) ||
+    LINK_MISSING_DESCRIPTION_CODES.has(issue.code) ||
+    TOC_LINK_MISSING_CODES.has(issue.code)
   ) {
     // LINK_MISSING_ANNOTATION_CODES: same collision shape as contrast/
     // link/form-field above -- real data confirms a single page can carry
@@ -762,6 +764,18 @@ export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'elemen
     // into `guidance`). CROSS_REFERENCE_MISSING_LINK_CODES: identical
     // shape -- a page can carry several distinct "see Chapter N"/"see p.
     // NN" references, same generic (not issue-specific) suggestion object.
+    // LINK_MISSING_DESCRIPTION_CODES (MATTERHORN-28-004): NOT harmless --
+    // confirmed on a real multi-link page that the first link's own
+    // dispatchIssue result (success OR decline) was silently reused as
+    // every other undescribed link's result too, because every such link
+    // on a page shared the exact same `${code}:${pageNumber}` key below.
+    // A page with even one undescribable link (no derivable destination)
+    // caused every sibling link on that page -- regardless of whether its
+    // own destination was perfectly derivable -- to be silently declined
+    // as well, with no error, no log distinguishing them, and no retry in
+    // a later round (see TOC_LINK_MISSING_CODES: identical shape, a TOC
+    // page commonly has several distinct entries, each independently
+    // resolvable or not).
     return `${issue.code}:${issue.id}`;
   }
   return `${issue.code}:${issue.element ?? issue.pageNumber ?? ''}`;
@@ -783,13 +797,32 @@ export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'elemen
  * preservation; exported for direct unit testing alongside it.
  */
 export function buildIssueFingerprint(
-  issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber' | 'boundingBox'>
+  issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef'>
 ): string {
   if (DOC_LEVEL_CODES.has(issue.code)) return issue.code;
+  // MATTERHORN-28-004: the annotation's own indirect-object identity is a
+  // strictly more stable fingerprint than boundingBox position (it
+  // survives even if the /Rect were ever adjusted), and is already
+  // captured specifically for this purpose -- see
+  // AuditIssue.linkMissingContentsRef's own doc comment. Kept in the same
+  // 4-part `CODE:page:x:y` shape approvedSortKey already parses below (x,y
+  // slots repurposed for objNum/gen) so apply order still sorts by real
+  // page number instead of falling through to that function's +Infinity
+  // "no page found" case. Falls through to the boundingBox branch when no
+  // ref was captured (an inline, non-indirect /Annots entry -- rare).
+  if (LINK_MISSING_DESCRIPTION_CODES.has(issue.code) && issue.linkMissingContentsRef?.objNum !== undefined) {
+    const { objNum, gen } = issue.linkMissingContentsRef;
+    return `${issue.code}:${issue.pageNumber ?? ''}:${objNum}:${gen ?? 0}`;
+  }
   if (
     (CONTRAST_CODES.has(issue.code) ||
       CROSS_REFERENCE_MISSING_LINK_CODES.has(issue.code) ||
-      CITATION_MISSING_LINK_CODES.has(issue.code)) &&
+      CITATION_MISSING_LINK_CODES.has(issue.code) ||
+      LINK_CODES.has(issue.code) ||
+      FORM_CODES.has(issue.code) ||
+      LINK_MISSING_ANNOTATION_CODES.has(issue.code) ||
+      LINK_MISSING_DESCRIPTION_CODES.has(issue.code) ||
+      TOC_LINK_MISSING_CODES.has(issue.code)) &&
     issue.boundingBox
   ) {
     // CROSS_REFERENCE_MISSING_LINK_CODES/CITATION_MISSING_LINK_CODES: same
@@ -797,7 +830,13 @@ export function buildIssueFingerprint(
     // distinct cross-references or citations (each with its own real
     // boundingBox but no `element`), which would otherwise all collapse
     // onto the same `${code}:${pageNumber}` fallback fingerprint below and
-    // spuriously match each other.
+    // spuriously match each other. LINK_CODES/FORM_CODES/
+    // LINK_MISSING_ANNOTATION_CODES/LINK_MISSING_DESCRIPTION_CODES/
+    // TOC_LINK_MISSING_CODES: identical shape -- a page can carry several
+    // independent low-quality links, unlabeled form fields, link-shaped
+    // text spans, undescribed Link annotations, or TOC entries, each with
+    // its own real boundingBox but no `element` (LINK_MISSING_DESCRIPTION_
+    // CODES also reaches here when linkMissingContentsRef has no objNum).
     const { x, y } = issue.boundingBox;
     return `${issue.code}:${issue.pageNumber ?? ''}:${Math.round(x)}:${Math.round(y)}`;
   }
@@ -2418,6 +2457,16 @@ class AiAnalysisService {
       // per-job accumulation/persistence shape as altTextGuardRejections.
       let altTextLanguageRejections = 0;
 
+      // Canary for the exact bug class fixed for MATTERHORN-28-004/
+      // TOC-LINK-MISSING (see buildSuggestionCacheKey's own doc comment):
+      // several distinct issues of the same code, on the same page, with
+      // no per-issue cache key, silently sharing one dispatchIssue result.
+      // DOC_LEVEL_CODES are excluded -- sharing one key across every
+      // instance is correct by design there, not a collision. Logged
+      // (never thrown) once per job pass; expected to stay empty for
+      // every code this fix already covers.
+      const cacheKeyIssueIds = new Map<string, Set<string>>();
+
       // Process up to aiConfig.suggestionConcurrency issues concurrently
       // (AI_SUGGESTION_CONCURRENCY, default 10 -- see that config field's
       // own doc comment for why raising it is low-risk).
@@ -2426,6 +2475,15 @@ class AiAnalysisService {
       await Promise.all(issues.map(issue => limit(async () => {
         try {
           const cacheKey = buildSuggestionCacheKey(issue);
+
+          if (!DOC_LEVEL_CODES.has(issue.code)) {
+            let ids = cacheKeyIssueIds.get(cacheKey);
+            if (!ids) {
+              ids = new Set<string>();
+              cacheKeyIssueIds.set(cacheKey, ids);
+            }
+            ids.add(issue.id);
+          }
 
           let suggestionPromise = suggestionCache.get(cacheKey);
           if (!suggestionPromise) {
@@ -2761,6 +2819,14 @@ class AiAnalysisService {
         logger.info(`[AiAnalysis] Token stats saved for job ${jobId}: ${aiAnalysisStats.totalTokens} tokens, $${aiAnalysisStats.totalCostUsd}`);
       } catch (statsErr) {
         logger.warn(`[AiAnalysis] Failed to save token stats for job ${jobId} (non-fatal): ${statsErr instanceof Error ? statsErr.message : String(statsErr)}`);
+      }
+
+      for (const [key, ids] of cacheKeyIssueIds) {
+        if (ids.size > 1) {
+          logger.warn(
+            `[AiAnalysis] Job ${jobId}: suggestion cache key "${key}" was shared by ${ids.size} distinct issues -- a dispatchIssue result for one was silently reused for the others (see buildSuggestionCacheKey's own doc comment for the bug class this canary watches for)`
+          );
+        }
       }
 
       if (geminiStatus.open) {

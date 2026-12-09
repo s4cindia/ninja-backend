@@ -1859,8 +1859,11 @@ export class PdfModifierService {
    * this helper's own detection side (pdf-link-completeness.validator.ts's
    * MATTERHORN-28-004 check) is measured against.
    */
-  findLinksMissingContents(doc: PDFDocument, pageNumber: number): { annot: PDFDict; annotIndex: number }[] {
-    const results: { annot: PDFDict; annotIndex: number }[] = [];
+  findLinksMissingContents(
+    doc: PDFDocument,
+    pageNumber: number
+  ): { annot: PDFDict; annotIndex: number; objNum?: number; gen?: number }[] {
+    const results: { annot: PDFDict; annotIndex: number; objNum?: number; gen?: number }[] = [];
     let page;
     try {
       page = doc.getPage(pageNumber - 1);
@@ -1880,7 +1883,12 @@ export class PdfModifierService {
       const contentsText =
         contents instanceof PDFString || contents instanceof PDFHexString ? contents.decodeText().trim() : '';
       if (contentsText.length > 0) continue;
-      results.push({ annot, annotIndex: i });
+      results.push({
+        annot,
+        annotIndex: i,
+        objNum: annotRef instanceof PDFRef ? annotRef.objectNumber : undefined,
+        gen: annotRef instanceof PDFRef ? annotRef.generationNumber : undefined,
+      });
     }
     return results;
   }
