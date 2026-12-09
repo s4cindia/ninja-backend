@@ -651,6 +651,9 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'table-in-paragraph-fix') {
         const result = pdfStructureWriterService.fixTableInParagraph(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
+      } else if (suggestionType === 'heading-in-paragraph-fix') {
+        const result = pdfStructureWriterService.fixHeadingInParagraph(doc, originalIssue);
+        modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'span-illegal-nesting-fix') {
         const result = pdfStructureWriterService.fixSpanIllegalNesting(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };

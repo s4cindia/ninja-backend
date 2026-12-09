@@ -230,12 +230,45 @@ function walkForCandidatesAndHeadings(
   for (const child of node.children ?? []) {
     if (isStructContent(child)) continue;
     if (child.role === 'P') {
+      // Excludes a nested heading's own subtree (see below) from the /P's
+      // own aggregate -- without this, a heading wrongly nested inside a
+      // /P would double-count: once correctly as its own existingHeadings
+      // entry below, and again smeared into the host /P's own candidate
+      // text/font size (confirmed: inflated the host's own maxFont to the
+      // heading's size and glued the heading's text onto the host's).
       const agg: FontTextAggregate = { maxFont: 0, texts: [], firstContentId: null };
-      collectContentIds(child, fontMap, textMap, agg);
+      collectContentIds(child, fontMap, textMap, agg, isNestedHeading);
       const text = agg.texts.join('').trim();
       outCandidates.push({ pageNumber, fontSize: agg.maxFont, charCount: text.length, text, mcid: extractMcid(agg.firstContentId) });
       // /P elements aren't nested inside each other (PDF32000-1:2008
       // §14.8.4.3) -- don't also recurse looking for a nested candidate.
+      //
+      // A heading CAN end up as a direct child of a /P though -- itself
+      // invalid structure (see heading-in-paragraph.ts's own doc comment),
+      // but confirmed real on T2/T3/T6: reading-order-float.ts's own fixer
+      // relocated a heading there before it learned to decline that
+      // destination. heading-in-paragraph.ts heals existing damage; this
+      // is the defence-in-depth half -- without it, a heading in this
+      // shape was invisible to this whole collection, and so to
+      // applyHeadingPlan's relevel walk downstream, which only ever
+      // relevels what this function reports (the real coverage gap this
+      // was built to close).
+      for (const grandchild of child.children ?? []) {
+        if (isStructContent(grandchild) || !isNestedHeading(grandchild)) continue;
+        const nestedHeadingMatch = /^H([1-6])$/.exec(grandchild.role);
+        if (!nestedHeadingMatch) continue;
+        const nestedAgg: FontTextAggregate = { maxFont: 0, texts: [], firstContentId: null };
+        collectContentIds(grandchild, fontMap, textMap, nestedAgg);
+        if (nestedAgg.maxFont > 0) {
+          outHeadings.push({
+            fontSize: nestedAgg.maxFont,
+            level: parseInt(nestedHeadingMatch[1], 10),
+            pageNumber,
+            mcid: extractMcid(nestedAgg.firstContentId) ?? -1,
+            text: nestedAgg.texts.join('').trim().slice(0, 200),
+          });
+        }
+      }
       continue;
     }
     const headingMatch = /^H([1-6])$/.exec(child.role);
@@ -260,7 +293,20 @@ function walkForCandidatesAndHeadings(
   }
 }
 
-function collectContentIds(node: StructNode, fontMap: ContentIdFontMap, textMap: ContentIdTextMap, agg: FontTextAggregate): void {
+/** True for a struct node tagged /H1-/H6 -- used both to find a heading
+ *  nested directly inside a /P and, via collectContentIds's own `skip`, to
+ *  keep that same subtree out of the host /P's own aggregate. */
+function isNestedHeading(node: StructNode): boolean {
+  return /^H([1-6])$/.test(node.role);
+}
+
+function collectContentIds(
+  node: StructNode,
+  fontMap: ContentIdFontMap,
+  textMap: ContentIdTextMap,
+  agg: FontTextAggregate,
+  skip?: (child: StructNode) => boolean,
+): void {
   for (const child of node.children ?? []) {
     if (isStructContent(child)) {
       if (agg.firstContentId === null) agg.firstContentId = child.id;
@@ -269,7 +315,8 @@ function collectContentIds(node: StructNode, fontMap: ContentIdFontMap, textMap:
       const texts = textMap.get(child.id);
       if (texts) agg.texts.push(...texts);
     } else {
-      collectContentIds(child, fontMap, textMap, agg);
+      if (skip?.(child)) continue;
+      collectContentIds(child, fontMap, textMap, agg, skip);
     }
   }
 }
