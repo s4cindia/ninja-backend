@@ -158,6 +158,19 @@ export interface AuditIssue {
    */
   linkMissingContentsRef?: {
     annotIndex: number;
+    // The annotation's own indirect-object identity (object number +
+    // generation) when it's stored as a reference in /Annots, rather than
+    // inlined directly -- the common case. Unlike annotIndex above (a
+    // position, which drifts if /Annots changes) or pageNumber (shared by
+    // every link on the page), this is a stable identity across a
+    // save/re-audit cycle: pdf-lib preserves an existing indirect object's
+    // number across a save unless the object is deleted. Used by
+    // buildIssueFingerprint (ai-analysis.service.ts) instead of the
+    // page-level fallback, which collapsed every undescribed link on one
+    // page onto the same fingerprint. Absent only when the array entry is
+    // an inline dict rather than a PDFRef.
+    objNum?: number;
+    gen?: number;
   };
 }
 

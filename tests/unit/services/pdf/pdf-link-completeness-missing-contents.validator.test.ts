@@ -25,15 +25,16 @@ async function runLinks(buildDoc: (doc: PDFDocument) => void): Promise<import('.
 
 describe('PdfLinkCompletenessValidator -- MATTERHORN-28-004 (existing Link, no /Contents)', () => {
   it('flags a Link annotation with no /Contents at all', async () => {
+    let registeredRef!: import('pdf-lib').PDFRef;
     const issues = await runLinks((doc) => {
-      const linkRef = doc.context.register(
+      registeredRef = doc.context.register(
         doc.context.obj({
           Type: PDFName.of('Annot'),
           Subtype: PDFName.of('Link'),
           Rect: doc.context.obj([100, 400, 300, 420]),
         })
       );
-      doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([linkRef]));
+      doc.getPage(0).node.set(PDFName.of('Annots'), doc.context.obj([registeredRef]));
     });
 
     expect(issues.length).toBe(1);
@@ -46,7 +47,15 @@ describe('PdfLinkCompletenessValidator -- MATTERHORN-28-004 (existing Link, no /
     expect(issues[0].boundingBox).toMatchObject({ x: 100, y: 180, width: 200, height: 20, pageWidth: 400, pageHeight: 600 });
     // Sole /Annots entry -> index 0 -- the direct handle setLinkAltText and
     // analyzeLinkMissingContents resolve by instead of positional matching.
-    expect(issues[0].linkMissingContentsRef).toEqual({ annotIndex: 0 });
+    // objNum/gen (the annotation's own indirect-object identity) is also
+    // captured now -- buildIssueFingerprint's stable-across-re-audit key
+    // for this code (see that function's own doc comment for why annotIndex
+    // alone isn't enough).
+    expect(issues[0].linkMissingContentsRef).toEqual({
+      annotIndex: 0,
+      objNum: registeredRef.objectNumber,
+      gen: registeredRef.generationNumber,
+    });
   });
 
   it('flags a Link annotation with an empty-string /Contents the same as missing', async () => {

@@ -214,8 +214,8 @@ class PdfLinkCompletenessValidator {
         }
 
         if (parsed.parsedPdf?.pdfLibDoc) {
-          for (const { annot, annotIndex } of pdfModifierService.findLinksMissingContents(parsed.parsedPdf.pdfLibDoc, page.pageNumber)) {
-            const issue = this.createLinkMissingContentsIssue(annot, annotIndex, page.pageNumber, page.width, page.height);
+          for (const { annot, annotIndex, objNum, gen } of pdfModifierService.findLinksMissingContents(parsed.parsedPdf.pdfLibDoc, page.pageNumber)) {
+            const issue = this.createLinkMissingContentsIssue(annot, annotIndex, page.pageNumber, page.width, page.height, objNum, gen);
             if (issue) issues.push(issue);
           }
         }
@@ -533,7 +533,9 @@ class PdfLinkCompletenessValidator {
     annotIndex: number,
     pageNumber: number,
     pageWidth: number,
-    pageHeight: number
+    pageHeight: number,
+    objNum?: number,
+    gen?: number
   ): AuditIssue | null {
     const rect = annot.get(PDFName.of('Rect'));
     if (!(rect instanceof PDFArray) || rect.size() !== 4) return null;
@@ -567,7 +569,7 @@ class PdfLinkCompletenessValidator {
       // Direct /Annots-index handle to this exact annotation -- see
       // AuditIssue.linkMissingContentsRef's own doc comment. Lets
       // analysis/apply skip positional re-matching entirely.
-      linkMissingContentsRef: { annotIndex },
+      linkMissingContentsRef: { annotIndex, objNum, gen },
     };
   }
 
