@@ -104,12 +104,13 @@ export interface HeadingPlan {
    *  leaves a publisher's outline alone and rebuilds only its own (QC Theme
    *  C3). Absent on plans stored before this field existed. */
   sourceHasOutline?: boolean;
-  /** Page -> shallowest outline depth (0 = top level) that targets it, read
-   *  once from the ORIGINAL upload's own outline (never a bookmark Ninja
-   *  generated itself -- that would be circular for rankStyleLevels, which
-   *  uses this to correct a style-only level). Absent on plans stored before
-   *  this field existed, and when the page has no bookmark. */
-  outlineDepthByPage?: Record<number, number>;
+  /** Every outline/bookmark entry, anywhere in the tree (not just the top
+   *  level, unlike `openers`/`outlineTop`), read once from the ORIGINAL
+   *  upload -- never a bookmark Ninja generated itself (that would be
+   *  circular for rankStyleLevels, which matches a heading zone to its own
+   *  entry here to correct a style-only level). Absent on plans stored
+   *  before this field existed. */
+  outlineEntries?: OutlineTreeEntry[];
 }
 
 /** A run of same-size lines on one page, top to bottom in page order. */
@@ -132,6 +133,24 @@ export interface OutlineEntry {
   page: number;
 }
 
+/**
+ * One outline/bookmark entry, anywhere in the tree (top level or nested),
+ * enough to match a specific heading zone to its own bookmark: by
+ * normalized title (`key`, same convention as every other PlanEntry -- the
+ * raw title text itself is never carried past the read that builds this)
+ * first, and by page + device-space Y second. `y` is the destination's own
+ * "top" coordinate (PDF point space) when its destination type carries one
+ * (/XYZ, /FitH, /FitBH, /FitR); null for /Fit, /FitB, /FitV and /FitBV,
+ * which don't.
+ */
+export interface OutlineTreeEntry {
+  page: number;
+  /** 0 = top level. */
+  depth: number;
+  key: string;
+  y: number | null;
+}
+
 export interface PlanInput {
   bodyFontSize: number;
   /** Every page's blocks, in page order then top to bottom. */
@@ -152,9 +171,9 @@ export interface PlanInput {
   outlineTop?: OutlineEntry[];
   /** Whether the source has an outline at all (even one whose entries do not resolve to pages). */
   sourceHasOutline?: boolean;
-  /** Page -> shallowest outline depth (0 = top level) that targets it, across
-   *  the WHOLE outline tree (not just the top level, unlike outlineTop). */
-  outlineDepthByPage?: Record<number, number>;
+  /** Every outline/bookmark entry, across the WHOLE tree (not just the top
+   *  level, unlike outlineTop). */
+  outlineEntries?: OutlineTreeEntry[];
 }
 
 /** A chapter number or label fused onto the title in a key ("3rivers", "chapter3rivers"). */
@@ -181,7 +200,7 @@ export function headingKey(text: string): string {
 }
 
 /** The key as is, and without a fused leading chapter number or label. */
-function keyVariants(key: string): string[] {
+export function keyVariants(key: string): string[] {
   const bare = key.replace(LEADING_LABEL_KEY, '');
   return bare && bare !== key ? [key, bare] : [key];
 }
@@ -432,7 +451,7 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
     })),
     sizeLevels: buildSizeLevels(input, others, openerFontSize),
     sourceHasOutline: input.sourceHasOutline ?? (input.outlineTop?.length ?? 0) > 0,
-    outlineDepthByPage: input.outlineDepthByPage,
+    outlineEntries: input.outlineEntries,
   };
 }
 

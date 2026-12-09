@@ -18,7 +18,7 @@ import type { OrderableZone } from '../../../../src/services/zone-extractor/seam
 import { applyHeadingPlan, planRenames, rankStyleLevels, fontForMcid, type HeadingStyle } from '../../../../src/services/pdf/heading-plan-writer';
 import { buildHeadingPlanFromBuffer } from '../../../../src/services/pdf/heading-plan-store';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
-import type { HeadingPlan } from '../../../../src/services/pdf/heading-plan';
+import type { HeadingPlan, OutlineTreeEntry } from '../../../../src/services/pdf/heading-plan';
 
 const W = 432;
 const H = 648;
@@ -272,32 +272,54 @@ describe('rankStyleLevels: levels from heading style for an untagged source', ()
   });
 });
 
-describe('rankStyleLevels: a matching source-outline depth overrides the style guess (QC T5)', () => {
+describe('rankStyleLevels: a matching source-outline entry overrides the style guess (QC T5)', () => {
   const st = (size: number): HeadingStyle => ({ size, bold: true, caps: false, family: 'Sans' });
   const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+  const oe = (page: number, key: string, depth: number): OutlineTreeEntry => ({ page, key, depth, y: null });
 
-  it('clamps a style-ranked level down to match the source outline depth', () => {
-    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14)), e(4, 'c', st(12))];
-    expect(rankStyleLevels([1], entries, 1)).toEqual([2, 3, 4]);
-    // The source's own outline bookmarks page 3 two levels deeper (depth 3,
-    // H4) than the style ranking alone would give it (H3): the outline wins,
-    // and the later entry's own nesting (still style-ranked) is unaffected.
-    const levels = rankStyleLevels([1], entries, 1, { 3: 3 });
-    expect(levels).toEqual([2, 4, 4]);
+  it('clamps a style-ranked level down to match its OWN matched entry\'s outline depth', () => {
+    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14))];
+    expect(rankStyleLevels([1], entries, 1)).toEqual([2, 3]);
+    // 'b' has its own outline entry, two levels deeper (depth 3, H4) than
+    // the style ranking alone would give it (H3): the outline wins.
+    const levels = rankStyleLevels([1], entries, 1, [oe(3, 'b', 3)]);
+    expect(levels).toEqual([2, 4]);
   });
 
-  it('leaves a style-ranked level unchanged when it already matches the outline depth', () => {
+  it('leaves a style-ranked level unchanged when its matched entry already agrees', () => {
     const entries = [e(2, 'a', st(16)), e(3, 'b', st(14))];
-    // Style ranking alone gives 'b' H3; the outline agrees (depth 2 -> H3).
-    const levels = rankStyleLevels([1], entries, 1, { 3: 2 });
+    // Style ranking alone gives 'b' H3; its own outline entry agrees (depth 2 -> H3).
+    const levels = rankStyleLevels([1], entries, 1, [oe(3, 'b', 2)]);
     expect(levels).toEqual([2, 3]);
   });
 
-  it('falls back to pure style ranking when no outline entry targets the page', () => {
+  it('falls back to pure style ranking when no entry matches any zone', () => {
     const entries = [e(2, 'a', st(16)), e(3, 'b', st(14)), e(4, 'c', st(12))];
-    const withUnrelatedOutline = rankStyleLevels([1], entries, 1, { 500: 0 });
+    const withUnrelatedOutline = rankStyleLevels([1], entries, 1, [oe(500, 'zzz', 0)]);
     expect(withUnrelatedOutline).toEqual(rankStyleLevels([1], entries, 1));
     expect(withUnrelatedOutline).toEqual([2, 3, 4]);
+  });
+
+  it('matches each zone to its own entry, not the page\'s shallowest depth (no flattening of a section plus its subsections)', () => {
+    const entries = [e(5, 'section', st(16)), e(5, 'subone', st(14)), e(5, 'subtwo', st(14))];
+    const outline = [oe(5, 'section', 1), oe(5, 'subone', 2), oe(5, 'subtwo', 2)];
+    const levels = rankStyleLevels([1], entries, 1, outline);
+    // The section stays shallower than its two subsections (not all three
+    // flattened to depth 1's level, the bug a page-level version of this
+    // fix had); the two subsections share a level with each other.
+    expect(levels[0]).toBeLessThan(levels[1]);
+    expect(levels[1]).toBe(levels[2]);
+    expect(new Set(levels).size).toBe(2);
+  });
+
+  it('does not promote an unmatched heading up to a depth-0 matched entry sharing its page', () => {
+    // Same style/size, so style ranking alone would give them the same level.
+    const entries = [e(5, 'topmatch', st(16)), e(5, 'nomatch', st(16))];
+    const levels = rankStyleLevels([1], entries, 1, [oe(5, 'topmatch', 0)]);
+    expect(levels[0]).toBe(2);
+    // 'nomatch' has no outline entry of its own: it must stay below the
+    // matched heading, not float up to its level just by sharing a page.
+    expect(levels[1]).toBeGreaterThan(levels[0]);
   });
 });
 

@@ -25,9 +25,10 @@ import { logger } from '../../lib/logger';
 import { pdfParserService } from './pdf-parser.service';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
 import { collectHeadingStyleData, type ExistingHeading, type HeadingStyleCandidate } from './heading-style-classifier';
-import { headingKey, openerMatchQuality, plannedLevel, type HeadingPlan, type PlannedLevel } from './heading-plan';
+import { headingKey, keysMatch, keyVariants, openerMatchQuality, plannedLevel, type HeadingPlan, type OutlineTreeEntry, type PlannedLevel } from './heading-plan';
 import { decodePageContent } from './pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from './pdf-font-traits';
+import { locateMcidBoundingBoxes } from './mcid-bounding-box';
 
 const HEADING_ROLE = /^H[1-9]$/;
 
@@ -53,12 +54,24 @@ export type PlannedRename =
 /** A heading's typographic style: what tells one heading level from another. */
 export interface HeadingStyle { size: number; bold: boolean; caps: boolean; family: string }
 
-/** Style of the heading whose content has this MCID on this page; null when unknown. */
-export type StyleOf = (page: number, mcid: number, text: string, fontSize: number) => HeadingStyle | null;
+/** Style of the heading whose content has this MCID on this page, plus its
+ *  own device-space Y (PDF point space, the top of its drawn content) when
+ *  the content stream yielded one; null when unknown. The Y is carried only
+ *  to match this zone to a specific outline entry (rankStyleLevels) when
+ *  title text doesn't -- it plays no part in style comparison itself. */
+export type StyleOf = (page: number, mcid: number, text: string, fontSize: number) => (HeadingStyle & { y: number | null }) | null;
 
 const MAX_HEADING_LEVEL = 6;
 /** A heading text on this many pages or more is a recurring label (a feature-box title). */
 const RECURRING_LABEL_PAGES = 3;
+/** A heading zone's own Y (device space) this close to an outline entry's
+ *  destination Y, on the same page, is that entry's own target -- generous
+ *  enough for a hyperref-style destination landing a line or two above its
+ *  heading's own baseline, tight enough that two distinct sections/
+ *  subsections on one page (whose spacing in every real sample seen is well
+ *  over this) are never confused for each other. Points, not pixels: PDF
+ *  destinations and content-stream geometry are already in point space. */
+const OUTLINE_Y_TOLERANCE_PT = 24;
 
 const styleId = (s: HeadingStyle): string => `${Math.round(s.size * 2) / 2}|${s.bold ? 1 : 0}|${s.caps ? 1 : 0}|${s.family}`;
 
@@ -88,9 +101,9 @@ function compareStyles(a: HeadingStyle, b: HeadingStyle, mainFamily: string): nu
  */
 export function rankStyleLevels(
   openerPages: number[],
-  entries: Array<{ page: number; key: string; style: HeadingStyle }>,
+  entries: Array<{ page: number; key: string; style: HeadingStyle; y?: number | null }>,
   chapterLevel: number,
-  outlineDepthByPage?: Record<number, number>,
+  outlineEntries?: OutlineTreeEntry[],
 ): number[] {
   const openers = [...new Set(openerPages)].sort((a, b) => a - b);
   const chapterOf = (page: number): number => openers.filter((p) => p <= page).length;
@@ -111,24 +124,69 @@ export function rankStyleLevels(
     const ordered = [...styles.entries()].sort((a, b) => compareStyles(a[1], b[1], mainFamily));
     rankIn.set(c, new Map(ordered.map(([id], i) => [id, i])));
   }
+  // Each zone matched to its OWN outline entry -- never just "the page has
+  // some entry" (that flattened a page with a section plus subsections to
+  // one depth, and over-promoted a heading that isn't even in the outline:
+  // QC T5, review finding on the page-level version of this fix). Primary
+  // match: the zone's own normalized key against an entry's key on the same
+  // page. Secondary, only when no entry's key matches: destination Y within
+  // OUTLINE_Y_TOLERANCE_PT of the zone's own Y.
+  const outlineByPage = new Map<number, OutlineTreeEntry[]>();
+  for (const oe of outlineEntries ?? []) {
+    if (!outlineByPage.has(oe.page)) outlineByPage.set(oe.page, []);
+    outlineByPage.get(oe.page)!.push(oe);
+  }
+  const matchOutlineEntry = (page: number, key: string, y?: number | null): OutlineTreeEntry | null => {
+    const candidates = outlineByPage.get(page);
+    if (!candidates || candidates.length === 0) return null;
+    if (key) {
+      // Variants on both sides: the zone's own heading text and the
+      // outline's bookmark title disagree, on a real sample, on whether a
+      // leading section number is part of the title at all (one has
+      // "3.2 Rivers", the other just "Rivers") -- same mismatch
+      // plannedLevel/openerMatchQuality already strip for this reason.
+      const zoneVariants = keyVariants(key);
+      const byKey = candidates.find((oe) =>
+        keyVariants(oe.key).some((ov) => zoneVariants.some((zv) => keysMatch(ov, zv))),
+      );
+      if (byKey) return byKey;
+    }
+    if (y === undefined || y === null) return null;
+    let best: OutlineTreeEntry | null = null;
+    let bestDist = Infinity;
+    for (const oe of candidates) {
+      if (oe.y === null) continue;
+      const dist = Math.abs(oe.y - y);
+      if (dist <= OUTLINE_Y_TOLERANCE_PT && dist < bestDist) { best = oe; bestDist = dist; }
+    }
+    return best;
+  };
+
   // In reading order, a heading nests under the nearest preceding heading of
   // a higher-ranked style in its chapter: its level is one below that one's.
   const levels: number[] = [];
   let stack: number[] = [];
   let chapter = -1;
+  // The level of the nearest PRECEDING zone that matched its own outline
+  // entry, reset at each chapter boundary: an unmatched zone can never
+  // out-rank (be shallower than or equal to) it -- otherwise a heading with
+  // no bookmark of its own could float above the matched section it
+  // actually belongs under, just by sharing a page or a style with it.
+  let lastMatchedLevel = chapterLevel;
   for (const e of entries) {
     const c = chapterOf(e.page);
-    if (c !== chapter) { chapter = c; stack = []; }
+    if (c !== chapter) { chapter = c; stack = []; lastMatchedLevel = chapterLevel; }
     const rank = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
     while (stack.length > 0 && stack[stack.length - 1] >= rank) stack.pop();
-    // A page the source's own outline bookmarks directly overrides the
-    // style-only guess: the outline is ground truth the style ranking has no
-    // way to see (QC T5 -- rankStyleLevels over-promoted 8 of 12 relevels
-    // relative to the source's own outline depth).
-    const outlineDepth = outlineDepthByPage?.[e.page];
-    const level = outlineDepth === undefined
-      ? chapterLevel + 1 + stack.length
-      : Math.max(chapterLevel + 1, chapterLevel + outlineDepth);
+    const styleLevel = chapterLevel + 1 + stack.length;
+    const matched = matchOutlineEntry(e.page, e.key, e.y);
+    let level: number;
+    if (matched) {
+      level = Math.max(chapterLevel + 1, chapterLevel + matched.depth);
+      lastMatchedLevel = level;
+    } else {
+      level = Math.max(styleLevel, lastMatchedLevel + 1);
+    }
     levels.push(Math.min(MAX_HEADING_LEVEL, level));
     stack.push(rank);
   }
@@ -187,17 +245,17 @@ export function planRenames(plan: HeadingPlan, state: CurrentState, styleOf?: St
   // Seam-C) has only font size to go on, and every size cluster takes a
   // level, so real minor headings sank to H6. Rank their styles instead.
   if (styleOf && plan.sourceHeadings.length === 0) {
-    const sized: Array<{ it: Item; style: HeadingStyle }> = [];
+    const sized: Array<{ it: Item; style: HeadingStyle; y: number | null }> = [];
     for (const it of items) {
       if (it.from !== 'heading' || it.target?.kind !== 'size') continue;
-      const style = styleOf(it.page, it.mcid, it.text, it.fontSize);
-      if (style) sized.push({ it, style });
+      const styled = styleOf(it.page, it.mcid, it.text, it.fontSize);
+      if (styled) { const { y, ...style } = styled; sized.push({ it, style, y }); }
     }
     const levels = rankStyleLevels(
       plan.openers.map((o) => o.page),
-      sized.map(({ it, style }) => ({ page: it.page, key: headingKey(it.text), style })),
+      sized.map(({ it, style, y }) => ({ page: it.page, key: headingKey(it.text), style, y })),
       plan.chapterLevel,
-      plan.outlineDepthByPage,
+      plan.outlineEntries,
     );
     sized.forEach(({ it }, i) => { it.target = { kind: 'size', level: levels[i] }; });
   }
@@ -319,6 +377,16 @@ function contentStyleOf(doc: PDFDocument): StyleOf {
     if (!p.content || !(fontSize > 0)) return null;
     const font = fontForMcid(p.content, mcid);
     const traits = font ? p.traits(font) : { bold: false, simple: true, family: '' };
-    return { size: fontSize, bold: traits.bold, caps: /[A-Z]/.test(text) && text === text.toUpperCase(), family: traits.family };
+    // Device-space top of the heading's own drawn content -- used only to
+    // match it to an outline destination by position when title text
+    // doesn't (rankStyleLevels's secondary match).
+    const box = locateMcidBoundingBoxes(p.content, new Set([mcid]), { allowSinglePointBoxes: true }).get(mcid);
+    return {
+      size: fontSize,
+      bold: traits.bold,
+      caps: /[A-Z]/.test(text) && text === text.toUpperCase(),
+      family: traits.family,
+      y: box ? box.maxY : null,
+    };
   };
 }
