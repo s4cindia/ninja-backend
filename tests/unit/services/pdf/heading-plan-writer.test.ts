@@ -312,14 +312,17 @@ describe('rankStyleLevels: a matching source-outline entry overrides the style g
     expect(new Set(levels).size).toBe(2);
   });
 
-  it('does not promote an unmatched heading up to a depth-0 matched entry sharing its page', () => {
-    // Same style/size, so style ranking alone would give them the same level.
-    const entries = [e(5, 'topmatch', st(16)), e(5, 'nomatch', st(16))];
-    const levels = rankStyleLevels([1], entries, 1, [oe(5, 'topmatch', 0)]);
-    expect(levels[0]).toBe(2);
-    // 'nomatch' has no outline entry of its own: it must stay below the
-    // matched heading, not float up to its level just by sharing a page.
-    expect(levels[1]).toBeGreaterThan(levels[0]);
+  it('keeps an unmatched heading at its tier\'s level even when a later, different-tier heading matches deeper', () => {
+    // 'sibling' shares 'topic''s own style/tier and has no outline entry of
+    // its own; 'detail' is a smaller, different tier, matched two levels
+    // deeper, and comes LATER in the document. Levelling is purely a
+    // function of tier membership now, not document order: 'sibling' stays
+    // at 'topic''s own level regardless of what 'detail' matches to later.
+    const entries = [e(2, 'topic', st(16)), e(3, 'sibling', st(16)), e(4, 'detail', st(12))];
+    const outline = [oe(2, 'topic', 1), oe(4, 'detail', 3)];
+    const levels = rankStyleLevels([1], entries, 1, outline);
+    expect(levels[1]).toBe(levels[0]);
+    expect(levels[2]).toBeGreaterThan(levels[1]);
   });
 });
 
@@ -347,7 +350,12 @@ describe('rankStyleLevels: a banner label in another family', () => {
       e(4, 'item', st(11, true, 'Sans')),
       e(5, 'more', st(12, true, 'Sans')),
     ], 1);
-    expect(levels).toEqual([2, 3, 3, 4, 3]);
+    // 'banner' is the lowest-ranked style tier in this chapter (aside styles
+    // always sort last), so it now sits at the deepest tier level -- H5, the
+    // tier chain's own position for it, not H3 just because nothing else had
+    // appeared between it and 'section' yet. Levelling no longer depends on
+    // where in the document a style happens to occur.
+    expect(levels).toEqual([2, 5, 3, 4, 3]);
   });
 
   it('keeps a regular style in the main family ranked by size', () => {

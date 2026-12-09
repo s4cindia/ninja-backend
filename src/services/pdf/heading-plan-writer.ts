@@ -162,34 +162,59 @@ export function rankStyleLevels(
     return best;
   };
 
-  // In reading order, a heading nests under the nearest preceding heading of
-  // a higher-ranked style in its chapter: its level is one below that one's.
-  const levels: number[] = [];
-  let stack: number[] = [];
-  let chapter = -1;
-  // The level of the nearest PRECEDING zone that matched its own outline
-  // entry, reset at each chapter boundary: an unmatched zone can never
-  // out-rank (be shallower than or equal to) it -- otherwise a heading with
-  // no bookmark of its own could float above the matched section it
-  // actually belongs under, just by sharing a page or a style with it.
-  let lastMatchedLevel = chapterLevel;
-  for (const e of entries) {
+  // Level is purely a function of a zone's STYLE TIER (the chapter + style
+  // rank already computed above) and that tier's own outline-match status --
+  // never document position. A matched zone always keeps its own entry's
+  // depth. An unmatched zone takes its tier's default: the mode of its
+  // tier's matched zones' own levels when any exist (ties break to the
+  // shallowest), else one level below the tier immediately above it in
+  // style rank, chaining the same way whether that neighbor's own level came
+  // from a match or from this same fallback. There is no cumulative
+  // document-order floor: a tier with no matches of its own is positioned
+  // strictly from its neighboring tiers, regardless of what else was matched
+  // earlier or later in the book.
+  const tierOfEntry: number[] = [];
+  const matchedLevelOfEntry: (number | null)[] = [];
+  const entriesByChapterTier = new Map<string, number[]>();
+  entries.forEach((e, i) => {
     const c = chapterOf(e.page);
-    if (c !== chapter) { chapter = c; stack = []; lastMatchedLevel = chapterLevel; }
-    const rank = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
-    while (stack.length > 0 && stack[stack.length - 1] >= rank) stack.pop();
-    const styleLevel = chapterLevel + 1 + stack.length;
+    const tier = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
+    tierOfEntry[i] = tier;
     const matched = matchOutlineEntry(e.page, e.key, e.y);
-    let level: number;
-    if (matched) {
-      level = Math.max(chapterLevel + 1, chapterLevel + matched.depth);
-      lastMatchedLevel = level;
-    } else {
-      level = Math.max(styleLevel, lastMatchedLevel + 1);
+    matchedLevelOfEntry[i] = matched
+      ? Math.min(MAX_HEADING_LEVEL, Math.max(chapterLevel + 1, chapterLevel + matched.depth))
+      : null;
+    const groupKey = `${c}|${tier}`;
+    if (!entriesByChapterTier.has(groupKey)) entriesByChapterTier.set(groupKey, []);
+    entriesByChapterTier.get(groupKey)!.push(i);
+  });
+
+  const tierDefaultLevel = new Map<string, number>();
+  for (const [c, styles] of byChapter) {
+    let prevLevel = chapterLevel;
+    for (let tier = 0; tier < styles.size; tier++) {
+      const idxs = entriesByChapterTier.get(`${c}|${tier}`) ?? [];
+      const matchedLevels = idxs
+        .map((i) => matchedLevelOfEntry[i])
+        .filter((l): l is number => l !== null);
+      let level: number;
+      if (matchedLevels.length > 0) {
+        const counts = new Map<number, number>();
+        for (const l of matchedLevels) counts.set(l, (counts.get(l) ?? 0) + 1);
+        level = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0];
+      } else {
+        level = Math.min(MAX_HEADING_LEVEL, prevLevel + 1);
+      }
+      tierDefaultLevel.set(`${c}|${tier}`, level);
+      prevLevel = level;
     }
-    levels.push(Math.min(MAX_HEADING_LEVEL, level));
-    stack.push(rank);
   }
+
+  const levels: number[] = entries.map((e, i) => {
+    if (matchedLevelOfEntry[i] !== null) return matchedLevelOfEntry[i]!;
+    const c = chapterOf(e.page);
+    return tierDefaultLevel.get(`${c}|${tierOfEntry[i]}`)!;
+  });
 
   // One level for a recurring label: its most common level, the higher one on a tie.
   const byKey = new Map<string, number[]>();
