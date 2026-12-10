@@ -343,12 +343,30 @@ class PDFTableValidator {
     const reasons: string[] = [];
     let layoutScore = 0;
 
+    // When a real /Table structure element is matched, its TRUE
+    // (ColSpan-aware) shape is the input, not the LAYOUT-detected
+    // rowCount/columnCount -- those come from text clustering and can
+    // badly undercount a table whose body cells are mostly empty (sparse
+    // visible text) or whose non-first columns are mostly RowSpan cells
+    // defined once in an earlier row (real repro: a 5-row/5-column table
+    // whose last two columns are single RowSpan=4 cells -- the visible
+    // text clusters into far fewer lines/column-positions than the real
+    // shape, which can otherwise misclassify a genuine data table as
+    // layout). See TableInfo.structureEffectiveRowCount/ColumnCount's own
+    // doc comment (structure-analyzer.service.ts).
+    const effectiveRowCount = table.structureMatched && table.structureEffectiveRowCount != null
+      ? table.structureEffectiveRowCount
+      : table.rowCount;
+    const effectiveColumnCount = table.structureMatched && table.structureEffectiveColumnCount != null
+      ? table.structureEffectiveColumnCount
+      : table.columnCount;
+
     // Single column or single row tables are likely layout tables
-    if (table.columnCount === 1) {
+    if (effectiveColumnCount === 1) {
       reasons.push('single column');
       layoutScore += 30;
     }
-    if (table.rowCount === 1) {
+    if (effectiveRowCount === 1) {
       reasons.push('single row');
       layoutScore += 30;
     }
@@ -360,7 +378,7 @@ class PDFTableValidator {
     }
 
     // Very small tables (2x2 or smaller) might be layout
-    if (table.rowCount <= 2 && table.columnCount <= 2 && !table.hasHeaderRow) {
+    if (effectiveRowCount <= 2 && effectiveColumnCount <= 2 && !table.hasHeaderRow) {
       reasons.push('small table without headers');
       layoutScore += 15;
     }
@@ -376,7 +394,7 @@ class PDFTableValidator {
     }
 
     // Large tables are usually data tables
-    if (table.rowCount >= 5 && table.columnCount >= 3) {
+    if (effectiveRowCount >= 5 && effectiveColumnCount >= 3) {
       layoutScore -= 20;
     }
 

@@ -625,6 +625,87 @@ describe('PDFTableValidator', () => {
       expect(result.issues.find(i => i.code === 'MATTERHORN-15-001')).toBeDefined();
     });
   });
+
+  describe('span-adjusted struct-tree shape overrides layout-detected rowCount/columnCount', () => {
+    it('routes the real T1 p83 shape to MATTERHORN-15-002, not 15-005 (empty body + 2 RowSpan columns undercounts the layout-detected shape)', async () => {
+      // The real repro: a 5-row/5-column table, last 2 columns are single
+      // RowSpan=4 cells defined once on row 0, every body cell otherwise
+      // empty. The LAYOUT-detected rowCount/columnCount (text clustering)
+      // badly undercount this (sparse visible text) -- simulated here as
+      // 2x2 -- but the real struct-tree shape (structureEffective*) is a
+      // genuine 5x5 data table.
+      const mockParsedPdf = createMockParsedPdf(true);
+      const table: TableInfo = {
+        ...createMockTable(83, 0, 2, 2, false, false, false),
+        structureRowCount: 5,
+        structureCellCount: 17, // 5 (row 0) + 3*4 (body rows, cols 0-2 only)
+        structureEffectiveRowCount: 5,
+        structureEffectiveColumnCount: 5,
+      };
+      const mockStructure = createMockStructure([table]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      const result = await pdfTableValidator.validate(mockParsedPdf);
+
+      expect(result.metadata.dataTables).toBe(1);
+      expect(result.metadata.layoutTables).toBe(0);
+      expect(result.issues.some(i => i.code === 'MATTERHORN-15-005')).toBe(false);
+      const issue = result.issues.find(i => i.code === 'MATTERHORN-15-002');
+      expect(issue).toBeDefined();
+      expect(issue?.severity).toBe('serious');
+    });
+
+    it('still routes a GENUINE single-row layout table to MATTERHORN-15-005 (the override does not make every table a data table)', async () => {
+      // A real decorative box: struct tree confirms it genuinely is a
+      // single row of positioned cells (no header signal at all) --
+      // structureEffective* here agrees with (not undercounts) the
+      // layout-detected shape, and detectLayoutTable must still flag it.
+      const mockParsedPdf = createMockParsedPdf(true);
+      const table: TableInfo = {
+        ...createMockTable(12, 0, 1, 3, false, false, false),
+        structureRowCount: 1,
+        structureCellCount: 3,
+        structureEffectiveRowCount: 1,
+        structureEffectiveColumnCount: 3,
+      };
+      const mockStructure = createMockStructure([table]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      const result = await pdfTableValidator.validate(mockParsedPdf);
+
+      expect(result.metadata.layoutTables).toBe(1);
+      expect(result.metadata.dataTables).toBe(0);
+      expect(result.issues.some(i => i.code === 'MATTERHORN-15-002')).toBe(false);
+      const issue = result.issues.find(i => i.code === 'MATTERHORN-15-005');
+      expect(issue).toBeDefined();
+      expect(issue?.severity).toBe('moderate');
+    });
+
+    it('still routes a GENUINE single-column layout table to MATTERHORN-15-005', async () => {
+      const mockParsedPdf = createMockParsedPdf(true);
+      const table: TableInfo = {
+        ...createMockTable(13, 0, 4, 1, false, false, false),
+        structureRowCount: 4,
+        structureCellCount: 4,
+        structureEffectiveRowCount: 4,
+        structureEffectiveColumnCount: 1,
+      };
+      const mockStructure = createMockStructure([table]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      const result = await pdfTableValidator.validate(mockParsedPdf);
+
+      expect(result.metadata.layoutTables).toBe(1);
+      expect(result.issues.some(i => i.code === 'MATTERHORN-15-002')).toBe(false);
+      expect(result.issues.find(i => i.code === 'MATTERHORN-15-005')).toBeDefined();
+    });
+  });
 });
 
 // Helper functions to create mock data
