@@ -2,6 +2,7 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFString, PDFRef } from 'pdf-
 import { pdfParserService, ParsedPDF } from './pdf-parser.service';
 import { textExtractorService, TextLine, TextBlock, TextItem, DocumentText } from './text-extractor.service';
 import { getTableTextAttribute } from './table-attributes';
+import { buildTableRowContext, collectRows, logicalWidth, type Ctx as TableRowCtx } from './table-struct-check';
 
 // detectTabularContent's minimum bar for a second (and beyond) column to
 // count as "genuinely part of the table" rather than rare incidental
@@ -218,6 +219,22 @@ export interface TableInfo {
    */
   structureRowCount?: number;
   structureCellCount?: number;
+  /**
+   * The table's TRUE row/column shape, reusing table-struct-check.ts's own
+   * ColSpan-aware collectRows/logicalWidth (not reimplemented here) --
+   * structureRowCount/structureCellCount above are a running TOTAL across
+   * all rows and don't expose per-row width, so they can't tell "every row
+   * is really 5 columns wide once RowSpan from an earlier row is counted"
+   * from "this table really only has 3 columns". detectLayoutTable
+   * (pdf-table.validator.ts) uses these in place of the LAYOUT-detected
+   * rowCount/columnCount for a structureMatched table, since the layout
+   * clustering those come from can badly undercount a table whose body
+   * cells are mostly empty (sparse visible text) or whose columns are
+   * mostly RowSpan cells defined once in an earlier row. Set only when
+   * structureMatched and the struct tree has at least one real row.
+   */
+  structureEffectiveRowCount?: number;
+  structureEffectiveColumnCount?: number;
   /**
    * Set only when structureRowCount/structureCellCount indicate a trivial
    * (<=1 row, <=1 cell) real match: whether the LAYOUT-detected content
@@ -1345,6 +1362,10 @@ class StructureAnalyzerService {
 
   private async enhanceTablesFromTags(parsedPdf: ParsedPDF, tables: TableInfo[]): Promise<void> {
     const pageMap = this.buildPageRefMap(parsedPdf.pdfLibDoc);
+    // Built once (RoleMap + page-ref lookups are whole-document, read-only
+    // data), then reused for every /Table match below -- see
+    // TableInfo.structureEffectiveRowCount/ColumnCount's own doc comment.
+    const rowCtx = buildTableRowContext(parsedPdf.pdfLibDoc);
     const unmatchedTableQueues = new Map<number, TableInfo[]>();
     
     for (const table of tables) {
@@ -1375,7 +1396,7 @@ class StructureAnalyzerService {
             // tree root, and a fabricated "page 1" default is exactly the
             // bug resolveTablePageNumber's currentPage fallback exists to
             // avoid for /Table elements (see its doc comment).
-            await this.findTaggedTables(structTreeRoot, parsedPdf.pdfLibDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, null);
+            await this.findTaggedTables(structTreeRoot, parsedPdf.pdfLibDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, null, rowCtx);
           }
         }
       }
@@ -1403,7 +1424,8 @@ class StructureAnalyzerService {
     unmatchedTableQueues: Map<number, TableInfo[]>,
     globalQueue: TableInfo[],
     perPageTableIndex: Map<number, number>,
-    currentPage: number | null
+    currentPage: number | null,
+    rowCtx: TableRowCtx
   ): Promise<void> {
     try {
       const typeRef = node.get(PDFName.of('S'));
@@ -1456,6 +1478,20 @@ class StructureAnalyzerService {
 
             await this.checkTableHeaders(node, pdfDoc, matchingTable);
 
+            // Reuses table-struct-check.ts's own ColSpan-aware row collection
+            // and width computation (not reimplemented here) -- see
+            // TableInfo.structureEffectiveRowCount/ColumnCount's doc comment.
+            try {
+              const structRows = collectRows(rowCtx, node, pageNumber);
+              const nonEmptyRows = structRows.filter(r => r.length > 0);
+              if (nonEmptyRows.length > 0) {
+                matchingTable.structureEffectiveRowCount = nonEmptyRows.length;
+                matchingTable.structureEffectiveColumnCount = Math.max(...nonEmptyRows.map(logicalWidth));
+              }
+            } catch (err) {
+              console.warn('Failed to compute effective table shape:', err instanceof Error ? err.message : 'Unknown error');
+            }
+
             // See isGenuinelyTabularDespiteTrivialMatch's own doc comment:
             // only meaningful (and only worth the extra pass) when the real
             // match itself turned out trivial. Skipped for a pageReassigned
@@ -1483,11 +1519,11 @@ class StructureAnalyzerService {
         for (let i = 0; i < kids.size(); i++) {
           const kid = kids.get(i);
           if (kid instanceof PDFDict) {
-            await this.findTaggedTables(kid, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber);
+            await this.findTaggedTables(kid, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber, rowCtx);
           } else {
             const resolved = pdfDoc.context.lookup(kid);
             if (resolved instanceof PDFDict) {
-              await this.findTaggedTables(resolved, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber);
+              await this.findTaggedTables(resolved, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber, rowCtx);
             }
           }
         }
@@ -1499,7 +1535,7 @@ class StructureAnalyzerService {
         // which does count it.
         const resolved = kids instanceof PDFRef ? pdfDoc.context.lookup(kids) : kids;
         if (resolved instanceof PDFDict) {
-          await this.findTaggedTables(resolved, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber);
+          await this.findTaggedTables(resolved, pdfDoc, pageMap, unmatchedTableQueues, globalQueue, perPageTableIndex, pageNumber, rowCtx);
         }
       }
     } catch (err) {

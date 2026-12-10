@@ -34,6 +34,7 @@ import {
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
+import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
@@ -637,42 +638,6 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * The most common value in a list of numbers, or null if the highest
-   * frequency is tied between two or more distinct values -- CodeRabbit
-   * finding on PR #560, confirmed real: the first version of this picked
-   * the first-seen value on a tie (e.g. [1,1,3,3] -> 1), which for a table
-   * with an equal number of caption-shaped and header-shaped rows could
-   * pick the WRONG one with no real basis to prefer either. A genuine
-   * tie means this proxy has no real answer -- callers must fail rather
-   * than guess, same "bail rather than guess" discipline as everywhere
-   * else in this class.
-   *
-   * Used by fixSimpleTableHeaders as a self-contained, struct-tree-only
-   * proxy for "how many columns does this table actually have" -- most
-   * rows in a real table are genuine data rows sharing the same real cell
-   * count, so their mode is a robust stand-in for columnCount without
-   * needing any layout/pdfjs data at apply time.
-   */
-  private modeOf(values: number[]): number | null {
-    const counts = new Map<number, number>();
-    let best: number | null = null;
-    let bestCount = 0;
-    let tied = false;
-    for (const v of values) {
-      const c = (counts.get(v) ?? 0) + 1;
-      counts.set(v, c);
-      if (c > bestCount) {
-        bestCount = c;
-        best = v;
-        tied = false;
-      } else if (c === bestCount && v !== best) {
-        tied = true;
-      }
-    }
-    return tied ? null : best;
-  }
-
-  /**
    * Every real TR under a table, in true document order -- a single
    * traversal of the table's own `/K` array, recursing into THead/TBody/
    * TFoot children exactly where they appear rather than grouping all rows
@@ -703,37 +668,40 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * Read-only core of fixSimpleTableHeaders' own row-finding logic: does
-   * one of the first `maxLeadingRowsToSkip` TR rows match this table's
-   * modal (most common non-zero) cell count? Extracted so both the writer
-   * (mutation) and canFixSimpleTableHeaders (suggestion-time eligibility
-   * probe, read-only) ask the SAME question against the SAME struct-tree
-   * data, instead of two independently-maintained copies that can drift.
-   * The discriminated failure `reason` lets fixSimpleTableHeaders keep
-   * reporting its own specific, pre-existing error messages for each
-   * distinct "refuse rather than guess" case, rather than collapsing them
-   * into one generic message. Never throws.
+   * Read-only core of fixSimpleTableHeaders' own row-finding logic: which
+   * of the first `maxLeadingRowsToSkip` TR rows has the table's full
+   * span-adjusted (ColSpan-aware) width? Reuses table-struct-check.ts's
+   * own row-collection and picking logic (collectRows/pickHeaderRowIndex)
+   * instead of a second, independent implementation -- a raw per-row
+   * cell-count MODE (the previous approach here) picks the WRONG row
+   * whenever an earlier row holds RowSpan cells a later row doesn't
+   * repeat (real repro: a table where row 0 has 5 real cells, 2 of them
+   * RowSpan=4, and every body row has only 3 -- the mode is 3, matching a
+   * body row, not row 0). Extracted so both the writer (mutation) and
+   * canFixSimpleTableHeaders (suggestion-time eligibility probe,
+   * read-only) ask the SAME question against the SAME struct-tree data.
+   * Never throws.
    */
   private detectTableHeaderRow(
     doc: PDFDocument,
     table: PDFDict,
+    rowCtx: TableRowCtx,
     maxLeadingRowsToSkip = 4,
   ):
-    | { ok: true; headerRowIndex: number; rows: Array<{ dict: PDFDict; ref: PDFRef }>; cellCount: number }
-    | { ok: false; reason: 'no-rows' | 'tie' | 'no-regular-row'; rows: Array<{ dict: PDFDict; ref: PDFRef }>; mode: number | null } {
-    const rows = this.collectAllRows(doc, table);
-    if (rows.length === 0) return { ok: false, reason: 'no-rows', rows, mode: null };
-
-    const cellCounts = rows.map(row =>
-      this.findAllChildren(doc, row.dict, 'TD').length + this.findAllChildren(doc, row.dict, 'TH').length
-    );
-    const mode = this.modeOf(cellCounts.filter(c => c > 0));
-    if (mode === null) return { ok: false, reason: 'tie', rows, mode: null };
-
-    for (let i = 0; i < Math.min(rows.length, maxLeadingRowsToSkip); i++) {
-      if (cellCounts[i] === mode) return { ok: true, headerRowIndex: i, rows, cellCount: mode };
+    | { ok: true; headerRowIndex: number; rows: StructTableCell[][]; width: number }
+    | { ok: false; reason: 'no-rows' | 'no-regular-row'; rows: StructTableCell[][] } {
+    const pageRef = this.resolveElementPageRef(doc, table);
+    const page = pageRef ? rowCtx.pageByRef.get(pageRef.toString()) ?? null : null;
+    const rows = collectRows(rowCtx, table, page);
+    if (rows.length === 0 || rows.every(r => r.length === 0)) {
+      return { ok: false, reason: 'no-rows', rows };
     }
-    return { ok: false, reason: 'no-regular-row', rows, mode };
+
+    const headerRowIndex = pickHeaderRowIndex(rows, maxLeadingRowsToSkip);
+    if (headerRowIndex === null) {
+      return { ok: false, reason: 'no-regular-row', rows };
+    }
+    return { ok: true, headerRowIndex, rows, width: logicalWidth(rows[headerRowIndex]) };
   }
 
   /**
@@ -758,25 +726,26 @@ export class PdfStructureWriterService {
    *
    * `maxColumns` enforces the SAME simple-table size boundary the caller
    * already applies against TableInfo.columnCount, but re-checked against
-   * the struct tree's OWN detected row cell count -- CodeRabbit finding on
-   * this same PR, confirmed real: layout extraction undercounting a wide
-   * table (e.g. TableInfo says 5 columns when the struct tree's real modal
-   * row has 8) would otherwise let this probe wrongly approve a table
-   * above the intended complexity ceiling, since detectTableHeaderRow alone
-   * only asks "is there a regular row", never "how wide is it".
+   * the struct tree's OWN span-adjusted header-row width -- CodeRabbit
+   * finding on this same PR, confirmed real: layout extraction
+   * undercounting a wide table (e.g. TableInfo says 5 columns when the
+   * struct tree's real header row is 8 wide) would otherwise let this
+   * probe wrongly approve a table above the intended complexity ceiling,
+   * since detectTableHeaderRow alone only asks "is there a regular row",
+   * never "how wide is it".
    *
    * Never mutates the document. Returns false for anything
    * fixSimpleTableHeaders would itself refuse to guess on (no structure
-   * tree, no matching table, no regular row shape, a genuine tie) --
-   * exactly the same refusals, since it calls the identical detection core.
+   * tree, no matching table, no regular row shape) -- exactly the same
+   * refusals, since it calls the identical detection core.
    */
   canFixSimpleTableHeaders(doc: PDFDocument, elementId: string | undefined, maxColumns: number): boolean {
     const structRoot = this.getStructTreeRoot(doc);
     if (!structRoot) return false;
     const target = this.findTargetTable(doc, structRoot, elementId);
     if (!target) return false;
-    const detection = this.detectTableHeaderRow(doc, target.dict);
-    return detection.ok && detection.cellCount <= maxColumns;
+    const detection = this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc));
+    return detection.ok && detection.width <= maxColumns;
   }
 
   /** Find all direct children of parent with the given tag type. */
@@ -5154,6 +5123,9 @@ export class PdfStructureWriterService {
     }
 
     const MAX_LEADING_ROWS_TO_SKIP = 4;
+    // Built once for the whole batch (RoleMap + page-ref lookups are
+    // whole-document, read-only data) -- not per issue.
+    const rowCtx = buildTableRowContext(doc);
     const results: FixResult[] = [];
 
     for (const issue of issues) {
@@ -5169,12 +5141,11 @@ export class PdfStructureWriterService {
         }
         const table = target.dict;
 
-        const detection = this.detectTableHeaderRow(doc, table, MAX_LEADING_ROWS_TO_SKIP);
+        const detection = this.detectTableHeaderRow(doc, table, rowCtx, MAX_LEADING_ROWS_TO_SKIP);
         if (!detection.ok) {
           const errorByReason: Record<typeof detection.reason, string> = {
             'no-rows': 'Target table has no TR row to promote headers on',
-            'tie': 'No single typical row shape -- row cell counts are evenly split, refusing to guess',
-            'no-regular-row': `No row within the first ${MAX_LEADING_ROWS_TO_SKIP} matches this table's typical (${detection.mode}-cell) row shape`,
+            'no-regular-row': `No row within the first ${MAX_LEADING_ROWS_TO_SKIP} has the table's full (span-adjusted) column width -- refusing to guess which row is the header`,
           };
           results.push({
             issueId: issue.id, success: false,
@@ -5186,12 +5157,10 @@ export class PdfStructureWriterService {
         const { headerRowIndex, rows } = detection;
         const headerRow = rows[headerRowIndex];
 
-        // Count all cells (TD + TH) to determine complexity
-        const tds = this.findAllChildren(doc, headerRow.dict, 'TD');
-        const ths = this.findAllChildren(doc, headerRow.dict, 'TH');
-        const totalCells = tds.length + ths.length;
+        const tds = headerRow.filter(c => c.role === 'TD');
+        const ths = headerRow.filter(c => c.role === 'TH');
 
-        if (totalCells === 0) {
+        if (tds.length === 0 && ths.length === 0) {
           results.push({
             issueId: issue.id, success: false,
             before: 'unknown', after: 'unknown',
@@ -5208,7 +5177,7 @@ export class PdfStructureWriterService {
           // one, and this used to report false "success" without ever
           // checking. writeScopeAttribute is idempotent (creates or
           // replaces), safe to call unconditionally.
-          for (const th of ths) this.writeScopeAttribute(doc, th.ref, 'Column');
+          for (const th of ths) { if (th.ref) this.writeScopeAttribute(doc, th.ref, 'Column'); }
           results.push({
             issueId: issue.id,
             success: true,
@@ -5220,16 +5189,44 @@ export class PdfStructureWriterService {
 
         let fixedCellCount = 0;
         for (const td of tds) {
+          if (!td.ref) continue;
           this.renameElement(doc, td.ref, 'TH');
           this.writeScopeAttribute(doc, td.ref, 'Column');
           fixedCellCount++;
+        }
+        for (const th of ths) { if (th.ref) this.writeScopeAttribute(doc, th.ref, 'Column'); }
+
+        // Column promotion: reuses table-struct-check.ts's own
+        // label/marks-only column heuristic (pickHeaderColumn) -- the
+        // SAME decision planTableHeaders makes for its own (always row-0)
+        // case, not a second implementation, generalized to this row's
+        // own headerRowIndex (not always 0 here -- see
+        // pickHeaderRowIndex's own doc comment). dataRows comes back from
+        // pickHeaderColumn itself (trailing full-width note row(s)
+        // already excluded) rather than re-sliced here, so promotion acts
+        // on exactly the rows the decision was based on.
+        let fixedColCells = 0;
+        const columnPlan = pickHeaderColumn(rows, headerRowIndex);
+        if (columnPlan.headerColumn) {
+          for (const row of columnPlan.dataRows) {
+            const first = row[0];
+            if (!first || first.colIndex !== 0 || !first.ref) continue;
+            if (first.role === 'TD') {
+              this.renameElement(doc, first.ref, 'TH');
+              this.writeScopeAttribute(doc, first.ref, 'Row');
+              fixedColCells++;
+            } else if (first.role === 'TH') {
+              this.writeScopeAttribute(doc, first.ref, 'Row');
+            }
+          }
         }
 
         results.push({
           issueId: issue.id,
           success: true,
           before: `Row ${headerRowIndex} cells tagged as TD`,
-          after: `Promoted ${fixedCellCount} TD cell(s) at row ${headerRowIndex} to TH with scope="Column"`,
+          after: `Promoted ${fixedCellCount} TD cell(s) at row ${headerRowIndex} to TH with scope="Column"` +
+            (fixedColCells > 0 ? `, ${fixedColCells} first-column cell(s) to TH with scope="Row"` : ''),
         });
       } catch (err) {
         results.push({

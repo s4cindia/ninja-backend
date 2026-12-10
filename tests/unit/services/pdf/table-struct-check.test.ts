@@ -24,6 +24,7 @@ import { attributeDicts, getTableAttribute, getTableTextAttribute, setTableAttri
 import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
+import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
@@ -222,6 +223,83 @@ describe('applyTableStructHeaders', () => {
   });
 });
 
+describe('fixSimpleTableHeaders (pdf-structure-writer.service.ts) reuses the span-adjusted picker', () => {
+  function issueFor(elementId: string): AuditIssue {
+    return {
+      id: `issue-${elementId}`,
+      source: 'pdf-table',
+      severity: 'serious',
+      code: 'MATTERHORN-15-002',
+      message: 'Data table has no headers',
+      wcagCriteria: ['1.3.1'],
+      location: elementId,
+      suggestion: 'Add header row using TH tags',
+      category: 'table-headers',
+      element: elementId,
+    } as AuditIssue;
+  }
+
+  it('real T1 p83 shape: promotes row 0 to TH Scope=Column and first-column labels to TH Scope=Row, not the modal (body-row) shape', async () => {
+    // Row 0: 5 cells -- cols 3-4 each a RowSpan=4 cell, defined once on
+    // row 0 and not repeated on any body row (the real page-83 shape).
+    // Body rows 1-4: 3 cells each (cols 0-2), cols 1-2 empty. Raw per-row
+    // cell count is [5,3,3,3,3] -- mode is 3 (a body row), which the OLD
+    // modal-count picker would have wrongly promoted; the span-adjusted
+    // width picker correctly identifies row 0 (width 5, the table's true
+    // column count) instead.
+    const rows = [
+      ['Category', 'Jan', 'Feb', 'Total A', 'Total B'],
+      ['Housing', '', ''],
+      ['Food', '', ''],
+      ['Transport', '', ''],
+      ['Other', '', ''],
+    ];
+    const { doc, cells } = await build({
+      rows,
+      cellA: { '0,3': { RowSpan: 4 }, '0,4': { RowSpan: 4 } },
+    });
+
+    const results = pdfStructureWriterService.fixSimpleTableHeaders(doc, [issueFor('table_p1_0')]);
+
+    expect(results[0].success).toBe(true);
+    expect(results[0].after).toContain('at row 0');
+    expect(results[0].after).toContain('first-column cell');
+
+    // Row 0 -> TH, Scope=Column, for all 5 cells (including the 2
+    // RowSpan cells -- RowSpan attribute survival is a separate, already
+    // pre-existing writeScopeAttribute gap, not asserted here).
+    for (const cell of cells[0]) {
+      expect(cell.get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+      expect(getTableAttribute(doc, cell, 'Scope')).toEqual(PDFName.of('Column'));
+    }
+
+    // Body rows: col 0 -> TH Scope=Row (real letter label); cols 1-2
+    // (empty, data-only) stay TD, untouched.
+    for (const row of cells.slice(1)) {
+      expect(row[0].get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+      expect(getTableAttribute(doc, row[0], 'Scope')).toEqual(PDFName.of('Row'));
+      for (const cell of row.slice(1)) {
+        expect(cell.get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+        expect(getTableAttribute(doc, cell, 'Scope')).toBeUndefined();
+      }
+    }
+  });
+
+  it('prose table (no RowSpan, no empty body): promotes row 0 only -- no column promotion', async () => {
+    const { doc, cells } = await build({ rows: PROSE });
+
+    const results = pdfStructureWriterService.fixSimpleTableHeaders(doc, [issueFor('table_p1_0')]);
+
+    expect(results[0].success).toBe(true);
+    expect(results[0].after).toContain('at row 0');
+    expect(results[0].after).not.toContain('first-column cell');
+    for (const cell of cells[0]) {
+      expect(cell.get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+    }
+    expect(cells[1][0].get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+  });
+});
+
 describe('table attributes and Summary', () => {
   it('writes Summary into the /Table-owner attribute and keeps an inline Layout attribute dict', async () => {
     const { doc, table, tableRef } = await build({ rows: PROSE, tableA: 'inline-layout' });
@@ -286,6 +364,24 @@ describe('pdfTableStructValidator', () => {
     ] as AuditIssue[];
     const { issues } = await pdfTableStructValidator.validate(parsed(doc), existing);
     expect(issues.map((i) => i.code)).toEqual([TABLE_STRUCT_SUMMARY_MISSING_CODE]);
+  });
+
+  it('does NOT skip no-headers for a table the layout validator already flagged MATTERHORN-15-005 (that fixer never promotes headers)', async () => {
+    // MATTERHORN-15-005's own fixer (markTableAsArtifact) only ever marks
+    // a table decorative -- it never promotes headers -- so unlike
+    // MATTERHORN-15-002 above, it must NOT suppress this table's own
+    // no-headers check. Real repro: a genuinely tabular table that the
+    // layout classifier mis-routed to -15-005 still needs its headers
+    // fixed via table-struct-check.ts, since -15-005's own fix leaves it
+    // headerless. SUMMARY_OWNING_CODES is untouched (still contains
+    // MATTERHORN-15-005 -- out of scope for this change), so the summary
+    // check alone stays suppressed.
+    const { doc } = await build({ rows: PROSE });
+    const existing = [
+      { id: 'pdf-table-1', source: 'pdf-table', severity: 'moderate', code: 'MATTERHORN-15-005', message: '', element: 'table_p1_0' },
+    ] as AuditIssue[];
+    const { issues } = await pdfTableStructValidator.validate(parsed(doc), existing);
+    expect(issues.map((i) => i.code)).toEqual([TABLE_STRUCT_NO_HEADERS_CODE]);
   });
 });
 

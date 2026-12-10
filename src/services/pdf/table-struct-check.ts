@@ -83,12 +83,22 @@ const MAX_CAPTION_CHARS = 300;
 const MARK_OR_NUMBER_RE = /^[\s\d.,%$€£¥+\-–—()/:]*$/;
 const MAX_MARK_CHARS = 3;
 
-type Ctx = {
+export type Ctx = {
   doc: PDFDocument;
   roleMap: Map<string, string>;
   pageByRef: Map<string, number>;
   contentCache: Map<number, string | null>;
 };
+
+/** A fresh Ctx for a single table lookup, without findStructTables' own full-document walk. */
+export function buildTableRowContext(doc: PDFDocument): Ctx {
+  const pageByRef = new Map<string, number>();
+  doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
+  const rootRaw = doc.catalog.get(PDFName.of('StructTreeRoot'));
+  const root = rootRaw ? doc.context.lookup(rootRaw) : undefined;
+  const roleMap = root instanceof PDFDict ? readRoleMap(doc, root) : new Map<string, string>();
+  return { doc, roleMap, pageByRef, contentCache: new Map() };
+}
 
 function lookup(doc: PDFDocument, obj: PDFObject | undefined): PDFObject | undefined {
   return obj instanceof PDFRef ? doc.context.lookup(obj) : obj;
@@ -118,7 +128,7 @@ function resolveRole(ctx: Ctx, raw: string): string {
   return name;
 }
 
-function readRoleMap(doc: PDFDocument, root: PDFDict): Map<string, string> {
+export function readRoleMap(doc: PDFDocument, root: PDFDict): Map<string, string> {
   const out = new Map<string, string>();
   const rm = lookup(doc, root.get(PDFName.of('RoleMap')));
   if (!(rm instanceof PDFDict)) return out;
@@ -198,7 +208,8 @@ function colSpanOf(ctx: Ctx, cell: PDFDict): number {
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
 }
 
-function collectRows(ctx: Ctx, table: PDFDict, page: number | null): StructTableCell[][] {
+/** Every TR under `table` (direct, or nested in THead/TBody/TFoot), with colSpan-aware colIndex and cell text. */
+export function collectRows(ctx: Ctx, table: PDFDict, page: number | null): StructTableCell[][] {
   const rows: StructTableCell[][] = [];
   const visitRowContainer = (node: PDFDict, depth: number): void => {
     for (const kid of kids(ctx.doc, node)) {
@@ -344,8 +355,38 @@ export function findStructTables(doc: PDFDocument): StructTable[] {
   return tables;
 }
 
-function logicalWidth(row: StructTableCell[]): number {
+export function logicalWidth(row: StructTableCell[]): number {
   return row.reduce((w, c) => w + c.colSpan, 0);
+}
+
+/**
+ * Picks the header-row index for a table with no TH, by span-adjusted
+ * (ColSpan-aware) width rather than raw per-row cell count -- a row's
+ * logicalWidth can disagree with its raw cell count whenever an EARLIER
+ * row holds RowSpan cells this row doesn't repeat (the real repro: a
+ * table where row 0 has 5 real cells, 2 of them RowSpan=4, and every body
+ * row has only 3 real cells -- a raw-count mode would wrongly match a
+ * body row). Also the single shared picker used by both
+ * fixSimpleTableHeaders (pdf-structure-writer.service.ts) and
+ * planTableHeaders below -- deliberately ONE implementation, not two kept
+ * in sync by hand.
+ *
+ * Searches only the first `maxLeadingRowsToSkip` rows for the first whose
+ * logicalWidth equals the table's own max logicalWidth across ALL
+ * non-empty rows (the table's true column count) -- the same leading-rows
+ * bound fixSimpleTableHeaders has always used (real data: most genuine
+ * header rows sit within the first few rows; a later row is never
+ * considered a header candidate, however wide). Returns null when no row
+ * in range matches -- refuses rather than guesses.
+ */
+export function pickHeaderRowIndex(rows: StructTableCell[][], maxLeadingRowsToSkip = 4): number | null {
+  const nonEmpty = rows.filter((r) => r.length > 0);
+  if (nonEmpty.length === 0) return null;
+  const width = Math.max(...nonEmpty.map(logicalWidth));
+  for (let i = 0; i < Math.min(rows.length, maxLeadingRowsToSkip); i++) {
+    if (rows[i].length > 0 && logicalWidth(rows[i]) === width) return i;
+  }
+  return null;
 }
 
 /**
@@ -363,11 +404,14 @@ function logicalWidth(row: StructTableCell[]): number {
  * under row and column labels. A table of prose cells never qualifies: there
  * column 0 is as likely to be data as a label.
  */
-/** Non-empty rows, the table's logical width, and its data rows (row 0 and trailing full-width notes excluded). */
-function headerAndDataRows(table: StructTable): { rows: StructTableCell[][]; width: number; dataRows: StructTableCell[][] } {
-  const rows = table.rows.filter((r) => r.length > 0);
+/** Non-empty rows, the table's logical width, and the data rows below `headerRowIndex` (trailing full-width notes excluded). */
+function headerAndDataRows(
+  allRows: StructTableCell[][],
+  headerRowIndex = 0,
+): { rows: StructTableCell[][]; width: number; dataRows: StructTableCell[][] } {
+  const rows = allRows.filter((r) => r.length > 0);
   const width = rows.length > 0 ? Math.max(...rows.map(logicalWidth)) : 0;
-  let dataRows = rows.slice(1);
+  let dataRows = rows.slice(headerRowIndex + 1);
   while (dataRows.length > 0) {
     const last = dataRows[dataRows.length - 1];
     if (last.length === 1 && last[0].colSpan >= width && width > 1) dataRows = dataRows.slice(0, -1);
@@ -376,14 +420,30 @@ function headerAndDataRows(table: StructTable): { rows: StructTableCell[][]; wid
   return { rows, width, dataRows };
 }
 
-export function planTableHeaders(table: StructTable): HeaderPlan | null {
-  const { rows, width, dataRows } = headerAndDataRows(table);
-  if (rows.length < 2) return null;
-  if (dataRows.length === 0) return null;
-
-  const header = rows[0];
-  const headerRow = logicalWidth(header) === width && header.every((c) => c.text.trim().length > 0);
-  if (!headerRow) return null;
+/**
+ * Whether the first column is ALSO a header column, given the rows below
+ * `headerRowIndex` are the real data rows: every one starts with a text
+ * label and every other data cell is a mark or a number (at most a few
+ * characters) -- a matrix such as T1's SWOT Table 6.1, whose cells are
+ * ticks under row and column labels. A table of prose cells never
+ * qualifies: there column 0 is as likely to be data as a label. The one
+ * shared implementation planTableHeaders and fixSimpleTableHeaders
+ * (pdf-structure-writer.service.ts) both call, generalized to an
+ * arbitrary header-row index since fixSimpleTableHeaders' own header row
+ * is not always row 0 (see pickHeaderRowIndex's own doc comment).
+ *
+ * Returns the resolved `dataRows` alongside the verdict so a caller that
+ * promotes column 0 acts on the EXACT rows this decision was based on
+ * (trailing full-width note row(s) already excluded), instead of
+ * re-deriving "what are the data rows" a second time and risking it
+ * disagreeing with the rows actually checked here.
+ */
+export function pickHeaderColumn(
+  rows: StructTableCell[][],
+  headerRowIndex: number,
+): { headerColumn: boolean; dataRows: StructTableCell[][] } {
+  const { width, dataRows } = headerAndDataRows(rows, headerRowIndex);
+  if (dataRows.length === 0) return { headerColumn: false, dataRows };
 
   const labelled = dataRows.every((r) => r[0] && r[0].colIndex === 0 && /\p{L}/u.test(r[0].text));
   const others = dataRows.flatMap((r) => r.slice(1));
@@ -393,7 +453,22 @@ export function planTableHeaders(table: StructTable): HeaderPlan | null {
       const t = c.text.trim();
       return t.length <= MAX_MARK_CHARS || MARK_OR_NUMBER_RE.test(t);
     });
-  return { headerRow: true, headerColumn: width > 1 && labelled && marksOnly };
+  return { headerColumn: width > 1 && labelled && marksOnly, dataRows };
+}
+
+export function planTableHeaders(table: StructTable): HeaderPlan | null {
+  const { rows, dataRows } = headerAndDataRows(table.rows, 0);
+  if (rows.length < 2) return null;
+  if (dataRows.length === 0) return null;
+
+  // Row 0 only (maxLeadingRowsToSkip=1) -- this planner, unlike
+  // fixSimpleTableHeaders, has never considered a later row a header
+  // candidate, only whether row 0 itself qualifies.
+  if (pickHeaderRowIndex(rows, 1) !== 0) return null;
+  const header = rows[0];
+  if (!header.every((c) => c.text.trim().length > 0)) return null;
+
+  return { headerRow: true, headerColumn: pickHeaderColumn(rows, 0).headerColumn };
 }
 
 export interface TableStructFixOutcome {
@@ -428,7 +503,7 @@ export function applyTableStructHeaders(doc: PDFDocument, elementId: string | un
     return { success: false, before: 'no header cells', after: 'unchanged', error: 'Table shape gives no safe basis for choosing header cells' };
   }
 
-  const { rows, dataRows } = headerAndDataRows(table);
+  const { rows, dataRows } = headerAndDataRows(table.rows);
   let promoted = 0;
   for (const cell of rows[0]) {
     promote(doc, cell, 'Column');

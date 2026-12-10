@@ -29,11 +29,18 @@ import {
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
 } from '../table-struct-check';
 
-/** Layout-path codes that already own a table's header/structure fix. */
+/**
+ * Layout-path codes that already own a table's header/structure fix.
+ * Deliberately excludes MATTERHORN-15-005: that code's own fixer only
+ * ever marks a table as a decorative Artifact (pdf-structure-writer.
+ * service.ts) and never promotes headers, so it must not suppress this
+ * validator's own TABLE-STRUCT-NO-HEADERS check -- a table wrongly
+ * classified as layout-only by the older path previously lost its only
+ * chance at a real header fix this way.
+ */
 const HEADER_OWNING_CODES = new Set([
   'MATTERHORN-15-001',
   'MATTERHORN-15-002',
-  'MATTERHORN-15-005',
   'TABLE-LAYOUT-UNTAGGED',
   'TABLE-HEADERS-INCOMPLETE',
   'TABLE-ACCESSIBILITY',
