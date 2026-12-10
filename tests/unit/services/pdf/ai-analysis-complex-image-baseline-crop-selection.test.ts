@@ -164,7 +164,10 @@ describe('dispatchIssue -> draftComplexImageBaseline: crop vs. raw image selecti
       buildIssue(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'doc.pdf', async () => undefined
     );
 
-    expect(visionSpy).toHaveBeenCalledTimes(1);
-    expect(visionSpy.mock.calls[0][0]).toBe(RAW_IMAGE_BASE64);
+    // 2 calls, not 1: no struct elements at all means no tagged overlaid
+    // labels, so option 2 rule 2's vision-based label-detection fallback
+    // (call 0) runs once before the real drafting attempt (call 1).
+    expect(visionSpy).toHaveBeenCalledTimes(2);
+    expect(visionSpy.mock.calls[1][0]).toBe(RAW_IMAGE_BASE64);
   });
 });

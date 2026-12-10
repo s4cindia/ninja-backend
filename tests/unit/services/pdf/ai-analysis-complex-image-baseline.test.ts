@@ -105,9 +105,14 @@ describe('analyzeAltText: short-alt baseline for MANUAL_IF_COMPLEX_IMAGE_TYPES (
     await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
 
     expect(textOnlySpy).not.toHaveBeenCalled();
-    expect(visionSpy).toHaveBeenCalledTimes(1);
-    expect(visionSpy.mock.calls[0][0]).toBe(IMAGE.base64);
-    expect(visionSpy.mock.calls[0][1]).toBe(IMAGE.mimeType);
+    // 2 calls, not 1: docWithNoCaption() has no tagged overlaid labels, so
+    // option 2 rule 2's vision-based label-detection fallback (call 0) runs
+    // once before the real drafting attempt (call 1) -- see
+    // detectVisibleLabelsFromImage's own call site in draftComplexImageBaseline.
+    expect(visionSpy).toHaveBeenCalledTimes(2);
+    const draftingCall = visionSpy.mock.calls[1];
+    expect(draftingCall[0]).toBe(IMAGE.base64);
+    expect(draftingCall[1]).toBe(IMAGE.mimeType);
   });
 
   it('real bug regression (2026-11-26): rejects a drafted alt with no word overlap with real overlaid labels drawn in the figure', async () => {
@@ -166,7 +171,10 @@ describe('analyzeAltText: short-alt baseline for MANUAL_IF_COMPLEX_IMAGE_TYPES (
 
     await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
 
-    expect(spy.mock.calls[0][2] as string).toContain('longDescription');
+    // calls[0] is option 2 rule 2's vision-based label-detection fallback
+    // (docWithNoCaption() has no tagged overlaid labels); calls[1] is the
+    // real drafting prompt this test is actually about.
+    expect(spy.mock.calls[1][2] as string).toContain('longDescription');
   });
 
   it('falls back to guidance-only (no auto-apply) when the drafted short alt is a bare generic placeholder', async () => {
