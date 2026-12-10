@@ -13,9 +13,12 @@ import { writePageContent } from '../../../../src/services/pdf/pdf-content-strea
 import {
   applyTableStructHeaders,
   applyTableStructSummary,
+  applyTrailingSourceNoteMove,
   findStructTables,
   planTableHeaders,
   planTableStructSuggestion,
+  planTrailingSourceNoteMove,
+  sourceNoteCell,
   tableStructElementId,
   TABLE_STRUCT_NO_HEADERS_CODE,
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
@@ -220,6 +223,130 @@ describe('applyTableStructHeaders', () => {
     const { doc } = await build({ rows: PROSE });
     expect(applyTableStructHeaders(doc, 'table-struct_r99999').success).toBe(false);
     expect(applyTableStructHeaders(doc, 'table_p1_0').success).toBe(false);
+  });
+});
+
+describe('applyTrailingSourceNoteMove (F-16)', () => {
+  it('sourceNoteCell: a single-cell row matching the pattern qualifies', async () => {
+    const rows = [...MATRIX, ['Adapted from a 2019 industry survey']];
+    const { doc } = await build({ rows });
+    const [t] = findStructTables(doc);
+    const width = Math.max(...t.rows.map((r) => r.reduce((w, c) => w + c.colSpan, 0)));
+    const last = t.rows[t.rows.length - 1];
+    expect(last).toHaveLength(1);
+    expect(sourceNoteCell(last, width)?.text).toBe('Adapted from a 2019 industry survey');
+  });
+
+  it('sourceNoteCell: a single non-empty full-width cell among empty siblings qualifies', async () => {
+    const rows = [...MATRIX, ['Source: company records', '', '', '', '']];
+    const { doc } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
+    const [t] = findStructTables(doc);
+    const noteRow = t.rows[t.rows.length - 1];
+    expect(noteRow).toHaveLength(5);
+    expect(sourceNoteCell(noteRow, 5)?.text).toBe('Source: company records');
+  });
+
+  it('sourceNoteCell: a last row with more than one non-empty cell never qualifies, even if one starts with "Source:"', async () => {
+    const rows = [...MATRIX, ['Source: A', 'Also B', '', '', '']];
+    const { doc } = await build({ rows, cellA: { '3,0': { ColSpan: 1 } } });
+    const [t] = findStructTables(doc);
+    const noteRow = t.rows[t.rows.length - 1];
+    expect(sourceNoteCell(noteRow, 5)).toBeNull();
+  });
+
+  it('sourceNoteCell: a lone full-width cell whose text does not match the pattern does not qualify', async () => {
+    const rows = [...MATRIX, ['Totals reflect Q4 only', '', '', '', '']];
+    const { doc } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
+    const [t] = findStructTables(doc);
+    const noteRow = t.rows[t.rows.length - 1];
+    expect(sourceNoteCell(noteRow, 5)).toBeNull();
+  });
+
+  it('planTrailingSourceNoteMove is null for a table with no trailing note row', async () => {
+    const { doc } = await build({ rows: MATRIX });
+    const [t] = findStructTables(doc);
+    expect(planTrailingSourceNoteMove(t)).toBeNull();
+  });
+
+  it('moves a single-cell trailing note row out of the table into a P sibling placed right after it', async () => {
+    const rows = [...MATRIX, ['Adapted from a 2019 industry survey']];
+    const { doc, table, tableRef, cells } = await build({ rows });
+
+    const before = findStructTables(doc)[0];
+    expect(before.rows).toHaveLength(4);
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(true);
+    expect(result.after).toMatch(/P sibling/);
+
+    // The TR is gone from the table -- 3 rows remain (header + 2 data rows).
+    const after = findStructTables(doc)[0];
+    expect(after.rows).toHaveLength(3);
+    expect(table.get(PDFName.of('K'))).toBeInstanceOf(PDFArray);
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(3);
+
+    // The note cell itself became a /P, re-parented, /A dropped, and MCID untouched.
+    const noteCell = cells[3][0];
+    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('P'));
+    expect(noteCell.get(PDFName.of('A'))).toBeUndefined();
+    expect(noteCell.get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+
+    // It sits immediately after the table in the table's own parent's /K,
+    // which was a bare scalar ref (the table's single-child wrapper) and
+    // is now promoted to a 2-entry array.
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+    const docElem = doc.context.lookup(root.get(PDFName.of('K')) as PDFRef) as PDFDict;
+    const docKids = (docElem.get(PDFName.of('K')) as PDFArray).asArray();
+    const wrapperRef = docKids[docKids.length - 1] as PDFRef;
+    const wrapper = doc.context.lookup(wrapperRef) as PDFDict;
+    const wrapperK = wrapper.get(PDFName.of('K'));
+    expect(wrapperK).toBeInstanceOf(PDFArray);
+    const wrapperKids = (wrapperK as PDFArray).asArray();
+    expect(wrapperKids).toHaveLength(2);
+    expect((wrapperKids[0] as PDFRef).objectNumber).toBe(tableRef.objectNumber);
+    expect(doc.context.lookup(wrapperKids[1] as PDFRef)).toBe(noteCell);
+    expect(noteCell.get(PDFName.of('P'))?.toString()).toBe(wrapperRef.toString());
+  });
+
+  it('moves a lone full-width-cell trailing note row (with empty siblings) out of the table', async () => {
+    const rows = [...MATRIX, ['Source: company records', '', '', '', '']];
+    const { doc, table, tableRef, cells } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(true);
+
+    const after = findStructTables(doc)[0];
+    expect(after.rows).toHaveLength(3);
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(3);
+
+    const noteCell = cells[3][0];
+    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('P'));
+    // The row's other (always-empty) sibling cells are discarded with the TR.
+    for (const empty of cells[3].slice(1)) {
+      expect(findStructTables(doc)[0].rows.flat().includes(empty)).toBe(false);
+    }
+  });
+
+  it('does not move a last row with more than one non-empty cell (real multi-cell data), even if one starts with "Source:"', async () => {
+    const rows = [...MATRIX, ['Source: A', 'Also B', '', '', '']];
+    const { doc, table, tableRef } = await build({ rows, cellA: { '3,0': { ColSpan: 1 } } });
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not a trailing source-note row/);
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(4);
+  });
+
+  it('fails cleanly on an unknown id', async () => {
+    const { doc } = await build({ rows: MATRIX });
+    expect(applyTrailingSourceNoteMove(doc, 'table-struct_r99999').success).toBe(false);
+  });
+
+  it('is safe to call on a table with no qualifying trailing row', async () => {
+    const { doc, tableRef } = await build({ rows: MATRIX });
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not a trailing source-note row/);
   });
 });
 
