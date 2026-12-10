@@ -196,7 +196,10 @@ describe('draftComplexImageBaseline (via analyzeAltText manual-review path): doc
 
     await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', undefined, 'de-DE');
 
-    const promptArg = spy.mock.calls[0][2] as string;
+    // calls[0] is option 2 rule 2's vision-based label-detection fallback
+    // (no doc means no tagged overlaid labels either); calls[1] is the
+    // real drafting prompt this test is actually about.
+    const promptArg = spy.mock.calls[1][2] as string;
     expect(promptArg).toContain(LANGUAGE_INSTRUCTION_MARKER);
   });
 });

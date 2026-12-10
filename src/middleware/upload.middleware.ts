@@ -13,7 +13,7 @@ import path from 'path';
 import fs from 'fs';
 import { createReadStream } from 'fs';
 import { v4 as uuidv4 } from 'uuid';
-import { Request, Response, NextFunction } from 'express';
+import { Request, Response, NextFunction, RequestHandler } from 'express';
 import { uploadConfig } from '../config/upload.config';
 import { memoryConfig, getMemoryUsage, isMemorySafeForSize } from '../config/memory.config';
 import { AppError } from '../utils/app-error';
@@ -146,9 +146,14 @@ export const upload = multer({
 });
 
 // Export commonly used middleware
-export const uploadSingle = upload.single('file');
-export const uploadSingleMemory = uploadMemory.single('file');
-export const uploadSingleToDisk = uploadToDisk.single('file');
+// Explicit RequestHandler annotations (not inferred) -- multer's own
+// .single() return type pulls in @types/qs by inference, which TS can't
+// name portably in a worktree whose node_modules resolves to another
+// worktree's install (TS2742); a plain RequestHandler sidesteps the
+// inference instead of depending on a single install location.
+export const uploadSingle: RequestHandler = upload.single('file');
+export const uploadSingleMemory: RequestHandler = uploadMemory.single('file');
+export const uploadSingleToDisk: RequestHandler = uploadToDisk.single('file');
 
 /**
  * Middleware to validate uploaded file content (magic bytes)
