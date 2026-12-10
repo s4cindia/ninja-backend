@@ -1589,6 +1589,13 @@ const COMPLEX_IMAGE_BASELINE_SCHEMA: Schema = {
   },
   required: ['confidence', 'rationale'],
 };
+// Mirrors the two caps above (125/1000) as named, importable constants --
+// used by figure-review.service.ts's operator-edit validation (PUT
+// /pdf/:jobId/figures/:ref/alt) so it enforces the SAME limits this
+// drafting path already does, rather than a second, possibly-drifting
+// pair of magic numbers.
+export const SHORT_ALT_MAX_LENGTH = 125;
+export const LONG_DESCRIPTION_MAX_LENGTH = 1000;
 const ComplexImageBaselineResult = z.object({
   shortAlt: z.string().trim().max(125).optional(),
   longDescription: z.string().trim().max(1000).optional(),
@@ -1601,7 +1608,7 @@ const ComplexImageBaselineResult = z.object({
 // rejected; only a shortAlt that amounts to essentially nothing but the
 // bare term qualifies as "too generic to auto-apply".
 const GENERIC_ALT_TEXT_TERMS = ['diagram', 'image', 'figure', 'chart', 'graphic', 'picture'];
-function isGenericAltText(text: string): boolean {
+export function isGenericAltText(text: string): boolean {
   const normalized = text.trim().toLowerCase().replace(/^(a|an|the)\s+/, '').replace(/[.!]+$/, '');
   return GENERIC_ALT_TEXT_TERMS.includes(normalized);
 }

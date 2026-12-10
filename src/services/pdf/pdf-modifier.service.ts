@@ -1208,6 +1208,21 @@ export class PdfModifierService {
   }
 
   /**
+   * Writes /Alt directly onto an already-resolved struct element -- the
+   * write-side counterpart used by figure-review.service.ts's
+   * writeFigureAlt, for a caller that already has the EXACT target element
+   * (resolved by its own struct-tree ref, via structure-tag-inventory.
+   * service.ts's resolveElementRef) and so has no need for setAltText's own
+   * imageId-based figure search above. Always overwrites: an explicit
+   * human reviewer edit is exactly the case setAltText's own
+   * allowReplaceExisting guard exists to allow, never the unreviewed
+   * auto-apply path that guard protects against.
+   */
+  setAltTextOnElement(target: PDFDict, altText: string): void {
+    target.set(PDFName.of('Alt'), PDFString.of(escapePdfString(altText)));
+  }
+
+  /**
    * MCID-exact figure match: find the MCID that marks `xObjectName`'s image on the
    * page, then the Figure whose /K references that MCID. Returns null if the tree
    * isn't MCID-bound (positional matching then applies).

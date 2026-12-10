@@ -106,6 +106,11 @@ export const REDUNDANT_ALT_TEXT_PREFIXES = [
   'screenshot of',
 ];
 
+// Mirrors the private class fields of the same name below -- extracted so
+// other callers (figure-review.service.ts's operator-edit validation) can
+// reuse the SAME "too short" threshold instead of inventing a second one.
+export const MIN_ALT_TEXT_LENGTH = 3;
+
 class PDFAltTextValidator {
   private issueCounter = 0;
   private readonly GENERIC_ALT_TEXT = [

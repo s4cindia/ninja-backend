@@ -29,7 +29,8 @@ export type RemediationCycleSource =
   | 'reaudit_current_file'
   | 'analyze_job'
   | 'auto_loop'
-  | 'watchdog';
+  | 'watchdog'
+  | 'figure_alt_edit';
 
 /** Lock ttl for automatic staleness-based recovery from a crashed worker.
  * Paired with a heartbeat (see startHeartbeat) so a legitimately long-running

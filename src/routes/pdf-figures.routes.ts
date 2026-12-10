@@ -1,0 +1,47 @@
+/**
+ * PDF Figures Routes
+ *
+ * Certification-reviewer visibility into a job's Figures -- see
+ * figure-review.service.ts's header comment for why this exists.
+ */
+
+import { Router } from 'express';
+import { authenticate } from '../middleware/auth.middleware';
+import { authorizeJob, authorizeJobForReview } from '../middleware/authorize-job.middleware';
+import { validate } from '../middleware/validate.middleware';
+import { pdfFiguresController } from '../controllers/pdf-figures.controller';
+import { getFiguresSchema, updateFigureAltSchema } from '../schemas/pdf-figures.schemas';
+
+const router = Router();
+
+/**
+ * GET /api/v1/pdf/:jobId/figures
+ * Every Figure struct element in the job's current output, with flags
+ * (missing/generic/short/onManualReviewList) and edit history.
+ */
+router.get(
+  '/:jobId/figures',
+  authenticate,
+  authorizeJobForReview,
+  validate(getFiguresSchema),
+  (req, res, next) => pdfFiguresController.listFigures(req, res, next)
+);
+
+/**
+ * PUT /api/v1/pdf/:jobId/figures/:ref/alt
+ * Writes an operator-edited /Alt (and optional long description) onto one
+ * Figure, by its own stable struct-tree ref.
+ *
+ * @body alt - New short alt text (non-empty, generic text rejected)
+ * @body longDescription - Optional fuller description; when present, this
+ *   is what actually lands in /Alt (see controller's own doc comment)
+ */
+router.put(
+  '/:jobId/figures/:ref/alt',
+  authenticate,
+  authorizeJob,
+  validate(updateFigureAltSchema),
+  (req, res, next) => pdfFiguresController.updateFigureAlt(req, res, next)
+);
+
+export default router;
