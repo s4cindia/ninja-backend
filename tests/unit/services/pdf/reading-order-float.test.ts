@@ -222,6 +222,93 @@ describe('findFloatInterruptions', () => {
     expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetLI.objectNumber);
   });
 
+  // Confirmed real on T2/T3/T6 (QC follow-up, 2026-12-09): a heading landed
+  // nested inside a /P because this exact recursion offered it as a legal
+  // spliceParent with no role check at all. See heading-in-paragraph.ts's
+  // own header for the full real-world shape and canHoldDirectly's own doc
+  // comment in reading-order-float.ts for the fix.
+  describe('declines a /P (or other inline-only container) as a destination for non-inline content', () => {
+    it('does not splice a misplaced heading into a /P even though a clean between-two-siblings split exists there', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(
+        doc,
+        1,
+        '/P <</MCID 0>> BDC (x)Tj EMC\n' +
+        '/P <</MCID 1>> BDC (misplaced H1)Tj EMC\n' +
+        '/P <</MCID 2>> BDC (y)Tj EMC\n'
+      );
+      writePageContent(doc, 2, '/P <</MCID 3>> BDC (sibling content)Tj EMC\n');
+
+      const x = makeLeaf(doc, 'TX', page1.ref, 0);
+      const y = makeLeaf(doc, 'TX', page1.ref, 2);
+      // Same shape as the /LI test above, but the host one level down is a
+      // /P -- the real T2/T3/T6 shape (this document's own "big flow /P").
+      const targetP = doc.context.register(doc.context.obj({ S: PDFName.of('P'), K: doc.context.obj([x, y]) }));
+
+      const siblingContent = makeLeaf(doc, 'TX', page2.ref, 3);
+      const siblingSect = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: siblingContent }));
+
+      const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([targetP, siblingSect]) }));
+
+      const misplaced = makeLeaf(doc, 'H1', page1.ref, 1);
+
+      const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([sectRef, misplaced]) }));
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      const results = findFloatInterruptions(doc);
+
+      expect(results).toHaveLength(1);
+      expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
+      expect(results[0].misplacedS).toBe('H1');
+      // Declined rather than guessed at: targetP's own K would otherwise
+      // bracket the heading cleanly between x and y, and the shallower
+      // /Sect has no own MCIDs of its own for afterInterruptedHost to
+      // anchor on either -- detect-only, same posture as every other
+      // undetected-anchor case in this file.
+      expect(results[0].anchor).toBeNull();
+    });
+
+    it('still splices a misplaced inline element (e.g. /Span) into a /P -- the gate is role-aware, not a blanket ban', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(
+        doc,
+        1,
+        '/P <</MCID 0>> BDC (x)Tj EMC\n' +
+        '/P <</MCID 1>> BDC (misplaced Span)Tj EMC\n' +
+        '/P <</MCID 2>> BDC (y)Tj EMC\n'
+      );
+      writePageContent(doc, 2, '/P <</MCID 3>> BDC (sibling content)Tj EMC\n');
+
+      const x = makeLeaf(doc, 'TX', page1.ref, 0);
+      const y = makeLeaf(doc, 'TX', page1.ref, 2);
+      const targetP = doc.context.register(doc.context.obj({ S: PDFName.of('P'), K: doc.context.obj([x, y]) }));
+
+      const siblingContent = makeLeaf(doc, 'TX', page2.ref, 3);
+      const siblingSect = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: siblingContent }));
+
+      const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([targetP, siblingSect]) }));
+
+      const misplaced = makeLeaf(doc, 'Span', page1.ref, 1);
+
+      const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([sectRef, misplaced]) }));
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      const results = findFloatInterruptions(doc);
+
+      expect(results).toHaveLength(1);
+      expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
+      expect(results[0].anchor).not.toBeNull();
+      expect(results[0].anchor!.afterRef.objectNumber).toBe(x.objectNumber);
+      expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetP.objectNumber);
+    });
+  });
+
   it('returns no results for a document with no structure tree', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]);

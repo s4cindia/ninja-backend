@@ -25,13 +25,10 @@
  *   - ruleId absent from mapping table       → logger.warn per ruleId; failure still returned
  */
 
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { existsSync } from 'fs';
 import { logger } from '../../lib/logger';
 import { PDFA11Y_MATTERHORN_MAP } from '../../data/pdfa11y-matterhorn.map';
-
-const execFileAsync = promisify(execFile);
+import { execExternalChecker } from './external-checker-exec';
 
 /** A single pdfa11y rule failure parsed from its JSON report. */
 export interface Pdfa11yFailure {
@@ -110,43 +107,54 @@ class Pdfa11yService {
     let stdout: string;
 
     try {
-      const result = await execFileAsync(
+      const result = await execExternalChecker(
+        'pdfa11y',
         this.binaryPath,
         ['--format=json', '--spec=pdfua1', filePath],
-        { timeout: TIMEOUT_MS, maxBuffer: 50 * 1024 * 1024 },
+        { timeoutMs: TIMEOUT_MS },
       );
-      stdout = result.stdout;
-    } catch (err: unknown) {
-      const error = err as Error & {
-        killed?: boolean;
-        code?: string;
-        stdout?: string;
-        stderr?: string;
-      };
 
-      if (error.killed) {
+      if (result.timedOut) {
         logger.warn(`[pdfa11y] Validation timed out after ${TIMEOUT_MS}ms — skipping: ${filePath}`);
         return { ran: false, failures: [] };
       }
+
+      // Same fix as verapdf.service.ts (CodeRabbit finding on PR #992):
+      // truncated stdout could still start with '[' or '{' while missing
+      // its closing structure -- check the explicit flag rather than
+      // relying on parseJsonReport's malformed-JSON detection to catch it
+      // by accident.
+      if (result.truncated) {
+        logger.warn(`[pdfa11y] Output exceeded the buffer cap and was truncated — skipping: ${filePath}`);
+        return { ran: false, failures: [] };
+      }
+
+      if (result.code === 0) {
+        stdout = result.stdout;
+      } else {
+        // pdfa11y exits non-zero whenever the verdict is FAIL, same
+        // convention as veraPDF -- the JSON report is still on stdout.
+        const trimmed = result.stdout.trim();
+        if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+          stdout = result.stdout;
+        } else {
+          logger.warn(
+            `[pdfa11y] Execution error (code=${result.code}, signal=${result.signal}) — skipping: ${filePath}`,
+            { stderr: result.stderr.slice(0, 2000) },
+          );
+          return { ran: false, failures: [] };
+        }
+      }
+    } catch (err: unknown) {
+      const error = err as NodeJS.ErrnoException;
 
       if (error.code === 'ENOENT' || error.code === 'EACCES') {
         logger.info(`[pdfa11y] Not available (binary not executable or missing, code=${error.code}) — skipping`);
         return { ran: false, failures: [] };
       }
 
-      // pdfa11y exits non-zero whenever the verdict is FAIL, same convention
-      // as veraPDF -- the JSON report is still on stdout in that case.
-      const captured = error.stdout ?? '';
-      const trimmed = captured.trim();
-      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-        stdout = captured;
-      } else {
-        logger.warn(
-          `[pdfa11y] Execution error (code=${error.code}) — skipping: ${filePath}`,
-          error,
-        );
-        return { ran: false, failures: [] };
-      }
+      logger.warn(`[pdfa11y] Failed to spawn — skipping: ${filePath}`, error);
+      return { ran: false, failures: [] };
     }
 
     const trimmedStdout = stdout?.trim() ?? '';

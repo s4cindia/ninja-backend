@@ -68,6 +68,34 @@ describe('buildHeadingPlan: (a) Contents rows', () => {
     });
   });
 
+  // QC T5: rows read from text-layer geometry rank below the outline and the
+  // tagged H1s, above the plain layout.
+  it('uses Contents rows read from layout only when the outline and tagged H1s give nothing', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.map((n) => `${n} of the World`);
+    const fromLayout = { blocks, contentsRows: rows, contentsLastPage: 3, contentsFromLayout: true };
+
+    expect(buildHeadingPlan(input({ ...fromLayout, taggedHeadings: tagged })).source).toBe('tagged-h1');
+    // The publisher's outline also outranks them: its entries point at the same chapter titles.
+    const outlineTop = RIVERS.map((n, i) => ({ title: `${n} of the World`, page: 5 + i * 4 }));
+    expect(buildHeadingPlan(input({ ...fromLayout, outlineTop })).source).toBe('outline');
+    const plan = buildHeadingPlan(input(fromLayout));
+    expect(plan.source).toBe('contents-layout');
+    // The ten chapters, plus the Contents page's own title (front matter).
+    expect(plan.openers).toHaveLength(11);
+    expect(plannedLevel(plan, { page: 3, text: 'Contents', fontSize: 20 })).toEqual({ kind: 'opener', level: CHAPTER_LEVEL });
+  });
+
+  // QC T5: the Contents rows list the chapters, not the Contents itself, so a
+  // plan read from them lost the "Contents" title's H1.
+  it('keeps the Contents title as an opener only for Contents read from layout', () => {
+    const { blocks } = tenChapterBook();
+    const rows = RIVERS.map((n) => `${n} of the World`);
+    const tagged = buildHeadingPlan(input({ blocks, contentsRows: rows, contentsLastPage: 3 }));
+    expect(tagged.source).toBe('contents');
+    expect(tagged.openers.some((o) => o.page === 3)).toBe(false);
+  });
+
   it('wins over the tagged H1s when it can be read', () => {
     const { blocks, tagged } = tenChapterBook();
     const rows = RIVERS.map((n) => `${n} of the World`);

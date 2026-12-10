@@ -4,8 +4,9 @@ import {
 } from 'pdf-lib';
 import { synthesizeReadingOrder, type OrderableZone } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
-import { tagContentStream, type ZoneBand } from './content-stream';
+import { tagContentStream, findUnzonedTextLines, zoneTexts, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
+import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
 //
@@ -16,9 +17,9 @@ import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp,
 //   3. writes a StructElem tree whose leaves' /K reference those MCIDs, plus
 //      /MarkInfo, /ParentTree and per-page /StructParents.
 //
-// Coordinate reconciliation: detector bbox is top-left {x,y,w,h}; a page's
-// content space is bottom-left, so a zone's device-space band is
-// [H-(y+h), H-y] (yBottom..yTop), H = page height.
+// Coordinate reconciliation: detector bbox is top-left {x,y,w,h} from the
+// CropBox's top-left corner; a page's content space is bottom-left, so a
+// zone's device-space band is zoneToDevice's [cropTop-(y+h), cropTop-y].
 //
 // Scope: the Phase-2 spike targets simple single-column PDFs (see content-stream.ts).
 
@@ -33,6 +34,117 @@ export interface BuildResult {
    * over-reports zones that never actually made it into the struct tree.
    */
   droppedZoneCounts: Record<string, number>;
+  /** Paragraph zones made for body text the detector left in no zone
+   *  (paragraphZonesForUnzonedText); not part of droppedZoneCounts. */
+  unzonedParagraphZones: number;
+  /** Section-header zones in a page band whose text recurs as a running head, tagged as Artifacts. */
+  runningHeadZones: number;
+  /** Figure zones holding body-text prose and no image, tagged P instead. */
+  proseFigures: number;
+  /** Section-header zones whose text is body prose, tagged P. */
+  proseHeadings: number;
+}
+
+type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
+
+/**
+ * A detector zone (top-left origin, points) to device space (bottom-left).
+ * Zones are measured from the top-left of the page's CropBox -- the visible
+ * page the detector sees -- not the MediaBox. On a cropped page (trim marks
+ * outside a CropBox inset into the MediaBox) the MediaBox reading put every
+ * zone off by the inset. QC corpus, one title with 152 cropped pages: 81% of
+ * body text falls inside a zone read this way, 68% the MediaBox way.
+ */
+export function zoneToDevice(page: PageLike, b: { x: number; y: number; w: number; h: number }):
+  { xLeft: number; xRight: number; yTop: number; yBottom: number } {
+  const crop = page.getCropBox();
+  const top = crop.y + crop.height;
+  return { xLeft: crop.x + b.x, xRight: crop.x + b.x + b.w, yTop: top - b.y, yBottom: top - (b.y + b.h) };
+}
+
+/** Inverse of zoneToDevice. */
+function deviceToZone(page: PageLike, left: number, right: number, top: number, bottom: number): { x: number; y: number; w: number; h: number } {
+  const crop = page.getCropBox();
+  const cropTop = crop.y + crop.height;
+  return { x: left - crop.x, y: cropTop - top, w: right - left, h: top - bottom };
+}
+
+/** Top/bottom fraction of the visible page (CropBox) where text in no zone
+ *  stays an Artifact: running heads and page numbers. Same band as the QC
+ *  corpus's measure.py MARGIN_BAND. */
+export const UNZONED_MARGIN_BAND = 0.10;
+
+/**
+ * Groups unzoned body lines (content order) into paragraphs. A line continues
+ * the current paragraph when it sits at normal line spacing below the last
+ * line (same baseline also continues it), in the same column (left edges within
+ * 0.6 em; a paragraph's second line may sit up to 3 em left of an indented
+ * first line), at about the same size. A larger gap, an indent, another
+ * column or a size change starts a new paragraph.
+ */
+export function groupUnzonedLines(lines: UnzonedTextLine[]): UnzonedTextLine[][] {
+  const paragraphs: UnzonedTextLine[][] = [];
+  let cur: UnzonedTextLine[] | null = null;
+  for (const line of lines) {
+    const prev = cur?.[cur.length - 1];
+    if (cur && prev) {
+      const em = Math.max(prev.size, line.size);
+      const gap = prev.y - line.y;
+      const sameSize = Math.abs(prev.size - line.size) <= 0.2 * em;
+      const sameBaseline = Math.abs(gap) < 0.3 * em;
+      const normalSpacing = gap > 0 && gap <= 1.6 * em;
+      const dx = line.x - prev.x;
+      const sameColumn =
+        Math.abs(dx) <= 0.6 * em ||
+        (cur.length === 1 && dx < 0 && -dx <= 3 * em);   // back from an indented first line
+      if (sameSize && (sameBaseline || (normalSpacing && sameColumn))) {
+        cur.push(line);
+        continue;
+      }
+    }
+    cur = [line];
+    paragraphs.push(cur);
+  }
+  return paragraphs;
+}
+
+/**
+ * Paragraph zones for body text the detector left in no zone. Without them,
+ * tagContentStream marks that text /Artifact, hiding it from assistive
+ * technology (QC corpus: 3,317 body text runs on 129 of 159 pages of one
+ * title). Text in no zone inside the header/footer bands (UNZONED_MARGIN_BAND
+ * of the CropBox, or outside the CropBox) is left alone and stays an
+ * Artifact. The zones go through reading order and hierarchy like detected ones.
+ */
+export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[]): OrderableZone[] {
+  const byPage = new Map<number, OrderableZone[]>();
+  zones.forEach((z) => {
+    const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
+  });
+  const out: OrderableZone[] = [];
+  doc.getPages().forEach((page, pageIdx) => {
+    const pageNumber = pageIdx + 1;
+    const content = pageContent(doc, page.node);
+    if (!content) return;
+    const bands: ZoneBand[] = (byPage.get(pageNumber) ?? []).map((z, i) => ({
+      zoneIndex: i, tag: 'P', ...zoneToDevice(page, z.bbox),
+    }));
+    const crop = page.getCropBox();
+    const inBody = (l: UnzonedTextLine): boolean => {
+      if (l.x < crop.x || l.x > crop.x + crop.width) return false;
+      const rel = (l.y - crop.y) / crop.height;
+      return rel >= UNZONED_MARGIN_BAND && rel <= 1 - UNZONED_MARGIN_BAND;
+    };
+    const lines = findUnzonedTextLines(content, bands).filter(inBody);
+    for (const para of groupUnzonedLines(lines)) {
+      const left = Math.min(...para.map((l) => l.x)) - 1;
+      const right = Math.max(...para.map((l) => l.endX)) + 1;
+      const top = Math.max(...para.map((l) => l.y + 0.8 * l.size));
+      const bottom = Math.min(...para.map((l) => l.y - 0.25 * l.size));
+      out.push({ pageNumber, zoneType: 'paragraph', bbox: deviceToZone(page, left, right, top, bottom) });
+    }
+  });
+  return out;
 }
 
 /**
@@ -100,12 +212,179 @@ function linkDescription(doc: PDFDocument, annot: PDFDict): string {
   return 'Link';
 }
 
+/**
+ * Running-head bands: the top 12% and bottom 10% of the visible page
+ * (CropBox) -- artifact-marker.ts's HEADER/FOOTER_HEIGHT_RATIO, the bands
+ * the header/footer-content validator judges running text by.
+ */
+export const RUNNING_HEAD_BANDS = { header: 0.12, footer: 0.10 } as const;
+// The header/footer-content validator's own thresholds, so a running head
+// Seam-C tags as an Artifact is exactly one the validator would flag as
+// content. Exact text: on >= 5 pages and >= 50% of the document's pages.
+const RECUR_MIN_PAGES = 5;
+const RECUR_MIN_RATIO = 0.5;
+// Text that varies by chapter at one slot: each variant on >= 3 pages, its
+// pages at least 40% contiguous (pages / span).
+const VARIANT_MIN_PAGES = 3;
+const VARIANT_MIN_CONTIGUITY = 0.4;
+// Cross-page position tolerance for "the same slot", points: the baseline,
+// and the left edge, right edge or centre (running heads are often set
+// right-aligned or centred, so their left edge moves with their length).
+const SLOT_TOLERANCE_PT = 8;
+
+const normalizeRunningText = (bytes: string): string =>
+  bytes.replace(/\s+/g, ' ').trim().toLowerCase().replace(/\d+/g, '#');
+
+/**
+ * Section-header zones that are really running heads: every baseline of the
+ * zone's text inside the top or bottom band (the text, not the detector's box,
+ * which often reaches past the band line), with text that recurs across the
+ * document -- the real safety gate -- the way
+ * the header/footer validator defines it (exact text, or per-chapter
+ * variants at one slot). The detector labels no header/footer on some titles,
+ * so a running head arrives as a section-header and would otherwise become a
+ * heading on nearly every page. Returns each such zone and its band.
+ */
+export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone[]): Map<OrderableZone, 'header' | 'footer'> {
+  type Occurrence = { zone: OrderableZone; region: 'header' | 'footer'; page: number; text: string; left: number; right: number; center: number; y: number };
+  const occurrences: Occurrence[] = [];
+  const pages = doc.getPages();
+  const byPage = new Map<number, OrderableZone[]>();
+  for (const z of zones) {
+    const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
+  }
+
+  for (const [pageNumber, pageZones] of byPage) {
+    const page = pages[pageNumber - 1];
+    if (!page) continue;
+    const crop = page.getCropBox();
+    const top = crop.y + crop.height;
+    const headerFloor = top - RUNNING_HEAD_BANDS.header * crop.height;
+    const footerCeiling = crop.y + RUNNING_HEAD_BANDS.footer * crop.height;
+    // Only a section-header whose box reaches into a band can hold text there
+    // (zoneTexts gives box edges 2 pt of slack); the box itself need not fit.
+    const candidates: number[] = [];
+    const bands: ZoneBand[] = pageZones.map((z, index) => {
+      const d = zoneToDevice(page, z.bbox);
+      if (z.zoneType === 'section-header' && (d.yTop + 2 >= headerFloor || d.yBottom - 2 <= footerCeiling)) candidates.push(index);
+      return { zoneIndex: index, tag: 'P', ...d };
+    });
+    if (candidates.length === 0) continue;
+    const content = pageContent(doc, page.node);
+    if (content === null) continue;
+    const texts = zoneTexts(content, bands);
+    for (const index of candidates) {
+      const t = texts.get(index);
+      const text = t ? normalizeRunningText(t.bytes) : '';
+      if (!t || !text) continue;
+      // The zone's TEXT decides: every baseline inside one band.
+      const region = t.yMin >= headerFloor ? 'header' : t.yMax <= footerCeiling ? 'footer' : null;
+      if (!region) continue;
+      const d = bands[index];
+      occurrences.push({
+        zone: pageZones[index], region, page: pageNumber, text, y: top - t.y,
+        left: t.x - crop.x, right: d.xRight - crop.x, center: (d.xLeft + d.xRight) / 2 - crop.x,
+      });
+    }
+  }
+
+  const close = (a: number, b: number) => Math.abs(a - b) <= SLOT_TOLERANCE_PT;
+  type Slot = { region: 'header' | 'footer'; at: Occurrence; variants: Map<string, Occurrence[]> };
+  const sameSlot = (s: Slot, o: Occurrence) => s.region === o.region && close(s.at.y, o.y) &&
+    (close(s.at.left, o.left) || close(s.at.right, o.right) || close(s.at.center, o.center));
+  const slots: Slot[] = [];
+  for (const o of occurrences) {
+    let slot = slots.find((s) => sameSlot(s, o));
+    if (!slot) { slot = { region: o.region, at: o, variants: new Map() }; slots.push(slot); }
+    const list = slot.variants.get(o.text);
+    if (list) list.push(o); else slot.variants.set(o.text, [o]);
+  }
+
+  const out = new Map<OrderableZone, 'header' | 'footer'>();
+  const totalPages = pages.length;
+  for (const slot of slots) {
+    for (const list of slot.variants.values()) {
+      const pageSet = [...new Set(list.map((o) => o.page))].sort((a, b) => a - b);
+      const exact = pageSet.length >= RECUR_MIN_PAGES && pageSet.length >= RECUR_MIN_RATIO * totalPages;
+      const span = pageSet[pageSet.length - 1] - pageSet[0] + 1;
+      const varying = slot.variants.size >= 2 && pageSet.length >= VARIANT_MIN_PAGES && pageSet.length / span >= VARIANT_MIN_CONTIGUITY;
+      if (exact || varying) for (const o of list) out.set(o.zone, o.region);
+    }
+  }
+  return out;
+}
+
+/** The document's body font size: the size most of its text runs are set in (0.5 pt bins). */
+function documentBodySize(doc: PDFDocument): number {
+  const hist = new Map<number, number>();
+  for (const page of doc.getPages()) {
+    const content = pageContent(doc, page.node);
+    if (content !== null) textSizeHistogram(content, hist);
+  }
+  let best = 0;
+  let bestCount = 0;
+  for (const [size, count] of hist) if (count > bestCount || (count === bestCount && size < best)) { best = size; bestCount = count; }
+  return best;
+}
+
+// A Figure with no image is prose, not a diagram of positioned text (#886),
+// when most of its text runs are at body size and it is more than one short
+// line: two or more lines, or about 12+ words (~60 glyphs).
+const PROSE_MIN_LINES = 2;
+const PROSE_MIN_GLYPHS = 60;
+
+export function isBodyProse(stats: ZoneTextStats | undefined, bodySize: number): boolean {
+  if (!stats || !(bodySize > 0)) return false;
+  let total = 0;
+  let body = 0;
+  for (const [size, n] of stats.sizes) { total += n; if (Math.abs(size - bodySize) <= 0.5) body += n; }
+  if (total === 0 || body * 2 <= total) return false;
+  const ys = [...stats.baselines].sort((a, b) => b - a);
+  let lines = ys.length ? 1 : 0;
+  for (let i = 1; i < ys.length; i++) if (ys[i - 1] - ys[i] > bodySize * 0.5) lines++;
+  return lines >= PROSE_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS;
+}
+
+// A section-header zone is body prose, not a heading, when its text is set no
+// larger than body type, mostly not bold, and reads like running text: three
+// or more lines, about 12+ words (~60 glyphs), or a sentence ending. A real
+// heading is short, or larger, or bold (QC: one title had 24 of 41 headings
+// of this prose shape; another's 157 deepest headings had 1).
+const PROSE_HEADING_MIN_LINES = 3;
+const SENTENCE_END = new Set(['.', '?', '!']);
+const HEADING_TAG = /^H[1-6]$/;
+
+
+export function isProseHeading(stats: ZoneTextStats | undefined, bodySize: number, fontTraits: (name: string) => FontTraits): boolean {
+  if (!stats || !(bodySize > 0)) return false;
+  let total = 0;
+  let larger = 0;
+  for (const [size, n] of stats.sizes) { total += n; if (size > bodySize + 0.5) larger += n; }
+  if (total === 0 || larger * 2 >= total) return false;
+  let runs = 0;
+  let bold = 0;
+  let simple = true;
+  for (const [name, n] of stats.fonts ?? []) {
+    const t = fontTraits(name);
+    runs += n;
+    if (t.bold) bold += n;
+    if (!t.simple) simple = false;
+  }
+  if (runs > 0 && bold * 2 >= runs) return false;
+  const ys = [...stats.baselines].sort((a, b) => b - a);
+  let lines = ys.length ? 1 : 0;
+  for (let i = 1; i < ys.length; i++) if (ys[i - 1] - ys[i] > bodySize * 0.5) lines++;
+  // A sentence ending is read from the raw byte only for a one-byte font.
+  const endsSentence = simple && SENTENCE_END.has(stats.lastChar ?? '');
+  return lines >= PROSE_HEADING_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS || endsSentence;
+}
+
 export function buildStructTreeFromZones(
   doc: PDFDocument,
-  zones: OrderableZone[],
+  detectedZones: OrderableZone[],
   lang = 'en-US',
 ): BuildResult {
-  if (zones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {} };
+  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0, proseHeadings: 0 };
 
   // Seam C only tags GENUINELY untagged PDFs. Running on a doc that already has a
   // /StructTreeRoot (and existing MCID marked content) would create duplicate /
@@ -115,7 +394,18 @@ export function buildStructTreeFromZones(
     throw new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot');
   }
 
-  const ordered = synthesizeReadingOrder(zones);
+  // A section-header that is really a running head becomes a header/footer
+  // zone, so it is tagged as an Artifact rather than a heading.
+  const runningHeads = recurringBandHeadingZones(doc, detectedZones);
+  const zones = detectedZones.map((z) => {
+    const region = runningHeads.get(z);
+    return region ? { ...z, zoneType: region } : z;
+  });
+
+  const unzoned = paragraphZonesForUnzonedText(doc, zones);
+  const unzonedSet = new Set<OrderableZone>(unzoned);
+  const allZones = [...zones, ...unzoned];
+  const ordered = synthesizeReadingOrder(allZones);
   const tagged = tagOrderedZones(ordered);
   const forest = assembleHierarchy(tagged);
 
@@ -130,10 +420,15 @@ export function buildStructTreeFromZones(
 
   // ── 2c: tag each page's content stream, collect zone → { pageIdx, mcids }
   const zoneMcids = new Map<number, { pageIdx: number; mcids: number[] }>(); // key = zone index
+  // Figure zones whose content is body-text prose with no image, tagged P instead (key = zone index).
+  const proseFigureZones = new Set<number>();
+  // Section-header zones whose text is body prose, tagged P instead (key = zone index).
+  const proseHeadingZones = new Set<number>();
+  const bodySize = documentBodySize(doc);
   const parentTree = new Map<number, PDFRef[]>();     // pageIdx → [elemRef by mcid]
 
   const zonesByPage = new Map<number, OrderableZone[]>();
-  for (const z of zones) {
+  for (const z of allZones) {
     const arr = zonesByPage.get(z.pageNumber); if (arr) arr.push(z); else zonesByPage.set(z.pageNumber, [z]);
   }
 
@@ -149,16 +444,12 @@ export function buildStructTreeFromZones(
     const pageNum = pageIdx + 1;
     const pageZones = zonesByPage.get(pageNum) ?? [];
     const page = pages[pageIdx];
-    const H = page.getHeight();
 
     const bands: ZoneBand[] = pageZones.map((z) => {
       const m = zoneMeta.get(z)!;
       return {
         zoneIndex: m.index,
-        yTop: H - z.bbox.y,
-        yBottom: H - (z.bbox.y + z.bbox.h),
-        xLeft: z.bbox.x,
-        xRight: z.bbox.x + z.bbox.w,
+        ...zoneToDevice(page, z.bbox),
         tag: m.tag,
         isArtifact: m.isArtifact,
       };
@@ -174,7 +465,8 @@ export function buildStructTreeFromZones(
       // zones-only loop already had for any page with no detected zones.
       continue;
     }
-    const { content: initiallyTagged, assignments } = tagContentStream(content, bands, 0);
+    const { content: initiallyTagged, assignments, zoneText } = tagContentStream(content, bands, 0);
+    const fontTraits = pageFontTraits(page);
 
     // Real bug, 2026-11-25 (see git log): tagContentStream assigns an MCID
     // to a zone whenever ANY marked content falls inside its bbox -- but
@@ -208,7 +500,18 @@ export function buildStructTreeFromZones(
       const shouldDemote =
         (!hasImageOrVector && combinedText.length === 0) ||
         (isFigureZone && !hasImageOrVector && looksLikeProductionStamp(combinedText));
-      if (!shouldDemote) continue;
+      if (!shouldDemote) {
+        if (isFigureZone && !hasImageOrVector && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
+          for (const m of mcids) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
+          proseFigureZones.add(zoneIndex);
+        }
+        const headingTag = zoneIndexToTag.get(zoneIndex) ?? '';
+        if (HEADING_TAG.test(headingTag) && isProseHeading(zoneText.get(zoneIndex), bodySize, fontTraits)) {
+          for (const m of mcids) tagged2 = tagged2.replace(`/${headingTag} <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
+          proseHeadingZones.add(zoneIndex);
+        }
+        continue;
+      }
       droppedZoneIndexes.add(zoneIndex);
       for (const m of mcids) {
         const retag = retagMcidToArtifact(tagged2, m);
@@ -273,10 +576,10 @@ export function buildStructTreeFromZones(
   const setLayoutBBox = (dict: PDFDict, zone: OrderableZone): void => {
     const pageIdx = pageByNumber.get(zone.pageNumber);
     if (pageIdx === undefined) return;
-    const H = pages[pageIdx].getHeight();
     const b = zone.bbox;
     const a = doc.context.obj({ O: PDFName.of('Layout') });
-    a.set(PDFName.of('BBox'), doc.context.obj([b.x, H - (b.y + b.h), b.x + b.w, H - b.y].map((n) => PDFNumber.of(n))));
+    const d = zoneToDevice(pages[pageIdx], b);
+    a.set(PDFName.of('BBox'), doc.context.obj([d.xLeft, d.yBottom, d.xRight, d.yTop].map((n) => PDFNumber.of(n))));
     dict.set(PDFName.of('A'), a);
   };
 
@@ -289,7 +592,7 @@ export function buildStructTreeFromZones(
         const meta = zoneMeta.get(node.zone)!;
         const hasContent = (zoneMcids.get(meta.index)?.mcids.length ?? 0) > 0;
         if (!hasContent) {
-          droppedZoneCounts[node.zone.zoneType] = (droppedZoneCounts[node.zone.zoneType] ?? 0) + 1;
+          if (!unzonedSet.has(node.zone)) droppedZoneCounts[node.zone.zoneType] = (droppedZoneCounts[node.zone.zoneType] ?? 0) + 1;
           // No marked content (a text run, image Do, or inline image -- see
           // content-stream.ts) actually falls inside this zone's bbox on the
           // page. Creating a StructElem here would leave an orphan with no
@@ -302,9 +605,10 @@ export function buildStructTreeFromZones(
           // end-to-end in production). Drop the zone instead.
           return null;
         }
-        const { ref, dict } = makeElem(node.tag, parentRef);
+        const tag = (node.tag === 'Figure' && proseFigureZones.has(meta.index)) || proseHeadingZones.has(meta.index) ? 'P' : node.tag;
+        const { ref, dict } = makeElem(tag, parentRef);
         bindLeaf(ref, dict, node.zone);
-        if (node.tag === 'Figure' || node.tag === 'Formula') setLayoutBBox(dict, node.zone);
+        if (tag === 'Figure' || tag === 'Formula') setLayoutBBox(dict, node.zone);
         return ref;
       }
       case 'table': {
@@ -407,5 +711,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, proseFigures: proseFigureZones.size, proseHeadings: proseHeadingZones.size };
 }

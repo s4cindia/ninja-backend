@@ -26,7 +26,7 @@ import { logger } from '../../lib/logger';
 import { aiAnalysisService } from './ai-analysis.service';
 import { pdfReauditService } from './pdf-reaudit.service';
 import { remediationCycleLockService, STALE_LOCK_MS } from './remediation-cycle-lock.service';
-import { remediationCycleHistoryService } from './remediation-cycle-history.service';
+import { remediationCycleHistoryService, computeStuckSuggestionTypes } from './remediation-cycle-history.service';
 import { fileStorageService } from '../storage/file-storage.service';
 import { notificationService } from '../notification/notification.service';
 import { drainSignal, drainTimeLeftMs, isDraining } from '../../workers/drain'; // [drain]
@@ -1550,6 +1550,9 @@ class AutoRemediationLoopService {
     // mid-run anyway.
     const aiRemediationConfig = await getEffectiveAiRemediationConfig(tenantId);
     const escalateOnStallEnabled = resolveEscalateOnStall(config.autoEscalateOnStall, aiRemediationConfig.autoEscalateOnStallDefault);
+    // No per-job override today (unlike autoEscalateOnStall) -- tenant-wide
+    // only, until there's a real need for a per-job exception.
+    const skipStuckSuggestionTypesEnabled = aiRemediationConfig.autoSkipStuckSuggestionTypesDefault;
 
     let lock;
     try {
@@ -1713,6 +1716,7 @@ class AutoRemediationLoopService {
           resolveBookmarkMode(state.autoBookmarkMode),
           stageRef,
           roundsCompleted === 0,
+          skipStuckSuggestionTypesEnabled,
         );
 
         // A fresh analysis pass (against whatever the *previous* round's
@@ -2026,6 +2030,7 @@ class AutoRemediationLoopService {
     bookmarkModeOverride: BookmarkMode | undefined,
     stageRef: AutoLoopStageRef,
     isFirstRound: boolean,
+    skipStuckSuggestionTypesEnabled: boolean,
   ): Promise<{ actionableFound: number; applied: number; resolvedCount: number; regressionCount: number }> {
     const roundStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_ai_analysis`;
@@ -2229,12 +2234,32 @@ class AutoRemediationLoopService {
     // something already known not to work. Human Apply (applyApprovedSuggestions
     // with source 'apply_all') is deliberately NOT filtered this way -- see
     // that method's own conditional exclusion, gated on source === 'auto_loop'.
+    //
+    // stuckSuggestionTypesToSkip is the type-level sibling of
+    // appliedButUnresolved (see computeStuckSuggestionTypes' own doc
+    // comment for why a type can be stuck here even when no single row
+    // ever repeats), applied the same way -- but only when
+    // skipStuckSuggestionTypesEnabled, since detection (the round-report
+    // field + log line in applyApprovedSuggestions) always runs regardless
+    // of this setting, and this is the only place that ACTS on it. Reads
+    // only the rounds strictly before this one -- this round hasn't
+    // applied anything yet, so it can't already be part of its own streak.
+    const stuckSuggestionTypesToSkip = skipStuckSuggestionTypesEnabled
+      ? await computeStuckSuggestionTypes(jobId)
+      : [];
+    if (stuckSuggestionTypesToSkip.length > 0) {
+      logger.info(
+        `[AutoRemediationLoop] Job ${jobId}: skipping retry this round for stuck suggestion type(s) -- ` +
+        `${stuckSuggestionTypesToSkip.join(', ')} (autoSkipStuckSuggestionTypesDefault enabled)`
+      );
+    }
+    const excludedSuggestionTypes = [ALWAYS_MANUAL_SUGGESTION_TYPE, ...stuckSuggestionTypesToSkip];
     const actionableFound = await prisma.aiAnalysis.count({
       where: {
         jobId,
         applyMode: 'apply-to-pdf',
         status: { in: ['pending', 'approved'] },
-        suggestionType: { not: ALWAYS_MANUAL_SUGGESTION_TYPE },
+        suggestionType: { notIn: excludedSuggestionTypes },
         appliedButUnresolved: { not: true },
       },
     });
@@ -2250,7 +2275,7 @@ class AutoRemediationLoopService {
         jobId,
         applyMode: 'apply-to-pdf',
         status: 'pending',
-        suggestionType: { not: ALWAYS_MANUAL_SUGGESTION_TYPE },
+        suggestionType: { notIn: excludedSuggestionTypes },
         appliedButUnresolved: { not: true },
       },
       data: { status: 'approved', approvedBy: AUTO_MODE_ACTOR },

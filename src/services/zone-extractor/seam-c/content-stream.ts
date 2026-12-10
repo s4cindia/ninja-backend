@@ -14,7 +14,7 @@
 //   · Non-text content is marked too, or it fails PDF/UA 7.1-3: images (`Do`) and
 //     inline images (`BI…EI`) → Figure (in a figure zone) or Artifact; painted paths
 //     and shadings → Artifact; clip paths (`W n`) are left unmarked.
-//   · Assumes axis-aligned CTM/text matrices (no rotation/skew) — the common case.
+//   · CTM and text matrices are composed in full, so rotated text and images are placed where drawn.
 
 export interface ZoneBand {
   zoneIndex: number;
@@ -34,10 +34,26 @@ export interface McidAssignment {
   zoneIndex: number;
 }
 
+/** What text one zone received on the page: run counts by font size (rounded to 0.5 pt), baselines, glyphs. */
+export interface ZoneTextStats {
+  sizes: Map<number, number>;
+  baselines: number[];
+  glyphs: number;
+  /** Runs per font resource name (the page /Font key, without the slash). */
+  fonts?: Map<string, number>;
+  /** Last non-space byte of the zone's last run, in content order ('' if none). */
+  lastChar?: string;
+}
+
 export interface TagResult {
   content: string;
   assignments: McidAssignment[];
+  /** Per zone index: the text it received. */
+  zoneText: Map<number, ZoneTextStats>;
 }
+
+/** Font size rounded to the 0.5 pt bins size histograms use. */
+export const sizeBin = (size: number): number => Math.round(size * 2) / 2;
 
 interface Token {
   /** number | string | hex | name | op | arr | dict | comment */
@@ -102,122 +118,195 @@ export function tokenize(s: string): Token[] {
 
 const num = (t: Token | undefined): number => (t && t.t === 'n' ? parseFloat(t.v) : 0);
 
+/** A PDF matrix [a b c d e f]. */
+type Mat = [number, number, number, number, number, number];
+const IDENTITY: Mat = [1, 0, 0, 1, 0, 0];
+/** m1 × m2 (apply m1, then m2), as PDF composes `cm` onto the CTM. */
+function matMul(m1: Mat, m2: Mat): Mat {
+  return [
+    m1[0] * m2[0] + m1[1] * m2[2], m1[0] * m2[1] + m1[1] * m2[3],
+    m1[2] * m2[0] + m1[3] * m2[2], m1[2] * m2[1] + m1[3] * m2[3],
+    m1[4] * m2[0] + m1[5] * m2[2] + m2[4], m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+  ];
+}
+/** The device-space box an image (the unit square under the CTM) covers. */
+function unitSquareBox(m: Mat): [number, number, number, number] {
+  const xs = [m[4], m[0] + m[4], m[2] + m[4], m[0] + m[2] + m[4]];
+  const ys = [m[5], m[1] + m[5], m[3] + m[5], m[1] + m[3] + m[5]];
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+/** Where an image (the unit square under the CTM) is centred. */
+function unitSquareCenter(m: Mat): [number, number] {
+  return [0.5 * m[0] + 0.5 * m[2] + m[4], 0.5 * m[1] + 0.5 * m[3] + m[5]];
+}
+
+/** One text-show operator inside a text object, positioned in device space. */
+interface TextShow {
+  /** device-space anchor: the show's starting x and baseline y. */
+  x: number;
+  y: number;
+  /** device-space font size (Tf size scaled by the text matrix and CTM). */
+  size: number;
+  /** rough device-space end x (glyph count * half an em) -- for paragraph boxes only. */
+  endX: number;
+  /** marked-content depth inside this text object (source BDC/BMC); 0 = top level. */
+  depth: number;
+  /** offset where a new marked-content run may open before this show, or null
+   *  (no safe point: inside the source's own marked content, or first show). */
+  splitAt: number | null;
+  /** the show's string operand(s), decoded to bytes (one char per byte) -- compared, never read as text. */
+  raw: string;
+  /** rough glyph count (see glyphCount). */
+  glyphs: number;
+  /** font resource name selected by the last Tf (without the slash). */
+  font: string;
+}
+
+interface TextObject { start: number; end: number; shows: TextShow[]; }
+
+interface WalkUnit {
+  start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject;
+  /** an image's device-space box [x0, y0, x1, y1]. */
+  box?: [number, number, number, number];
+}
+
+/** A literal (`(...)`) or hex (`<...>`) string token's bytes, one char per byte. */
+function stringBytes(o: Token): string {
+  if (o.t === 'h') {
+    const hex = o.v.slice(1, -1).replace(/\s+/g, '');
+    const padded = hex.length % 2 === 0 ? hex : `${hex}0`;
+    let out = '';
+    for (let i = 0; i < padded.length; i += 2) out += String.fromCharCode(parseInt(padded.slice(i, i + 2), 16) || 0);
+    return out;
+  }
+  const inner = o.v.slice(1, -1);
+  const ESC: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' };
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c !== '\\') { out += c; continue; }
+    const oct = /^[0-7]{1,3}/.exec(inner.slice(i + 1))?.[0];
+    if (oct) { out += String.fromCharCode(parseInt(oct, 8) & 0xff); i += oct.length; continue; }
+    const next = inner[++i] ?? '';
+    if (next === '\r') { if (inner[i + 1] === '\n') i++; }   // escaped line break: not part of the string
+    else if (next !== '\n') out += ESC[next] ?? next;
+  }
+  return out;
+}
+
+/** A show operator's string operand(s) as bytes (a TJ array's strings, in order). */
+function showBytes(operands: Token[]): string {
+  return operands.filter((o) => o.t === 's' || o.t === 'h').map(stringBytes).join('');
+}
+
+/** Rough glyph count of a show's string operand(s), for a paragraph-box width estimate. */
+function glyphCount(operands: Token[]): number {
+  let n = 0;
+  for (const o of operands) {
+    if (o.t === 's') n += o.v.length - 2 - (o.v.match(/\\./g)?.length ?? 0);
+    else if (o.t === 'h') {
+      const digits = o.v.replace(/[<>\s]/g, '').length;
+      n += digits % 4 === 0 ? digits / 4 : digits / 2;   // 2-byte (Identity) or 1-byte codes
+    }
+  }
+  return Math.max(0, n);
+}
+
 /**
- * Tag the text objects of a content stream with MCID marked content.
- * @param content decoded content stream text
- * @param bands   device-space vertical zone bands (bottom-left origin)
- * @param startMcid first MCID to allocate (unique per page)
+ * Walk a content stream once: every text object with its positioned shows, and
+ * every painted image/path, with source offsets. CTM and text matrices are
+ * composed in full (PDF32000 §9.4.2): a rotated table or figure (a 90° `cm`)
+ * places its text where it is drawn, and Td/TD/T* move by the text matrix's
+ * own scale (a scaled Tm followed by `0 -1.2 Td` moves 1.2 * scale, not 1.2).
  */
-export function tagContentStream(content: string, bands: ZoneBand[], startMcid = 0): TagResult {
-  const tokens = tokenize(content);
-
-  // Walk tokens; for each BT…ET object compute the baseline Y of its first shown
-  // text, and record the object's [start,end] offsets + assigned zone band.
-  interface Unit { start: number; end: number; band: ZoneBand | null; }
-  const units: Unit[] = [];
-
-  // graphics + text state (axis-aligned assumption: track x/y scale + translate)
-  type Ctm = { a: number; d: number; e: number; f: number };
-  let ctm: Ctm = { a: 1, d: 1, e: 0, f: 0 };
-  const ctmStack: Ctm[] = [];
-  let inText = false;
-  let btStart = -1;
-  let tld = 0;               // text leading (TL)
-  let tmE = 0;               // text matrix e (x, text space)
-  let tmF = 0;               // text matrix f (baseline y, text space)
-  let firstX: number | null = null;
-  let firstY: number | null = null;
-  let pathStart: number | null = null;   // offset of the current path's first op
+function walkContent(content: string, tokens: Token[]): WalkUnit[] {
+  let ctm: Mat = IDENTITY;
+  const ctmStack: Mat[] = [];
+  let obj: TextObject | null = null;
+  let tld = 0;                // text leading (TL)
+  let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
+  let fontSize = 0;
+  let fontName = '';
+  let depth = 0;              // marked-content depth inside the current text object
+  let splitAt: number | null = null;
+  let pathStart: number | null = null;
+  const units: WalkUnit[] = [];
   const operands: Token[] = [];
 
-  const deviceX = (tE: number): number => ctm.a * tE + ctm.e;
-  const deviceY = (tF: number): number => ctm.d * tF + ctm.f;
-
-  // Full-bbox assignment: a text object's first-shown anchor (x, baseline y) must
-  // fall inside a zone's 2-D box; else the nearest zone within tolerance. The X test
-  // separates columns — baseline-Y alone can't tell a left-column line from a
-  // right-column line at the same height.
-  const NEAREST_TOL = 12;
-  const regionFor = (x: number, y: number): ZoneBand | null => {
-    for (const b of bands) {
-      if (x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
-    }
-    let best: ZoneBand | null = null;
-    let bestDist = Infinity;
-    for (const b of bands) {
-      const dx = x < b.xLeft ? b.xLeft - x : x > b.xRight ? x - b.xRight : 0;
-      const dy = y > b.yTop ? y - b.yTop : y < b.yBottom ? b.yBottom - y : 0;
-      const dist = Math.hypot(dx, dy);
-      if (dist < bestDist) { bestDist = dist; best = b; }
-    }
-    return bestDist <= NEAREST_TOL ? best : null;
-  };
-
-  // Images bind only to a FIGURE zone they sit inside; otherwise they're Artifacts.
-  const figureFor = (x: number, y: number): ZoneBand | null => {
-    for (const b of bands) {
-      if (b.tag === 'Figure' && !b.isArtifact &&
-          x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
-    }
-    return null;
-  };
+  const lineMove = (tx: number, ty: number): void => { tlm = matMul([1, 0, 0, 1, tx, ty], tlm); };
+  const lastSix = (): Mat => operands.slice(-6).map((o) => num(o)) as unknown as Mat;
 
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
     if (tk.t !== 'op') { operands.push(tk); continue; }
     const op = tk.v;
+    const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
-      case 'q': ctmStack.push({ ...ctm }); break;
-      case 'Q': { const p = ctmStack.pop(); if (p) ctm = { ...p }; break; }
-      case 'cm': {
-        // a b c d e f cm — compose (axis-aligned)
-        const a = num(operands[operands.length - 6]);
-        const d = num(operands[operands.length - 3]);
-        const e = num(operands[operands.length - 2]);
-        const f = num(operands[operands.length - 1]);
-        ctm = { a: ctm.a * a, d: ctm.d * d, e: ctm.a * e + ctm.e, f: ctm.d * f + ctm.f };
+      case 'q': ctmStack.push(ctm); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'cm': if (operands.length >= 6) ctm = matMul(lastSix(), ctm); break;
+      case 'BT':
+        obj = { start: tk.start, end: tk.end, shows: [] };
+        tlm = IDENTITY; depth = 0; splitAt = null;
+        break;
+      case 'BDC': case 'BMC':
+        if (obj) { depth++; splitAt = null; }
+        break;
+      case 'EMC':
+        if (obj && depth > 0) { depth--; splitAt = depth === 0 ? nextStart : null; }
+        break;
+      case 'Tf': {
+        fontSize = num(operands[operands.length - 1]);
+        const nameTok = operands[operands.length - 2];
+        fontName = nameTok?.t === 'name' ? nameTok.v.replace(/^\//, '') : '';
         break;
       }
-      case 'BT': inText = true; btStart = tk.start; tmE = 0; tmF = 0; firstX = null; firstY = null; break;
       case 'TL': tld = num(operands[operands.length - 1]); break;
       case 'Td': case 'TD': {
         const tx = num(operands[operands.length - 2]);
         const ty = num(operands[operands.length - 1]);
         if (op === 'TD') tld = -ty;
-        tmE += tx;
-        tmF += ty;
+        lineMove(tx, ty);
         break;
       }
-      case 'Tm':                                                   // a b c d e f
-        tmE = num(operands[operands.length - 2]);
-        tmF = num(operands[operands.length - 1]);
-        break;
-      case 'T*': tmF -= tld; break;
+      case 'Tm': if (operands.length >= 6) tlm = lastSix(); break;   // a b c d e f
+      case 'T*': lineMove(0, -tld); break;
       case 'Tj': case 'TJ': case "'": case '"': {
-        if (op === "'" || op === '"') tmF -= tld;   // these move to the next line first
-        if (firstY === null) { firstX = deviceX(tmE); firstY = deviceY(tmF); }
-        break;
-      }
-      case 'ET': {
-        if (inText) {
-          const band = firstY === null ? null : regionFor(firstX as number, firstY);
-          units.push({ start: btStart, end: tk.end, band });
+        if (op === "'" || op === '"') lineMove(0, -tld);   // these move to the next line first
+        if (obj) {
+          const m = matMul(tlm, ctm);
+          const x = m[4];
+          const y = m[5];
+          // device size of the text's vertical unit, whatever the rotation
+          const scale = Math.hypot(m[2], m[3]);
+          const size = Math.abs(fontSize) * scale || scale;
+          const glyphs = glyphCount(operands);
+          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName });
+          if (depth === 0) splitAt = nextStart;
         }
-        inText = false; btStart = -1;
         break;
       }
+      case 'ET':
+        if (obj) {
+          obj.end = tk.end;
+          const first = obj.shows[0];
+          units.push({ start: obj.start, end: obj.end, kind: 'text', x: first?.x ?? NaN, y: first?.y ?? NaN, obj });
+        }
+        obj = null;
+        break;
 
       // ── non-text content must also be marked, or it fails PDF/UA 7.1-3 ──
       case 'Do': {
         // XObject paint. Position = the unit square [0,1]² transformed by the CTM.
-        const band = figureFor(ctm.e + ctm.a / 2, ctm.f + ctm.d / 2); // Figure or (null →) Artifact
         const start = operands.length ? operands[operands.length - 1].start : tk.start; // include the /Name
-        units.push({ start, end: tk.end, band });
+        const [cx, cy] = unitSquareCenter(ctm);
+        units.push({ start, end: tk.end, kind: 'image', x: cx, y: cy, box: unitSquareBox(ctm) });
         break;
       }
       case 'sh': {                                         // shading fill → Artifact
         const start = operands.length ? operands[operands.length - 1].start : tk.start;
-        units.push({ start, end: tk.end, band: null });
+        units.push({ start, end: tk.end, kind: 'path', x: NaN, y: NaN });
         break;
       }
       case 'BI': {
@@ -228,8 +317,8 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
         const from = idm ? tk.end + idm.index + 2 : tk.end;
         const eim = /\sEI\b/.exec(content.slice(from));
         const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
-        const band = figureFor(ctm.e + ctm.a / 2, ctm.f + ctm.d / 2);
-        units.push({ start: tk.start, end: eiEnd, band });
+        const [cx, cy] = unitSquareCenter(ctm);
+        units.push({ start: tk.start, end: eiEnd, kind: 'image', x: cx, y: cy, box: unitSquareBox(ctm) });
         while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;   // skip the binary
         break;
       }
@@ -237,7 +326,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
         if (pathStart === null) pathStart = operands.length ? operands[0].start : tk.start;
         break;
       case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
-        if (pathStart !== null) { units.push({ start: pathStart, end: tk.end, band: null }); pathStart = null; }
+        if (pathStart !== null) { units.push({ start: pathStart, end: tk.end, kind: 'path', x: NaN, y: NaN }); pathStart = null; }
         break;
       case 'n': pathStart = null; break;                   // path used for clipping — not painted content
 
@@ -245,46 +334,253 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
     }
     operands.length = 0;
   }
+  return units;
+}
 
-  // Merge consecutive same-zone units → one MCID per run. Build offset insertions.
-  interface Insertion { offset: number; text: string; }
+const NEAREST_TOL = 12;
+
+/** Full-bbox assignment: a point must fall inside a zone's 2-D box; else the
+ *  nearest zone within NEAREST_TOL. The X test separates columns -- baseline-Y
+ *  alone can't tell a left-column line from a right-column line at the same height. */
+function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
+  if (Number.isNaN(x) || Number.isNaN(y)) return null;
+  // Inside several zones (detector boxes overlap): a text zone over a figure
+  // box, so text in a paragraph the figure box reaches over stays a paragraph.
+  let containing: ZoneBand | null = null;
+  for (const b of bands) {
+    if (!(x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom)) continue;
+    if (b.tag !== 'Figure') return b;
+    containing ??= b;
+  }
+  if (containing) return containing;
+  let best: ZoneBand | null = null;
+  let bestDist = Infinity;
+  for (const b of bands) {
+    const dx = x < b.xLeft ? b.xLeft - x : x > b.xRight ? x - b.xRight : 0;
+    const dy = y > b.yTop ? y - b.yTop : y < b.yBottom ? b.yBottom - y : 0;
+    const dist = Math.hypot(dx, dy);
+    if (dist < bestDist) { bestDist = dist; best = b; }
+  }
+  return bestDist <= NEAREST_TOL ? best : null;
+}
+
+/** Images bind only to a FIGURE zone they sit inside; otherwise they're Artifacts. */
+/** When an image's centre is in no figure box, it joins the figure box it
+ *  overlaps by at least this share of the SMALLER of the two areas -- e.g. a
+ *  small label box on a corner of a large image. (Measured against the image
+ *  alone it could never reach 50%: a box that misses the centre covers at
+ *  most half of it.) */
+const IMAGE_FIGURE_OVERLAP = 0.5;
+
+function figureFor(bands: ZoneBand[], x: number, y: number, box?: [number, number, number, number]): ZoneBand | null {
+  const figures = bands.filter((b) => b.tag === 'Figure' && !b.isArtifact);
+  for (const b of figures) {
+    if (x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+  }
+  if (!box) return null;
+  const imageArea = (box[2] - box[0]) * (box[3] - box[1]);
+  if (!(imageArea > 0)) return null;
+  let best: ZoneBand | null = null;
+  let bestShare = IMAGE_FIGURE_OVERLAP;
+  for (const b of figures) {
+    const w = Math.min(box[2], b.xRight) - Math.max(box[0], b.xLeft);
+    const h = Math.min(box[3], b.yTop) - Math.max(box[1], b.yBottom);
+    const smaller = Math.min(imageArea, (b.xRight - b.xLeft) * (b.yTop - b.yBottom));
+    const share = w > 0 && h > 0 && smaller > 0 ? (w * h) / smaller : 0;
+    if (share >= bestShare) { best = b; bestShare = share; }
+  }
+  return best;
+}
+
+/** Each show's zone; a show inside the source's own marked content keeps the
+ *  zone of the show before it (no safe split point there). */
+function showBands(bands: ZoneBand[], shows: TextShow[]): (ZoneBand | null)[] {
+  const out: (ZoneBand | null)[] = [];
+  for (let i = 0; i < shows.length; i++) {
+    const s = shows[i];
+    out.push(i > 0 && s.depth > 0 ? out[i - 1] : regionFor(bands, s.x, s.y));
+  }
+  return out;
+}
+
+/** The text a zone holds on its page: its shows' bytes, its first show's anchor, and the range of its baselines. */
+export interface ZoneText { bytes: string; x: number; y: number; yMin: number; yMax: number }
+
+/**
+ * Each zone's text on this page: the shows anchored inside it, credited to
+ * every zone that contains them (detector boxes overlap; edges get
+ * ZONE_TEXT_EDGE_PT of slack, since a box often starts a fraction of a point
+ * right of its text's first glyph), with no nearest-zone fallback, so stray
+ * text can't make one page's occurrence
+ * differ from the next. Bytes are for comparing occurrences across pages
+ * (a running head's), not for reading.
+ */
+const ZONE_TEXT_EDGE_PT = 2;
+
+export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneText> {
+  const e = ZONE_TEXT_EDGE_PT;
+  const out = new Map<number, ZoneText>();
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    for (const s of u.obj.shows) {
+      for (const b of bands) {
+        if (!(s.x >= b.xLeft - e && s.x <= b.xRight + e && s.y <= b.yTop + e && s.y >= b.yBottom - e)) continue;
+        const cur = out.get(b.zoneIndex);
+        if (cur) { cur.bytes += s.raw; cur.yMin = Math.min(cur.yMin, s.y); cur.yMax = Math.max(cur.yMax, s.y); }
+        else out.set(b.zoneIndex, { bytes: s.raw, x: s.x, y: s.y, yMin: s.y, yMax: s.y });
+      }
+    }
+  }
+  return out;
+}
+
+/** Text runs on this page by font size (0.5 pt bins): for the document's body size. */
+export function textSizeHistogram(content: string, into: Map<number, number> = new Map()): Map<number, number> {
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    for (const s of u.obj.shows) into.set(sizeBin(s.size), (into.get(sizeBin(s.size)) ?? 0) + 1);
+  }
+  return into;
+}
+
+export interface UnzonedTextLine {
+  /** device space: left x, rough right x, baseline y, font size. */
+  x: number;
+  endX: number;
+  y: number;
+  size: number;
+}
+
+/**
+ * Text that falls in no zone, as lines (consecutive unzoned shows on one
+ * baseline), in content order. tagContentStream would mark these /Artifact;
+ * struct-tree-builder turns the ones outside the page's header/footer bands
+ * into paragraph zones first, so body text the detector missed stays readable.
+ */
+export function findUnzonedTextLines(content: string, bands: ZoneBand[]): UnzonedTextLine[] {
+  const lines: UnzonedTextLine[] = [];
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    const zoned = showBands(bands, u.obj.shows);
+    let cur: UnzonedTextLine | null = null;
+    u.obj.shows.forEach((s, i) => {
+      if (zoned[i]) { cur = null; return; }
+      if (cur && Math.abs(s.y - cur.y) < 0.3 * Math.max(s.size, cur.size)) {
+        cur.x = Math.min(cur.x, s.x);
+        cur.endX = Math.max(cur.endX, s.endX);
+        cur.size = Math.max(cur.size, s.size);
+        return;
+      }
+      cur = { x: s.x, endX: s.endX, y: s.y, size: s.size };
+      lines.push(cur);
+    });
+  }
+  return lines;
+}
+
+/**
+ * Tag the content of a page with MCID marked content.
+ *
+ * Text is assigned to zones per text-show operator, not per text object: one
+ * BT…ET can hold a whole page of lines (LaTeX output often does), and judging
+ * them all by the first line put body text under a running head's Artifact,
+ * or under whatever zone the first line fell in. A text object whose shows
+ * fall in different zones is split into one marked-content run per zone, at
+ * points between shows; a run that starts or ends inside a text object stays
+ * inside it (properly nested within BT/ET, and never cutting through the
+ * source's own marked content). Whole text objects, images and paths in the
+ * same zone still merge into one run, as before.
+ *
+ * @param content decoded content stream text
+ * @param bands   device-space zone boxes (bottom-left origin)
+ * @param startMcid first MCID to allocate (unique per page)
+ */
+export function tagContentStream(content: string, bands: ZoneBand[], startMcid = 0): TagResult {
+  const tokens = tokenize(content);
+
+  interface Unit { start: number; end: number; band: ZoneBand | null; whole: boolean; }
+  const units: Unit[] = [];
+  const zoneText = new Map<number, ZoneTextStats>();
+  for (const w of walkContent(content, tokens)) {
+    if (w.kind === 'image') { units.push({ start: w.start, end: w.end, band: figureFor(bands, w.x, w.y, w.box), whole: true }); continue; }
+    if (w.kind === 'path' || !w.obj || w.obj.shows.length === 0) { units.push({ start: w.start, end: w.end, band: null, whole: true }); continue; }
+
+    const shows = w.obj.shows;
+    const zoned = showBands(bands, shows);
+    const key = (b: ZoneBand | null): string => (b ? `${b.zoneIndex}` : 'none');
+    const segs: Unit[] = [];
+    let seg: Unit = { start: w.start, end: w.end, band: zoned[0], whole: false };
+    const count = (i: number): void => {
+      if (!seg.band) return;
+      const st = zoneText.get(seg.band.zoneIndex) ?? { sizes: new Map<number, number>(), baselines: [], glyphs: 0, fonts: new Map<string, number>(), lastChar: '' };
+      const bin = sizeBin(shows[i].size);
+      st.sizes.set(bin, (st.sizes.get(bin) ?? 0) + 1);
+      st.baselines.push(shows[i].y);
+      st.glyphs += shows[i].glyphs;
+      st.fonts?.set(shows[i].font, (st.fonts.get(shows[i].font) ?? 0) + 1);
+      const trimmed = shows[i].raw.trimEnd();
+      if (trimmed) st.lastChar = trimmed[trimmed.length - 1];
+      zoneText.set(seg.band.zoneIndex, st);
+    };
+    count(0);
+    for (let i = 1; i < shows.length; i++) {
+      const at = shows[i].splitAt;
+      if (at !== null && key(zoned[i]) !== key(seg.band)) {
+        seg.end = at;
+        segs.push(seg);
+        seg = { start: at, end: w.end, band: zoned[i], whole: false };
+      }
+      count(i);
+    }
+    segs.push(seg);
+    if (segs.length === 1) segs[0].whole = true;
+    units.push(...segs);
+  }
+
+  // Merge consecutive same-zone units → one MCID per run. Only whole objects
+  // merge: a run that opens or closes inside a text object must not reach
+  // past its BT/ET.
+  interface Insertion { offset: number; text: string; open: boolean; }
   const insertions: Insertion[] = [];
   const assignments: McidAssignment[] = [];
   let mcid = startMcid;
-  let run: { band: ZoneBand; startOffset: number; endOffset: number } | null = null;
+  let run: { band: ZoneBand; startOffset: number; endOffset: number; whole: boolean } | null = null;
 
   const closeRun = (): void => {
     if (!run) return;
     if (run.band.isArtifact) {
       // BMC (not BDC): a bare tag with no property list. `/Artifact BDC` makes a
       // validator look up /Artifact in /Properties → "Undefined property" (veraPDF).
-      insertions.push({ offset: run.startOffset, text: `/Artifact BMC ` });
+      insertions.push({ offset: run.startOffset, text: `/Artifact BMC `, open: true });
     } else {
-      insertions.push({ offset: run.startOffset, text: `/${run.band.tag} <</MCID ${mcid}>> BDC ` });
+      insertions.push({ offset: run.startOffset, text: `/${run.band.tag} <</MCID ${mcid}>> BDC `, open: true });
       assignments.push({ mcid, zoneIndex: run.band.zoneIndex });
       mcid++;
     }
-    insertions.push({ offset: run.endOffset, text: ` EMC ` });
+    insertions.push({ offset: run.endOffset, text: ` EMC `, open: false });
     run = null;
   };
 
   // Text in no zone is still marked /Artifact — untagged content fails PDF/UA.
+  // (struct-tree-builder first turns unzoned body text into paragraph zones.)
   const ARTIFACT: ZoneBand = { zoneIndex: -1, tag: 'Artifact', isArtifact: true, yTop: 0, yBottom: 0, xLeft: 0, xRight: 0 };
   for (const u of units) {
     const band = u.band ?? ARTIFACT;
-    if (run && run.band.zoneIndex === band.zoneIndex && !!run.band.isArtifact === !!band.isArtifact) {
+    if (run && run.whole && u.whole && run.band.zoneIndex === band.zoneIndex && !!run.band.isArtifact === !!band.isArtifact) {
       run.endOffset = u.end;                 // extend current run
     } else {
       closeRun();
-      run = { band, startOffset: u.start, endOffset: u.end };
+      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole };
     }
   }
   closeRun();
 
-  // Apply insertions right-to-left so offsets stay valid.
-  insertions.sort((a, b) => b.offset - a.offset);
+  // Apply insertions right-to-left so offsets stay valid. Where one run closes
+  // and the next opens at the same offset, the close must come first in the
+  // output, so the open is inserted first (each insert lands before the last).
+  insertions.sort((a, b) => b.offset - a.offset || Number(b.open) - Number(a.open));
   let out = content;
   for (const ins of insertions) out = out.slice(0, ins.offset) + ins.text + out.slice(ins.offset);
 
-  return { content: out, assignments };
+  return { content: out, assignments, zoneText };
 }

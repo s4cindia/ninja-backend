@@ -1581,6 +1581,44 @@ export class PdfModifierService {
         };
       }
 
+      // AuditIssue.linkMissingContentsRef (see its own doc comment): a
+      // direct /Annots-index handle to the EXACT annotation
+      // pdf-link-completeness.validator.ts found at detection time, for
+      // MATTERHORN-28-004 issues from that validator. Tried first, ahead
+      // of both the bbox-less and bbox positional-match branches below --
+      // no proximity guess needed, so a dense page where rows sit inside
+      // the ambiguity margin below no longer blocks the fix. Falls through
+      // to positional matching (not an error) if the index no longer
+      // resolves, e.g. the page's /Annots array changed since detection.
+      if (issue.linkMissingContentsRef) {
+        const direct = this.resolveLinkAnnotationByIndex(doc, targetPage, issue.linkMissingContentsRef.annotIndex);
+        if (direct) {
+          const contentsEntry = direct.get(PDFName.of('Contents'));
+          const before =
+            contentsEntry instanceof PDFString || contentsEntry instanceof PDFHexString
+              ? contentsEntry.decodeText()
+              : 'None';
+          if (before !== 'None' && before.trim().length > 0) {
+            return {
+              success: false,
+              description: 'Existing link description preserved',
+              error: `Link annotation on page ${targetPage} already has an accessible description ("${before}") -- declining to overwrite automatically; needs operator review`,
+            };
+          }
+          direct.set(PDFName.of('Contents'), PDFHexString.fromText(altText));
+          this.trySetLinkStructAlt(doc, direct, altText);
+          logger.info(`[PdfModifier] Set link description on page ${targetPage} (direct annotation reference, no positional match needed)`);
+          return {
+            success: true,
+            description: `Set accessible description on link (page ${targetPage})`,
+            pageNumber: targetPage,
+            before: 'None',
+            after: altText,
+          };
+        }
+        logger.info(`[PdfModifier] linkMissingContentsRef.annotIndex=${issue.linkMissingContentsRef.annotIndex} no longer resolves on page ${targetPage} -- falling back to positional matching`);
+      }
+
       // pdfa11y-sourced issues (e.g. MATTERHORN-28-004) carry no
       // boundingBox at all -- their own context is a struct_path string,
       // not positional data. Fall back to the same single-candidate
@@ -1597,7 +1635,7 @@ export class PdfModifierService {
             error: `Expected exactly 1 Link annotation missing /Contents on page ${targetPage} (no position data to disambiguate), found ${candidates.length} -- refusing to guess`,
           };
         }
-        const best = candidates[0];
+        const best = candidates[0].annot;
         best.set(PDFName.of('Contents'), PDFHexString.fromText(altText));
         this.trySetLinkStructAlt(doc, best, altText);
         logger.info(`[PdfModifier] Set link description on page ${targetPage} (sole undescribed-link match, no position data)`);
@@ -1815,9 +1853,17 @@ export class PdfModifierService {
    * description target) and setLinkAltText's own bbox-less fallback above
    * (to actually apply it) -- kept as the single resolution so analysis
    * and apply can never disagree about which link is being described.
+   * Treats a present-but-empty/whitespace-only /Contents the same as a
+   * fully absent one -- matching measure.py's own `links_without_contents`
+   * definition (scripts/qc-regression/measure.py), the acceptance metric
+   * this helper's own detection side (pdf-link-completeness.validator.ts's
+   * MATTERHORN-28-004 check) is measured against.
    */
-  findLinksMissingContents(doc: PDFDocument, pageNumber: number): PDFDict[] {
-    const results: PDFDict[] = [];
+  findLinksMissingContents(
+    doc: PDFDocument,
+    pageNumber: number
+  ): { annot: PDFDict; annotIndex: number; objNum?: number; gen?: number }[] {
+    const results: { annot: PDFDict; annotIndex: number; objNum?: number; gen?: number }[] = [];
     let page;
     try {
       page = doc.getPage(pageNumber - 1);
@@ -1834,10 +1880,102 @@ export class PdfModifierService {
       if (!(annot instanceof PDFDict)) continue;
       if (annot.get(PDFName.of('Subtype'))?.toString() !== '/Link') continue;
       const contents = annot.get(PDFName.of('Contents'));
-      if (contents instanceof PDFString || contents instanceof PDFHexString) continue;
-      results.push(annot);
+      const contentsText =
+        contents instanceof PDFString || contents instanceof PDFHexString ? contents.decodeText().trim() : '';
+      if (contentsText.length > 0) continue;
+      results.push({
+        annot,
+        annotIndex: i,
+        objNum: annotRef instanceof PDFRef ? annotRef.objectNumber : undefined,
+        gen: annotRef instanceof PDFRef ? annotRef.generationNumber : undefined,
+      });
     }
     return results;
+  }
+
+  /**
+   * Resolves a Link annotation directly by its own /Annots array index --
+   * the counterpart to findLinksMissingContents' positional candidate
+   * search above, for the AuditIssue.linkMissingContentsRef fast path
+   * (see that field's own doc comment). Returns null (never guesses) when
+   * the index is out of range, no longer resolves to a dict, or the
+   * annotation at that index isn't a /Link anymore -- same "decline rather
+   * than guess" convention as every positional match in this file; callers
+   * fall back to their own positional matching in that case.
+   */
+  resolveLinkAnnotationByIndex(doc: PDFDocument, pageNumber: number, annotIndex: number): PDFDict | null {
+    let page;
+    try {
+      page = doc.getPage(pageNumber - 1);
+    } catch {
+      return null;
+    }
+    const annotsRaw = page.node.get(PDFName.of('Annots'));
+    const annots = annotsRaw instanceof PDFArray ? annotsRaw : annotsRaw ? doc.context.lookup(annotsRaw) : null;
+    if (!(annots instanceof PDFArray)) return null;
+    if (annotIndex < 0 || annotIndex >= annots.size()) return null;
+
+    const annotRef = annots.get(annotIndex);
+    const annot = annotRef instanceof PDFRef ? doc.context.lookup(annotRef) : annotRef;
+    if (!(annot instanceof PDFDict)) return null;
+    if (annot.get(PDFName.of('Subtype'))?.toString() !== '/Link') return null;
+    return annot;
+  }
+
+  /**
+   * Positionally matches ONE undescribed Link annotation on a page against
+   * a boundingBox -- same closest-match-with-ambiguity-margin algorithm as
+   * setLinkAltText's own bbox branch below, but scoped to
+   * findLinksMissingContents' own candidate set rather than every /Link on
+   * the page (this file's established per-feature-duplication convention
+   * over a shared refactor of already-stable code -- see
+   * header-footer-varying-content.ts's own doc comment for the same
+   * precedent). Lets analyzeLinkMissingContents (ai-analysis.service.ts)
+   * resolve WHICH of several undescribed links on one page a given issue
+   * refers to, using the SAME boundingBox pdf-link-completeness.validator.ts
+   * already attaches (from the annotation's own /Rect) -- rather than
+   * refusing outright whenever a page has more than one undescribed link,
+   * which real multi-link pages do constantly. Returns null (no close-
+   * enough or unambiguous match) rather than guess, same as every other
+   * positional match in this file.
+   */
+  matchUndescribedLinkByPosition(
+    doc: PDFDocument,
+    pageNumber: number,
+    bbox: { x: number; y: number; width: number; height: number; pageHeight: number }
+  ): PDFDict | null {
+    const MAX_LINK_MATCH_DISTANCE_PT = 20;
+    const LINK_AMBIGUITY_MARGIN_PT = 10;
+    const candidates = this.findLinksMissingContents(doc, pageNumber);
+    if (candidates.length === 0) return null;
+
+    const targetCenterX = bbox.x + bbox.width / 2;
+    const targetCenterY = bbox.pageHeight - (bbox.y + bbox.height / 2);
+
+    let best: PDFDict | null = null;
+    let bestDist = Infinity;
+    let secondBestDist = Infinity;
+    for (const { annot } of candidates) {
+      const rect = annot.get(PDFName.of('Rect'));
+      if (!(rect instanceof PDFArray) || rect.size() !== 4) continue;
+      const coords = [0, 1, 2, 3].map((idx) => {
+        const n = rect.get(idx);
+        return n instanceof PDFNumber ? n.asNumber() : 0;
+      });
+      const [llx, lly, urx, ury] = coords;
+      const dist = Math.hypot((llx + urx) / 2 - targetCenterX, (lly + ury) / 2 - targetCenterY);
+      if (dist < bestDist) {
+        secondBestDist = bestDist;
+        bestDist = dist;
+        best = annot;
+      } else if (dist < secondBestDist) {
+        secondBestDist = dist;
+      }
+    }
+
+    if (!best || bestDist > MAX_LINK_MATCH_DISTANCE_PT) return null;
+    if (secondBestDist - bestDist < LINK_AMBIGUITY_MARGIN_PT) return null;
+    return best;
   }
 
   /** Extracts a Link annotation's own /A /URI action target, if it has one. */
@@ -1847,6 +1985,136 @@ export class PdfModifierService {
     if (!(action instanceof PDFDict)) return null;
     const uri = action.get(PDFName.of('URI'));
     return uri instanceof PDFString || uri instanceof PDFHexString ? uri.decodeText() : null;
+  }
+
+  /**
+   * Resolves a Link annotation's own internal GoTo destination -- its own
+   * /A action when /S is /GoTo, falling back to a legacy direct /Dest --
+   * to a 1-indexed page number. Named destinations (a PDFName or string,
+   * resolved through the catalog's /Dests dict and /Names /Dests name
+   * tree) are followed up to a small depth guard against a malformed
+   * cyclic map. Returns null for anything else (an external GoToR/Launch
+   * action, an unresolvable name, a destination array with no page
+   * reference) -- declines rather than guesses, matching this file's own
+   * established discipline for every other positional/structural match.
+   */
+  getLinkDestinationPageNumber(doc: PDFDocument, annot: PDFDict): number | null {
+    const actionRaw = annot.get(PDFName.of('A'));
+    const action = actionRaw instanceof PDFRef ? doc.context.lookup(actionRaw) : actionRaw;
+    let dest: unknown;
+    if (action instanceof PDFDict) {
+      if (action.get(PDFName.of('S'))?.toString() !== '/GoTo') return null; // a real action exists but isn't /GoTo
+      dest = action.get(PDFName.of('D'));
+    } else {
+      dest = annot.get(PDFName.of('Dest'));
+    }
+
+    const pageIndexByRef = new Map<string, number>();
+    doc.getPages().forEach((p, i) => pageIndexByRef.set(p.ref.toString(), i + 1));
+    return this.resolveDestToPageNumber(doc, dest, pageIndexByRef, this.getNamedDestinations(doc), 0);
+  }
+
+  /** Named destinations from the catalog's own /Dests dict and /Names /Dests name tree, keyed by each source's own natural string form (see resolveDestToPageNumber's own lookup-side matching). */
+  private getNamedDestinations(doc: PDFDocument): Map<string, unknown> {
+    const out = new Map<string, unknown>();
+    const catalog = doc.context.lookup(doc.context.trailerInfo.Root);
+    if (!(catalog instanceof PDFDict)) return out;
+
+    const destsRaw = catalog.get(PDFName.of('Dests'));
+    const destsDict = destsRaw instanceof PDFRef ? doc.context.lookup(destsRaw) : destsRaw;
+    if (destsDict instanceof PDFDict) {
+      for (const [k, v] of destsDict.entries()) out.set(k.toString(), v);
+    }
+
+    const namesRaw = catalog.get(PDFName.of('Names'));
+    const names = namesRaw instanceof PDFRef ? doc.context.lookup(namesRaw) : namesRaw;
+    const treeRaw = names instanceof PDFDict ? names.get(PDFName.of('Dests')) : undefined;
+    const tree = treeRaw instanceof PDFRef ? doc.context.lookup(treeRaw) : treeRaw;
+    const stack: unknown[] = tree ? [tree] : [];
+    let guard = 0;
+    while (stack.length > 0 && guard++ < 10000) {
+      const nodeRaw = stack.pop();
+      const node = nodeRaw instanceof PDFRef ? doc.context.lookup(nodeRaw) : nodeRaw;
+      if (!(node instanceof PDFDict)) continue;
+      const pairsRaw = node.get(PDFName.of('Names'));
+      const pairs = pairsRaw instanceof PDFRef ? doc.context.lookup(pairsRaw) : pairsRaw;
+      if (pairs instanceof PDFArray) {
+        for (let i = 0; i + 1 < pairs.size(); i += 2) {
+          const keyRaw = pairs.get(i);
+          const key = keyRaw instanceof PDFString || keyRaw instanceof PDFHexString ? keyRaw.decodeText() : null;
+          if (key !== null) out.set(key, pairs.get(i + 1));
+        }
+      }
+      const kidsRaw = node.get(PDFName.of('Kids'));
+      const kids = kidsRaw instanceof PDFRef ? doc.context.lookup(kidsRaw) : kidsRaw;
+      if (kids instanceof PDFArray) for (let i = 0; i < kids.size(); i++) stack.push(kids.get(i));
+    }
+    return out;
+  }
+
+  private resolveDestToPageNumber(
+    doc: PDFDocument,
+    dest: unknown,
+    pageIndexByRef: Map<string, number>,
+    namedDests: Map<string, unknown>,
+    depth: number
+  ): number | null {
+    if (depth > 3 || dest === undefined || dest === null) return null;
+    const d = dest instanceof PDFRef ? doc.context.lookup(dest) : dest;
+    if (d instanceof PDFString || d instanceof PDFHexString) {
+      return this.resolveDestToPageNumber(doc, namedDests.get(d.decodeText()), pageIndexByRef, namedDests, depth + 1);
+    }
+    if (d instanceof PDFName) {
+      return this.resolveDestToPageNumber(doc, namedDests.get(d.toString()), pageIndexByRef, namedDests, depth + 1);
+    }
+    if (d instanceof PDFDict) {
+      return this.resolveDestToPageNumber(doc, d.get(PDFName.of('D')), pageIndexByRef, namedDests, depth + 1);
+    }
+    if (d instanceof PDFArray && d.size() > 0) {
+      const target = d.get(0);
+      if (target instanceof PDFRef) return pageIndexByRef.get(target.toString()) ?? null;
+      if (target instanceof PDFNumber) return target.asNumber() + 1; // legacy 0-indexed page-number form
+    }
+    return null;
+  }
+
+  /**
+   * Extracts a Link annotation's own /A /GoToR ("go to remote" -- a
+   * destination in a DIFFERENT file, as opposed to /GoTo's same-file page
+   * target) file specification, as a bare filename. Real shape confirmed
+   * on corpus title T6: 188 of 231 links_without_contents instances are a
+   * cross-reference to a companion title in the same series, exported by
+   * InDesign as /GoToR rather than a /URI -- fully deterministic (the
+   * target filename is already in the action dict, nothing to guess), so
+   * worth resolving the same way getLinkUri/getLinkDestinationPageNumber
+   * are. The file spec's own /F can be a bare string or a dict with /F
+   * and/or /UF entries (PDF32000 §7.11.3) -- /UF (Unicode) preferred when
+   * present. Strips any directory component: only the base filename is a
+   * meaningful accessible description, and a full local path is never
+   * appropriate to surface. Returns null for anything else (no /A, a
+   * /GoToR with no resolvable /F, or an action that isn't /GoToR at all).
+   */
+  getLinkExternalFileName(doc: PDFDocument, annot: PDFDict): string | null {
+    const actionRaw = annot.get(PDFName.of('A'));
+    const action = actionRaw instanceof PDFRef ? doc.context.lookup(actionRaw) : actionRaw;
+    if (!(action instanceof PDFDict) || action.get(PDFName.of('S'))?.toString() !== '/GoToR') return null;
+
+    const fRaw = action.get(PDFName.of('F'));
+    const f = fRaw instanceof PDFRef ? doc.context.lookup(fRaw) : fRaw;
+
+    let fileName: string | null = null;
+    if (f instanceof PDFString || f instanceof PDFHexString) {
+      fileName = f.decodeText();
+    } else if (f instanceof PDFDict) {
+      const uf = f.get(PDFName.of('UF'));
+      const plainF = f.get(PDFName.of('F'));
+      const entry = uf ?? plainF;
+      if (entry instanceof PDFString || entry instanceof PDFHexString) fileName = entry.decodeText();
+    }
+    if (!fileName) return null;
+
+    const base = fileName.split(/[\\/]/).pop();
+    return base || null;
   }
 
   /**

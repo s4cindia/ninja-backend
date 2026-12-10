@@ -333,6 +333,42 @@ function stripNestedMarkedContent(body: string): string {
   return out;
 }
 
+/**
+ * The span with its string operands blanked: literal strings (balanced
+ * parentheses, backslash escapes) and hex strings. A show's TEXT can hold a
+ * stand-alone "s", "S" or "f" that the operator test would otherwise read as
+ * a paint operator. QC T4: 9 Figures of body-text prose read as having
+ * vector content this way.
+ */
+function blankStringOperands(body: string): string {
+  let out = '';
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === '(') {
+      let depth = 1;
+      i++;
+      while (i < body.length && depth > 0) {
+        const d = body[i];
+        if (d === '\\') i += 2;
+        else { if (d === '(') depth++; else if (d === ')') depth--; i++; }
+      }
+      out += ' ';
+    } else if (c === '<' && body[i + 1] !== '<') {
+      const end = body.indexOf('>', i + 1);
+      i = end < 0 ? body.length : end + 1;
+      out += ' ';
+    } else if (c === '<') {
+      out += '<<';
+      i += 2;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
 /** True if `mcid`'s own span -- excluding anything nested inside a child
  *  struct element or Artifact (see stripNestedMarkedContent) -- contains
  *  an image/form XObject invocation (`Do`), inline image (`BI`), or a
@@ -346,7 +382,7 @@ function stripNestedMarkedContent(body: string): string {
 export function mcidHasImageOrVectorContent(content: string, mcid: number): boolean {
   const span = findMcidContentSpan(content, mcid);
   if (!span) return false;
-  return IMAGE_OR_VECTOR_OPERATOR_RE.test(stripNestedMarkedContent(content.slice(span.start, span.end)));
+  return IMAGE_OR_VECTOR_OPERATOR_RE.test(blankStringOperands(stripNestedMarkedContent(content.slice(span.start, span.end))));
 }
 
 /** Every Tj/TJ/'/" text-show operand directly under `mcid`'s own span --

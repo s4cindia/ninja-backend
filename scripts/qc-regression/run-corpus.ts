@@ -130,6 +130,15 @@ const REGRESSION_METRICS = [
   // skipped -- when the outline and heading list are too long to compare.
   // bookmarks_top_level stays structural (exact-match), not a direction.
   'outline_heading_mismatch',
+  // measure.py v0.7: non-blank text inside /Artifact whose position lies
+  // in the header/footer margin bands -- body text, a title, or an index
+  // entry hidden from assistive tech as if it were a running head or page
+  // number. Was informational-only (no baseline carried the key yet); now
+  // gated ahead of the second baseline capture (2026-12-06), per the
+  // README's own note that it can join this list once baselines do.
+  // artifact_body_text_pages stays informational -- only the run count is
+  // gated here.
+  'artifact_body_text_runs',
 ] as const;
 
 // Every other metric in measure.py's own output is informational (reported
@@ -149,7 +158,15 @@ const REGRESSION_METRICS = [
 // own exact-match gate treated as a real structural mismatch and refused
 // to baseline over -- the same false-alarm shape this whole list exists to
 // avoid for alt_median_chars.
-const NOISE_TOLERANT_METRICS = ['alt_median_chars', 'alt_over_250_chars'] as const;
+// alt_noise_words_new joins 2026-12-08 (second-baseline capture): the
+// README already documented it as informational-only (v0.2+, only computed
+// when --source is given), but it was never actually added to any of the
+// three exemption lists, so it fell into the structural (exact-match)
+// bucket by default and got flagged as a false "concern" on T2's own
+// capture1-vs-capture2 diff (0 -> 1). Tooling bug, not a baseline
+// regression -- see docs/qc/intended-baseline-changes.md's second-baseline
+// section.
+const NOISE_TOLERANT_METRICS = ['alt_median_chars', 'alt_over_250_chars', 'alt_noise_words_new'] as const;
 
 // Formerly quarantined (2026-11-25 - 2026-11-28, see git log): run-to-run
 // instability here was a real PRODUCT BUG, not noise to paper over with a
@@ -888,6 +905,7 @@ export const HEADING_METRIC_KEYS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 export const KNOWN_NONDETERMINISM_CAUSE_BY_TITLE: Record<string, string> = {
   T2: 'formula-transcription variance -- AI-derived math/formula alt text and figure resolution on a math-heavy title',
   T4: 'zone-detection nondeterminism -- GPU inference variance in figure/zone detection (see YOLO zone-detection nondeterminism investigation)',
+  T5: 'figure/image-to-figure matching nondeterminism -- confirmed NOT zone-detection (Seam-C cache hits both captures); likely AI figure-decision variance, under investigation, second-baseline capture 2026-12-08',
   T6: 'alt-text language selection -- the same figure gets German alt text in one run and English in the other',
 };
 export const UNEXPLAINED_NONDETERMINISM_CAUSE =

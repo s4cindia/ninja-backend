@@ -384,10 +384,13 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
     expect(res).not.toBeNull();
     // Content-stream median of the original is ~11pt (dominated by the 6
     // BODY_LINES, all size 11; the one size-28 line is a minor outlier).
-    // Ratio 28/11 ~= 2.5 -- well over the 2.2 H1 cutoff. Without the fix
-    // (median=0 from an untagged original), this would be forced to '3'
-    // regardless of the candidate's real size.
-    expect(res.value).toBe('1');
+    // Ratio 28/11 ~= 2.5 -- well over the 2.2 H1 cutoff, floored to '2'
+    // (CHAPTER_LEVEL + 1: no heading plan here to vouch for a chapter
+    // opener, see the "only heading-plan openers may become H1" tests
+    // below). Without the median fix (median=0 from an untagged original),
+    // this would instead land on '3' regardless of the candidate's real
+    // size -- still the distinction this test exists to catch.
+    expect(res.value).toBe('2');
   });
 
   it('takes the level of an existing heading at the same font size instead of the ratio cutoff, even when the ratio would give a different answer', async () => {
@@ -396,9 +399,12 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
     // otherwise-identical runs can land on either side of, flipping a
     // promoted heading's level -- which fixHeadingHierarchy's own correct
     // gap-closing cascade then amplifies through the rest of the document.
-    // An EXISTING, already-settled H1 at size 20 is real evidence this
-    // document's own H1 band IS size 20 -- deterministic, and usually more
-    // correct than a fixed global ratio band.
+    // An EXISTING, already-settled H2 at size 15 is real evidence this
+    // document's own H2 band IS size 15 -- deterministic, and usually more
+    // correct than a fixed global ratio band. (Not H1: only a heading-plan
+    // opener may land there -- see the floor test below.) A larger size-30
+    // section header is also present so the box-height tagger has two
+    // tiers to split: the size-30 one lands H1, the size-15 one H2.
     vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({
       data: { isHeading: true, confidence: 0.9, rationale: 'Reads as a genuine section title.' },
       usage: { promptTokens: 20, completionTokens: 10 },
@@ -406,11 +412,38 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any);
 
-    // 6 body lines at size 11 dominate the median (~11); an existing H1 at
-    // size 20 and a candidate /P at the SAME size 20 give ratio 20/11 ~=
-    // 1.818 -- just OVER the 1.8 H2 cutoff, so the ratio path alone would
-    // give level 2. The existing H1 at the identical size is the
-    // cluster-match this test is checking overrides that to level 1.
+    // 6 body lines at size 11 dominate the median (~11); a candidate /P at
+    // size 15 gives ratio 15/11 ~= 1.364 -- under the 1.8 H2 cutoff, so the
+    // ratio path alone would give level 3. The existing H2 at the identical
+    // size 15 is the cluster-match this test is checking overrides that to
+    // level 2.
+    const lines: Line[] = [
+      { text: 'Part One', y: 760, size: 30, zoneType: 'section-header' },
+      { text: 'Chapter One', y: 700, size: 15, zoneType: 'section-header' },
+      { text: 'Executive Summary', y: 320, size: 15 },
+      ...BODY_LINES,
+    ];
+    const { parsedPdf, buffer } = await buildTaggedDoc(lines);
+    const { res } = await dispatchFirstIssue(parsedPdf, buffer);
+
+    expect(res).not.toBeNull();
+    expect(res.value).toBe('2'); // NOT '3', which the ratio cutoff alone would give
+    expect(res.rationale).toContain('matched to an existing H2');
+  });
+
+  it('floors a cluster match to H2 rather than letting an existing, possibly-mistagged H1 promote another candidate to H1 -- real T6 shape: a poorly-tagged source whose original has far more H1-tagged elements than real chapter openers', async () => {
+    vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({
+      data: { isHeading: true, confidence: 0.9, rationale: 'Reads as a genuine section title.' },
+      usage: { promptTokens: 20, completionTokens: 10 },
+      attempts: 1,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any);
+
+    // An existing H1 at size 20 (itself possibly one of the source's own
+    // mistagged elements, never vetted against a heading plan here -- the
+    // top-level mock resolves getHeadingPlan to null) and a candidate /P at
+    // the same size: clusterMatchedLevel would give 1, but only a
+    // heading-plan opener may become H1.
     const lines: Line[] = [
       { text: 'Chapter One', y: 760, size: 20, zoneType: 'section-header' },
       { text: 'Executive Summary', y: 320, size: 20 },
@@ -420,8 +453,8 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
     const { res } = await dispatchFirstIssue(parsedPdf, buffer);
 
     expect(res).not.toBeNull();
-    expect(res.value).toBe('1'); // NOT '2', which the ratio cutoff alone would give
-    expect(res.rationale).toContain('matched to an existing H1');
+    expect(res.value).toBe('2'); // NOT '1', which the raw cluster match would give
+    expect(res.rationale).toContain('matched to an existing H1 at the same font size (floored to H2: only a heading-plan opener may become H1)');
   });
 
   it('falls back to the WORKING file\'s own content-stream median (not a forced H3) when the original upload is gone, and logs an error', async () => {
@@ -451,9 +484,10 @@ describe('dispatchIssue: HEADING-STYLE-MISMATCH routing', () => {
 
     expect(res).not.toBeNull();
     // Same shape/expectation as the untagged-original test above (ratio
-    // ~2.5, well over the 2.2 H1 cutoff) -- confirms the fallback used a
+    // ~2.5, well over the 2.2 H1 cutoff, floored to '2' -- no heading plan
+    // here to vouch for a chapter opener) -- confirms the fallback used a
     // real, size-sensitive median rather than silently forcing H3.
-    expect(res.value).toBe('1');
+    expect(res.value).toBe('2');
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('original file not found'));
   });
 });

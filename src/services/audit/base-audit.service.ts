@@ -140,6 +140,38 @@ export interface AuditIssue {
     year: string;
     fullText: string;
   };
+  /**
+   * Populated only by PdfLinkCompletenessValidator for MATTERHORN-28-004
+   * issues (Link annotation missing /Contents). `annotIndex` is this
+   * annotation's own position in the page's /Annots array at detection
+   * time -- a direct handle to the EXACT annotation the validator found,
+   * not a candidate to be re-found later. Lets analyzeLinkMissingContents
+   * (ai-analysis.service.ts) and setLinkAltText (pdf-modifier.service.ts)
+   * resolve the same annotation directly instead of
+   * matchUndescribedLinkByPosition's bbox-proximity re-match, which
+   * predictably declines on a dense page where rows sit inside its own
+   * ambiguity margin (confirmed real on a two-column front-matter list
+   * layout -- the direct index never needs to guess). Both call sites
+   * still fall back to positional matching if this index no longer
+   * resolves to a /Link annotation (e.g. the page's /Annots array
+   * changed since detection).
+   */
+  linkMissingContentsRef?: {
+    annotIndex: number;
+    // The annotation's own indirect-object identity (object number +
+    // generation) when it's stored as a reference in /Annots, rather than
+    // inlined directly -- the common case. Unlike annotIndex above (a
+    // position, which drifts if /Annots changes) or pageNumber (shared by
+    // every link on the page), this is a stable identity across a
+    // save/re-audit cycle: pdf-lib preserves an existing indirect object's
+    // number across a save unless the object is deleted. Used by
+    // buildIssueFingerprint (ai-analysis.service.ts) instead of the
+    // page-level fallback, which collapsed every undescribed link on one
+    // page onto the same fingerprint. Absent only when the array entry is
+    // an inline dict rather than a PDFRef.
+    objNum?: number;
+    gen?: number;
+  };
 }
 
 /**

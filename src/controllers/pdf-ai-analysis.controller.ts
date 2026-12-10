@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -651,6 +651,9 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'table-in-paragraph-fix') {
         const result = pdfStructureWriterService.fixTableInParagraph(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
+      } else if (suggestionType === 'heading-in-paragraph-fix') {
+        const result = pdfStructureWriterService.fixHeadingInParagraph(doc, originalIssue);
+        modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'span-illegal-nesting-fix') {
         const result = pdfStructureWriterService.fixSpanIllegalNesting(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
@@ -669,7 +672,7 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'toc-structure-fix') {
         const result = pdfStructureWriterService.fixTocStructure(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
-      } else if (suggestionType === 'header-footer-varying-artifact-fix') {
+      } else if (suggestionType === 'header-footer-varying-artifact-fix' || suggestionType === 'header-footer-fixed-artifact-fix') {
         const result = await pdfStructureWriterService.fixHeaderFooterVaryingTaggedAsContent(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'footnote-structure-fix') {
@@ -767,13 +770,13 @@ export class PdfAiAnalysisController {
             : 'No fonts needed a synthesized /ToUnicode',
         };
       } else if (suggestionType === 'font-tounicode-extend-fix') {
+        // See FONT_TOUNICODE_EXTEND_NO_OP_MARKER's own comment
+        // (ai-analysis.service.ts) -- a zero-extended result must NOT
+        // report success, same as applyApprovedSuggestions' bulk path.
         const r = fontToUnicodeService.extendPartialToUnicode(doc);
-        modification = {
-          success: true,
-          description: r.fontsExtended > 0
-            ? `Extended ${r.fontsExtended} partial /ToUnicode CMap(s) (${r.codesAdded} code(s) added)`
-            : 'No fonts had a partial /ToUnicode CMap needing extension',
-        };
+        modification = r.fontsExtended > 0
+          ? { success: true, description: `Extended ${r.fontsExtended} partial /ToUnicode CMap(s) (${r.codesAdded} code(s) added)` }
+          : { success: false, error: `Not applicable: ${FONT_TOUNICODE_EXTEND_NO_OP_MARKER} (composite font, unmappable symbol/math encoding, unparseable CMap, or no safe insertion point)` };
       } else if (suggestionType === 'color-contrast-fix') {
         // Resolved from ALL sibling contrast issues on the audit report, not
         // just this one -- CodeRabbit finding on PR #563, confirmed real:
@@ -891,13 +894,15 @@ export class PdfAiAnalysisController {
         return;
       }
 
-      if (!modification.success && isDeclinedExistingOverwrite(modification.error)) {
-        // setAltText/setLinkAltText correctly declined: a real, non-generic
+      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error))) {
+        // setAltText/setLinkAltText correctly declined (a real, non-generic
         // existing alt/link-description was found and the guard refused to
-        // silently replace it. Terminal not-applicable with the reason, same
-        // shape as the alreadyTagged branch above (and applyApprovedSuggestions'
-        // own bulk path) -- not a failure: no failedAttempts bump, no
-        // retry-cap pressure, and the operator sees why nothing changed.
+        // silently replace it), OR font-tounicode-extend-fix genuinely had no
+        // font it could safely extend. Terminal not-applicable with the
+        // reason, same shape as the alreadyTagged branch above (and
+        // applyApprovedSuggestions' own bulk path) -- not a failure: no
+        // failedAttempts bump, no retry-cap pressure, and the operator sees
+        // why nothing changed.
         logger.info(`[ApplySuggestion] ${suggestionType} for ${issueId} not applicable: ${modification.error}`);
         const notApplicable = await prisma.aiAnalysis.update({
           where: { jobId_issueId: { jobId, issueId } },

@@ -16,14 +16,11 @@
  *   - ruleId absent from mapping table      → logger.warn per ruleId; failure still returned
  */
 
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { existsSync } from 'fs';
 import { XMLParser } from 'fast-xml-parser';
 import { logger } from '../../lib/logger';
 import { VERAPDF_MATTERHORN_MAP } from '../../data/verapdf-matterhorn.map';
-
-const execFileAsync = promisify(execFile);
+import { execExternalChecker } from './external-checker-exec';
 
 /** A single veraPDF rule failure parsed from the MRR XML report. */
 export interface VeraPdfFailure {
@@ -87,24 +84,45 @@ class VeraPdfService {
     let stdout: string;
 
     try {
-      const result = await execFileAsync(
+      const result = await execExternalChecker(
+        'veraPDF',
         this.binaryPath,
         ['--flavour', 'ua1', '--format', 'mrr', '--maxfailuresdisplayed', '99999', filePath],
-        { timeout: TIMEOUT_MS, maxBuffer: 50 * 1024 * 1024 },
+        { timeoutMs: TIMEOUT_MS },
       );
-      stdout = result.stdout;
-    } catch (err: unknown) {
-      const error = err as Error & {
-        killed?: boolean;
-        code?: string;
-        stdout?: string;
-        stderr?: string;
-      };
 
-      if (error.killed) {
+      if (result.timedOut) {
         logger.warn(`[veraPDF] Validation timed out after ${TIMEOUT_MS}ms — skipping: ${filePath}`);
         return { ran: false, failures: [] };
       }
+
+      // CodeRabbit finding on PR #992, confirmed real: truncated stdout
+      // can still happen to contain "<report" (it's near the start of the
+      // document) while being missing its closing tags -- parseMrrXml's
+      // own malformed-XML detection would likely catch this downstream,
+      // but checking the explicit flag here is the honest, intentional
+      // signal rather than relying on that as an accident of XML structure.
+      if (result.truncated) {
+        logger.warn(`[veraPDF] Output exceeded the buffer cap and was truncated — skipping: ${filePath}`);
+        return { ran: false, failures: [] };
+      }
+
+      if (result.code === 0) {
+        stdout = result.stdout;
+      } else {
+        // veraPDF exits non-zero when it finds failures but still emits valid MRR XML to stdout.
+        if (result.stdout.includes('<report')) {
+          stdout = result.stdout;
+        } else {
+          logger.warn(
+            `[veraPDF] Execution error (code=${result.code}, signal=${result.signal}) — skipping: ${filePath}`,
+            { stderr: result.stderr.slice(0, 2000) },
+          );
+          return { ran: false, failures: [] };
+        }
+      }
+    } catch (err: unknown) {
+      const error = err as NodeJS.ErrnoException;
 
       // Java not found or binary not executable — treat as unavailable.
       if (error.code === 'ENOENT' || error.code === 'EACCES') {
@@ -112,17 +130,8 @@ class VeraPdfService {
         return { ran: false, failures: [] };
       }
 
-      // veraPDF exits non-zero when it finds failures but still emits valid MRR XML to stdout.
-      const captured = error.stdout ?? '';
-      if (captured.includes('<report')) {
-        stdout = captured;
-      } else {
-        logger.warn(
-          `[veraPDF] Execution error (code=${error.code}) — skipping: ${filePath}`,
-          error,
-        );
-        return { ran: false, failures: [] };
-      }
+      logger.warn(`[veraPDF] Failed to spawn — skipping: ${filePath}`, error);
+      return { ran: false, failures: [] };
     }
 
     if (!stdout?.includes('<report')) {

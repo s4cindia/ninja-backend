@@ -174,7 +174,7 @@ saved capture PDFs with v0.6 (no new staging run).
 
 | Metric | Counts | Gating |
 | --- | --- | --- |
-| `artifact_body_text_runs` | non-blank text shows inside `/Artifact` whose baseline lies between the header and footer bands (`MARGIN_BAND`, 10% top and bottom) | informational |
+| `artifact_body_text_runs` | non-blank text shows inside `/Artifact` whose baseline lies between the header and footer bands (`MARGIN_BAND`, 10% top and bottom) | regression (2026-12-06) |
 | `artifact_body_text_pages` | pages with at least one such show | informational |
 
 An artifact is decoration that assistive technology skips. Running heads and
@@ -182,8 +182,9 @@ page numbers belong there; body text, titles and index entries don't. Positions
 use the full transform (`cm` with `q`/`Q`, `Tm`, `Td`/`TD`/`T*`), the same
 tracking as the margin-line metrics. Form XObject contents aren't descended
 into, as elsewhere in the page scan. `details.artifact_body_text_runs_pages`
-lists `{page, runs}`, most first (no text). Informational until baselines carry
-the key; it can join `REGRESSION_METRICS` after the next re-capture.
+lists `{page, runs}`, most first (no text). `artifact_body_text_runs` moved
+into `REGRESSION_METRICS` ahead of the second baseline capture (2026-12-06);
+`artifact_body_text_pages` stays informational.
 
 ## `alt_cross_run_divergent` / `alt_missing_one_run` -- catching ungrounded fabrication
 
@@ -276,6 +277,38 @@ confirmed `measure.py` flags all three known regressions comparing two
 real prior runs. As a determinism smoke test, running `T1` once through
 this runner should reproduce those same known structural numbers -- a
 mismatch means investigate the runner/pipeline before baselining anything.
+
+## Baseline updates (per-title re-baselines)
+
+When a landed fix changes a title's *expected* structural shape (not a
+regression -- the new shape is the correct one), the per-title baseline
+file in `QC_CORPUS_DIR` is updated directly rather than left to disagree
+with reality forever. The reasoning goes in the baseline JSON's own
+`changeLog` array (`{date, fields, reason}`); this README gets a short
+entry too, since the baseline file itself is never committed (see
+"Hygiene" above) and a reviewable record of *why* a title's numbers moved
+still belongs in the repo.
+
+**T5, 2026-12-10 -- heading levels, following #1012:** T5's second
+baseline (captured before #1012) recorded `h1-h6: 12/11/6/28/0/0`
+(`outline_heading_mismatch: 123`). That shape itself reflected two
+upstream changes, not a clean baseline: #989 (`isProseHeading`) correctly
+demoting 23 prose-styled zones out of the heading tree, each orphaning a
+source bookmark (+17 to `outline_heading_mismatch`), and #995
+(`rankStyleLevels`'s pre-#1012 form) leveling the untagged source's
+remaining headings by style rank alone, with no outline-depth input at
+all -- collapsing most of them to H4. #1012 adds that missing outline-depth
+calibration. Re-measured post-#1012: `h1-h6: 13/8/7/5/1/0`
+(`outline_heading_mismatch: 128`) -- now the new baseline. The residual
+`outline_heading_mismatch` increase (123->128) is not fully explained by
+the same bookmark-orphaning mechanism and is tracked as an open question
+in #1013 rather than papered over here.
+
+`pages_more_figures_than_source` was NOT re-baselined in this update --
+its existing tolerance (43 +/-2) stays as-is. That round measured 46 (+3
+beyond tolerance), but this is the same pre-existing YOLO zone-detection
+GPU-inference nondeterminism already documented on T4/T6, not an effect
+of #1009/#1010/#1012.
 
 ## Corpus size
 

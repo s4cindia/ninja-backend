@@ -31,11 +31,20 @@
  * within an ~8pt tolerance on both axes -- a tolerance WINDOW anchored to
  * each group's first-seen position, not a fixed rounding grid, so jitter
  * straddling a grid boundary can't split one real recurring element into
- * two groups). A group is flagged only when it recurs on BOTH >=50% of the
+ * two groups). A group is flagged only when it recurs on BOTH >=35% of the
  * document's (audited) pages AND an absolute minimum of >=5 pages -- the
- * dual condition avoids false positives on short documents (where 50% is a
+ * dual condition avoids false positives on short documents (where 35% is a
  * tiny absolute count) and avoids flagging genuinely-coincidental short
- * matches on long documents.
+ * matches on long documents. The ratio was originally 50%, lowered after a
+ * real T3/T6 QC corpus measurement: on both real multi-chapter books, the
+ * single most page-covering candidate (book title or running page number)
+ * tops out at ~40-46% of total pages, not >=50% -- chapter-opener pages,
+ * full-page figures, and front/back matter routinely carry no running
+ * head/page-number at all, so even a running head applied with total
+ * consistency everywhere it's supposed to appear never reaches a literal
+ * majority of a real book's pages. 35% keeps a wide margin above that
+ * measured ceiling while remaining far above anything coincidental on a
+ * long document (35% of a 300+ page book is 100+ pages).
  *
  * Each PdfTextContent item (not a reconstructed multi-item line) is its
  * own candidate -- the overwhelmingly common real case of a running
@@ -107,8 +116,9 @@ import { findVaryingHeaderFooterCandidates } from '../header-footer-varying-cont
 type Token = ReturnType<typeof tokenize>[number];
 
 // A recurring group must appear on at least this fraction of the
-// document's (audited) pages...
-const MIN_RECURRENCE_RATIO = 0.5;
+// document's (audited) pages -- see this file's own header comment for the
+// real T3/T6 measurement behind lowering this from 0.5 to 0.35...
+const MIN_RECURRENCE_RATIO = 0.35;
 // ...AND on at least this many pages, absolute -- see this file's own
 // header comment for why BOTH conditions are required.
 const MIN_RECURRENCE_ABSOLUTE_PAGES = 5;
@@ -135,6 +145,15 @@ const MIN_VARIANT_PAGES = 3;
 // (e.g. a front/back-matter section title recurring at the same slot) does
 // not reliably clear it.
 const MIN_VARIANT_CONTIGUITY_RATIO = 0.4;
+
+// FIXED (single, unchanging-text) running-head auto-apply pass -- see this
+// pass's own comment below for the real incident this targets (a running
+// head mostly correctly tagged /Artifact, but mistagged as real content on
+// a scattered MINORITY of its own pages). A candidate's own
+// isHeadingOccurrence (own struct role, RoleMap-resolved, or any ancestor --
+// see header-footer-varying-content.ts's own doc comment) must be false --
+// a chapter title that ALSO genuinely opens that chapter as a real section
+// heading must never be swept up alongside its own later margin repetitions.
 
 const DIGIT_RUN_RE = /\d+/g;
 const DIGIT_PLACEHOLDER = '#';
@@ -270,6 +289,15 @@ interface VaryingSlot {
   x: number;
   y: number;
   variants: Map<string, Set<number>>;
+  /**
+   * `${normalizedText}|${pageNumber}` -> that occurrence's own
+   * VaryingHeaderFooterCandidate.isHeadingOccurrence (own role, RoleMap-
+   * resolved, OR any ancestor). Only consumed by the third (FIXED
+   * running-head) pass below, to exclude a single page whose occurrence is
+   * a genuine heading without excluding the slot's other, genuinely-
+   * decorative pages.
+   */
+  isHeadingByOccurrence: Map<string, boolean>;
 }
 
 function findOrCreateVaryingSlot(slots: VaryingSlot[], region: 'header' | 'footer', x: number, y: number): VaryingSlot {
@@ -278,7 +306,7 @@ function findOrCreateVaryingSlot(slots: VaryingSlot[], region: 'header' | 'foote
       return s;
     }
   }
-  const s: VaryingSlot = { region, x, y, variants: new Map() };
+  const s: VaryingSlot = { region, x, y, variants: new Map(), isHeadingByOccurrence: new Map() };
   slots.push(s);
   return s;
 }
@@ -321,6 +349,16 @@ class PdfHeaderFooterContentValidator {
     };
 
     const groups: CandidateGroup[] = [];
+    // Same (region, normalizedText, position-slot) grouping as `groups`
+    // above, but WITHOUT the artifact-exclusion check -- every occurrence
+    // regardless of tagged/Artifact state. Needed by the FIXED running-head
+    // pass below to tell "this text genuinely recurs across most of the
+    // book" (this count) apart from "this text is tagged as real content"
+    // (`groups`, which the artifact-exclusion already narrows to exactly
+    // that) -- see that pass's own comment for why conflating the two
+    // silently hides a running head that's mostly correct but wrong on a
+    // scattered few pages.
+    const totalOccurrenceGroups: CandidateGroup[] = [];
 
     for (const page of parsed.pages) {
       const artifactTexts = getArtifactTaggedTexts(page.pageNumber);
@@ -328,10 +366,6 @@ class PdfHeaderFooterContentValidator {
       for (const item of page.content) {
         const trimmed = item.text.trim();
         if (!trimmed) continue;
-
-        // Already marked as Artifact in the content stream -- not this
-        // check's concern (it's specifically about TAGGED-as-content items).
-        if (artifactTexts.has(trimmed)) continue;
 
         // Adaptation 1: convert PdfTextContent's top-left-origin y to the
         // bottom-left-origin y artifact-marker.ts expects.
@@ -341,6 +375,13 @@ class PdfHeaderFooterContentValidator {
 
         const normalized = normalizeForComparison(trimmed);
         if (!normalized) continue;
+
+        const totalGroup = findOrCreateGroup(totalOccurrenceGroups, region.type, normalized, item.position.x, item.position.y);
+        totalGroup.pages.add(page.pageNumber);
+
+        // Already marked as Artifact in the content stream -- not this
+        // check's concern (it's specifically about TAGGED-as-content items).
+        if (artifactTexts.has(trimmed)) continue;
 
         const group = findOrCreateGroup(groups, region.type, normalized, item.position.x, item.position.y);
         group.pages.add(page.pageNumber);
@@ -404,14 +445,78 @@ class PdfHeaderFooterContentValidator {
         const pages = slot.variants.get(normalized) ?? new Set<number>();
         pages.add(c.page);
         slot.variants.set(normalized, pages);
+        slot.isHeadingByOccurrence.set(`${normalized}|${c.page}`, c.isHeadingOccurrence);
       }
 
       for (const slot of slots) {
-        // A single-variant slot is already fully covered by the exact-match
-        // loop above on its own merits (or correctly doesn't qualify there) --
-        // only a slot with genuinely DIFFERENT recurring text per occurrence
-        // is this pass's own concern.
-        if (slot.variants.size < 2) continue;
+        // Third pass, same slots: a single-variant slot (this exact text,
+        // never a different one, at this position) is the FIXED running-
+        // head case -- NOT "already fully covered by the exact-match loop
+        // above" (a prior, now-disproven assumption). Real incident, T3/T6
+        // QC corpus: T3's running head recurs on ~380 of 408 pages, correctly
+        // /Artifact on nearly every page, but mistagged as real content on a
+        // scattered 19 -- the
+        // exact-match loop's own artifact-exclusion correctly narrows its
+        // candidate group down to just those 19 pages, but then its OWN
+        // 50%-of-whole-document recurrence threshold can never be cleared
+        // by a 19-of-408 subset, so the defect was silently invisible to
+        // both existing passes. This pass instead confirms "is this really
+        // a running head" from TOTAL recurrence (tagged + Artifact
+        // combined, totalOccurrenceGroups below) -- independent of how
+        // rare the tagged-as-content defect itself is -- then flags
+        // whichever of its own occurrences are genuinely mistagged,
+        // however few. Exact single-text match + whole-book recurrence
+        // (not the varying pass's own fuzzier position+approximate-variant
+        // heuristic) is confident enough to auto-apply -- see this issue's
+        // own dispatch in ai-analysis.service.ts.
+        if (slot.variants.size === 1) {
+          const [[normalizedText, taggedPages]] = slot.variants;
+
+          // Per-occurrence, not per-slot: a chapter title that ALSO opens
+          // that chapter as a real section heading must never be excluded
+          // wholesale just because the SAME text also appears, correctly
+          // flagged, as decorative margin furniture elsewhere.
+          const survivingPages = [...taggedPages].filter((p) => {
+            return !slot.isHeadingByOccurrence.get(`${normalizedText}|${p}`);
+          });
+          if (survivingPages.length === 0) continue;
+
+          const totalGroup = totalOccurrenceGroups.find((g) =>
+            g.region === slot.region &&
+            g.normalizedText === normalizedText &&
+            Math.abs(g.anchorX - slot.x) <= POSITION_TOLERANCE_PT &&
+            Math.abs(g.anchorY - slot.y) <= POSITION_TOLERANCE_PT
+          );
+          const totalCount = totalGroup?.pages.size ?? 0;
+          const ratio = totalCount / totalPages;
+          if (totalCount < MIN_RECURRENCE_ABSOLUTE_PAGES || ratio < MIN_RECURRENCE_RATIO) continue;
+
+          const sortedPages = [...survivingPages].sort((a, b) => a - b);
+          const isPageNumberPattern = normalizedText === DIGIT_PLACEHOLDER;
+          const textDescription = isPageNumberPattern ? '[page-number pattern]' : `"${normalizedText}"`;
+
+          issues.push({
+            id: `header-footer-content-${++this.issueCounter}`,
+            source: 'pdf-header-footer-content',
+            severity: 'minor',
+            code: 'HEADER-FOOTER-FIXED-TAGGED-AS-CONTENT',
+            message:
+              `Recurring ${slot.region} text ${textDescription} is tagged as real content on ${survivingPages.length} ` +
+              `page(s), out of ${totalCount} total occurrences across the document (the rest correctly marked ` +
+              '/Artifact) -- this pollutes reading order and screen-reader output with page furniture.',
+            wcagCriteria: ['1.3.1'],
+            location: `Document-wide (${slot.region} region, recurs on ${totalCount}/${totalPages} pages, wrongly tagged on ${survivingPages.length})`,
+            suggestion:
+              `This recurring ${slot.region} text will be retagged as a PDF Artifact on every confirmed ` +
+              'occurrence and removed from the structure tree.',
+            category: 'structure',
+            element: normalizedText,
+            context: `Region: ${slot.region}; Pages: ${sortedPages.join(', ')}`,
+            matterhornCheckpoint: '01-001',
+            matterhornHow: 'H',
+          });
+          continue;
+        }
 
         for (const [normalizedText, pages] of slot.variants) {
           const pageCount = pages.size;

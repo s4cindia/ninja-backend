@@ -247,3 +247,19 @@ describe('orderedPageContentMcids', () => {
     expect(result[1].start).toBeGreaterThan(result[0].start);
   });
 });
+
+describe('mcidHasImageOrVectorContent -- text is not an operator', () => {
+  it('ignores stand-alone letters inside a show string that spell a paint operator', () => {
+    const content = '/Figure <</MCID 0>> BDC BT /F1 11 Tf 50 700 Td (it s f S B b F) Tj [(a) -20 (s)] TJ <73> Tj ET EMC';
+    expect(mcidHasImageOrVectorContent(content, 0)).toBe(false);
+  });
+  it('still sees real paint operators, and strings with nested or escaped parentheses', () => {
+    // An escaped ")" inside the string doesn't close it, so its "s" stays text.
+    const textOnly = '/Figure <</MCID 0>> BDC BT (a (nested) \\) s) Tj ET EMC';
+    expect(mcidHasImageOrVectorContent(textOnly, 0)).toBe(false);
+    expect(mcidHasImageOrVectorContent(textOnly.replace(' EMC', ' 0 0 10 10 re f EMC'), 0)).toBe(true);
+  });
+  it('still sees an image Do after a dictionary operand', () => {
+    expect(mcidHasImageOrVectorContent('/Figure <</MCID 0>> BDC q 10 0 0 10 0 0 cm /Im0 Do Q EMC', 0)).toBe(true);
+  });
+});

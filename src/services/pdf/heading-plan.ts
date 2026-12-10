@@ -14,12 +14,16 @@
  * (heading-plan-writer.ts). It is a pure function of the original file, so
  * two builds give the same map.
  *
- * Chapter openers come from four sources, first that works wins:
- *   (a) the Contents page's rows, matched to large text after the Contents;
+ * Chapter openers come from these sources, first that works wins:
+ *   (a) the Contents page's rows (read from its marked content), matched to
+ *       large text after the Contents;
  *   (b) else the publisher's outline: its top-level bookmarks, each matched
  *       to the heading text on the page it points at (the bookmarks
  *       themselves are left as they are);
  *   (c) else the source's own tagged H1s;
+ *   (c2) else Contents rows read from text-layer geometry, for a Contents
+ *       page with no marked content (an untagged source, QC T5): less
+ *       reliable than (a), so ranked below the outline and tagged H1s;
  *   (d) else the layout: the largest text cluster at the top of a page,
  *       repeated on several pages.
  * A "CHAPTER 3" label directly above a chapter title becomes a P (F-04).
@@ -30,6 +34,9 @@
 
 /** The level a chapter opener gets. A single named constant, not a tenant
  *  setting, so the policy is easy to find and change. */
+/** A Contents page's own title (same pattern as title-page-text.ts's CONTENTS_HEADING). */
+const CONTENTS_TITLE = /^\s*(table of )?contents\s*$/i;
+
 export const CHAPTER_LEVEL = 1;
 export const HEADING_PLAN_VERSION = 1;
 
@@ -65,7 +72,7 @@ export const CHAPTER_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NU
 /** The same label at the start of a longer text ("Chapter 3 Rivers", "3. Rivers"). */
 const LEADING_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NUMBER}|\\d{1,3})\\s*[.:\\u2014\\u2013-]?\\s+`, 'i');
 
-export type HeadingPlanSource = 'contents' | 'outline' | 'tagged-h1' | 'layout' | 'none';
+export type HeadingPlanSource = 'contents' | 'outline' | 'tagged-h1' | 'contents-layout' | 'layout' | 'none';
 
 export interface PlanEntry {
   /** 1-based physical page. Pages never move during remediation. */
@@ -97,6 +104,13 @@ export interface HeadingPlan {
    *  leaves a publisher's outline alone and rebuilds only its own (QC Theme
    *  C3). Absent on plans stored before this field existed. */
   sourceHasOutline?: boolean;
+  /** Every outline/bookmark entry, anywhere in the tree (not just the top
+   *  level, unlike `openers`/`outlineTop`), read once from the ORIGINAL
+   *  upload -- never a bookmark Ninja generated itself (that would be
+   *  circular for rankStyleLevels, which matches a heading zone to its own
+   *  entry here to correct a style-only level). Absent on plans stored
+   *  before this field existed. */
+  outlineEntries?: OutlineTreeEntry[];
 }
 
 /** A run of same-size lines on one page, top to bottom in page order. */
@@ -119,6 +133,24 @@ export interface OutlineEntry {
   page: number;
 }
 
+/**
+ * One outline/bookmark entry, anywhere in the tree (top level or nested),
+ * enough to match a specific heading zone to its own bookmark: by
+ * normalized title (`key`, same convention as every other PlanEntry -- the
+ * raw title text itself is never carried past the read that builds this)
+ * first, and by page + device-space Y second. `y` is the destination's own
+ * "top" coordinate (PDF point space) when its destination type carries one
+ * (/XYZ, /FitH, /FitBH, /FitR); null for /Fit, /FitB, /FitV and /FitBV,
+ * which don't.
+ */
+export interface OutlineTreeEntry {
+  page: number;
+  /** 0 = top level. */
+  depth: number;
+  key: string;
+  y: number | null;
+}
+
 export interface PlanInput {
   bodyFontSize: number;
   /** Every page's blocks, in page order then top to bottom. */
@@ -129,10 +161,19 @@ export interface PlanInput {
   contentsRows: string[];
   /** Last Contents page (0 when none): openers are looked for after it. */
   contentsLastPage: number;
+  /**
+   * The rows were read from text-layer geometry (no marked content on the
+   * Contents page), not from tagged content. Such rows rank below the
+   * outline and tagged H1s, above plain layout (QC T5).
+   */
+  contentsFromLayout?: boolean;
   /** The publisher's top-level bookmarks, in outline order (empty when none). */
   outlineTop?: OutlineEntry[];
   /** Whether the source has an outline at all (even one whose entries do not resolve to pages). */
   sourceHasOutline?: boolean;
+  /** Every outline/bookmark entry, across the WHOLE tree (not just the top
+   *  level, unlike outlineTop). */
+  outlineEntries?: OutlineTreeEntry[];
 }
 
 /** A chapter number or label fused onto the title in a key ("3rivers", "chapter3rivers"). */
@@ -159,7 +200,7 @@ export function headingKey(text: string): string {
 }
 
 /** The key as is, and without a fused leading chapter number or label. */
-function keyVariants(key: string): string[] {
+export function keyVariants(key: string): string[] {
   const bare = key.replace(LEADING_LABEL_KEY, '');
   return bare && bare !== key ? [key, bare] : [key];
 }
@@ -360,13 +401,25 @@ function buildSizeLevels(input: PlanInput, others: TaggedHeading[], openerFontSi
 
 export function buildHeadingPlan(input: PlanInput): HeadingPlan {
   let source: HeadingPlanSource = 'none';
-  let found: OpenerResult | null = openersFromContents(input);
+  const contentsFromLayout = input.contentsFromLayout === true;
+  let found: OpenerResult | null = contentsFromLayout ? null : openersFromContents(input);
   if (found) source = 'contents';
   else if ((found = openersFromOutline(input))) source = 'outline';
   else if ((found = openersFromTaggedH1s(input))) source = 'tagged-h1';
+  else if (contentsFromLayout && (found = openersFromContents(input))) source = 'contents-layout';
   else if ((found = openersFromLayout(input))) source = 'layout';
-  const openers = found?.openers ?? [];
+  const openers = [...(found?.openers ?? [])];
   const labels = found?.labels ?? [];
+  // Front matter: an untagged Contents read from its layout lists the
+  // chapters, not itself, so its own "Contents" title would lose the H1 a
+  // layout-based plan gave it (QC T5). Keep it as an opener.
+  if (source === 'contents-layout') {
+    const title = input.blocks.find((b) => b.page <= input.contentsLastPage && CONTENTS_TITLE.test(b.text));
+    if (title && !openers.some((o) => o.page === title.page)) {
+      openers.push({ page: title.page, text: title.text, size: title.size });
+      openers.sort((a, b) => a.page - b.page);
+    }
+  }
 
   const openerKeys = openers.map((o) => ({ page: o.page, key: headingKey(o.text) }));
   const labelKeys = labels.map((l) => ({ page: l.page, key: headingKey(l.text) }));
@@ -398,6 +451,7 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
     })),
     sizeLevels: buildSizeLevels(input, others, openerFontSize),
     sourceHasOutline: input.sourceHasOutline ?? (input.outlineTop?.length ?? 0) > 0,
+    outlineEntries: input.outlineEntries,
   };
 }
 
@@ -409,14 +463,20 @@ export type PlannedLevel =
 /**
  * What the plan says one heading (or heading candidate) should be. Null when
  * the plan has nothing to say (no text, no size): the caller leaves it alone.
+ * `skipOpeners` gives the level an element would have if it were not its
+ * page's opener -- for a second element that also matches the one opener.
  */
-export function plannedLevel(plan: HeadingPlan, h: { page: number; text: string; fontSize: number }): PlannedLevel | null {
+export function plannedLevel(
+  plan: HeadingPlan,
+  h: { page: number; text: string; fontSize: number },
+  opts: { skipOpeners?: boolean } = {},
+): PlannedLevel | null {
   const key = headingKey(h.text);
   if (!key) return null;
   const variants = keyVariants(key);
   const on = (e: PlanEntry) => e.page === h.page && variants.some((k) => keysMatch(e.key, k));
   if (plan.labels.some(on) && CHAPTER_LABEL.test(h.text)) return { kind: 'label' };
-  if (plan.openers.some(on)) return { kind: 'opener', level: plan.chapterLevel };
+  if (!opts.skipOpeners && plan.openers.some(on)) return { kind: 'opener', level: plan.chapterLevel };
   const src = plan.sourceHeadings.find(on);
   if (src) return { kind: 'source', level: src.level };
   if (!(h.fontSize > 0)) return null;
@@ -430,4 +490,18 @@ export function plannedLevel(plan: HeadingPlan, h: { page: number; text: string;
   if (larger.length > 0) return { kind: 'size', level: larger[larger.length - 1].level };
   const smallest = plan.sizeLevels[plan.sizeLevels.length - 1];
   return { kind: 'size', level: smallest ? Math.min(MAX_LEVEL, smallest.level + 1) : below };
+}
+
+/**
+ * How closely an element's text matches its page's opener entry: 2 for the
+ * same key, 1 for a prefix match (including one only after a leading chapter
+ * label is stripped), 0 for none. Ranks elements that all claim one opener.
+ */
+export function openerMatchQuality(plan: HeadingPlan, h: { page: number; text: string }): 0 | 1 | 2 {
+  const key = headingKey(h.text);
+  if (!key) return 0;
+  const entries = plan.openers.filter((e) => e.page === h.page);
+  if (entries.some((e) => e.key === key)) return 2;
+  const variants = keyVariants(key);
+  return entries.some((e) => variants.some((k) => keysMatch(e.key, k))) ? 1 : 0;
 }

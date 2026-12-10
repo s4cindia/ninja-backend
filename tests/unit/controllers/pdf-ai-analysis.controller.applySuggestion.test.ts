@@ -57,6 +57,8 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'Not applicable: the image is already inside tagged content',
   isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
+  isFontToUnicodeExtendNoOp: (reason: string | undefined) => reason?.includes('no font had a /ToUnicode CMap needing extension') ?? false,
+  FONT_TOUNICODE_EXTEND_NO_OP_MARKER: 'no font had a /ToUnicode CMap needing extension',
 }));
 
 vi.mock('../../../src/services/pdf/table-struct-check', () => ({

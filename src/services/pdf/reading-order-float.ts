@@ -155,6 +155,33 @@ const FOOTER_BAND_RATIO = 0.10;
 // How many leading/trailing positions of a float to test for page furniture.
 const MAX_FURNITURE_PROBE = 3;
 
+// PDF32000-1:2008 Table 332's inline-level structure types -- the only
+// types a /P (or another inline type) may legally hold as a struct-element
+// child. Confirmed real on T2/T3/T6 (QC follow-up, 2026-12-09): with no
+// role check at all, findAnchorRecursive below previously spliced a
+// misplaced heading, list, table, Sect subtree or figure into whichever
+// sibling's own range happened to contain it, even when that sibling was
+// this document's own big flow /P -- see heading-in-paragraph.ts's own doc
+// comment for the real-world shape this produced. canHoldDirectly gates
+// every splice candidate this function offers so a /P (or another
+// inline-only type) is never returned as a legal spliceParent for
+// block-level content again.
+const INLINE_STRUCT_TYPES = new Set(['Span', 'Quote', 'Note', 'Reference', 'BibEntry', 'Code', 'Link', 'Annot']);
+const INLINE_ONLY_CONTAINER_TYPES = new Set(['P', ...INLINE_STRUCT_TYPES]);
+
+/** True when a struct element tagged `containerRole` may legally hold one
+ *  tagged `childRole` as a direct struct-element child. Conservative: only
+ *  declines the one confirmed-bad shape (an inline-only container, e.g.
+ *  /P, holding non-inline content); every other container role is assumed
+ *  able to hold anything, since this function relocates many different
+ *  roles (Story/Figure/TX/H2/TXL per this file's own header) and a full
+ *  containment matrix for every PDF32000 role pair is well beyond what any
+ *  real instance so far has required. */
+function canHoldDirectly(containerRole: string | undefined, childRole: string): boolean {
+  if (!containerRole || !INLINE_ONLY_CONTAINER_TYPES.has(containerRole)) return true;
+  return INLINE_STRUCT_TYPES.has(childRole);
+}
+
 function getStructTreeRoot(doc: PDFDocument): PDFDict | undefined {
   const root = doc.catalog.get(PDFName.of('StructTreeRoot'));
   const resolved = root instanceof PDFRef ? doc.context.lookup(root) : root;
@@ -603,12 +630,25 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * elsewhere in this codebase (collectCellMcids's maxDepth=4,
    * collectLeafMcids's maxDepth=8) -- every real instance confirmed so far
    * resolves at depth 1.
+   *
+   * `misplacedRole` gates every splice point this function can return
+   * against canHoldDirectly: a /P (or other inline-only container) is never
+   * offered as a spliceParent for non-inline content, regardless of which
+   * of the three strategies below (a direct between-two-siblings split,
+   * tryGeometricAnchor's fallback, or afterInterruptedHost one level up)
+   * would otherwise have found one there. Recursing one level deeper into
+   * `hostIndex` is still always tried even when THIS level is gated --
+   * illegal here doesn't imply illegal everywhere -- so a nested /P inside
+   * an otherwise-legal container correctly falls back to
+   * afterInterruptedHost at the shallower, legal level instead of being
+   * spliced into the /P itself.
    */
   function findAnchorRecursive(
     containerRef: PDFRef,
     containerDict: PDFDict,
     target: SubtreeRange,
     depth: number,
+    misplacedRole: string,
   ): FloatInterruption["anchor"] {
     if (depth > 4) return null;
 
@@ -618,8 +658,13 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       range: computeRange(c.ref, c.dict, null),
     }));
 
-    const direct = findAnchor(children.map(c => ({ ref: c.ref, range: c.range })), target);
-    if (direct) return { afterRef: direct.afterRef, spliceParent: containerRef };
+    const containerRole = nameStr(containerDict.get(PDFName.of('S')));
+    const canSpliceHere = canHoldDirectly(containerRole, misplacedRole);
+
+    if (canSpliceHere) {
+      const direct = findAnchor(children.map(c => ({ ref: c.ref, range: c.range })), target);
+      if (direct) return { afterRef: direct.afterRef, spliceParent: containerRef };
+    }
 
     let hostIndex = -1;
     for (let i = 0; i < children.length; i++) {
@@ -629,12 +674,14 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       hostIndex = i;
     }
     if (hostIndex === -1) {
-      return tryGeometricAnchor(containerRef, children.map(c => ({ ref: c.ref, range: c.range })), target);
+      return canSpliceHere
+        ? tryGeometricAnchor(containerRef, children.map(c => ({ ref: c.ref, range: c.range })), target)
+        : null;
     }
 
-    const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1);
+    const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1, misplacedRole);
     if (nested) return nested;
-    return afterInterruptedHost(containerRef, children, hostIndex, target);
+    return canSpliceHere ? afterInterruptedHost(containerRef, children, hostIndex, target) : null;
   }
 
   const results: FloatInterruption[] = [];
@@ -713,7 +760,8 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           // paragraphs can bracket the float between two of its children --
           // review finding on #924), which is reported as usual.
           const placementRange = anchoringRange(children[j].dict, target.range);
-          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0);
+          const misplacedRole = nameStr(children[j].dict.get(PDFName.of('S'))) ?? 'Unknown';
+          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0, misplacedRole);
           if (!anchor && isSettledAfterHost(i, j)) {
             claimed.add(j);
             continue;
@@ -721,7 +769,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
 
           results.push({
             misplacedRef: target.ref,
-            misplacedS: nameStr(children[j].dict.get(PDFName.of('S'))) ?? 'Unknown',
+            misplacedS: misplacedRole,
             parentRef,
             containerRef: container.ref,
             containerS: nameStr(children[i].dict.get(PDFName.of('S'))) ?? 'Unknown',
