@@ -26,9 +26,10 @@ import { pdfParserService } from './pdf-parser.service';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
 import { collectHeadingStyleData, type ExistingHeading, type HeadingStyleCandidate } from './heading-style-classifier';
-import { headingKey, openerMatchQuality, plannedLevel, type HeadingPlan, type PlannedLevel } from './heading-plan';
+import { headingKey, keysMatch, keyVariants, openerMatchQuality, plannedLevel, type HeadingPlan, type OutlineTreeEntry, type PlannedLevel } from './heading-plan';
 import { decodePageContent } from './pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from './pdf-font-traits';
+import { locateMcidBoundingBoxes } from './mcid-bounding-box';
 
 const HEADING_ROLE = /^H[1-9]$/;
 
@@ -64,12 +65,24 @@ export type PlannedRename =
 /** A heading's typographic style: what tells one heading level from another. */
 export interface HeadingStyle { size: number; bold: boolean; caps: boolean; family: string }
 
-/** Style of the heading whose content has this MCID on this page; null when unknown. */
-export type StyleOf = (page: number, mcid: number, text: string, fontSize: number) => HeadingStyle | null;
+/** Style of the heading whose content has this MCID on this page, plus its
+ *  own device-space Y (PDF point space, the top of its drawn content) when
+ *  the content stream yielded one; null when unknown. The Y is carried only
+ *  to match this zone to a specific outline entry (rankStyleLevels) when
+ *  title text doesn't -- it plays no part in style comparison itself. */
+export type StyleOf = (page: number, mcid: number, text: string, fontSize: number) => (HeadingStyle & { y: number | null }) | null;
 
 const MAX_HEADING_LEVEL = 6;
 /** A heading text on this many pages or more is a recurring label (a feature-box title). */
 const RECURRING_LABEL_PAGES = 3;
+/** A heading zone's own Y (device space) this close to an outline entry's
+ *  destination Y, on the same page, is that entry's own target -- generous
+ *  enough for a hyperref-style destination landing a line or two above its
+ *  heading's own baseline, tight enough that two distinct sections/
+ *  subsections on one page (whose spacing in every real sample seen is well
+ *  over this) are never confused for each other. Points, not pixels: PDF
+ *  destinations and content-stream geometry are already in point space. */
+const OUTLINE_Y_TOLERANCE_PT = 24;
 
 const styleId = (s: HeadingStyle): string => `${Math.round(s.size * 2) / 2}|${s.bold ? 1 : 0}|${s.caps ? 1 : 0}|${s.family}`;
 
@@ -99,8 +112,9 @@ function compareStyles(a: HeadingStyle, b: HeadingStyle, mainFamily: string): nu
  */
 export function rankStyleLevels(
   openerPages: number[],
-  entries: Array<{ page: number; key: string; style: HeadingStyle }>,
+  entries: Array<{ page: number; key: string; style: HeadingStyle; y?: number | null }>,
   chapterLevel: number,
+  outlineEntries?: OutlineTreeEntry[],
 ): number[] {
   const openers = [...new Set(openerPages)].sort((a, b) => a - b);
   const chapterOf = (page: number): number => openers.filter((p) => p <= page).length;
@@ -121,19 +135,141 @@ export function rankStyleLevels(
     const ordered = [...styles.entries()].sort((a, b) => compareStyles(a[1], b[1], mainFamily));
     rankIn.set(c, new Map(ordered.map(([id], i) => [id, i])));
   }
-  // In reading order, a heading nests under the nearest preceding heading of
-  // a higher-ranked style in its chapter: its level is one below that one's.
-  const levels: number[] = [];
-  let stack: number[] = [];
-  let chapter = -1;
-  for (const e of entries) {
-    const c = chapterOf(e.page);
-    if (c !== chapter) { chapter = c; stack = []; }
-    const rank = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
-    while (stack.length > 0 && stack[stack.length - 1] >= rank) stack.pop();
-    levels.push(Math.min(MAX_HEADING_LEVEL, chapterLevel + 1 + stack.length));
-    stack.push(rank);
+  // Each zone matched to its OWN outline entry -- never just "the page has
+  // some entry" (that flattened a page with a section plus subsections to
+  // one depth, and over-promoted a heading that isn't even in the outline:
+  // QC T5, review finding on the page-level version of this fix). Primary
+  // match: the zone's own normalized key against an entry's key on the same
+  // page. Secondary, only when no entry's key matches: destination Y within
+  // OUTLINE_Y_TOLERANCE_PT of the zone's own Y.
+  const outlineByPage = new Map<number, OutlineTreeEntry[]>();
+  for (const oe of outlineEntries ?? []) {
+    if (!outlineByPage.has(oe.page)) outlineByPage.set(oe.page, []);
+    outlineByPage.get(oe.page)!.push(oe);
   }
+  const matchOutlineEntry = (page: number, key: string, y?: number | null): OutlineTreeEntry | null => {
+    const candidates = outlineByPage.get(page);
+    if (!candidates || candidates.length === 0) return null;
+    if (key) {
+      // Variants on both sides: the zone's own heading text and the
+      // outline's bookmark title disagree, on a real sample, on whether a
+      // leading section number is part of the title at all (one has
+      // "3.2 Rivers", the other just "Rivers") -- same mismatch
+      // plannedLevel/openerMatchQuality already strip for this reason.
+      const zoneVariants = keyVariants(key);
+      const byKey = candidates.find((oe) =>
+        keyVariants(oe.key).some((ov) => zoneVariants.some((zv) => keysMatch(ov, zv))),
+      );
+      if (byKey) return byKey;
+    }
+    if (y === undefined || y === null) return null;
+    let best: OutlineTreeEntry | null = null;
+    let bestDist = Infinity;
+    for (const oe of candidates) {
+      if (oe.y === null) continue;
+      const dist = Math.abs(oe.y - y);
+      if (dist <= OUTLINE_Y_TOLERANCE_PT && dist < bestDist) { best = oe; bestDist = dist; }
+    }
+    return best;
+  };
+
+  // A zone's STYLE TIER is the chapter + style rank already computed
+  // above. A matched zone always keeps its own entry's depth. An unmatched
+  // zone in a tier that has ANY matched zone of its own takes that tier's
+  // mode level (ties break to the shallowest).
+  const chapterOfEntry: number[] = [];
+  const tierOfEntry: number[] = [];
+  const matchedLevelOfEntry: (number | null)[] = [];
+  const entriesByChapterTier = new Map<string, number[]>();
+  entries.forEach((e, i) => {
+    const c = chapterOf(e.page);
+    const tier = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
+    chapterOfEntry[i] = c;
+    tierOfEntry[i] = tier;
+    const matched = matchOutlineEntry(e.page, e.key, e.y);
+    matchedLevelOfEntry[i] = matched
+      ? Math.min(MAX_HEADING_LEVEL, Math.max(chapterLevel + 1, chapterLevel + matched.depth))
+      : null;
+    const groupKey = `${c}|${tier}`;
+    if (!entriesByChapterTier.has(groupKey)) entriesByChapterTier.set(groupKey, []);
+    entriesByChapterTier.get(groupKey)!.push(i);
+  });
+
+  const tierIsCalibrated = new Map<string, boolean>();
+  const tierLevel = new Map<string, number>();
+  for (const [c, styles] of byChapter) {
+    for (let tier = 0; tier < styles.size; tier++) {
+      const key = `${c}|${tier}`;
+      const idxs = entriesByChapterTier.get(key) ?? [];
+      const matchedLevels = idxs
+        .map((i) => matchedLevelOfEntry[i])
+        .filter((l): l is number => l !== null);
+      tierIsCalibrated.set(key, matchedLevels.length > 0);
+      if (matchedLevels.length > 0) {
+        const counts = new Map<number, number>();
+        for (const l of matchedLevels) counts.set(l, (counts.get(l) ?? 0) + 1);
+        tierLevel.set(key, [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0]);
+      }
+    }
+  }
+
+  // Per chapter: whether it has ANY outline evidence at all, and if so the
+  // deepest level any zone in it actually matched -- the ceiling nothing
+  // else in the chapter can exceed by more than one.
+  const hasCalibration = new Map<number, boolean>();
+  const deepestEvidenced = new Map<number, number>();
+  for (const [c] of byChapter) {
+    let deepest = -Infinity;
+    entries.forEach((_, i) => {
+      if (chapterOfEntry[i] === c && matchedLevelOfEntry[i] !== null) deepest = Math.max(deepest, matchedLevelOfEntry[i]!);
+    });
+    if (deepest !== -Infinity) { hasCalibration.set(c, true); deepestEvidenced.set(c, deepest); }
+  }
+
+  // A chapter with no outline evidence at all has no basis for any of the
+  // above: every zone in it gets exactly the level the original,
+  // pre-outline style-only ranking always gave it -- nesting under the
+  // nearest preceding zone of a higher-ranked style, in document order.
+  const styleOnlyLevel: number[] = new Array(entries.length);
+  {
+    let stack: number[] = [];
+    let chapter = -1;
+    entries.forEach((_, i) => {
+      const c = chapterOfEntry[i];
+      if (c !== chapter) { chapter = c; stack = []; }
+      const rank = tierOfEntry[i];
+      while (stack.length > 0 && stack[stack.length - 1] >= rank) stack.pop();
+      styleOnlyLevel[i] = Math.min(MAX_HEADING_LEVEL, chapterLevel + 1 + stack.length);
+      stack.push(rank);
+    });
+  }
+
+  const levels: number[] = entries.map((e, i) => {
+    if (matchedLevelOfEntry[i] !== null) return matchedLevelOfEntry[i]!;
+    const c = chapterOfEntry[i];
+    const tier = tierOfEntry[i];
+    const ownKey = `${c}|${tier}`;
+    if (tierIsCalibrated.get(ownKey)) return tierLevel.get(ownKey)!;
+    if (!hasCalibration.get(c)) return styleOnlyLevel[i];
+    // This tier has no evidence of its own, but the chapter has some
+    // elsewhere: take the nearest calibrated tier strictly above it in
+    // style rank -- skipping past any other uncalibrated tier in between,
+    // never chaining through one -- plus one, capped at one past the
+    // deepest level anything in the chapter actually matched. No calibrated
+    // tier above it at all (it's the shallowest style with any evidence to
+    // reach, or shallower than every match in the chapter): that same cap
+    // is all the chapter offers, so it falls straight to it. This is what
+    // stops an isolated unmatched tier (QC T5, page 17) -- or a whole stack
+    // of them -- from inheriting an unbounded chain position.
+    let anchor: number | null = null;
+    for (let t = tier - 1; t >= 0; t--) {
+      const k = `${c}|${t}`;
+      if (tierIsCalibrated.get(k)) { anchor = tierLevel.get(k)!; break; }
+    }
+    const deepest = deepestEvidenced.get(c)!;
+    const level = anchor !== null ? Math.min(anchor + 1, deepest + 1) : deepest + 1;
+    return Math.min(MAX_HEADING_LEVEL, level);
+  });
 
   // One level for a recurring label: its most common level, the higher one on a tie.
   const byKey = new Map<string, number[]>();
@@ -189,16 +325,17 @@ export function planRenames(plan: HeadingPlan, state: CurrentState, styleOf?: St
   // Seam-C) has only font size to go on, and every size cluster takes a
   // level, so real minor headings sank to H6. Rank their styles instead.
   if (styleOf && plan.sourceHeadings.length === 0) {
-    const sized: Array<{ it: Item; style: HeadingStyle }> = [];
+    const sized: Array<{ it: Item; style: HeadingStyle; y: number | null }> = [];
     for (const it of items) {
       if (it.from !== 'heading' || it.target?.kind !== 'size') continue;
-      const style = styleOf(it.page, it.mcid, it.text, it.fontSize);
-      if (style) sized.push({ it, style });
+      const styled = styleOf(it.page, it.mcid, it.text, it.fontSize);
+      if (styled) { const { y, ...style } = styled; sized.push({ it, style, y }); }
     }
     const levels = rankStyleLevels(
       plan.openers.map((o) => o.page),
-      sized.map(({ it, style }) => ({ page: it.page, key: headingKey(it.text), style })),
+      sized.map(({ it, style, y }) => ({ page: it.page, key: headingKey(it.text), style, y })),
       plan.chapterLevel,
+      plan.outlineEntries,
     );
     sized.forEach(({ it }, i) => { it.target = { kind: 'size', level: levels[i] }; });
   }
@@ -343,6 +480,16 @@ function contentStyleOf(doc: PDFDocument): StyleOf {
     if (!p.content || !(fontSize > 0)) return null;
     const font = fontForMcid(p.content, mcid);
     const traits = font ? p.traits(font) : { bold: false, simple: true, family: '' };
-    return { size: fontSize, bold: traits.bold, caps: /[A-Z]/.test(text) && text === text.toUpperCase(), family: traits.family };
+    // Device-space top of the heading's own drawn content -- used only to
+    // match it to an outline destination by position when title text
+    // doesn't (rankStyleLevels's secondary match).
+    const box = locateMcidBoundingBoxes(p.content, new Set([mcid]), { allowSinglePointBoxes: true }).get(mcid);
+    return {
+      size: fontSize,
+      bold: traits.bold,
+      caps: /[A-Z]/.test(text) && text === text.toUpperCase(),
+      family: traits.family,
+      y: box ? box.maxY : null,
+    };
   };
 }
