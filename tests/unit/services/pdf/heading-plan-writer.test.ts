@@ -11,13 +11,14 @@
  * ParentTree and MCID-marked content; each element's /S is then set
  * explicitly.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, StandardFonts } from 'pdf-lib';
 import { buildStructTreeFromZones } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import type { OrderableZone } from '../../../../src/services/zone-extractor/seam-c/reading-order';
 import { applyHeadingPlan, planRenames, rankStyleLevels, fontForMcid, type HeadingStyle } from '../../../../src/services/pdf/heading-plan-writer';
 import { buildHeadingPlanFromBuffer } from '../../../../src/services/pdf/heading-plan-store';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { findHeadingsInParagraphs } from '../../../../src/services/pdf/heading-in-paragraph';
 import type { HeadingPlan } from '../../../../src/services/pdf/heading-plan';
 
 const W = 432;
@@ -91,6 +92,104 @@ const parentTreeSlot = (doc: PDFDocument, pageIndex: number, mcid: number): PDFR
   }
   return undefined;
 };
+
+/** The object numbers a dict's own /K currently holds, direct children only (resolves an indirect array). */
+const kidObjectNumbers = (doc: PDFDocument, dict: PDFDict): number[] => {
+  const k = dict.get(PDFName.of('K'));
+  const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+  return (kResolved instanceof PDFArray ? kResolved.asArray() : []).map((r) => (r instanceof PDFRef ? r.objectNumber : -1));
+};
+
+/** Finds targetRef's current direct parent dict/ref and the live /K array holding it. */
+function findSlot(doc: PDFDocument, targetRef: PDFRef): { parentDict: PDFDict; parentRef: PDFRef; kArr: PDFArray } | undefined {
+  const root = doc.catalog.lookup(PDFName.of('StructTreeRoot'), PDFDict);
+  let found: { parentDict: PDFDict; parentRef: PDFRef; kArr: PDFArray } | undefined;
+  const visit = (ref: PDFRef, dict: PDFDict) => {
+    if (found) return;
+    const k = dict.get(PDFName.of('K'));
+    const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+    if (!(kResolved instanceof PDFArray)) return;
+    for (const item of kResolved.asArray()) {
+      if (found) return;
+      if (!(item instanceof PDFRef)) continue;
+      if (item.objectNumber === targetRef.objectNumber) {
+        found = { parentDict: dict, parentRef: ref, kArr: kResolved };
+        return;
+      }
+      const kidDict = doc.context.lookup(item);
+      if (kidDict instanceof PDFDict) visit(item, kidDict);
+    }
+  };
+  const rootK = root.get(PDFName.of('K'));
+  for (const kid of rootK instanceof PDFArray ? rootK.asArray() : rootK ? [rootK] : []) {
+    if (!(kid instanceof PDFRef)) continue;
+    const dict = doc.context.lookup(kid);
+    if (dict instanceof PDFDict) visit(kid, dict);
+  }
+  return found;
+}
+
+/**
+ * Simulates the #1002 "big flow /P" shape a promoted opener can be re-found
+ * nested inside: wraps one or more existing direct siblings (must share the
+ * same current parent) in a brand-new /P, inserted at the first one's old
+ * position, in the given order.
+ *
+ * Raw-tagged 'BigFlowP' (RoleMapped to 'P') rather than literally 'P', and
+ * each wrapped target's own /P set to point at it: pdfjs's getStructTree()
+ * (what collectHeadingStyleData walks) reports RAW tags, un-RoleMapped, and
+ * -- confirmed empirically -- drops a struct element's subtree entirely from
+ * its own output when that element's /P back-pointer doesn't match where it
+ * actually sits in the /K tree. With a correct /P and a raw tag that isn't
+ * literally 'P', pdfjs's walk falls through to generic recursion and still
+ * finds each wrapped title as its own standalone candidate, exactly as if
+ * it were unwrapped -- while pdf-lib's own RoleMap-aware readers
+ * (resolveStructElementForMcid, findHeadingsInParagraphs) correctly resolve
+ * the wrapper's role to 'P'.
+ */
+function wrapInIllegalP(doc: PDFDocument, ...targetRefs: PDFRef[]): PDFRef {
+  const slot = findSlot(doc, targetRefs[0]);
+  if (!slot) throw new Error('wrapInIllegalP: target not found in the tree');
+  const root = doc.catalog.lookup(PDFName.of('StructTreeRoot'), PDFDict);
+  root.set(PDFName.of('RoleMap'), doc.context.obj({ BigFlowP: 'P' }));
+  const wrapper = doc.context.obj({ Type: 'StructElem', S: 'BigFlowP', P: slot.parentRef }) as PDFDict;
+  wrapper.set(PDFName.of('K'), doc.context.obj(targetRefs as never));
+  const wrapperRef = doc.context.register(wrapper);
+  for (const t of targetRefs) doc.context.lookup(t, PDFDict).set(PDFName.of('P'), wrapperRef);
+  const arr = slot.kArr.asArray();
+  const indices = targetRefs
+    .map((r) => arr.findIndex((item) => item instanceof PDFRef && item.objectNumber === r.objectNumber))
+    .sort((a, b) => a - b);
+  const firstIndex = indices[0];
+  [...indices].sort((a, b) => b - a).forEach((i) => slot.kArr.remove(i));
+  slot.kArr.insert(firstIndex, wrapperRef);
+  return wrapperRef;
+}
+
+/**
+ * resolveStructElementForMcid's own "nearest matching ancestor" search
+ * (see its doc comment) always finds the big-flow /P wrapper itself before
+ * descending into the opener nested inside it -- a RENAME targeting the
+ * wrapper's own aggregate mcid, not the opener's. The real T6 instances
+ * this PR fixes come from a DIFFERENT writer (reading-order-float.ts et
+ * al.) relocating an about-to-be-promoted /P under an illegal /P parent
+ * earlier in the SAME round, before applyHeadingPlan's own
+ * collectHeadingStyleData snapshot -- a real search still resolves straight
+ * to the nested opener in that shape (it has no shallower /P sibling
+ * standing between it and the page's ParentTree entry). Reproducing that
+ * exact multi-writer sequence here would mean rebuilding reading-order-
+ * float.ts's own fixture; instead, this stubs resolveStructElementForMcid
+ * for exactly the one (page, mcid) pair under test so it returns the
+ * nested opener directly, leaving every other call -- including the
+ * labels' own join-resolution -- on the real implementation.
+ */
+function resolveOpenerDirectly(doc: PDFDocument, page: number, mcid: number, ref: PDFRef): void {
+  const real = pdfStructureWriterService.resolveStructElementForMcid.bind(pdfStructureWriterService);
+  vi.spyOn(pdfStructureWriterService, 'resolveStructElementForMcid').mockImplementation((d, p, m, accept) => {
+    if (d === doc && p === page && m === mcid && accept('P')) return { ref, role: 'P' };
+    return real(d, p, m, accept);
+  });
+}
 
 /** A tagged PDF with one element per line, each element's /S set to line.tag. */
 async function buildDoc(lines: Line[]): Promise<PDFDocument> {
@@ -217,6 +316,114 @@ describe('applyHeadingPlan', () => {
     await applyHeadingPlan(b, planRound2, 'round2.pdf');
 
     expect(tags(a)).toEqual(tags(b));
+  });
+});
+
+describe('applyHeadingPlan: lifting a promoted opener out of an illegal /P parent (2026-12-10 follow-up to #1002)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('a promotion in the final round leaves no heading nested under a /P', async () => {
+    const lines = bookLines();
+    const plan = await sourcePlan(lines);
+    const untagged = lines.map((l) => (l.text === CHAPTERS[1] ? { ...l, tag: 'P' } : l));
+    const doc = await buildDoc(untagged);
+    const titleIndex = untagged.findIndex((l) => l.text === CHAPTERS[1]);
+    const titleEl = taggedElements(doc)[titleIndex];
+    wrapInIllegalP(doc, titleEl.ref);
+    resolveOpenerDirectly(doc, 3, 1, titleEl.ref);
+
+    const r = await applyHeadingPlan(doc, plan, 'round.pdf');
+
+    expect(r.openersPromoted).toBe(1);
+    expect(r.headingsLiftedFromParagraph).toBe(1);
+    expect(findHeadingsInParagraphs(doc)).toEqual([]);
+    const kept = untagged.filter((l) => !isLabel(l));
+    expect(tags(doc)[kept.findIndex((l) => l.text === CHAPTERS[1])]).toBe('H1');
+  });
+
+  it('lifts both openers out when two promotions each land inside their own illegal /P', async () => {
+    const lines = bookLines();
+    const plan = await sourcePlan(lines);
+    const untagged = lines.map((l) => (l.text === CHAPTERS[0] || l.text === CHAPTERS[1] ? { ...l, tag: 'P' } : l));
+    const doc = await buildDoc(untagged);
+    const title0 = taggedElements(doc)[untagged.findIndex((l) => l.text === CHAPTERS[0])];
+    const title1 = taggedElements(doc)[untagged.findIndex((l) => l.text === CHAPTERS[1])];
+    wrapInIllegalP(doc, title0.ref);
+    wrapInIllegalP(doc, title1.ref);
+    const real = pdfStructureWriterService.resolveStructElementForMcid.bind(pdfStructureWriterService);
+    vi.spyOn(pdfStructureWriterService, 'resolveStructElementForMcid').mockImplementation((d, p, m, accept) => {
+      if (d === doc && p === 1 && m === 1 && accept('P')) return { ref: title0.ref, role: 'P' };
+      if (d === doc && p === 3 && m === 1 && accept('P')) return { ref: title1.ref, role: 'P' };
+      return real(d, p, m, accept);
+    });
+
+    const r = await applyHeadingPlan(doc, plan, 'round.pdf');
+
+    expect(r.openersPromoted).toBe(2);
+    expect(r.headingsLiftedFromParagraph).toBe(2);
+    expect(findHeadingsInParagraphs(doc)).toEqual([]);
+    const expected = lines.filter((l) => !isLabel(l)).map((l) => l.tag);
+    expect(tags(doc)).toEqual(expected);
+  });
+
+  it('does not move an already-lifted heading again, by the backstop or a later round', async () => {
+    const lines = bookLines();
+    const plan = await sourcePlan(lines);
+    const untagged = lines.map((l) => (l.text === CHAPTERS[1] ? { ...l, tag: 'P' } : l));
+    const doc = await buildDoc(untagged);
+    const titleIndex = untagged.findIndex((l) => l.text === CHAPTERS[1]);
+    const titleEl = taggedElements(doc)[titleIndex];
+    wrapInIllegalP(doc, titleEl.ref);
+    resolveOpenerDirectly(doc, 3, 1, titleEl.ref);
+
+    const r1 = await applyHeadingPlan(doc, plan, 'round.pdf');
+    expect(r1.headingsLiftedFromParagraph).toBe(1);
+    const afterFirst = tags(doc);
+
+    // (b): the backstop finds nothing left once the source fix (a) already lifted it.
+    expect(pdfStructureWriterService.liftAllHeadingsFromParagraphs(doc)).toBe(0);
+
+    // A later round re-applying the same plan: no further rename, no further lift.
+    vi.restoreAllMocks();
+    const r2 = await applyHeadingPlan(doc, plan, 'round.pdf');
+    expect(r2.openersPromoted).toBe(0);
+    expect(r2.headingsLiftedFromParagraph).toBe(0);
+    expect(tags(doc)).toEqual(afterFirst);
+  });
+
+  it('preserves heading order and the order of surrounding content after the lift', async () => {
+    const lines = bookLines();
+    const plan = await sourcePlan(lines);
+    const untagged = lines.map((l) => (l.text === CHAPTERS[1] ? { ...l, tag: 'P' } : l));
+    const doc = await buildDoc(untagged);
+    const titleIndex = untagged.findIndex((l) => l.text === CHAPTERS[1]);
+    const titleEl = taggedElements(doc)[titleIndex];
+    // Every chapter's own "CHAPTER n" label is EXPECTED to vanish from this
+    // same /K array too -- applyHeadingPlan's own, already-tested
+    // label-join merges each into its (already- or newly-promoted) title.
+    // Unrelated to this fix: excluded from the before/after baseline below
+    // so only the wrap+lift's own effect on ordering is being checked.
+    const labelRefs = new Set(taggedElements(doc).filter((_, i) => isLabel(untagged[i])).map((e) => e.ref.objectNumber));
+    const slot = findSlot(doc, titleEl.ref);
+    if (!slot) throw new Error('setup: title element not found');
+    const siblingsBefore = kidObjectNumbers(doc, slot.parentDict).filter((n) => !labelRefs.has(n));
+    const wrapperIndex = siblingsBefore.indexOf(titleEl.ref.objectNumber);
+    wrapInIllegalP(doc, titleEl.ref);
+    resolveOpenerDirectly(doc, 3, 1, titleEl.ref);
+
+    const r = await applyHeadingPlan(doc, plan, 'round.pdf');
+
+    expect(r.headingsLiftedFromParagraph).toBe(1);
+    const siblingsAfter = kidObjectNumbers(doc, slot.parentDict);
+    // Everything before/after the (now-vanished) wrapper's slot keeps its exact
+    // identity and order; only that one slot's occupant changed -- from the
+    // wrapper to the lifted heading itself (the SAME object, just re-parented).
+    expect(siblingsAfter.slice(0, wrapperIndex)).toEqual(siblingsBefore.slice(0, wrapperIndex));
+    expect(siblingsAfter.slice(wrapperIndex + 1)).toEqual(siblingsBefore.slice(wrapperIndex + 1));
+    expect(siblingsAfter[wrapperIndex]).toBe(titleEl.ref.objectNumber);
+
+    const expected = lines.filter((l) => !isLabel(l)).map((l) => l.tag);
+    expect(tags(doc)).toEqual(expected);
   });
 });
 

@@ -24,6 +24,7 @@ import { PDFDict, PDFName, type PDFDocument } from 'pdf-lib';
 import { logger } from '../../lib/logger';
 import { pdfParserService } from './pdf-parser.service';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
+import { findHeadingsInParagraphs } from './heading-in-paragraph';
 import { collectHeadingStyleData, type ExistingHeading, type HeadingStyleCandidate } from './heading-style-classifier';
 import { headingKey, openerMatchQuality, plannedLevel, type HeadingPlan, type PlannedLevel } from './heading-plan';
 import { decodePageContent } from './pdf-content-stream-io';
@@ -38,6 +39,16 @@ export interface HeadingPlanApplyResult {
   labelsJoined: number;
   openersPromoted: number;
   gapsClosed: boolean;
+  /**
+   * Of openersPromoted, how many were immediately lifted out of an illegal
+   * /P parent right after the rename -- see applyHeadingPlan's own doc
+   * comment for why a P->H rename alone (renameElement only touches /S,
+   * never the element's parent) can leave a promoted opener nested inside
+   * another /P exactly the way #1002 fixed elsewhere, and why that needs
+   * closing at the source, not just by the next round's own
+   * heading-in-paragraph-fix lift (2026-12-10 follow-up to #1002).
+   */
+  headingsLiftedFromParagraph: number;
 }
 
 interface CurrentState {
@@ -211,7 +222,9 @@ export function planRenames(plan: HeadingPlan, state: CurrentState, styleOf?: St
 }
 
 export async function applyHeadingPlan(doc: PDFDocument, plan: HeadingPlan, fileName: string): Promise<HeadingPlanApplyResult> {
-  const result: HeadingPlanApplyResult = { relevelled: 0, labelsToP: 0, labelsJoined: 0, openersPromoted: 0, gapsClosed: false };
+  const result: HeadingPlanApplyResult = {
+    relevelled: 0, labelsToP: 0, labelsJoined: 0, openersPromoted: 0, gapsClosed: false, headingsLiftedFromParagraph: 0,
+  };
   if (plan.source === 'none' && plan.sizeLevels.length === 0 && plan.sourceHeadings.length === 0) return result;
 
   // The pdfjs walk needs bytes: read the document as it stands now.
@@ -240,7 +253,28 @@ export async function applyHeadingPlan(doc: PDFDocument, plan: HeadingPlan, file
     if (!el || el.role === r.to) continue;
     pdfStructureWriterService.renameElement(doc, el.ref, r.to);
     if (r.to === 'P') result.labelsToP++;
-    else if (r.from === 'P') result.openersPromoted++;
+    else if (r.from === 'P') {
+      result.openersPromoted++;
+      // renameElement only overwrites /S -- it never moves the element, so
+      // if this opener's own (pre-existing) parent happens to be another
+      // /P -- the #1002 "big flow /P" shape -- the just-promoted heading is
+      // now illegally nested exactly the way #1002 fixed elsewhere, created
+      // by THIS rename, after this round's own heading-in-paragraph-fix
+      // batch lift already ran (that lift runs earlier in the round, inside
+      // ai-analysis.service.ts's per-issue dispatch loop; applyHeadingPlan
+      // runs once at the round's end -- confirmed via a real job's round
+      // timing: every round's own promotions here were only ever caught by
+      // the NEXT round's fresh heading-in-paragraph-fix lift, except after
+      // the job's LAST round, which has no next round to catch it). Lifting
+      // inline, right here, closes it regardless of whether a next round
+      // exists -- re-scanning fresh rather than trusting any earlier
+      // snapshot, same "always re-confirm" discipline as every other
+      // mechanical fixer in this area.
+      const nested = findHeadingsInParagraphs(doc).find((h) => h.headingRef.objectNumber === el.ref.objectNumber);
+      if (nested && nested.autoFixable && pdfStructureWriterService.liftHeadingOutOfParagraph(doc, nested).success) {
+        result.headingsLiftedFromParagraph++;
+      }
+    }
     else result.relevelled++;
   }
 
@@ -249,7 +283,7 @@ export async function applyHeadingPlan(doc: PDFDocument, plan: HeadingPlan, file
 
   logger.info(
     `[HeadingPlan] applied (source=${plan.source}): ${result.relevelled} relevelled, ${result.labelsJoined} label(s) joined, ${result.labelsToP} label(s) to P, ` +
-      `${result.openersPromoted} opener(s) promoted from P`,
+      `${result.openersPromoted} opener(s) promoted from P (${result.headingsLiftedFromParagraph} lifted out of an illegal /P parent)`,
   );
   return result;
 }

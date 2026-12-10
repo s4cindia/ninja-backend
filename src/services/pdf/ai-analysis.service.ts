@@ -8375,8 +8375,9 @@ class AiAnalysisService {
     // order this round's own fixes landed in.
     if (HEADING_PLAN_TRIGGER_TYPES.some((t) => (suggestionTypeBreakdown[t]?.applied ?? 0) > 0)) {
       const plan = await getHeadingPlan(jobId, fileName);
+      let sourceLifted = 0;
       if (plan) {
-        await applyHeadingPlan(doc, plan, fileName).catch((err) => {
+        await applyHeadingPlan(doc, plan, fileName).then((r) => { sourceLifted = r.headingsLiftedFromParagraph; }).catch((err) => {
           logger.warn(`[AiAnalysis] applyHeadingPlan failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
         });
       }
@@ -8384,6 +8385,22 @@ class AiAnalysisService {
       await rebuildOutlineFromHeadings(doc, plan, fileName).catch((err) => {
         logger.warn(`[AiAnalysis] outline rebuild failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
       });
+      // Final-pass backstop (2026-12-10 follow-up to #1002): applyHeadingPlan's
+      // own inline lift (above) should already close every heading a /P->H
+      // opener promotion just created inside an illegal /P parent -- this
+      // should land at ~0 when that source fix is doing its job. Runs
+      // unconditionally, not just on what turns out to be the job's last
+      // round, since a round loop can't know in advance which round that
+      // is; harmless to run every round, and it's specifically what closes
+      // the gap on whichever round actually IS last (no later round's own
+      // heading-in-paragraph-fix lift to catch it otherwise).
+      const backstopLifted = pdfStructureWriterService.liftAllHeadingsFromParagraphs(doc);
+      if (sourceLifted > 0 || backstopLifted > 0) {
+        logger.info(
+          `[AiAnalysis] heading-in-paragraph lift after heading plan for job ${jobId}: ${sourceLifted} lifted at the source (applyHeadingPlan), ` +
+            `${backstopLifted} lifted by the final backstop pass`,
+        );
+      }
     }
 
     const saveStartedAt = Date.now();
