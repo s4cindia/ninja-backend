@@ -102,6 +102,118 @@ async function docWithRoleMappedHeading(customTag: string, headingText: string, 
   return doc;
 }
 
+// The real T1 shape this fixture reproduces: a Sect containing [H1
+// (role-mapped custom tag), P], with the Figure as a SIBLING AFTER that
+// Sect -- not inside it, and not geometrically above/near it either (the
+// heading/body are placed far down the page, well outside both
+// findEnclosingHeadingText's "at or above" filter and
+// findNearbyBodyText's 150pt window), so only the READING-ORDER neighbor
+// check (findReadingOrderNeighbors) can find them. The Figure's own MCID
+// uses the same proven Tm anchor (150,342) every other file in this
+// suite relies on to land inside BBOX once flipped to top-left space.
+async function docWithSiblingAfterSection(customHeadingTag: string, headingText: string, bodyText: string): Promise<PDFDocument> {
+  const doc = await PDFDocument.create();
+  doc.addPage([612, 792]);
+  const page = doc.getPage(0);
+
+  const headingRef = doc.context.register(doc.context.obj({ S: PDFName.of(customHeadingTag), Pg: page.ref, K: 30 }));
+  const bodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: 31 }));
+  const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: [headingRef, bodyRef] }));
+  const figureRef = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 3 }));
+
+  const content =
+    `<</MCID 3>>BDC BT 8 0 0 8 150 342 Tm (fig) Tj ET EMC ` +
+    `<</MCID 30>>BDC BT 14 0 0 14 100 50 Tm (${headingText}) Tj ET EMC ` +
+    `<</MCID 31>>BDC BT 10 0 0 10 100 30 Tm (${bodyText}) Tj ET EMC `;
+
+  const roleMap = doc.context.obj({ [customHeadingTag]: PDFName.of('H1') });
+  const root = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [sectRef, figureRef], RoleMap: roleMap });
+  doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(root));
+  writePageContent(doc, 1, content.trim());
+  return doc;
+}
+
+// Reproduces the case neither the geometric check NOR the role-based
+// reading-order check can ever find: a bio section whose own label hasn't
+// been promoted to a real heading role at all -- its custom tag
+// RoleMaps to P, same as the ordinary body paragraph right after it, so
+// resolveStructureTag correctly says "this is just a P" and
+// findReadingOrderNeighbors' role-based scan correctly finds nothing.
+// Only findReadingOrderTextCueBioSection's own TEXT-content check (no
+// role requirement) can recognize the label by its wording alone. The
+// label+paragraph pair sits a few elements away from the Figure (not its
+// immediate neighbor), inside the +-12 window but outside the old +-1
+// adjacency check, to prove the NEW text-cue path is what's firing.
+async function docWithTextCueBioSection(customLabelTag: string, labelText: string, bodyText: string): Promise<PDFDocument> {
+  const doc = await PDFDocument.create();
+  doc.addPage([612, 792]);
+  const page = doc.getPage(0);
+
+  const labelRef = doc.context.register(doc.context.obj({ S: PDFName.of(customLabelTag), Pg: page.ref, K: 40 }));
+  const bodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: 41 }));
+  const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: [labelRef, bodyRef] }));
+  const fillerRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: 42 }));
+  const figureRef = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 4 }));
+
+  const content =
+    `<</MCID 4>>BDC BT 8 0 0 8 150 342 Tm (fig) Tj ET EMC ` +
+    `<</MCID 40>>BDC BT 14 0 0 14 100 50 Tm (${labelText}) Tj ET EMC ` +
+    `<</MCID 41>>BDC BT 10 0 0 10 100 30 Tm (${bodyText}) Tj ET EMC ` +
+    `<</MCID 42>>BDC BT 10 0 0 10 100 10 Tm (unrelated filler paragraph) Tj ET EMC `;
+
+  const roleMap = doc.context.obj({ [customLabelTag]: PDFName.of('P') });
+  const root = doc.context.obj({
+    Type: PDFName.of('StructTreeRoot'),
+    K: [sectRef, fillerRef, figureRef],
+    RoleMap: roleMap,
+  });
+  doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(root));
+  writePageContent(doc, 1, content.trim());
+  return doc;
+}
+
+// Reproduces a real bug found while re-measuring T1: a bio paragraph
+// split across several child Span elements under ONE parent P (a common
+// real-document shape -- font/style runs each get their own Span). The
+// Figure's own immediate reading-order neighbor is the LAST Span, which
+// on its own carries only a fragment of the sentence -- the name itself
+// sits in an EARLIER Span. Reading that lone Span's own text directly
+// (the pre-fix behavior) finds no name at all; resolveBodyTextCandidate's
+// walk-up to the enclosing P aggregates every child Span's text via
+// readElementText's own collectLeafMcids recursion, restoring the full
+// sentence.
+async function docWithFragmentedSpanBody(
+  customHeadingTag: string,
+  headingText: string,
+  spanTexts: string[]
+): Promise<PDFDocument> {
+  const doc = await PDFDocument.create();
+  doc.addPage([612, 792]);
+  const page = doc.getPage(0);
+
+  const headingRef = doc.context.register(doc.context.obj({ S: PDFName.of(customHeadingTag), Pg: page.ref, K: 60 }));
+  const spanRefs = spanTexts.map((_, i) =>
+    doc.context.register(doc.context.obj({ S: PDFName.of('Span'), Pg: page.ref, K: 61 + i }))
+  );
+  const bodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: spanRefs }));
+  const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: [headingRef, bodyRef] }));
+  const figureRef = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 6 }));
+
+  const spanContent = spanTexts
+    .map((t, i) => `<</MCID ${61 + i}>>BDC BT 10 0 0 10 100 ${40 - i * 5} Tm (${t}) Tj ET EMC `)
+    .join('');
+  const content =
+    `<</MCID 6>>BDC BT 8 0 0 8 150 342 Tm (fig) Tj ET EMC ` +
+    `<</MCID 60>>BDC BT 14 0 0 14 100 60 Tm (${headingText}) Tj ET EMC ` +
+    spanContent;
+
+  const roleMap = doc.context.obj({ [customHeadingTag]: PDFName.of('H1') });
+  const root = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [sectRef, figureRef], RoleMap: roleMap });
+  doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(root));
+  writePageContent(doc, 1, content.trim());
+  return doc;
+}
+
 describe('analyzeAltText: "Portrait of <Name>" for a photo in an author-bio section (option 2, rule 1)', () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -216,5 +328,53 @@ describe('analyzeAltText: "Portrait of <Name>" for a photo in an author-bio sect
 
     expect(visionSpy).toHaveBeenCalledTimes(1);
     expect(res.value).toBe('A stylized line-art illustration');
+  });
+
+  it('finds the heading and body text via READING-ORDER neighbors when the Figure is a sibling after the bio section, not inside or geometrically near it', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    const doc = await docWithSiblingAfterSection(
+      'MyCustomSectionHeading',
+      'About the Author',
+      'Priya Lindqvist is a researcher who has spent the last decade studying invented widget assembly lines.'
+    );
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).not.toHaveBeenCalled();
+    expect(res.value).toBe('Portrait of Priya Lindqvist.');
+    expect(res.model).toBe('rule-based');
+  });
+
+  it('finds the heading and body text via the TEXT-content cue when the bio label has not been promoted to a heading role at all', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    const doc = await docWithTextCueBioSection(
+      'MyCustomLabelStyle',
+      'About the Author',
+      'Tomasz Ferreira-Nakagawa is a researcher who has spent the last decade studying invented widget assembly lines.'
+    );
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).not.toHaveBeenCalled();
+    expect(res.value).toBe('Portrait of Tomasz Ferreira-Nakagawa.');
+    expect(res.model).toBe('rule-based');
+  });
+
+  it('aggregates a bio paragraph split across several child Span elements instead of reading only the one nearest the Figure', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    const doc = await docWithFragmentedSpanBody('MyCustomSectionHeading', 'About the Author', [
+      'Astrid Kowalczyk is a researcher who has spent',
+      'the last decade studying invented widget',
+      'assembly lines only.',
+    ]);
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).not.toHaveBeenCalled();
+    expect(res.value).toBe('Portrait of Astrid Kowalczyk.');
+    expect(res.model).toBe('rule-based');
   });
 });

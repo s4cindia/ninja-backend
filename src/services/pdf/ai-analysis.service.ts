@@ -24,13 +24,13 @@ import { aiConfig } from '../../config/ai.config';
 import { pdfConfig } from '../../config/pdf.config';
 import { fileStorageService } from '../storage/file-storage.service';
 import { commitRemediatedSave, promotePendingRemediatedSave } from './remediated-save';
-import { PDFDict, PDFName, type PDFDocument } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFName, PDFRef, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
 import { getHeadingPlan } from './heading-plan-store';
 import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
-import { extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
+import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
@@ -1530,6 +1530,226 @@ function axisGap(aMin: number, aMax: number, bMin: number, bMax: number): number
 }
 
 /**
+ * Every struct element with a real /S tag, in full DOCUMENT reading order
+ * (depth-first pre-order over /K -- the same traversal direction
+ * extractStructureTagsForPage's own per-page inventory already walks,
+ * just not filtered down to one page). findReadingOrderNeighbors below
+ * needs this: a real document can place a bio's heading and paragraph as
+ * the Figure's STRUCTURAL neighbors rather than its geometric enclosers
+ * (confirmed real on T1: the Figure is a sibling immediately AFTER the
+ * bio's own Sect, not inside it or geometrically above it on the page --
+ * findEnclosingHeadingText/findNearbyBodyText's bbox-based checks never
+ * fire for this shape).
+ */
+type ReadingOrderElement = { elementId: string; tag: string; pageNumber: number | undefined; parentElementId: string | undefined };
+
+function buildDocumentReadingOrder(doc: PDFDocument): ReadingOrderElement[] {
+  const pageByRef = buildPageByRef(doc);
+  const out: ReadingOrderElement[] = [];
+  const seen = new Set<string>();
+
+  const visit = (nodeVal: unknown, inheritedPageRef: PDFRef | undefined, parentElementId: string | undefined): void => {
+    if (nodeVal instanceof PDFRef) {
+      const key = nodeVal.toString();
+      if (seen.has(key)) return;
+      seen.add(key);
+    }
+    const node = nodeVal instanceof PDFRef ? doc.context.lookup(nodeVal) : nodeVal;
+    if (node instanceof PDFArray) {
+      for (const item of node.asArray()) visit(item, inheritedPageRef, parentElementId);
+      return;
+    }
+    if (!(node instanceof PDFDict)) return;
+
+    const pgVal = node.get(PDFName.of('Pg'));
+    const ownPageRef = pgVal instanceof PDFRef ? pgVal : inheritedPageRef;
+
+    const sVal = node.get(PDFName.of('S'));
+    let ownElementId = parentElementId;
+    if (sVal !== undefined && nodeVal instanceof PDFRef) {
+      const tag = sVal.toString().replace(/^\//, '');
+      const pageInfo = ownPageRef ? pageByRef.get(ownPageRef.toString()) : undefined;
+      ownElementId = `${nodeVal.objectNumber}-${nodeVal.generationNumber}`;
+      out.push({ elementId: ownElementId, tag, pageNumber: pageInfo?.pageNumber, parentElementId });
+    }
+
+    const k = node.get(PDFName.of('K'));
+    if (k !== undefined) visit(k, ownPageRef, ownElementId);
+  };
+
+  visit(doc.catalog.get(PDFName.of('StructTreeRoot')), undefined, undefined);
+  return out;
+}
+
+/**
+ * A Span is virtually always one sub-run of a larger paragraph (several
+ * adjacent Spans split by font/style changes within the SAME P/TXL), never
+ * a standalone paragraph worth reading on its own -- reading a bare
+ * Span's own text directly returns just that one run (confirmed against a
+ * real document: a single word), not the paragraph it's part of. Walks up
+ * `order`'s parent chain from `candidate` to the nearest NON-Span
+ * ancestor -- reading THAT element aggregates every descendant leaf MCID
+ * (readElementText's own collectLeafMcids call already does this), giving
+ * the real, full paragraph text -- falling back to the Span itself only
+ * if no such ancestor exists on the same page.
+ */
+function resolveBodyTextCandidate(
+  order: ReadingOrderElement[],
+  candidate: ReadingOrderElement
+): { elementId: string; pageNumber: number } | null {
+  let current = candidate;
+  for (let hops = 0; current.tag === 'Span' && current.parentElementId && hops < 10; hops++) {
+    const parent = order.find((el) => el.elementId === current.parentElementId);
+    if (!parent) break;
+    current = parent;
+  }
+  return current.pageNumber !== undefined ? { elementId: current.elementId, pageNumber: current.pageNumber } : null;
+}
+
+// How many elements back findReadingOrderNeighbors scans for a heading --
+// deliberately a small, bounded window ("within the previous few
+// elements"), not an unbounded backward search: this is a fallback for
+// "the heading is a close structural neighbor", not "find any heading
+// anywhere earlier in the document".
+const HEADING_READING_ORDER_LOOKBACK = 8;
+
+/**
+ * findEnclosingHeadingText/findNearbyBodyText's geometric fallback:
+ * matches the Figure struct element for `figureBbox` on `pageNumber`
+ * (same own-Figure bbox-match convention as extractFigureOverlaidLabels'
+ * ownFigure lookup), locates it in the full document's reading order
+ * (buildDocumentReadingOrder), and scans from there for:
+ *  - the nearest PRECEDING heading (resolved through RoleMap) within the
+ *    previous HEADING_READING_ORDER_LOOKBACK elements, and
+ *  - the immediately preceding OR following body-text element (one step
+ *    either side, no window -- an adjacent element in reading order is
+ *    either the right one or there's nothing to find here).
+ * Returns nulls for whichever signal it can't find (never a partial
+ * guess) -- resolvePortraitName treats that exactly like "no reading-
+ * order signal", falling back to the geometric checks alone.
+ */
+function findReadingOrderNeighbors(
+  doc: PDFDocument,
+  pageNumber: number,
+  figureBbox: { x: number; y: number; width: number; height: number } | undefined
+): { headingText: string | null; bodyText: string | null } {
+  const none = { headingText: null, bodyText: null };
+  if (!figureBbox) return none;
+  const ownFigure = extractStructureTagsForPage(doc, pageNumber).find(
+    (el) => el.tag === 'Figure' && boundingBoxOverlapFraction(figureBbox, el.bbox) >= 0.9
+  );
+  if (!ownFigure) return none;
+
+  const order = buildDocumentReadingOrder(doc);
+  const figureIndex = order.findIndex((el) => el.elementId === ownFigure.elementId);
+  if (figureIndex === -1) return none;
+
+  let headingText: string | null = null;
+  for (let i = figureIndex - 1; i >= 0 && i >= figureIndex - HEADING_READING_ORDER_LOOKBACK; i--) {
+    const el = order[i];
+    if (el.pageNumber === undefined || !HEADING_TAGS.has(resolveStructureTag(doc, el.tag))) continue;
+    headingText = readElementText(doc, el.pageNumber, el.elementId);
+    if (headingText) break;
+  }
+
+  let bodyText: string | null = null;
+  for (const i of [figureIndex - 1, figureIndex + 1]) {
+    const el = order[i];
+    if (!el || el.pageNumber === undefined || !BODY_TEXT_TAGS.has(el.tag)) continue;
+    const resolved = resolveBodyTextCandidate(order, el);
+    if (!resolved) continue;
+    bodyText = readElementText(doc, resolved.pageNumber, resolved.elementId);
+    if (bodyText) break;
+  }
+
+  return { headingText, bodyText };
+}
+
+// How far (both directions) findReadingOrderTextCueBioSection scans for a
+// bio-heading-shaped LABEL by its own text alone -- a generous window
+// since this check has no role filter to narrow the search (see its own
+// doc comment for why no role filter applies here).
+const BIO_HEADING_TEXT_CUE_WINDOW = 12;
+// "Short block" -- a real heading-sized label ("About the Author",
+// "Contributors"), not a full sentence that merely happens to contain one
+// of AUTHOR_BIO_HEADING_RE's phrases somewhere in the middle.
+const BIO_HEADING_TEXT_CUE_MAX_WORDS = 6;
+// Once a label is found, its own paired body paragraph is always close
+// (a heading is immediately followed by its own text in any real
+// document) -- a small, tight radius, not the full +-12 window above.
+const BIO_HEADING_TEXT_CUE_BODY_SEARCH_RADIUS = 3;
+
+/**
+ * Last-resort fallback for a document resolvePortraitName sees BEFORE a
+ * later pass (e.g. a heading-plan fix) promotes a bio section's own label
+ * to a real heading role -- at drafting time the label can still be
+ * tagged as a plain P, or a publisher's own arbitrary tag that RoleMaps
+ * to P, not any HEADING_TAGS member. findReadingOrderNeighbors' role-based
+ * check above (and findEnclosingHeadingText's geometric one) both
+ * therefore find nothing. This check needs no role at all: it scans the
+ * Figure's +-BIO_HEADING_TEXT_CUE_WINDOW reading-order neighborhood for
+ * any element (whatever its tag) whose OWN text is short and already
+ * reads like a bio-section label (isAuthorBioHeading), then looks for
+ * that SAME label's own nearby P (not necessarily adjacent to the Figure
+ * itself -- the label and its paragraph sit together; the Figure can be
+ * many elements further away). Returns null unless BOTH are found
+ * together -- same "no partial guess" discipline as every other helper
+ * here.
+ */
+function findReadingOrderTextCueBioSection(
+  doc: PDFDocument,
+  pageNumber: number,
+  figureBbox: { x: number; y: number; width: number; height: number } | undefined
+): { headingText: string; bodyText: string } | null {
+  if (!figureBbox) return null;
+  const ownFigure = extractStructureTagsForPage(doc, pageNumber).find(
+    (el) => el.tag === 'Figure' && boundingBoxOverlapFraction(figureBbox, el.bbox) >= 0.9
+  );
+  if (!ownFigure) return null;
+
+  const order = buildDocumentReadingOrder(doc);
+  const figureIndex = order.findIndex((el) => el.elementId === ownFigure.elementId);
+  if (figureIndex === -1) return null;
+
+  let headingIndex = -1;
+  let headingText: string | null = null;
+  for (let d = 1; d <= BIO_HEADING_TEXT_CUE_WINDOW && headingText === null; d++) {
+    for (const i of [figureIndex - d, figureIndex + d]) {
+      const el = order[i];
+      if (!el || el.pageNumber === undefined) continue;
+      const text = readElementText(doc, el.pageNumber, el.elementId);
+      if (!text) continue;
+      const trimmed = text.trim();
+      const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+      if (wordCount === 0 || wordCount > BIO_HEADING_TEXT_CUE_MAX_WORDS) continue;
+      if (!isAuthorBioHeading(trimmed)) continue;
+      headingIndex = i;
+      headingText = trimmed;
+      break;
+    }
+  }
+  if (headingText === null || headingIndex === -1) return null;
+
+  let bodyText: string | null = null;
+  for (let d = 1; d <= BIO_HEADING_TEXT_CUE_BODY_SEARCH_RADIUS && bodyText === null; d++) {
+    for (const i of [headingIndex + d, headingIndex - d]) {
+      const el = order[i];
+      if (!el || el.pageNumber === undefined || !BODY_TEXT_TAGS.has(el.tag)) continue;
+      const resolved = resolveBodyTextCandidate(order, el);
+      if (!resolved) continue;
+      const text = readElementText(doc, resolved.pageNumber, resolved.elementId);
+      if (text) {
+        bodyText = text;
+        break;
+      }
+    }
+  }
+  if (!bodyText) return null;
+
+  return { headingText, bodyText };
+}
+
+/**
  * The closest real body-text element to `figureBbox` on `pageNumber`,
  * within a generous proximity window on both axes -- deliberately wider
  * than findNearbyCaptionText's own MAX_VERTICAL_GAP_PT (a caption always
@@ -1609,17 +1829,50 @@ function extractFirstPersonName(text: string): string | null {
  * nearby body text's own opening sentence (extractFirstPersonName).
  * Returns null (falls through to the ordinary vision-described path,
  * unchanged) when either signal is missing.
+ *
+ * Each signal tries the GEOMETRIC check first (findEnclosingHeadingText/
+ * findNearbyBodyText), falling back to the READING-ORDER neighbor check
+ * (findReadingOrderNeighbors) only when the geometric one finds nothing --
+ * a real document can place the bio's heading/paragraph as the Figure's
+ * structural neighbors rather than its geometric enclosers (confirmed
+ * real on T1: the Figure is a sibling immediately after the bio's own
+ * Sect, not inside it or above it on the page). findReadingOrderNeighbors
+ * itself is lazy (only computed if needed) since it walks the whole
+ * document's struct tree, not just one page.
+ *
+ * If BOTH of those fail to produce a usable heading+body pair, a third,
+ * independent tier (findReadingOrderTextCueBioSection) tries a plain TEXT
+ * cue instead of a role-based one: this document may be the one
+ * resolvePortraitName sees BEFORE some later pass (e.g. a heading-plan
+ * fix) promotes the bio section's own label to a real heading role, in
+ * which case neither the geometric nor the role-based reading-order check
+ * can ever find it, no matter how the window is tuned -- there is no
+ * heading there yet to find.
  */
 function resolvePortraitName(
   doc: PDFDocument,
   pageNumber: number,
   figureBbox: { x: number; y: number; width: number; height: number } | undefined
 ): string | null {
-  const heading = findEnclosingHeadingText(doc, pageNumber, figureBbox);
-  if (!heading || !isAuthorBioHeading(heading)) return null;
-  const bodyText = findNearbyBodyText(doc, pageNumber, figureBbox);
-  if (!bodyText) return null;
-  return extractFirstPersonName(bodyText);
+  const geometricHeading = findEnclosingHeadingText(doc, pageNumber, figureBbox);
+  const geometricBodyText = findNearbyBodyText(doc, pageNumber, figureBbox);
+  const readingOrder = geometricHeading && geometricBodyText ? null : findReadingOrderNeighbors(doc, pageNumber, figureBbox);
+
+  const heading = geometricHeading ?? readingOrder?.headingText ?? null;
+  const bodyText = geometricBodyText ?? readingOrder?.bodyText ?? null;
+  if (heading && isAuthorBioHeading(heading) && bodyText) {
+    // Only return here if a name was actually found -- a heading+body
+    // PAIR existing is not the same as that body text actually naming
+    // anyone (confirmed real: the nearest body-text neighbor can be a
+    // genuine but unrelated paragraph). Fall through to the text-cue tier
+    // instead of giving up, since its own, differently-paired body text
+    // can still succeed where this one didn't.
+    const name = extractFirstPersonName(bodyText);
+    if (name) return name;
+  }
+
+  const textCue = findReadingOrderTextCueBioSection(doc, pageNumber, figureBbox);
+  return textCue ? extractFirstPersonName(textCue.bodyText) : null;
 }
 
 // TABLE_LIKELY_FORMULA_CODE is a heuristic redirect (see its own doc comment
