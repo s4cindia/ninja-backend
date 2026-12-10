@@ -424,8 +424,8 @@ function headerAndDataRows(
  * Whether the first column is ALSO a header column, given the rows below
  * `headerRowIndex` are the real data rows: every one starts with a text
  * label and every other data cell is a mark or a number (at most a few
- * characters) -- a matrix such as T1's SWOT Table 6.1, whose cells are
- * ticks under row and column labels. A table of prose cells never
+ * characters) -- a tick-mark comparison matrix, whose cells are ticks
+ * under row and column labels. A table of prose cells never
  * qualifies: there column 0 is as likely to be data as a label. The one
  * shared implementation planTableHeaders and fixSimpleTableHeaders
  * (pdf-structure-writer.service.ts) both call, generalized to an
