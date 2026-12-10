@@ -103,6 +103,146 @@ describe('buildHeadingPlan: (a) Contents rows', () => {
   });
 });
 
+// QC T1: a "Chapter N" label's own title sometimes never matches its
+// Contents row at all -- the printed title and the Contents' own wording
+// for it genuinely diverge. Reachable only once the label-numbering
+// pattern is already established on several other chapters.
+describe('buildHeadingPlan: (a) Contents rows -- label-numbering fallback', () => {
+  it('promotes a chapter opener whose Contents row wording diverges completely from its printed title, once the label-numbering pattern is established', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.flatMap((n, i) => [
+      i === 2 ? 'A Completely Different Heading For This Chapter' : `Chapter ${i + 1} ${n} of the World`,
+      `Measuring ${n}`,
+    ]);
+    const plan = buildHeadingPlan(input({ blocks, taggedHeadings: tagged, contentsRows: rows, contentsLastPage: 3 }));
+
+    expect(plan.source).toBe('contents');
+    expect(plan.openers).toHaveLength(10);
+    expect(plan.labels).toHaveLength(10);
+    const page = 5 + 2 * 4; // the third chapter's page
+    expect(plannedLevel(plan, { page, text: `${RIVERS[2]} of the World`, fontSize: 24 })).toEqual({ kind: 'opener', level: CHAPTER_LEVEL });
+    expect(plannedLevel(plan, { page, text: 'CHAPTER 3', fontSize: 14 })).toEqual({ kind: 'label' });
+  });
+
+  it('does not promote a divergent chapter opener when fewer than 3 chapters already show the label-numbering pattern', () => {
+    const { blocks, tagged } = tenChapterBook();
+    // Only chapters 1 and 10 keep their real Contents wording; every other
+    // chapter's row is unrelated to its own printed title, so only 2
+    // established matches carry the "CHAPTER N" label pattern -- below
+    // the fallback's own guard.
+    const rows = RIVERS.flatMap((n, i) => [
+      i === 0 || i === 9 ? `Chapter ${i + 1} ${n} of the World` : `Some Unrelated Row ${i}`,
+      `Measuring ${n}`,
+    ]);
+    const plan = buildHeadingPlan(input({ blocks, taggedHeadings: tagged, contentsRows: rows, contentsLastPage: 3 }));
+
+    expect(plan.source).toBe('contents');
+    expect(plan.openers).toHaveLength(2);
+    const page = 5 + 2 * 4; // the third chapter's page: never promoted
+    expect(plannedLevel(plan, { page, text: `${RIVERS[2]} of the World`, fontSize: 24 })?.kind).not.toBe('opener');
+  });
+});
+
+// QC T1: a back/front-matter section head (e.g. "Conclusion") is routinely
+// a size or two smaller than the numbered chapters, so it fails the
+// single global OPENER_SIZE_FRACTION cutoff even when its Contents row
+// matches cleanly. A second, smaller cluster outside the numbered-chapter
+// range is accepted on corroborating evidence instead.
+describe('buildHeadingPlan: (a) Contents rows -- front/back-matter second cluster', () => {
+  it('accepts a single known front/back-matter word even alone in its own size cluster', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.flatMap((n, i) => [`Chapter ${i + 1} ${n} of the World`, `Measuring ${n}`]);
+    const plan = buildHeadingPlan(input({
+      blocks: [...blocks, { page: 44, text: 'Conclusion', size: 17 }],
+      taggedHeadings: tagged,
+      contentsRows: [...rows, 'Conclusion'],
+      contentsLastPage: 3,
+    }));
+
+    expect(plan.openers).toHaveLength(11);
+    expect(plannedLevel(plan, { page: 44, text: 'Conclusion', fontSize: 17 })?.kind).toBe('opener');
+  });
+
+  it('accepts two unlabeled back-matter rows agreeing on the same (smaller) size, even when neither is a recognized word', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.flatMap((n, i) => [`Chapter ${i + 1} ${n} of the World`, `Measuring ${n}`]);
+    // Size 18 is distinct from both the chapter titles (24) and the
+    // book's own ordinary "Measuring X" subsection level (16) -- a genuine
+    // second cluster, not a collision with an existing within-chapter
+    // level (see the next test for that case).
+    const plan = buildHeadingPlan(input({
+      blocks: [...blocks, { page: 44, text: "Author's Note", size: 18 }, { page: 45, text: 'Permissions', size: 18 }],
+      taggedHeadings: tagged,
+      contentsRows: [...rows, "Author's Note", 'Permissions'],
+      contentsLastPage: 3,
+    }));
+
+    expect(plan.openers).toHaveLength(12);
+    expect(plannedLevel(plan, { page: 44, text: "Author's Note", fontSize: 18 })?.kind).toBe('opener');
+    expect(plannedLevel(plan, { page: 45, text: 'Permissions', fontSize: 18 })?.kind).toBe('opener');
+  });
+
+  it('does not let a back-matter cluster drag along the LAST chapter\'s own trailing subsection, when they coincidentally share a size already established inside the numbered-chapter range', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.flatMap((n, i) => [`Chapter ${i + 1} ${n} of the World`, `Measuring ${n}`]);
+    // "Author's Note" and "Permissions" share the book's own ordinary
+    // "Measuring X" subsection size (16) -- which includes the LAST
+    // chapter's own "Measuring Restoration" entry, sitting just past
+    // lastChapterIdx with nothing to bound it the way every other
+    // chapter's trailing entries already are. Neither back-matter word is
+    // itself recognized, so the whole cluster (including the innocent
+    // "Measuring Restoration") would wrongly ride along without the
+    // collision guard.
+    const plan = buildHeadingPlan(input({
+      blocks: [...blocks, { page: 44, text: "Author's Note", size: 16 }, { page: 45, text: 'Permissions', size: 16 }],
+      taggedHeadings: tagged,
+      contentsRows: [...rows, "Author's Note", 'Permissions'],
+      contentsLastPage: 3,
+    }));
+
+    expect(plan.openers).toHaveLength(10);
+    expect(plannedLevel(plan, { page: 44, text: "Author's Note", fontSize: 16 })?.kind).not.toBe('opener');
+    expect(plannedLevel(plan, { page: 45, text: 'Permissions', fontSize: 16 })?.kind).not.toBe('opener');
+    expect(plannedLevel(plan, { page: 42, text: 'Measuring Restoration', fontSize: 16 })?.kind).not.toBe('opener');
+  });
+
+  it('does not let an already-matched LATER back-matter heading hide an earlier, smaller one from the fringe scan', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.flatMap((n, i) => [`Chapter ${i + 1} ${n} of the World`, `Measuring ${n}`]);
+    // "Index" clears the ordinary 90%-of-max cutoff on its own (22 >=
+    // 24*0.9) and is already `chosen` before the fringe scan ever runs.
+    // Using ITS (later) block index as lastChapterIdx would wrongly pull
+    // "Conclusion" -- sitting between the last chapter and "Index" --
+    // back "inside" the numbered-chapter range and out of the fringe
+    // scan entirely, even though it's a recognized word (QC T1: this is
+    // exactly why a real "Conclusion" row was silently dropped).
+    const plan = buildHeadingPlan(input({
+      blocks: [...blocks, { page: 44, text: 'Conclusion', size: 17 }, { page: 50, text: 'Index', size: 22 }],
+      taggedHeadings: tagged,
+      contentsRows: [...rows, 'Conclusion', 'Index'],
+      contentsLastPage: 3,
+    }));
+
+    expect(plan.openers).toHaveLength(12);
+    expect(plannedLevel(plan, { page: 44, text: 'Conclusion', fontSize: 17 })?.kind).toBe('opener');
+    expect(plannedLevel(plan, { page: 50, text: 'Index', fontSize: 22 })?.kind).toBe('opener');
+  });
+
+  it('does not promote a lone back-matter row that is neither a recognized word nor corroborated by a same-size sibling', () => {
+    const { blocks, tagged } = tenChapterBook();
+    const rows = RIVERS.flatMap((n, i) => [`Chapter ${i + 1} ${n} of the World`, `Measuring ${n}`]);
+    const plan = buildHeadingPlan(input({
+      blocks: [...blocks, { page: 44, text: 'Errata', size: 13.5 }],
+      taggedHeadings: tagged,
+      contentsRows: [...rows, 'Errata'],
+      contentsLastPage: 3,
+    }));
+
+    expect(plan.openers).toHaveLength(10);
+    expect(plannedLevel(plan, { page: 44, text: 'Errata', fontSize: 13.5 })?.kind).not.toBe('opener');
+  });
+});
+
 describe('buildHeadingPlan: (b) the publisher\'s outline', () => {
   /** Four chapters, each a "CHAPTER n" label over its title, body below; also tagged with every title as H1. */
   const titles = ['Rivers and Streams', 'Lakes and Ponds', 'Coasts and Deltas', 'Glaciers and Ice'];

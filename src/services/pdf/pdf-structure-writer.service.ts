@@ -7568,22 +7568,30 @@ export class PdfStructureWriterService {
    *
    * Matching algorithm: "nearest preceding heading" in document order,
    * disambiguated by real page position (top-Y) when the bookmark's own
-   * destination carries one. For a bookmark targeting page P:
+   * destination carries one. For a bookmark targeting page P, where "real-
+   * text heading" below counts EVERY heading with resolvable text, even one
+   * whose own text happens to be generic-shaped too (real tagged content
+   * can genuinely read just "Section 3" -- QC T1: undercounting the page's
+   * true heading population by excluding it outright, rather than merely
+   * declining to offer ITS text as a replacement, let a lone same-page
+   * neighbor look like the page's only heading and get handed to BOTH
+   * bookmarks, duplicating it):
    *   - 0 or 1 real-text heading on page P: use the LAST real-text heading
-   *     at or before page P in document order (subsumes the simple
-   *     "exactly one heading on this page" case, and additionally recovers
-   *     a bookmark whose own page has NO heading of its own -- common for
-   *     body-content anchors -- by inheriting the governing heading from
-   *     an earlier page).
+   *     at or before page P in document order THAT ISN'T ITSELF GENERIC-
+   *     SHAPED (subsumes the simple "exactly one heading on this page"
+   *     case, and additionally recovers a bookmark whose own page has NO
+   *     heading of its own -- common for body-content anchors -- by
+   *     inheriting the governing heading from an earlier page).
    *   - 2+ real-text headings on page P: only resolved when the bookmark's
    *     own /Dest carries a real /XYZ top (Y-coordinate) -- picks the
-   *     heading on that page positioned at-or-above that Y, closest to it.
-   *     Without a real top (the common case for a bookmark this service
-   *     itself generated, via generateBookmarksFromHeadings's own
-   *     null-filled /XYZ destination -- see that method's own doc comment),
-   *     this is a genuine information limit, not a heuristic gap: there is
-   *     no way to know which of the 2+ headings the bookmark was meant
-   *     for, so it's left untouched rather than guessed.
+   *     heading on that page positioned at-or-above that Y, closest to it,
+   *     again never one that's itself generic-shaped. Without a real top
+   *     (the common case for a bookmark this service itself generated, via
+   *     generateBookmarksFromHeadings's own null-filled /XYZ destination --
+   *     see that method's own doc comment), this is a genuine information
+   *     limit, not a heuristic gap: there is no way to know which of the
+   *     2+ headings the bookmark was meant for, so it's left untouched
+   *     rather than guessed.
    * This codebase's established "bail rather than guess" convention (see
    * findPrecedingColor, locateXObjectInvocation, generateBookmarksFromHeadings
    * itself) applies identically here: a bookmark pointed at the wrong
@@ -7634,7 +7642,7 @@ export class PdfStructureWriterService {
     // already being in that order, matching generateBookmarksFromHeadings'
     // own collection order.
     const pageMapsCache = new Map<number, ContentIdMaps>();
-    const allHeadings: Array<{ pageIndex: number; topY: number | null; text: string }> = [];
+    const allHeadings: Array<{ pageIndex: number; topY: number | null; text: string; useAsReplacement: boolean }> = [];
     for (const h of headingNodes) {
       const { text, topY } = await this.resolveRealHeadingInfo(doc, parsedPdf, h.node, h.pageIndex, pageMapsCache);
       // Real incident, 2026-11-28: T2 (377 pages) averaged ~8.5s per
@@ -7648,11 +7656,18 @@ export class PdfStructureWriterService {
       // turn; only a real setImmediate does, same idiom as
       // image-extractor.service.ts:699.
       await new Promise<void>(resolve => setImmediate(resolve));
-      // Also skips a heading whose extracted text is ITSELF generic-shaped
-      // (e.g. real tagged text literally reading "Section 3") -- never
-      // worth using one unhelpful title to replace another.
-      if (!text || GENERIC_TITLE_RE.test(text.trim())) continue;
-      allHeadings.push({ pageIndex: h.pageIndex, topY, text: text.slice(0, 200) });
+      if (!text) continue;
+      // A heading whose own real, legitimately-tagged text is ITSELF
+      // generic-shaped (e.g. literally "Section 3") still occupies its own
+      // page and position -- STILL counted below so a same-page neighbor's
+      // disambiguation sees the true page population, not an undercount
+      // (real incident, QC T1: excluding it here entirely made it
+      // invisible to findGoverningHeading, which then resolved the page as
+      // having only ONE heading -- its own real, same-page NEIGHBOR -- and
+      // handed that neighbor's text to BOTH bookmarks, duplicating it).
+      // It's simply never offered AS a replacement itself (useAsReplacement
+      // below): never worth using one unhelpful title to replace another.
+      allHeadings.push({ pageIndex: h.pageIndex, topY, text: text.slice(0, 200), useAsReplacement: !GENERIC_TITLE_RE.test(text.trim()) });
     }
 
     /** Nearest preceding heading for a bookmark's own (pageIndex, topY)
@@ -7662,15 +7677,15 @@ export class PdfStructureWriterService {
       if (samePage.length <= 1) {
         let candidate: typeof allHeadings[number] | null = null;
         for (const h of allHeadings) {
-          if (h.pageIndex <= targetPageIndex) candidate = h;
-          else break; // allHeadings is in document order -- pages are non-decreasing
+          if (h.pageIndex > targetPageIndex) break; // allHeadings is in document order -- pages are non-decreasing
+          if (h.useAsReplacement) candidate = h;
         }
         return candidate?.text ?? null;
       }
       if (targetTopY === null) return null; // ambiguous, no Y to disambiguate -- bail
       let candidate: typeof allHeadings[number] | null = null;
       for (const h of samePage) {
-        if (h.topY !== null && h.topY <= targetTopY && (!candidate || h.topY > candidate.topY!)) {
+        if (h.useAsReplacement && h.topY !== null && h.topY <= targetTopY && (!candidate || h.topY > candidate.topY!)) {
           candidate = h;
         }
       }
