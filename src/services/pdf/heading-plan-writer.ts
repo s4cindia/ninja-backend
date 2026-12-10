@@ -162,23 +162,18 @@ export function rankStyleLevels(
     return best;
   };
 
-  // Level is purely a function of a zone's STYLE TIER (the chapter + style
-  // rank already computed above) and that tier's own outline-match status --
-  // never document position. A matched zone always keeps its own entry's
-  // depth. An unmatched zone takes its tier's default: the mode of its
-  // tier's matched zones' own levels when any exist (ties break to the
-  // shallowest), else one level below the tier immediately above it in
-  // style rank, chaining the same way whether that neighbor's own level came
-  // from a match or from this same fallback. There is no cumulative
-  // document-order floor: a tier with no matches of its own is positioned
-  // strictly from its neighboring tiers, regardless of what else was matched
-  // earlier or later in the book.
+  // A zone's STYLE TIER is the chapter + style rank already computed
+  // above. A matched zone always keeps its own entry's depth. An unmatched
+  // zone in a tier that has ANY matched zone of its own takes that tier's
+  // mode level (ties break to the shallowest).
+  const chapterOfEntry: number[] = [];
   const tierOfEntry: number[] = [];
   const matchedLevelOfEntry: (number | null)[] = [];
   const entriesByChapterTier = new Map<string, number[]>();
   entries.forEach((e, i) => {
     const c = chapterOf(e.page);
     const tier = rankIn.get(c)!.get(styleId(e.style)) ?? 0;
+    chapterOfEntry[i] = c;
     tierOfEntry[i] = tier;
     const matched = matchOutlineEntry(e.page, e.key, e.y);
     matchedLevelOfEntry[i] = matched
@@ -189,31 +184,80 @@ export function rankStyleLevels(
     entriesByChapterTier.get(groupKey)!.push(i);
   });
 
-  const tierDefaultLevel = new Map<string, number>();
+  const tierIsCalibrated = new Map<string, boolean>();
+  const tierLevel = new Map<string, number>();
   for (const [c, styles] of byChapter) {
-    let prevLevel = chapterLevel;
     for (let tier = 0; tier < styles.size; tier++) {
-      const idxs = entriesByChapterTier.get(`${c}|${tier}`) ?? [];
+      const key = `${c}|${tier}`;
+      const idxs = entriesByChapterTier.get(key) ?? [];
       const matchedLevels = idxs
         .map((i) => matchedLevelOfEntry[i])
         .filter((l): l is number => l !== null);
-      let level: number;
+      tierIsCalibrated.set(key, matchedLevels.length > 0);
       if (matchedLevels.length > 0) {
         const counts = new Map<number, number>();
         for (const l of matchedLevels) counts.set(l, (counts.get(l) ?? 0) + 1);
-        level = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0];
-      } else {
-        level = Math.min(MAX_HEADING_LEVEL, prevLevel + 1);
+        tierLevel.set(key, [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0]);
       }
-      tierDefaultLevel.set(`${c}|${tier}`, level);
-      prevLevel = level;
     }
+  }
+
+  // Per chapter: whether it has ANY outline evidence at all, and if so the
+  // deepest level any zone in it actually matched -- the ceiling nothing
+  // else in the chapter can exceed by more than one.
+  const hasCalibration = new Map<number, boolean>();
+  const deepestEvidenced = new Map<number, number>();
+  for (const [c] of byChapter) {
+    let deepest = -Infinity;
+    entries.forEach((_, i) => {
+      if (chapterOfEntry[i] === c && matchedLevelOfEntry[i] !== null) deepest = Math.max(deepest, matchedLevelOfEntry[i]!);
+    });
+    if (deepest !== -Infinity) { hasCalibration.set(c, true); deepestEvidenced.set(c, deepest); }
+  }
+
+  // A chapter with no outline evidence at all has no basis for any of the
+  // above: every zone in it gets exactly the level the original,
+  // pre-outline style-only ranking always gave it -- nesting under the
+  // nearest preceding zone of a higher-ranked style, in document order.
+  const styleOnlyLevel: number[] = new Array(entries.length);
+  {
+    let stack: number[] = [];
+    let chapter = -1;
+    entries.forEach((_, i) => {
+      const c = chapterOfEntry[i];
+      if (c !== chapter) { chapter = c; stack = []; }
+      const rank = tierOfEntry[i];
+      while (stack.length > 0 && stack[stack.length - 1] >= rank) stack.pop();
+      styleOnlyLevel[i] = Math.min(MAX_HEADING_LEVEL, chapterLevel + 1 + stack.length);
+      stack.push(rank);
+    });
   }
 
   const levels: number[] = entries.map((e, i) => {
     if (matchedLevelOfEntry[i] !== null) return matchedLevelOfEntry[i]!;
-    const c = chapterOf(e.page);
-    return tierDefaultLevel.get(`${c}|${tierOfEntry[i]}`)!;
+    const c = chapterOfEntry[i];
+    const tier = tierOfEntry[i];
+    const ownKey = `${c}|${tier}`;
+    if (tierIsCalibrated.get(ownKey)) return tierLevel.get(ownKey)!;
+    if (!hasCalibration.get(c)) return styleOnlyLevel[i];
+    // This tier has no evidence of its own, but the chapter has some
+    // elsewhere: take the nearest calibrated tier strictly above it in
+    // style rank -- skipping past any other uncalibrated tier in between,
+    // never chaining through one -- plus one, capped at one past the
+    // deepest level anything in the chapter actually matched. No calibrated
+    // tier above it at all (it's the shallowest style with any evidence to
+    // reach, or shallower than every match in the chapter): that same cap
+    // is all the chapter offers, so it falls straight to it. This is what
+    // stops an isolated unmatched tier (QC T5, page 17) -- or a whole stack
+    // of them -- from inheriting an unbounded chain position.
+    let anchor: number | null = null;
+    for (let t = tier - 1; t >= 0; t--) {
+      const k = `${c}|${t}`;
+      if (tierIsCalibrated.get(k)) { anchor = tierLevel.get(k)!; break; }
+    }
+    const deepest = deepestEvidenced.get(c)!;
+    const level = anchor !== null ? Math.min(anchor + 1, deepest + 1) : deepest + 1;
+    return Math.min(MAX_HEADING_LEVEL, level);
   });
 
   // One level for a recurring label: its most common level, the higher one on a tie.

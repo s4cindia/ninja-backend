@@ -281,16 +281,22 @@ describe('rankStyleLevels: a matching source-outline entry overrides the style g
     const entries = [e(2, 'a', st(16)), e(3, 'b', st(14))];
     expect(rankStyleLevels([1], entries, 1)).toEqual([2, 3]);
     // 'b' has its own outline entry, two levels deeper (depth 3, H4) than
-    // the style ranking alone would give it (H3): the outline wins.
+    // the style ranking alone would give it (H3): the outline wins. 'a' has
+    // no outline entry and no calibrated tier shallower than its own (it IS
+    // the shallowest tier in this chapter), so it has no anchor to inherit
+    // from: it falls straight to the chapter's only ceiling, one past the
+    // deepest level anything in the chapter actually matched (H4 -> H5).
     const levels = rankStyleLevels([1], entries, 1, [oe(3, 'b', 3)]);
-    expect(levels).toEqual([2, 4]);
+    expect(levels).toEqual([5, 4]);
   });
 
   it('leaves a style-ranked level unchanged when its matched entry already agrees', () => {
     const entries = [e(2, 'a', st(16)), e(3, 'b', st(14))];
-    // Style ranking alone gives 'b' H3; its own outline entry agrees (depth 2 -> H3).
+    // Style ranking alone gives 'b' H3; its own outline entry agrees (depth
+    // 2 -> H3). 'a' still has no anchor of its own (nothing shallower than
+    // its tier is calibrated), so it caps at one past 'b''s matched level.
     const levels = rankStyleLevels([1], entries, 1, [oe(3, 'b', 2)]);
-    expect(levels).toEqual([2, 3]);
+    expect(levels).toEqual([4, 3]);
   });
 
   it('falls back to pure style ranking when no entry matches any zone', () => {
@@ -324,6 +330,27 @@ describe('rankStyleLevels: a matching source-outline entry overrides the style g
     expect(levels[1]).toBe(levels[0]);
     expect(levels[2]).toBeGreaterThan(levels[1]);
   });
+
+  it('caps a whole stack of unmatched tiers at the same ceiling instead of letting them increment layer by layer', () => {
+    const entries = [
+      e(2, 'top', st(20)),   // tier0, matched -> H2: the only outline evidence in the chapter
+      e(3, 'mid1', st(16)),  // tier1, unmatched
+      e(3, 'mid2', st(14)),  // tier2, unmatched
+      e(3, 'mid3', st(12)),  // tier3, unmatched
+      e(3, 'mid4', st(10)),  // tier4, unmatched
+    ];
+    const outline = [oe(2, 'top', 1)];
+    const levels = rankStyleLevels([1], entries, 1, outline);
+    expect(levels[0]).toBe(2);
+    // None of the four smaller, unmatched tiers has any evidence of its
+    // own, nor a calibrated tier directly above it once the other unmatched
+    // tiers in between are skipped (not chained through): all four land on
+    // the same deepest-evidenced-level+1 ceiling, not an incrementing chain
+    // (which would have given them H3, H4, H5, H6).
+    const unmatchedLevels = levels.slice(1);
+    expect(new Set(unmatchedLevels).size).toBe(1);
+    expect(unmatchedLevels[0]).toBe(3);
+  });
 });
 
 describe('fontForMcid', () => {
@@ -350,12 +377,12 @@ describe('rankStyleLevels: a banner label in another family', () => {
       e(4, 'item', st(11, true, 'Sans')),
       e(5, 'more', st(12, true, 'Sans')),
     ], 1);
-    // 'banner' is the lowest-ranked style tier in this chapter (aside styles
-    // always sort last), so it now sits at the deepest tier level -- H5, the
-    // tier chain's own position for it, not H3 just because nothing else had
-    // appeared between it and 'section' yet. Levelling no longer depends on
-    // where in the document a style happens to occur.
-    expect(levels).toEqual([2, 5, 3, 4, 3]);
+    // No outline entries at all here, so this chapter has no outline
+    // evidence whatsoever: every zone in it gets exactly the original,
+    // pre-outline style-only level (document-order nesting under the
+    // nearest preceding higher-ranked style) -- unaffected by tiers or
+    // calibration, since there's none to have.
+    expect(levels).toEqual([2, 3, 3, 4, 3]);
   });
 
   it('keeps a regular style in the main family ranked by size', () => {
