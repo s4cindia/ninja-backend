@@ -396,12 +396,12 @@ export function pickHeaderRowIndex(rows: StructTableCell[][], maxLeadingRowsToSk
  *
  * Row 0 is a header row when the table has at least one data row and every
  * row-0 cell has text and row 0 spans the table's full width. A trailing
- * single full-width row (a source note, as on T1's Table 4.1) is not a data
- * row.
+ * single full-width row (a source note, e.g. "Adapted from...") is not a
+ * data row.
  *
  * Column 0 is also a header column when every data row starts with a text
  * label and every other data cell is a mark or a number (at most a few
- * characters) -- a matrix such as T1's SWOT Table 6.1, whose cells are ticks
+ * characters) -- a tick-mark comparison matrix, whose cells are ticks
  * under row and column labels. A table of prose cells never qualifies: there
  * column 0 is as likely to be data as a label.
  */
