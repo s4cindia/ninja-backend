@@ -222,6 +222,140 @@ describe('findFloatInterruptions', () => {
     expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetLI.objectNumber);
   });
 
+  // QC finding F-34 (2026-12-11, T1): a /Sect wrapping a Figure (with its
+  // own Alt and Caption) was spliced directly into an /LBody's own /K,
+  // between two /Span siblings -- fragments of ONE continuous inline run,
+  // never independently a paragraph-level unit a float may safely sit
+  // between. isInlineOnlySplit declines the split there; afterInterruptedHost
+  // one level up places the figure after the WHOLE /LBody instead.
+  describe('declines a between-two-siblings split when both sides are themselves inline fragments (F-34)', () => {
+    it('places a figure after the whole /LBody instead of splicing it between the two halves of a hyphenated word broken across a page boundary', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(doc, 1, '/Span <</MCID 0>> BDC (the unbreak-)Tj EMC\n');
+      writePageContent(
+        doc,
+        2,
+        '/Figure <</MCID 1>> BDC (fig)Tj EMC\n' +
+        '/Span <</MCID 2>> BDC (able widgets)Tj EMC\n' +
+        '/TX <</MCID 3>> BDC (sibling LI content)Tj EMC\n'
+      );
+
+      // The two halves of one word, split by hyphenation at the page break
+      // -- an /LBody's own direct children, with nothing of its OWN
+      // (raw-MCID) content at all.
+      const span1 = makeLeaf(doc, 'Span', page1.ref, 0);
+      const span2 = makeLeaf(doc, 'Span', page2.ref, 2);
+      const lbodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([span1, span2]) }));
+      const targetLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyRef }));
+
+      const siblingLiContent = makeLeaf(doc, 'TX', page2.ref, 3);
+      const siblingLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: siblingLiContent }));
+
+      const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([targetLI, siblingLI]) }));
+
+      // The misplaced figure -- wrapped in a /Sect, matching the real T1
+      // shape (Figure + its own Alt/Caption inside a /Sect) -- sits
+      // between the two Span halves, at the exact page-break MCID gap.
+      const figureInner = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page2.ref, K: PDFNumber.of(1) }));
+      const misplaced = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figureInner }));
+
+      const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([listRef, misplaced]) }));
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      const results = findFloatInterruptions(doc);
+
+      expect(results).toHaveLength(1);
+      expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
+      expect(results[0].anchor).not.toBeNull();
+      // Declined at the /LBody level (both Span1/Span2 are inline
+      // fragments of one hyphenated word); falls back to
+      // afterInterruptedHost one level up, placing the figure after the
+      // WHOLE /LBody within its /LI, never inside it.
+      expect(results[0].anchor!.mode).toBe('after-interrupted-host');
+      expect(results[0].anchor!.afterRef.objectNumber).toBe(lbodyRef.objectNumber);
+      expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetLI.objectNumber);
+    });
+
+    it('places a table after the whole /LBody when its anchor falls between two Span siblings there, even with no literal hyphen involved', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(
+        doc,
+        1,
+        '/Span <</MCID 0>> BDC (first span)Tj EMC\n' +
+        '/Table <</MCID 1>> BDC (table)Tj EMC\n' +
+        '/Span <</MCID 2>> BDC (second span)Tj EMC\n'
+      );
+      writePageContent(doc, 2, '/TX <</MCID 3>> BDC (sibling LI content)Tj EMC\n');
+
+      const span1 = makeLeaf(doc, 'Span', page1.ref, 0);
+      const span2 = makeLeaf(doc, 'Span', page1.ref, 2);
+      const lbodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([span1, span2]) }));
+      const targetLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyRef }));
+
+      const siblingLiContent = makeLeaf(doc, 'TX', page2.ref, 3);
+      const siblingLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: siblingLiContent }));
+
+      const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([targetLI, siblingLI]) }));
+
+      const misplaced = makeLeaf(doc, 'Table', page1.ref, 1);
+
+      const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([listRef, misplaced]) }));
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      const results = findFloatInterruptions(doc);
+
+      expect(results).toHaveLength(1);
+      expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
+      expect(results[0].anchor).not.toBeNull();
+      expect(results[0].anchor!.mode).toBe('after-interrupted-host');
+      expect(results[0].anchor!.afterRef.objectNumber).toBe(lbodyRef.objectNumber);
+      expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetLI.objectNumber);
+    });
+
+    it('still splices directly between two ordinary (non-inline) paragraph-level siblings -- the gate is role-aware, not a blanket ban on every container', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(
+        doc,
+        1,
+        '/TX <</MCID 0>> BDC (paragraph one)Tj EMC\n' +
+        '/TX <</MCID 2>> BDC (paragraph two)Tj EMC\n'
+      );
+      writePageContent(doc, 2, '/TX <</MCID 3>> BDC (D)Tj EMC\n');
+
+      const p1 = makeLeaf(doc, 'TX', page1.ref, 0);
+      const p2 = makeLeaf(doc, 'TX', page1.ref, 2);
+      const d = makeLeaf(doc, 'TX', page2.ref, 3);
+      // Ordinary flow container (/Sect), same shape as every other passing
+      // test in this file -- neither sibling is inline-only, so
+      // isInlineOnlySplit never engages and the split is accepted exactly
+      // as before this fix.
+      const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([p1, p2, d]) }));
+
+      const misplaced = makeLeaf(doc, 'Figure', page1.ref, 1);
+
+      const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([sectRef, misplaced]) }));
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      const results = findFloatInterruptions(doc);
+
+      expect(results).toHaveLength(1);
+      expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
+      expect(results[0].anchor).not.toBeNull();
+      expect(results[0].anchor!.mode).toBeUndefined(); // an ordinary between-two split, not after-interrupted-host
+      expect(results[0].anchor!.afterRef.objectNumber).toBe(p1.objectNumber);
+      expect(results[0].anchor!.spliceParent.objectNumber).toBe(sectRef.objectNumber);
+    });
+  });
+
   // Confirmed real on T2/T3/T6 (QC follow-up, 2026-12-09): a heading landed
   // nested inside a /P because this exact recursion offered it as a legal
   // spliceParent with no role check at all. See heading-in-paragraph.ts's
