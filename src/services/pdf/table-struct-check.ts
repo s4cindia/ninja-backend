@@ -12,8 +12,9 @@
  * report never mentioned them (F-14). This module walks the structure tree
  * directly and sees every /Table.
  *
- * Detection is pure (no mutation). The two fixers re-find their table by
- * object number at apply time, never trusting cached positions.
+ * Detection is pure (no mutation). The fixers (applyTableStructHeaders,
+ * applyTableStructSummary, applyTrailingSourceNoteMove) re-find their
+ * table by object number at apply time, never trusting cached positions.
  */
 
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObject, PDFRef } from 'pdf-lib';
@@ -83,12 +84,22 @@ const MAX_CAPTION_CHARS = 300;
 const MARK_OR_NUMBER_RE = /^[\s\d.,%$€£¥+\-–—()/:]*$/;
 const MAX_MARK_CHARS = 3;
 
-type Ctx = {
+export type Ctx = {
   doc: PDFDocument;
   roleMap: Map<string, string>;
   pageByRef: Map<string, number>;
   contentCache: Map<number, string | null>;
 };
+
+/** A fresh Ctx for a single table lookup, without findStructTables' own full-document walk. */
+export function buildTableRowContext(doc: PDFDocument): Ctx {
+  const pageByRef = new Map<string, number>();
+  doc.getPages().forEach((p, i) => pageByRef.set(p.ref.toString(), i + 1));
+  const rootRaw = doc.catalog.get(PDFName.of('StructTreeRoot'));
+  const root = rootRaw ? doc.context.lookup(rootRaw) : undefined;
+  const roleMap = root instanceof PDFDict ? readRoleMap(doc, root) : new Map<string, string>();
+  return { doc, roleMap, pageByRef, contentCache: new Map() };
+}
 
 function lookup(doc: PDFDocument, obj: PDFObject | undefined): PDFObject | undefined {
   return obj instanceof PDFRef ? doc.context.lookup(obj) : obj;
@@ -118,7 +129,7 @@ function resolveRole(ctx: Ctx, raw: string): string {
   return name;
 }
 
-function readRoleMap(doc: PDFDocument, root: PDFDict): Map<string, string> {
+export function readRoleMap(doc: PDFDocument, root: PDFDict): Map<string, string> {
   const out = new Map<string, string>();
   const rm = lookup(doc, root.get(PDFName.of('RoleMap')));
   if (!(rm instanceof PDFDict)) return out;
@@ -198,7 +209,8 @@ function colSpanOf(ctx: Ctx, cell: PDFDict): number {
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
 }
 
-function collectRows(ctx: Ctx, table: PDFDict, page: number | null): StructTableCell[][] {
+/** Every TR under `table` (direct, or nested in THead/TBody/TFoot), with colSpan-aware colIndex and cell text. */
+export function collectRows(ctx: Ctx, table: PDFDict, page: number | null): StructTableCell[][] {
   const rows: StructTableCell[][] = [];
   const visitRowContainer = (node: PDFDict, depth: number): void => {
     for (const kid of kids(ctx.doc, node)) {
@@ -344,8 +356,38 @@ export function findStructTables(doc: PDFDocument): StructTable[] {
   return tables;
 }
 
-function logicalWidth(row: StructTableCell[]): number {
+export function logicalWidth(row: StructTableCell[]): number {
   return row.reduce((w, c) => w + c.colSpan, 0);
+}
+
+/**
+ * Picks the header-row index for a table with no TH, by span-adjusted
+ * (ColSpan-aware) width rather than raw per-row cell count -- a row's
+ * logicalWidth can disagree with its raw cell count whenever an EARLIER
+ * row holds RowSpan cells this row doesn't repeat (the real repro: a
+ * table where row 0 has 5 real cells, 2 of them RowSpan=4, and every body
+ * row has only 3 real cells -- a raw-count mode would wrongly match a
+ * body row). Also the single shared picker used by both
+ * fixSimpleTableHeaders (pdf-structure-writer.service.ts) and
+ * planTableHeaders below -- deliberately ONE implementation, not two kept
+ * in sync by hand.
+ *
+ * Searches only the first `maxLeadingRowsToSkip` rows for the first whose
+ * logicalWidth equals the table's own max logicalWidth across ALL
+ * non-empty rows (the table's true column count) -- the same leading-rows
+ * bound fixSimpleTableHeaders has always used (real data: most genuine
+ * header rows sit within the first few rows; a later row is never
+ * considered a header candidate, however wide). Returns null when no row
+ * in range matches -- refuses rather than guesses.
+ */
+export function pickHeaderRowIndex(rows: StructTableCell[][], maxLeadingRowsToSkip = 4): number | null {
+  const nonEmpty = rows.filter((r) => r.length > 0);
+  if (nonEmpty.length === 0) return null;
+  const width = Math.max(...nonEmpty.map(logicalWidth));
+  for (let i = 0; i < Math.min(rows.length, maxLeadingRowsToSkip); i++) {
+    if (rows[i].length > 0 && logicalWidth(rows[i]) === width) return i;
+  }
+  return null;
 }
 
 /**
@@ -354,20 +396,23 @@ function logicalWidth(row: StructTableCell[]): number {
  *
  * Row 0 is a header row when the table has at least one data row and every
  * row-0 cell has text and row 0 spans the table's full width. A trailing
- * single full-width row (a source note, as on T1's Table 4.1) is not a data
- * row.
+ * single full-width row (a source note, e.g. "Adapted from...") is not a
+ * data row.
  *
  * Column 0 is also a header column when every data row starts with a text
  * label and every other data cell is a mark or a number (at most a few
- * characters) -- a matrix such as T1's SWOT Table 6.1, whose cells are ticks
+ * characters) -- a tick-mark comparison matrix, whose cells are ticks
  * under row and column labels. A table of prose cells never qualifies: there
  * column 0 is as likely to be data as a label.
  */
-/** Non-empty rows, the table's logical width, and its data rows (row 0 and trailing full-width notes excluded). */
-function headerAndDataRows(table: StructTable): { rows: StructTableCell[][]; width: number; dataRows: StructTableCell[][] } {
-  const rows = table.rows.filter((r) => r.length > 0);
+/** Non-empty rows, the table's logical width, and the data rows below `headerRowIndex` (trailing full-width notes excluded). */
+function headerAndDataRows(
+  allRows: StructTableCell[][],
+  headerRowIndex = 0,
+): { rows: StructTableCell[][]; width: number; dataRows: StructTableCell[][] } {
+  const rows = allRows.filter((r) => r.length > 0);
   const width = rows.length > 0 ? Math.max(...rows.map(logicalWidth)) : 0;
-  let dataRows = rows.slice(1);
+  let dataRows = rows.slice(headerRowIndex + 1);
   while (dataRows.length > 0) {
     const last = dataRows[dataRows.length - 1];
     if (last.length === 1 && last[0].colSpan >= width && width > 1) dataRows = dataRows.slice(0, -1);
@@ -376,14 +421,30 @@ function headerAndDataRows(table: StructTable): { rows: StructTableCell[][]; wid
   return { rows, width, dataRows };
 }
 
-export function planTableHeaders(table: StructTable): HeaderPlan | null {
-  const { rows, width, dataRows } = headerAndDataRows(table);
-  if (rows.length < 2) return null;
-  if (dataRows.length === 0) return null;
-
-  const header = rows[0];
-  const headerRow = logicalWidth(header) === width && header.every((c) => c.text.trim().length > 0);
-  if (!headerRow) return null;
+/**
+ * Whether the first column is ALSO a header column, given the rows below
+ * `headerRowIndex` are the real data rows: every one starts with a text
+ * label and every other data cell is a mark or a number (at most a few
+ * characters) -- a tick-mark comparison matrix, whose cells are ticks
+ * under row and column labels. A table of prose cells never
+ * qualifies: there column 0 is as likely to be data as a label. The one
+ * shared implementation planTableHeaders and fixSimpleTableHeaders
+ * (pdf-structure-writer.service.ts) both call, generalized to an
+ * arbitrary header-row index since fixSimpleTableHeaders' own header row
+ * is not always row 0 (see pickHeaderRowIndex's own doc comment).
+ *
+ * Returns the resolved `dataRows` alongside the verdict so a caller that
+ * promotes column 0 acts on the EXACT rows this decision was based on
+ * (trailing full-width note row(s) already excluded), instead of
+ * re-deriving "what are the data rows" a second time and risking it
+ * disagreeing with the rows actually checked here.
+ */
+export function pickHeaderColumn(
+  rows: StructTableCell[][],
+  headerRowIndex: number,
+): { headerColumn: boolean; dataRows: StructTableCell[][] } {
+  const { width, dataRows } = headerAndDataRows(rows, headerRowIndex);
+  if (dataRows.length === 0) return { headerColumn: false, dataRows };
 
   const labelled = dataRows.every((r) => r[0] && r[0].colIndex === 0 && /\p{L}/u.test(r[0].text));
   const others = dataRows.flatMap((r) => r.slice(1));
@@ -393,7 +454,22 @@ export function planTableHeaders(table: StructTable): HeaderPlan | null {
       const t = c.text.trim();
       return t.length <= MAX_MARK_CHARS || MARK_OR_NUMBER_RE.test(t);
     });
-  return { headerRow: true, headerColumn: width > 1 && labelled && marksOnly };
+  return { headerColumn: width > 1 && labelled && marksOnly, dataRows };
+}
+
+export function planTableHeaders(table: StructTable): HeaderPlan | null {
+  const { rows, dataRows } = headerAndDataRows(table.rows, 0);
+  if (rows.length < 2) return null;
+  if (dataRows.length === 0) return null;
+
+  // Row 0 only (maxLeadingRowsToSkip=1) -- this planner, unlike
+  // fixSimpleTableHeaders, has never considered a later row a header
+  // candidate, only whether row 0 itself qualifies.
+  if (pickHeaderRowIndex(rows, 1) !== 0) return null;
+  const header = rows[0];
+  if (!header.every((c) => c.text.trim().length > 0)) return null;
+
+  return { headerRow: true, headerColumn: pickHeaderColumn(rows, 0).headerColumn };
 }
 
 export interface TableStructFixOutcome {
@@ -428,7 +504,7 @@ export function applyTableStructHeaders(doc: PDFDocument, elementId: string | un
     return { success: false, before: 'no header cells', after: 'unchanged', error: 'Table shape gives no safe basis for choosing header cells' };
   }
 
-  const { rows, dataRows } = headerAndDataRows(table);
+  const { rows, dataRows } = headerAndDataRows(table.rows);
   let promoted = 0;
   for (const cell of rows[0]) {
     promote(doc, cell, 'Column');
@@ -463,6 +539,206 @@ export function applyTableStructSummary(doc: PDFDocument, elementId: string | un
   if (!table) return { success: false, before: 'unknown', after: 'unknown', error: `No /Table element with object number ${objNum}` };
   const before = setTableSummaryAttribute(doc, table.dict, text);
   return { success: true, before: before ?? 'None', after: text };
+}
+
+/** A trailing single-cell or lone-full-width-cell row's text, e.g. "Adapted from a 2019 industry survey of..." or "Source: company records." -- never a broader "this looks like a footnote" guess. */
+export const SOURCE_NOTE_RE = /^(adapted from|source:|note:)/i;
+
+/**
+ * The one cell carrying `row`'s real content, when `row` qualifies as a
+ * source/attribution note eligible to move out of its table (F-16):
+ * either a single-cell row (one TD/TH, no siblings), or a row with
+ * exactly one non-empty cell whose own colSpan equals the table's width
+ * (any sibling cells are empty either way) -- AND that cell's text
+ * matches SOURCE_NOTE_RE. A last row with more than one non-empty cell
+ * never qualifies, even when one of those cells happens to start with a
+ * similar word: real multi-cell data is never this shape.
+ */
+export function sourceNoteCell(row: StructTableCell[], width: number): StructTableCell | null {
+  if (row.length === 0) return null;
+  if (row.length === 1) {
+    return SOURCE_NOTE_RE.test(row[0].text.trim()) ? row[0] : null;
+  }
+  const nonEmpty = row.filter((c) => c.text.trim().length > 0);
+  if (nonEmpty.length !== 1 || nonEmpty[0].colSpan !== width) return null;
+  return SOURCE_NOTE_RE.test(nonEmpty[0].text.trim()) ? nonEmpty[0] : null;
+}
+
+/**
+ * Whether `table`'s LAST row is a source-note row eligible for
+ * applyTrailingSourceNoteMove, and if so the cell carrying its content.
+ *
+ * The table's width comes from every OTHER row, never the candidate row
+ * itself: a real note row with padding cells alongside its one real cell
+ * (the "exactly one non-empty cell ... all other cells in that row empty"
+ * shape) has a logicalWidth of its own that over-counts the padding on
+ * top of the one cell's full-width ColSpan -- counting the candidate row
+ * in the max would inflate "the table's width" to that over-count and
+ * then compare the cell's ColSpan against ITS OWN inflated total, never
+ * matching. The table's real width is whatever its header/data rows
+ * already agree on.
+ */
+export function planTrailingSourceNoteMove(table: StructTable): StructTableCell | null {
+  const rows = table.rows.filter((r) => r.length > 0);
+  if (rows.length < 2) return null;
+  const width = Math.max(...rows.slice(0, -1).map(logicalWidth));
+  return sourceNoteCell(rows[rows.length - 1], width);
+}
+
+/** True when parentRef's own /K (array or promoted bare ref) already contains targetRef -- the shape both insertIntoKidsAfterLocal and removeFromKidsLocal below require to succeed. */
+function kArrayContains(doc: PDFDocument, parentRef: PDFRef, targetRef: PDFRef): boolean {
+  const parent = doc.context.lookup(parentRef);
+  if (!(parent instanceof PDFDict)) return false;
+  const k = parent.get(PDFName.of('K'));
+  if (k instanceof PDFRef && k.objectNumber === targetRef.objectNumber) return true;
+  const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+  return kResolved instanceof PDFArray && kResolved.asArray().some((item) => item instanceof PDFRef && item.objectNumber === targetRef.objectNumber);
+}
+
+/**
+ * Local mirror of pdf-structure-writer.service.ts's own insertIntoKidsAfter
+ * -- this module's two fixers (applyTableStructHeaders,
+ * applyTableStructSummary above) already mutate the struct tree directly
+ * rather than delegating to that service, so this stays here too. Caller
+ * must confirm kArrayContains(doc, parentRef, afterRef) first.
+ */
+function insertIntoKidsAfterLocal(doc: PDFDocument, parentRef: PDFRef, afterRef: PDFRef, newRef: PDFRef): void {
+  const parent = doc.context.lookup(parentRef) as PDFDict;
+  const k = parent.get(PDFName.of('K'));
+  if (k instanceof PDFRef && k.objectNumber === afterRef.objectNumber) {
+    parent.set(PDFName.of('K'), doc.context.obj([afterRef, newRef]));
+    return;
+  }
+  const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+  const arr = (kResolved as PDFArray).asArray();
+  const idx = arr.findIndex((item) => item instanceof PDFRef && item.objectNumber === afterRef.objectNumber);
+  (kResolved as PDFArray).insert(idx + 1, newRef);
+}
+
+/** Local mirror of pdf-structure-writer.service.ts's own removeFromKids -- see insertIntoKidsAfterLocal's doc comment for why this stays here. Caller must confirm kArrayContains(doc, parentRef, targetRef) first. */
+function removeFromKidsLocal(doc: PDFDocument, parentRef: PDFRef, targetRef: PDFRef): void {
+  const parent = doc.context.lookup(parentRef) as PDFDict;
+  const k = parent.get(PDFName.of('K'));
+  const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+  const filtered = (kResolved as PDFArray).asArray().filter((item) => !(item instanceof PDFRef && item.objectNumber === targetRef.objectNumber));
+  parent.set(PDFName.of('K'), doc.context.obj(filtered));
+}
+
+/**
+ * Finds the table's own struct-tree parent (where the relocated note
+ * lands, right after the table), and the last row's TR + its immediate
+ * container (the table itself, or a nested THead/TBody/TFoot) -- everything
+ * applyTrailingSourceNoteMove needs, re-found by object number rather than
+ * trusting any cached position (same discipline as findByObjectNumber).
+ * Mirrors collectRows' own THead/TBody/TFoot walk, since StructTable.rows
+ * doesn't carry TR refs or container refs, only decoded cells.
+ */
+function locateLastRow(doc: PDFDocument, ctx: Ctx, tableRef: PDFRef): { tableParentRef: PDFRef; trRef: PDFRef; trContainerRef: PDFRef } | null {
+  const rootRaw = doc.catalog.get(PDFName.of('StructTreeRoot'));
+  if (!(rootRaw instanceof PDFRef)) return null;
+  const root = doc.context.lookup(rootRaw);
+  if (!(root instanceof PDFDict)) return null;
+
+  let tableParentRef: PDFRef | null = null;
+  let tableDict: PDFDict | null = null;
+  const findParent = (node: PDFDict, nodeRef: PDFRef, depth: number): boolean => {
+    if (depth > 64) return false;
+    for (const kid of kids(doc, node)) {
+      if (!(kid instanceof PDFRef)) continue;
+      const c = lookup(doc, kid);
+      if (!(c instanceof PDFDict)) continue;
+      if (kid.objectNumber === tableRef.objectNumber) {
+        tableParentRef = nodeRef;
+        tableDict = c;
+        return true;
+      }
+      if (findParent(c, kid, depth + 1)) return true;
+    }
+    return false;
+  };
+  if (!findParent(root, rootRaw, 0) || !tableParentRef || !tableDict) return null;
+
+  let trRef: PDFRef | null = null;
+  let trContainerRef: PDFRef | null = null;
+  const visitRows = (containerDict: PDFDict, containerRef: PDFRef, depth: number): void => {
+    for (const kid of kids(doc, containerDict)) {
+      if (!(kid instanceof PDFRef)) continue;
+      const child = lookup(doc, kid);
+      if (!(child instanceof PDFDict)) continue;
+      const raw = rawTagOf(child);
+      if (!raw) continue;
+      const role = resolveRole(ctx, raw);
+      if ((role === 'THead' || role === 'TBody' || role === 'TFoot') && depth < 2) {
+        visitRows(child, kid, depth + 1);
+      } else if (role === 'TR') {
+        trRef = kid;
+        trContainerRef = containerRef;
+      }
+    }
+  };
+  visitRows(tableDict, tableRef, 0);
+  if (!trRef || !trContainerRef) return null;
+  return { tableParentRef, trRef, trContainerRef };
+}
+
+/**
+ * Moves a table's trailing source/attribution note row out of the table
+ * structurally, into a /P sibling placed immediately after the table in
+ * the table's own parent's /K -- not just excluded from data-row
+ * consideration the way headerAndDataRows already is (that only affects
+ * header-row/header-column detection, no struct-tree mutation). The row's
+ * one real-content cell is renamed TD/TH -> P and relocated in place;
+ * MCID bindings on it are untouched (same MCID-safe convention as
+ * pdf-structure-writer.service.ts's own renameElement), so no new
+ * /ParentTree wiring is needed. The row's remaining (always-empty) sibling
+ * cells, and the now-empty TR, are discarded with it.
+ *
+ * Both K-array preconditions are checked BEFORE any mutation (same
+ * preflight-before-mutation discipline as the Tables effort's PR #552):
+ * a late failure here would otherwise leave the note cell renamed and
+ * detached from the row but not yet re-attached anywhere.
+ */
+export function applyTrailingSourceNoteMove(doc: PDFDocument, elementId: string | undefined): TableStructFixOutcome {
+  const objNum = parseTableStructElementId(elementId);
+  if (objNum === null) {
+    return { success: false, before: 'unknown', after: 'unknown', error: `Unrecognised table element id "${elementId}"` };
+  }
+  const table = findByObjectNumber(doc, objNum);
+  if (!table) return { success: false, before: 'unknown', after: 'unknown', error: `No /Table element with object number ${objNum}` };
+
+  const noteCell = planTrailingSourceNoteMove(table);
+  if (!noteCell || !noteCell.ref) {
+    return { success: false, before: 'unknown', after: 'unchanged', error: "Table's last row is not a trailing source-note row eligible to move" };
+  }
+
+  const ctx = buildTableRowContext(doc);
+  const location = locateLastRow(doc, ctx, table.ref);
+  if (!location) {
+    return { success: false, before: 'unknown', after: 'unchanged', error: "Could not locate the table's parent or the row's own container in the structure tree" };
+  }
+  const { tableParentRef, trRef, trContainerRef } = location;
+
+  if (!kArrayContains(doc, tableParentRef, table.ref)) {
+    return { success: false, before: 'unknown', after: 'unchanged', error: "Table's own parent /K does not contain the table -- cannot position the new P" };
+  }
+  if (!kArrayContains(doc, trContainerRef, trRef)) {
+    return { success: false, before: 'unknown', after: 'unchanged', error: "Row's container /K is not an array -- cannot safely remove the row" };
+  }
+
+  removeFromKidsLocal(doc, trContainerRef, trRef);
+  const noteDict = doc.context.lookup(noteCell.ref);
+  if (noteDict instanceof PDFDict) {
+    noteDict.set(PDFName.of('S'), PDFName.of('P'));
+    noteDict.set(PDFName.of('P'), tableParentRef);
+    noteDict.delete(PDFName.of('A'));
+  }
+  insertIntoKidsAfterLocal(doc, tableParentRef, table.ref, noteCell.ref);
+
+  return {
+    success: true,
+    before: 'Trailing row inside the Table, tagged as a table cell',
+    after: 'Moved out of the Table into a P sibling placed immediately after it',
+  };
 }
 
 /**

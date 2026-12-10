@@ -13,9 +13,12 @@ import { writePageContent } from '../../../../src/services/pdf/pdf-content-strea
 import {
   applyTableStructHeaders,
   applyTableStructSummary,
+  applyTrailingSourceNoteMove,
   findStructTables,
   planTableHeaders,
   planTableStructSuggestion,
+  planTrailingSourceNoteMove,
+  sourceNoteCell,
   tableStructElementId,
   TABLE_STRUCT_NO_HEADERS_CODE,
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
@@ -24,6 +27,7 @@ import { attributeDicts, getTableAttribute, getTableTextAttribute, setTableAttri
 import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
+import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
@@ -222,6 +226,207 @@ describe('applyTableStructHeaders', () => {
   });
 });
 
+describe('applyTrailingSourceNoteMove (F-16)', () => {
+  it('sourceNoteCell: a single-cell row matching the pattern qualifies', async () => {
+    const rows = [...MATRIX, ['Adapted from a 2019 industry survey']];
+    const { doc } = await build({ rows });
+    const [t] = findStructTables(doc);
+    const width = Math.max(...t.rows.map((r) => r.reduce((w, c) => w + c.colSpan, 0)));
+    const last = t.rows[t.rows.length - 1];
+    expect(last).toHaveLength(1);
+    expect(sourceNoteCell(last, width)?.text).toBe('Adapted from a 2019 industry survey');
+  });
+
+  it('sourceNoteCell: a single non-empty full-width cell among empty siblings qualifies', async () => {
+    const rows = [...MATRIX, ['Source: company records', '', '', '', '']];
+    const { doc } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
+    const [t] = findStructTables(doc);
+    const noteRow = t.rows[t.rows.length - 1];
+    expect(noteRow).toHaveLength(5);
+    expect(sourceNoteCell(noteRow, 5)?.text).toBe('Source: company records');
+  });
+
+  it('sourceNoteCell: a last row with more than one non-empty cell never qualifies, even if one starts with "Source:"', async () => {
+    const rows = [...MATRIX, ['Source: A', 'Also B', '', '', '']];
+    const { doc } = await build({ rows, cellA: { '3,0': { ColSpan: 1 } } });
+    const [t] = findStructTables(doc);
+    const noteRow = t.rows[t.rows.length - 1];
+    expect(sourceNoteCell(noteRow, 5)).toBeNull();
+  });
+
+  it('sourceNoteCell: a lone full-width cell whose text does not match the pattern does not qualify', async () => {
+    const rows = [...MATRIX, ['Totals reflect Q4 only', '', '', '', '']];
+    const { doc } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
+    const [t] = findStructTables(doc);
+    const noteRow = t.rows[t.rows.length - 1];
+    expect(sourceNoteCell(noteRow, 5)).toBeNull();
+  });
+
+  it('planTrailingSourceNoteMove is null for a table with no trailing note row', async () => {
+    const { doc } = await build({ rows: MATRIX });
+    const [t] = findStructTables(doc);
+    expect(planTrailingSourceNoteMove(t)).toBeNull();
+  });
+
+  it('moves a single-cell trailing note row out of the table into a P sibling placed right after it', async () => {
+    const rows = [...MATRIX, ['Adapted from a 2019 industry survey']];
+    const { doc, table, tableRef, cells } = await build({ rows });
+
+    const before = findStructTables(doc)[0];
+    expect(before.rows).toHaveLength(4);
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(true);
+    expect(result.after).toMatch(/P sibling/);
+
+    // The TR is gone from the table -- 3 rows remain (header + 2 data rows).
+    const after = findStructTables(doc)[0];
+    expect(after.rows).toHaveLength(3);
+    expect(table.get(PDFName.of('K'))).toBeInstanceOf(PDFArray);
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(3);
+
+    // The note cell itself became a /P, re-parented, /A dropped, and MCID untouched.
+    const noteCell = cells[3][0];
+    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('P'));
+    expect(noteCell.get(PDFName.of('A'))).toBeUndefined();
+    expect(noteCell.get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+
+    // It sits immediately after the table in the table's own parent's /K,
+    // which was a bare scalar ref (the table's single-child wrapper) and
+    // is now promoted to a 2-entry array.
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+    const docElem = doc.context.lookup(root.get(PDFName.of('K')) as PDFRef) as PDFDict;
+    const docKids = (docElem.get(PDFName.of('K')) as PDFArray).asArray();
+    const wrapperRef = docKids[docKids.length - 1] as PDFRef;
+    const wrapper = doc.context.lookup(wrapperRef) as PDFDict;
+    const wrapperK = wrapper.get(PDFName.of('K'));
+    expect(wrapperK).toBeInstanceOf(PDFArray);
+    const wrapperKids = (wrapperK as PDFArray).asArray();
+    expect(wrapperKids).toHaveLength(2);
+    expect((wrapperKids[0] as PDFRef).objectNumber).toBe(tableRef.objectNumber);
+    expect(doc.context.lookup(wrapperKids[1] as PDFRef)).toBe(noteCell);
+    expect(noteCell.get(PDFName.of('P'))?.toString()).toBe(wrapperRef.toString());
+  });
+
+  it('moves a lone full-width-cell trailing note row (with empty siblings) out of the table', async () => {
+    const rows = [...MATRIX, ['Source: company records', '', '', '', '']];
+    const { doc, table, tableRef, cells } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(true);
+
+    const after = findStructTables(doc)[0];
+    expect(after.rows).toHaveLength(3);
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(3);
+
+    const noteCell = cells[3][0];
+    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('P'));
+    // The row's other (always-empty) sibling cells are discarded with the TR.
+    for (const empty of cells[3].slice(1)) {
+      expect(findStructTables(doc)[0].rows.flat().includes(empty)).toBe(false);
+    }
+  });
+
+  it('does not move a last row with more than one non-empty cell (real multi-cell data), even if one starts with "Source:"', async () => {
+    const rows = [...MATRIX, ['Source: A', 'Also B', '', '', '']];
+    const { doc, table, tableRef } = await build({ rows, cellA: { '3,0': { ColSpan: 1 } } });
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not a trailing source-note row/);
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(4);
+  });
+
+  it('fails cleanly on an unknown id', async () => {
+    const { doc } = await build({ rows: MATRIX });
+    expect(applyTrailingSourceNoteMove(doc, 'table-struct_r99999').success).toBe(false);
+  });
+
+  it('is safe to call on a table with no qualifying trailing row', async () => {
+    const { doc, tableRef } = await build({ rows: MATRIX });
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not a trailing source-note row/);
+  });
+});
+
+describe('fixSimpleTableHeaders (pdf-structure-writer.service.ts) reuses the span-adjusted picker', () => {
+  function issueFor(elementId: string): AuditIssue {
+    return {
+      id: `issue-${elementId}`,
+      source: 'pdf-table',
+      severity: 'serious',
+      code: 'MATTERHORN-15-002',
+      message: 'Data table has no headers',
+      wcagCriteria: ['1.3.1'],
+      location: elementId,
+      suggestion: 'Add header row using TH tags',
+      category: 'table-headers',
+      element: elementId,
+    } as AuditIssue;
+  }
+
+  it('real T1 p83 shape: promotes row 0 to TH Scope=Column and first-column labels to TH Scope=Row, not the modal (body-row) shape', async () => {
+    // Row 0: 5 cells -- cols 3-4 each a RowSpan=4 cell, defined once on
+    // row 0 and not repeated on any body row (the real page-83 shape).
+    // Body rows 1-4: 3 cells each (cols 0-2), cols 1-2 empty. Raw per-row
+    // cell count is [5,3,3,3,3] -- mode is 3 (a body row), which the OLD
+    // modal-count picker would have wrongly promoted; the span-adjusted
+    // width picker correctly identifies row 0 (width 5, the table's true
+    // column count) instead.
+    const rows = [
+      ['Category', 'Jan', 'Feb', 'Total A', 'Total B'],
+      ['Housing', '', ''],
+      ['Food', '', ''],
+      ['Transport', '', ''],
+      ['Other', '', ''],
+    ];
+    const { doc, cells } = await build({
+      rows,
+      cellA: { '0,3': { RowSpan: 4 }, '0,4': { RowSpan: 4 } },
+    });
+
+    const results = pdfStructureWriterService.fixSimpleTableHeaders(doc, [issueFor('table_p1_0')]);
+
+    expect(results[0].success).toBe(true);
+    expect(results[0].after).toContain('at row 0');
+    expect(results[0].after).toContain('first-column cell');
+
+    // Row 0 -> TH, Scope=Column, for all 5 cells (including the 2
+    // RowSpan cells -- RowSpan attribute survival is a separate, already
+    // pre-existing writeScopeAttribute gap, not asserted here).
+    for (const cell of cells[0]) {
+      expect(cell.get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+      expect(getTableAttribute(doc, cell, 'Scope')).toEqual(PDFName.of('Column'));
+    }
+
+    // Body rows: col 0 -> TH Scope=Row (real letter label); cols 1-2
+    // (empty, data-only) stay TD, untouched.
+    for (const row of cells.slice(1)) {
+      expect(row[0].get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+      expect(getTableAttribute(doc, row[0], 'Scope')).toEqual(PDFName.of('Row'));
+      for (const cell of row.slice(1)) {
+        expect(cell.get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+        expect(getTableAttribute(doc, cell, 'Scope')).toBeUndefined();
+      }
+    }
+  });
+
+  it('prose table (no RowSpan, no empty body): promotes row 0 only -- no column promotion', async () => {
+    const { doc, cells } = await build({ rows: PROSE });
+
+    const results = pdfStructureWriterService.fixSimpleTableHeaders(doc, [issueFor('table_p1_0')]);
+
+    expect(results[0].success).toBe(true);
+    expect(results[0].after).toContain('at row 0');
+    expect(results[0].after).not.toContain('first-column cell');
+    for (const cell of cells[0]) {
+      expect(cell.get(PDFName.of('S'))).toEqual(PDFName.of('TH'));
+    }
+    expect(cells[1][0].get(PDFName.of('S'))).toEqual(PDFName.of('TD'));
+  });
+});
+
 describe('table attributes and Summary', () => {
   it('writes Summary into the /Table-owner attribute and keeps an inline Layout attribute dict', async () => {
     const { doc, table, tableRef } = await build({ rows: PROSE, tableA: 'inline-layout' });
@@ -286,6 +491,24 @@ describe('pdfTableStructValidator', () => {
     ] as AuditIssue[];
     const { issues } = await pdfTableStructValidator.validate(parsed(doc), existing);
     expect(issues.map((i) => i.code)).toEqual([TABLE_STRUCT_SUMMARY_MISSING_CODE]);
+  });
+
+  it('does NOT skip no-headers for a table the layout validator already flagged MATTERHORN-15-005 (that fixer never promotes headers)', async () => {
+    // MATTERHORN-15-005's own fixer (markTableAsArtifact) only ever marks
+    // a table decorative -- it never promotes headers -- so unlike
+    // MATTERHORN-15-002 above, it must NOT suppress this table's own
+    // no-headers check. Real repro: a genuinely tabular table that the
+    // layout classifier mis-routed to -15-005 still needs its headers
+    // fixed via table-struct-check.ts, since -15-005's own fix leaves it
+    // headerless. SUMMARY_OWNING_CODES is untouched (still contains
+    // MATTERHORN-15-005 -- out of scope for this change), so the summary
+    // check alone stays suppressed.
+    const { doc } = await build({ rows: PROSE });
+    const existing = [
+      { id: 'pdf-table-1', source: 'pdf-table', severity: 'moderate', code: 'MATTERHORN-15-005', message: '', element: 'table_p1_0' },
+    ] as AuditIssue[];
+    const { issues } = await pdfTableStructValidator.validate(parsed(doc), existing);
+    expect(issues.map((i) => i.code)).toEqual([TABLE_STRUCT_NO_HEADERS_CODE]);
   });
 });
 
