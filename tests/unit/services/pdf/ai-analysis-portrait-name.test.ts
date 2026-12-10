@@ -377,4 +377,81 @@ describe('analyzeAltText: "Portrait of <Name>" for a photo in an author-bio sect
     expect(res.value).toBe('Portrait of Astrid Kowalczyk.');
     expect(res.model).toBe('rule-based');
   });
+
+  it('strips a leading honorific and stops at the comma before post-nominal credentials', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    const doc = await docWithSiblingAfterSection(
+      'MyCustomSectionHeading',
+      'About the Author',
+      'Dr. Marguerite Okonkwo, PhD, MBA, is a researcher who has spent the last decade studying invented widget assembly lines.'
+    );
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).not.toHaveBeenCalled();
+    expect(res.value).toBe('Portrait of Marguerite Okonkwo.');
+  });
+
+  it('finds the name with no honorific present, stopping at a bio-opening verb other than "is"', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    const doc = await docWithSiblingAfterSection(
+      'MyCustomSectionHeading',
+      'About the Author',
+      'Kwame Oyelaran teaches at an invented university and has published widely on invented topics.'
+    );
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).not.toHaveBeenCalled();
+    expect(res.value).toBe('Portrait of Kwame Oyelaran.');
+  });
+
+  it('keeps a hyphenated surname intact, and drops a trailing credential with no comma to stop at', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    const doc = await docWithSiblingAfterSection(
+      'MyCustomSectionHeading',
+      'About the Author',
+      'Professor Haruto Delacroix-Nwosu PhD has spent the last decade studying invented widget assembly lines.'
+    );
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).not.toHaveBeenCalled();
+    expect(res.value).toBe('Portrait of Haruto Delacroix-Nwosu.');
+  });
+
+  it('keeps a lower-case name particle (van der) as part of the surname', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    const doc = await docWithSiblingAfterSection(
+      'MyCustomSectionHeading',
+      'About the Author',
+      'Elena van der Berg is a researcher who has spent the last decade studying invented widget assembly lines.'
+    );
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).not.toHaveBeenCalled();
+    expect(res.value).toBe('Portrait of Elena van der Berg.');
+  });
+
+  it('returns null (falls through to the vision-described path) when the opening sentence is not shaped like a name at all', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
+      data: { isDecorative: false, altText: 'An archived black-and-white photograph', confidence: 0.6, rationale: 'r' },
+    } as never);
+    const doc = await docWithSiblingAfterSection(
+      'MyCustomSectionHeading',
+      'About the Author',
+      'The Annual Report shows record profits across every invented division this quarter.'
+    );
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(visionSpy).toHaveBeenCalledTimes(1);
+    expect(res.value).toBe('An archived black-and-white photograph');
+  });
 });

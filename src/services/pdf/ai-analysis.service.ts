@@ -1780,15 +1780,13 @@ function findNearbyBodyText(
   return readElementText(doc, pageNumber, best.elementId);
 }
 
-// Strips a common title prefix before name-matching below, so e.g. "Dr."
-// is never mistaken for the first half of a two-word name match.
-const NAME_TITLE_PREFIX_RE = /^(dr|mr|mrs|ms|miss|prof|professor|rev)\.?\s+/i;
-// Two or more consecutive Capitalized words (allowing a single middle
-// initial, e.g. "John A. Watson") -- a deliberately simple heuristic for
-// "a person's full name", not real NER: see extractFirstPersonName's own
-// doc comment for why a conservative false negative is the safe failure
-// mode here, not a broader pattern that risks a false positive.
-const PROPER_NAME_RE = /\b[A-Z][a-zA-Z'-]+(?:\s+[A-Z]\.)?\s+[A-Z][a-zA-Z'-]+\b/;
+// Strips a common honorific prefix before name-matching below, so e.g.
+// "Dr." is never mistaken for the first half of a two-word name match.
+// Longer, more specific phrases ("associate/assistant professor") are
+// listed before "professor" so the alternation prefers the longest real
+// match.
+const NAME_TITLE_PREFIX_RE =
+  /^(associate\s+professor|assistant\s+professor|professor|prof\.?|dr\.?|mr\.?|mrs\.?|ms\.?|miss|mx\.?|sir|dame|rev\.?)\s+/i;
 
 // Splits into sentences on a [.!?] that ends a REAL word (>=2 lowercase
 // letters right before it) followed by a new capitalized sentence --
@@ -1798,6 +1796,46 @@ const PROPER_NAME_RE = /\b[A-Z][a-zA-Z'-]+(?:\s+[A-Z]\.)?\s+[A-Z][a-zA-Z'-]+\b/;
 // Oyelaran-Smith..." split into just "Dr." before the name regex ever ran).
 const SENTENCE_SPLIT_RE = /(?<=[a-z]{2,}[.!?])\s+(?=[A-Z])/;
 
+// A real bio's opening clause ends at whichever of these comes first:
+// the comma introducing post-nominal credentials ("..., PhD, MBA, is...")
+// or one of a handful of common bio-opening verbs when there's no comma
+// at all ("...Smith PhD teaches..."). Confirmed real shape: "[Honorific]
+// [Given] [Surname], [credential], [credential], is ...".
+const NAME_CLAUSE_BOUNDARY_RE = /,|\b(?:is|was|has|teaches|works)\b/;
+
+// Post-nominal credential abbreviations that can still appear as a bare
+// trailing token right before NAME_CLAUSE_BOUNDARY_RE's own verb match
+// (the no-comma case) -- look exactly like a 3rd/4th capitalized name
+// token to the tokenizer below, so they're stripped from the END of an
+// assembled run as a second, narrower safety net (the comma case already
+// excludes them before the run is even built).
+const CREDENTIAL_TOKEN_RE = /^(ph\.?d\.?|mba|md|hdr|msc|ma|ba|jd|edd|frsa)$/i;
+
+// Lower-case name particles allowed WITHIN a 2-4-capitalized-token name
+// (e.g. "Elena van der Berg", "Maria de Silva") -- counted as part of the
+// final name but not toward the 2-4 capitalized-token requirement itself.
+const NAME_PARTICLES = new Set(['de', 'da', 'van', 'von', 'der', 'le', 'bin']);
+
+// A real person's name never legitimately opens a sentence with one of
+// these -- "The Annual Report shows..." has two capitalized words right
+// where a name would sit, but neither is one. Checked only against the
+// very FIRST word of the candidate clause (after any honorific is
+// already stripped): returning null here is this function's own safe
+// failure mode for a mis-shaped sentence, same discipline as everywhere
+// else in it.
+const NON_NAME_LEADING_WORDS = new Set([
+  'the', 'a', 'an', 'this', 'that', 'these', 'those', 'our', 'its', 'it',
+  'there', 'here', 'when', 'while', 'if', 'although', 'because', 'since',
+  'after', 'before', 'during', 'in', 'on', 'at',
+]);
+
+// A capitalized name token (optionally hyphenated, e.g. "Ferreira-
+// Nakagawa"), the "al-" form of an Arabic particle attached directly to
+// the next part ("al-Farsi"), or a single middle initial ("A.").
+function isCapitalizedNameToken(word: string): boolean {
+  return /^(?:[A-Z]\.|[A-Z][a-zA-Z'-]*|al-[A-Z][a-zA-Z'-]*)$/.test(word);
+}
+
 /**
  * The first apparent person's full name in the FIRST SENTENCE of `text`
  * (option 2, rule 1's own scope: "the first proper name in the bio's
@@ -1806,14 +1844,48 @@ const SENTENCE_SPLIT_RE = /(?<=[a-z]{2,}[.!?])\s+(?=[A-Z])/;
  * null on a real name this heuristic doesn't happen to match is the safe
  * failure (falls through to the ordinary, unchanged vision-described
  * path) -- inventing or misreading one would not be.
+ *
+ * Strips a leading honorific, then takes the next 2-4 capitalized tokens
+ * (allowing hyphenated parts, middle initials, and lower-case particles)
+ * up to NAME_CLAUSE_BOUNDARY_RE's own comma/verb boundary, dropping any
+ * trailing post-nominal credential tokens that slipped in because there
+ * was no comma to stop at first. The honorific itself is never part of
+ * the returned name ("Portrait of Given Surname", not "Portrait of Dr.
+ * Given Surname").
  */
 function extractFirstPersonName(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  const firstSentence = trimmed.split(SENTENCE_SPLIT_RE)[0] ?? trimmed;
-  const withoutTitle = firstSentence.replace(NAME_TITLE_PREFIX_RE, '');
-  const match = PROPER_NAME_RE.exec(withoutTitle);
-  return match ? match[0].trim() : null;
+  const firstSentence = (trimmed.split(SENTENCE_SPLIT_RE)[0] ?? trimmed).replace(NAME_TITLE_PREFIX_RE, '');
+
+  const boundaryMatch = NAME_CLAUSE_BOUNDARY_RE.exec(firstSentence);
+  const clause = boundaryMatch ? firstSentence.slice(0, boundaryMatch.index) : firstSentence;
+
+  const words = clause.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0 || NON_NAME_LEADING_WORDS.has(words[0].toLowerCase())) return null;
+
+  const run: string[] = [];
+  let capitalizedCount = 0;
+  for (const word of words) {
+    if (isCapitalizedNameToken(word)) {
+      run.push(word);
+      if (++capitalizedCount >= 4) break;
+    } else if (NAME_PARTICLES.has(word.toLowerCase()) && run.length > 0) {
+      run.push(word);
+    } else {
+      break;
+    }
+  }
+  // A trailing particle with no surname after it is a cut-off name, not a
+  // complete one -- drop it rather than keep a dangling "Maria de".
+  while (run.length > 0 && NAME_PARTICLES.has(run[run.length - 1].toLowerCase())) run.pop();
+  // Safety net for the no-comma case (e.g. "Dr. Jane Smith PhD is..."):
+  // a credential token can still read as an apparent 3rd/4th capitalized
+  // name token before reaching NAME_CLAUSE_BOUNDARY_RE's own verb match.
+  while (run.length > 0 && CREDENTIAL_TOKEN_RE.test(run[run.length - 1].replace(/\.$/, ''))) run.pop();
+
+  const nameCapitalizedCount = run.filter((word) => !NAME_PARTICLES.has(word.toLowerCase())).length;
+  return nameCapitalizedCount >= 2 ? run.join(' ') : null;
 }
 
 /**
