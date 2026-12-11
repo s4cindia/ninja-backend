@@ -682,19 +682,59 @@ function locateLastRow(doc: PDFDocument, ctx: Ctx, tableRef: PDFRef): { tablePar
   return { tableParentRef, trRef, trContainerRef };
 }
 
+/** Whether `tableDict` already has a direct Caption child (checked at the table's own /K level only -- a caption found by findCaption's sibling-climbing search doesn't count: that's a different struct element entirely, outside the table). */
+function tableHasCaptionChild(doc: PDFDocument, ctx: Ctx, tableDict: PDFDict): boolean {
+  for (const kid of kids(doc, tableDict)) {
+    const c = lookup(doc, kid);
+    if (!(c instanceof PDFDict)) continue;
+    const raw = rawTagOf(c);
+    if (raw && resolveRole(ctx, raw) === 'Caption') return true;
+  }
+  return false;
+}
+
+/** Appends newRef as parentRef's own new LAST kid, promoting a bare /K ref (or absent /K) to an array when needed. Local mirror of insertIntoKidsAfterLocal/removeFromKidsLocal above, for the same reason. */
+function appendToKidsLocal(doc: PDFDocument, parentRef: PDFRef, newRef: PDFRef): void {
+  const parent = doc.context.lookup(parentRef) as PDFDict;
+  const k = parent.get(PDFName.of('K'));
+  const kResolved = k instanceof PDFRef ? doc.context.lookup(k) : k;
+  if (kResolved instanceof PDFArray) {
+    kResolved.push(newRef);
+    return;
+  }
+  if (k !== undefined) {
+    parent.set(PDFName.of('K'), doc.context.obj([k, newRef]));
+    return;
+  }
+  parent.set(PDFName.of('K'), newRef);
+}
+
 /**
- * Moves a table's trailing source/attribution note row out of the table
- * structurally, into a /P sibling placed immediately after the table in
- * the table's own parent's /K -- not just excluded from data-row
- * consideration the way headerAndDataRows already is (that only affects
- * header-row/header-column detection, no struct-tree mutation). The row's
- * one real-content cell is renamed TD/TH -> P and relocated in place;
- * MCID bindings on it are untouched (same MCID-safe convention as
- * pdf-structure-writer.service.ts's own renameElement), so no new
- * /ParentTree wiring is needed. The row's remaining (always-empty) sibling
- * cells, and the now-empty TR, are discarded with it.
+ * Moves a table's trailing source/attribution note row out of the table's
+ * rows -- not just excluded from data-row consideration the way
+ * headerAndDataRows already is (that only affects header-row/header-column
+ * detection, no struct-tree mutation).
  *
- * Both K-array preconditions are checked BEFORE any mutation (same
+ * When the table has no Caption of its own yet, the note cell is RETAGGED
+ * TD/TH -> Caption and becomes the Table's own new LAST child (PDF/UA
+ * allows Caption as a Table's first or last child) -- this is what PAC
+ * 2026 wants: a /P sitting inside the table's ruled visual frame reads as
+ * "Possibly inappropriate use of a P structure element", where a Caption
+ * in that same visual position is the semantically correct tag. When the
+ * table already has a Caption (never two on one Table), this falls back to
+ * the original behaviour: renamed TD/TH -> P, relocated as a sibling
+ * placed immediately after the table in the table's own parent's /K.
+ *
+ * Either way the cell is relocated IN PLACE (same struct element object,
+ * only its /S and /P change); MCID bindings on it are untouched (same
+ * MCID-safe convention as pdf-structure-writer.service.ts's own
+ * renameElement), so /ParentTree -- which resolves content MCIDs straight
+ * to the owning element's own object, never by walking /P -- keeps
+ * resolving to this same element with no new wiring needed. The row's
+ * remaining (always-empty) sibling cells, and the now-empty TR, are
+ * discarded with it.
+ *
+ * All K-array preconditions are checked BEFORE any mutation (same
  * preflight-before-mutation discipline as the Tables effort's PR #552):
  * a late failure here would otherwise leave the note cell renamed and
  * detached from the row but not yet re-attached anywhere.
@@ -726,19 +766,27 @@ export function applyTrailingSourceNoteMove(doc: PDFDocument, elementId: string 
     return { success: false, before: 'unknown', after: 'unchanged', error: "Row's container /K is not an array -- cannot safely remove the row" };
   }
 
+  const asCaption = !tableHasCaptionChild(doc, ctx, table.dict);
+
   removeFromKidsLocal(doc, trContainerRef, trRef);
   const noteDict = doc.context.lookup(noteCell.ref);
   if (noteDict instanceof PDFDict) {
-    noteDict.set(PDFName.of('S'), PDFName.of('P'));
-    noteDict.set(PDFName.of('P'), tableParentRef);
+    noteDict.set(PDFName.of('S'), PDFName.of(asCaption ? 'Caption' : 'P'));
+    noteDict.set(PDFName.of('P'), asCaption ? table.ref : tableParentRef);
     noteDict.delete(PDFName.of('A'));
   }
-  insertIntoKidsAfterLocal(doc, tableParentRef, table.ref, noteCell.ref);
+  if (asCaption) {
+    appendToKidsLocal(doc, table.ref, noteCell.ref);
+  } else {
+    insertIntoKidsAfterLocal(doc, tableParentRef, table.ref, noteCell.ref);
+  }
 
   return {
     success: true,
     before: 'Trailing row inside the Table, tagged as a table cell',
-    after: 'Moved out of the Table into a P sibling placed immediately after it',
+    after: asCaption
+      ? "Retagged as a Caption and moved to become the Table's own last child"
+      : 'Moved out of the Table into a P sibling placed immediately after it',
   };
 }
 
