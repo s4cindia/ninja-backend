@@ -80,6 +80,18 @@
  * is not re-flagged once there (isSettledAfterHost). Ordering decisions
  * compare (page, MCID) positions, honouring each MCR's own /Pg, and ignore a
  * float's leading running head (anchoringRange).
+ *
+ * A second exception, added for the #1020 follow-up (2026-12-11): a legal
+ * splice point is never offered inside a list (canHoldDirectly's /L, /LI,
+ * /TR whitelist -- real incident: a /Sect wrapping a floated /Figure landed
+ * as a direct child of an /LI, after its /LBody, which is exactly the shape
+ * measure.py's li_illegal_children flags and list-structure-legality.ts's
+ * own header describes as illegal). Recursing one level deeper still finds
+ * a legal split when one exists (confirmed: this is what actually resolves
+ * the real incident, inside the /LI's own /LBody); when a list genuinely
+ * offers no legal home anywhere inside it, this declines outright rather
+ * than guessing at a placement outside the list -- see canHoldDirectly's
+ * own doc comment.
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
@@ -169,16 +181,37 @@ const MAX_FURNITURE_PROBE = 3;
 const INLINE_STRUCT_TYPES = new Set(['Span', 'Quote', 'Note', 'Reference', 'BibEntry', 'Code', 'Link', 'Annot']);
 const INLINE_ONLY_CONTAINER_TYPES = new Set(['P', ...INLINE_STRUCT_TYPES]);
 
+// ISO 32000-1 14.8.4.3.3 (lists) and Table 337 (table rows), and Acrobat's
+// own "List items"/"Lists"/"Table rows" rules: unlike an inline-only
+// container (which rejects only non-inline content), these three roles each
+// have a short, fixed whitelist of legal direct children and reject
+// EVERYTHING else -- confirmed real on T1 (QC #1020 follow-up,
+// 2026-12-11): with no check at all, findAnchorRecursive previously spliced
+// a misplaced /Sect (wrapping a floated /Figure) directly into an /LI's own
+// /K, right after its /LBody, producing exactly the illegal shape
+// list-structure-legality.ts's own header describes (measure.py's
+// li_illegal_children). A /TR holding only /TD/TH is the same shape for
+// table rows, not yet seen misplaced into but declined the same way.
+const LEGAL_CHILDREN_BY_ROLE: Readonly<Record<string, ReadonlySet<string>>> = {
+  L: new Set(['LI', 'L', 'Caption']),
+  LI: new Set(['Lbl', 'LBody']),
+  TR: new Set(['TD', 'TH']),
+};
+
 /** True when a struct element tagged `containerRole` may legally hold one
  *  tagged `childRole` as a direct struct-element child. Conservative: only
- *  declines the one confirmed-bad shape (an inline-only container, e.g.
- *  /P, holding non-inline content); every other container role is assumed
- *  able to hold anything, since this function relocates many different
- *  roles (Story/Figure/TX/H2/TXL per this file's own header) and a full
+ *  declines the confirmed-bad shapes above (an inline-only container, e.g.
+ *  /P, holding non-inline content; or /L, /LI, /TR holding anything outside
+ *  their own fixed whitelist); every other container role is assumed able
+ *  to hold anything, since this function relocates many different roles
+ *  (Story/Figure/TX/H2/TXL per this file's own header) and a full
  *  containment matrix for every PDF32000 role pair is well beyond what any
  *  real instance so far has required. */
 function canHoldDirectly(containerRole: string | undefined, childRole: string): boolean {
-  if (!containerRole || !INLINE_ONLY_CONTAINER_TYPES.has(containerRole)) return true;
+  if (!containerRole) return true;
+  const whitelist = LEGAL_CHILDREN_BY_ROLE[containerRole];
+  if (whitelist) return whitelist.has(childRole);
+  if (!INLINE_ONLY_CONTAINER_TYPES.has(containerRole)) return true;
   return INLINE_STRUCT_TYPES.has(childRole);
 }
 
@@ -621,9 +654,10 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * Confirmed real and necessary on T1.pdf:
    * every one of its 24 currently-reconfirmed float interruptions declined
    * at the single-level findAnchor check, and every one of those is nested
-   * exactly one level deep (e.g. inside one specific /LI of an /L list, or
-   * one /TX of a /TX run) with a clean between-two-siblings split point
-   * available at that next level down -- not a hypothetical shape.
+   * exactly one level deep (e.g. inside one specific /TX of a /TX run, or --
+   * before canHoldDirectly's /L, /LI, /TR whitelist, see below -- one
+   * specific /LI of an /L list) with a clean between-two-siblings split
+   * point available at that next level down -- not a hypothetical shape.
    *
    * Depth-bounded (not unbounded) as a defensive bound against a malformed
    * or cyclic tree, matching this file's own established convention
@@ -632,16 +666,19 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * resolves at depth 1.
    *
    * `misplacedRole` gates every splice point this function can return
-   * against canHoldDirectly: a /P (or other inline-only container) is never
-   * offered as a spliceParent for non-inline content, regardless of which
-   * of the three strategies below (a direct between-two-siblings split,
+   * against canHoldDirectly: a /P (or other inline-only container), or an
+   * /L/LI/TR outside their own fixed whitelist, is never offered as a
+   * spliceParent for illegal content, regardless of which of the three
+   * strategies below (a direct between-two-siblings split,
    * tryGeometricAnchor's fallback, or afterInterruptedHost one level up)
    * would otherwise have found one there. Recursing one level deeper into
    * `hostIndex` is still always tried even when THIS level is gated --
    * illegal here doesn't imply illegal everywhere -- so a nested /P inside
    * an otherwise-legal container correctly falls back to
    * afterInterruptedHost at the shallower, legal level instead of being
-   * spliced into the /P itself.
+   * spliced into the /P itself. A list that offers no legal home at any
+   * depth (every level from the target up to and including the whole /L
+   * illegal) simply declines, same as any other undecidable shape here.
    */
   function findAnchorRecursive(
     containerRef: PDFRef,
