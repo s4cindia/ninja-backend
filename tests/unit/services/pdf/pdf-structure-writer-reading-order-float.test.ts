@@ -8,6 +8,7 @@ import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFArray, PDFDict, PDFNumber, PDFRef } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { createFloatInterruptionBatch } from '../../../../src/services/pdf/reading-order-float-batch';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
 function floatIssue(objectNumber: number): AuditIssue {
@@ -174,6 +175,112 @@ describe('PdfStructureWriterService.fixReadingOrderFloatInterruption', () => {
     // /P updated to the actual splice parent (targetSect), not groupRef.
     const misplacedDict = doc.context.lookup(misplaced) as PDFDict;
     expect((misplacedDict.get(PDFName.of('P')) as PDFRef).objectNumber).toBe(targetSect.objectNumber);
+  });
+
+  it('escapes before an otherwise-undecidable list instead of declining (#1026 follow-up)', async () => {
+    const doc = await PDFDocument.create();
+    const page1 = doc.addPage([400, 600]);
+    const page2 = doc.addPage([400, 600]);
+    writePageContent(doc, 1, '/TX <</MCID 0>> BDC (preceding content)Tj EMC\n/Span <</MCID 1>> BDC (the unbreak-)Tj EMC\n');
+    writePageContent(
+      doc,
+      2,
+      '/Figure <</MCID 2>> BDC (fig)Tj EMC\n' +
+      '/Span <</MCID 3>> BDC (able widgets)Tj EMC\n' +
+      '/TX <</MCID 4>> BDC (sibling LI content)Tj EMC\n'
+    );
+
+    const span1 = makeLeaf(doc, 'Span', page1.ref, 1);
+    const span2 = makeLeaf(doc, 'Span', page2.ref, 3);
+    const lbodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([span1, span2]) }));
+    const targetLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyRef }));
+    const siblingLiContent = makeLeaf(doc, 'TX', page2.ref, 4);
+    const siblingLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: siblingLiContent }));
+    const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([targetLI, siblingLI]) }));
+
+    const preceding = makeLeaf(doc, 'TX', page1.ref, 0);
+    const containerRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([preceding, listRef]) }));
+
+    const figureInner = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page2.ref, K: PDFNumber.of(2) }));
+    const misplaced = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figureInner }));
+
+    const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([containerRef, misplaced]) }));
+    const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+    doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+    const result = pdfStructureWriterService.fixReadingOrderFloatInterruption(doc, floatIssue(misplaced.objectNumber));
+
+    expect(result.success).toBe(true);
+
+    const containerDict = doc.context.lookup(containerRef) as PDFDict;
+    const containerK = (containerDict.get(PDFName.of('K')) as PDFArray).asArray().map((r) => (r as PDFRef).objectNumber);
+    expect(containerK).toEqual([preceding.objectNumber, misplaced.objectNumber, listRef.objectNumber]);
+
+    const misplacedDict = doc.context.lookup(misplaced) as PDFDict;
+    expect((misplacedDict.get(PDFName.of('P')) as PDFRef).objectNumber).toBe(containerRef.objectNumber);
+
+    // Re-running finds nothing left to fix -- the new position is
+    // recognized as settled, not re-flagged (#1025's oscillation guard).
+    const second = pdfStructureWriterService.fixReadingOrderFloatInterruption(doc, floatIssue(misplaced.objectNumber));
+    expect(second.success).toBe(false);
+  });
+
+  it('applies two floats escaping the same list from one batch in content order, not colliding at the same position', async () => {
+    const doc = await PDFDocument.create();
+    const page1 = doc.addPage([400, 600]);
+    const page2 = doc.addPage([400, 600]);
+    writePageContent(doc, 1, '/TX <</MCID 0>> BDC (preceding)Tj EMC\n');
+    writePageContent(
+      doc,
+      2,
+      '/Span <</MCID 1>> BDC (a1)Tj EMC\n' +
+      '/Figure <</MCID 2>> BDC (figA)Tj EMC\n' +
+      '/Span <</MCID 3>> BDC (a2)Tj EMC\n' +
+      '/Span <</MCID 4>> BDC (b1)Tj EMC\n' +
+      '/Figure <</MCID 5>> BDC (figB)Tj EMC\n' +
+      '/Span <</MCID 6>> BDC (b2)Tj EMC\n'
+    );
+
+    const spanA1 = makeLeaf(doc, 'Span', page2.ref, 1);
+    const spanA2 = makeLeaf(doc, 'Span', page2.ref, 3);
+    const lbodyA = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([spanA1, spanA2]) }));
+    const liA = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyA }));
+
+    const spanB1 = makeLeaf(doc, 'Span', page2.ref, 4);
+    const spanB2 = makeLeaf(doc, 'Span', page2.ref, 6);
+    const lbodyB = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([spanB1, spanB2]) }));
+    const liB = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyB }));
+
+    const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([liA, liB]) }));
+
+    const preceding = makeLeaf(doc, 'TX', page1.ref, 0);
+    const containerRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([preceding, listRef]) }));
+
+    const figA = makeLeaf(doc, 'Figure', page2.ref, 2);
+    const misplacedA = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figA }));
+    const figB = makeLeaf(doc, 'Figure', page2.ref, 5);
+    const misplacedB = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figB }));
+
+    const rootRef = doc.context.register(
+      doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([containerRef, misplacedA, misplacedB]) }),
+    );
+    const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+    doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+    const batch = createFloatInterruptionBatch(doc);
+    // Apply in reverse-content order, same as a producer that appends
+    // floats at the end -- floatInsertionAnchor must still land them in
+    // content order regardless of apply order, same as every other shared
+    // anchor in this file.
+    const resultB = pdfStructureWriterService.fixReadingOrderFloatInterruption(doc, floatIssue(misplacedB.objectNumber), batch);
+    const resultA = pdfStructureWriterService.fixReadingOrderFloatInterruption(doc, floatIssue(misplacedA.objectNumber), batch);
+
+    expect(resultA.success).toBe(true);
+    expect(resultB.success).toBe(true);
+
+    const containerDict = doc.context.lookup(containerRef) as PDFDict;
+    const containerK = (containerDict.get(PDFName.of('K')) as PDFArray).asArray().map((r) => (r as PDFRef).objectNumber);
+    expect(containerK).toEqual([preceding.objectNumber, misplacedA.objectNumber, misplacedB.objectNumber, listRef.objectNumber]);
   });
 
   it('declines (no mutation) when the re-confirmed interruption has no anchor', async () => {

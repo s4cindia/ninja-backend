@@ -106,13 +106,32 @@
  * canSpliceHere is false at that level, so afterInterruptedHost's own
  * canHoldDirectly check (see its F-34 kidsSurround gate) correctly declines
  * there too. Confirmed real on T1 (whole-book proof, 2026-12-11): this
- * specific instance has no legal anchor at ANY depth (the /LBody's own
- * direct children are all /Span, so isInlineOnlySplit blocks a split there
- * too) and correctly declines outright -- same "bail rather than guess"
- * outcome as a /P with no legal split, not a guaranteed resolution one
- * level deeper. Where a list genuinely does offer a legal destination
+ * specific instance has no legal anchor at ANY depth INSIDE the list (the
+ * /LBody's own direct children are all /Span, so isInlineOnlySplit blocks a
+ * split there too) -- same "bail rather than guess" outcome as a /P with no
+ * legal split. Where a list genuinely does offer a legal destination
  * somewhere inside it, the recursive search still finds it same as always;
  * this exception only ever removes an illegal one, never adds a new path.
+ * See the fourth exception below for what happens once every depth inside
+ * the list has been correctly ruled out this way.
+ *
+ * A fourth exception, added for the #1026 follow-up (2026-12-11):
+ * beforeListFallback places a float that the third exception above
+ * correctly ruled out of every depth inside a /L in a new, LEGAL position
+ * immediately BEFORE that whole list instead of declining outright --
+ * closer to its real content than #1020's own afterInterruptedHost would
+ * have placed it (after the list), and not the same "manual review, no
+ * auto-fix" outcome QC finding F-24's afterInterruptedHost exception
+ * settles for with an ordinary paragraph host. Confirmed real on T1
+ * (whole-book proof, 2026-12-11): the undecided float from the third
+ * exception above was previously declining into a position 10 pages from
+ * its own content (reported READING-ORDER-FLOAT-INTERRUPTION-MANUAL); it
+ * now lands immediately before the list on its own page instead, a
+ * genuine auto-fix. Deliberately BEFORE the list, not after -- see
+ * beforeListFallback's own doc comment for why that specific choice is
+ * also what keeps this from oscillating the way an earlier, never-shipped
+ * "escape outside the list" prototype did when multiple floats targeted
+ * the same list in one round (filed as #1025, not fixed by this exception).
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
@@ -152,9 +171,12 @@ export interface FloatInterruption {
    *
    * `mode` is 'after-interrupted-host' when the float was carved out of one
    * paragraph's own content and is placed after that whole paragraph (see
-   * afterInterruptedHost); absent for an ordinary between-two-siblings split.
+   * afterInterruptedHost); 'before-list' when it was stuck inside a /L that
+   * offered no legal anchor anywhere inside it and is placed immediately
+   * before that whole list instead (see beforeListFallback); absent for an
+   * ordinary between-two-siblings split.
    */
-  anchor: { afterRef: PDFRef; spliceParent: PDFRef; mode?: 'after-interrupted-host' } | null;
+  anchor: { afterRef: PDFRef; spliceParent: PDFRef; mode?: 'after-interrupted-host' | 'before-list' } | null;
 }
 
 interface SubtreeRange {
@@ -553,6 +575,56 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     return { afterRef: children[k].ref, spliceParent: containerRef, mode: 'after-interrupted-host' };
   }
 
+  /**
+   * Fallback for a float whose interruption point is nested inside a /L
+   * that offers no legal anchor at any depth inside it -- #1026 closed the
+   * illegal-splice shape (the /L, /LI, /TR whitelist in canHoldDirectly),
+   * but a genuinely undecidable list still just declines outright, like
+   * every other undecidable shape in this file. Confirmed real and
+   * reading-order-suboptimal on T1 (whole-book proof, 2026-12-11): the
+   * declined float lands 10 pages from its own content (the preceding
+   * sibling's own content ends 2 pages before it; the following sibling's
+   * own content doesn't resume until 10 pages after it) instead of right
+   * next to where it visually sits.
+   *
+   * Places the float as a new, LEGAL direct sibling of the /L itself,
+   * immediately BEFORE it, in the /L's own parent's /K array (containerRef
+   * here -- never inside the list). Requires canSpliceHere (containerRef
+   * itself must legally hold the float's role, the same gate every other
+   * splice candidate in this file goes through) and a preceding sibling to
+   * anchor after (hostIndex > 0 -- there is no "insert as the very first
+   * child" this file's afterRef-only anchor shape can express, so that
+   * edge case still declines, same discipline as everywhere else here).
+   * Scoped to isFloat (Figure/Table content only, see subtreeContainsFloat)
+   * -- same discipline as every other F-34-adjacent check in this file, to
+   * avoid reopening the T6 regression (ordinary misplaced /TX/H3 content
+   * under a /TXL) role-scoping was built to close.
+   *
+   * Deliberately BEFORE, not after: this is also what keeps the fix from
+   * oscillating the way an earlier, never-shipped "escape outside the
+   * list" prototype did (filed as #1025) when two or more floats targeted
+   * the same list in one round. The pairing loop below (visitParent) only
+   * ever considers a (container, target) pair with the target coming AFTER
+   * the container in array order (j > i); once the float sits before the
+   * list, nested one level deeper under containerRef, it is no longer
+   * parentRef's own later sibling for that exact pairing to find a second
+   * time -- the (container, target) pair that found it in the first place
+   * can never form again on a later scan. Placing it AFTER the list
+   * instead would have kept the list eligible to be picked as "container"
+   * for it forever, same as #1025's prototype.
+   */
+  function beforeListFallback(
+    containerRef: PDFRef,
+    canSpliceHere: boolean,
+    children: Array<{ ref: PDFRef; dict: PDFDict; range: SubtreeRange | null }>,
+    hostIndex: number,
+    isFloat: boolean,
+  ): { afterRef: PDFRef; spliceParent: PDFRef; mode: 'before-list' } | null {
+    if (!canSpliceHere || !isFloat || hostIndex === 0) return null;
+    if (nameStr(children[hostIndex].dict.get(PDFName.of('S'))) !== 'L') return null;
+    return { afterRef: children[hostIndex - 1].ref, spliceParent: containerRef, mode: 'before-list' };
+  }
+
   // Resolve a container's own DIRECT struct-element children (refs + dicts,
   // in /K array order), needed both to find containment pairs under a
   // shared parent and to find an anchor within a confirmed container.
@@ -828,17 +900,20 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * `misplacedRole` gates every splice point this function can return
    * against canHoldDirectly: a /P (or other inline-only container), or an
    * /L/LI/TR outside their own fixed whitelist, is never offered as a
-   * spliceParent for illegal content, regardless of which of the three
+   * spliceParent for illegal content, regardless of which of the four
    * strategies below (a direct between-two-siblings split,
-   * tryGeometricAnchor's fallback, or afterInterruptedHost one level up)
+   * tryGeometricAnchor's fallback, afterInterruptedHost, or
+   * beforeListFallback, the latter two tried one level up from `hostIndex`)
    * would otherwise have found one there. Recursing one level deeper into
    * `hostIndex` is still always tried even when THIS level is gated --
    * illegal here doesn't imply illegal everywhere -- so a nested /P inside
    * an otherwise-legal container correctly falls back to
-   * afterInterruptedHost at the shallower, legal level instead of being
+   * afterInterruptedHost (or beforeListFallback, added for the #1026
+   * follow-up, 2026-12-11) at the shallower, legal level instead of being
    * spliced into the /P itself. A list that offers no legal home at any
-   * depth (every level from the target up to and including the whole /L
-   * illegal) simply declines, same as any other undecidable shape here.
+   * depth AND no legal parent to escape before (hostIndex === 0 one level
+   * up, or that level isn't itself splice-legal either) still simply
+   * declines, same as any other undecidable shape here.
    *
    * `isFloat` (subtreeContainsFloat on the originally misplaced element,
    * computed once by the caller) threads through unchanged at every depth
@@ -886,7 +961,11 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
 
     const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1, misplacedRole, isFloat);
     if (nested) return nested;
-    return canSpliceHere ? afterInterruptedHost(containerRef, children, hostIndex, target, misplacedRole, isFloat) : null;
+    if (!canSpliceHere) return null;
+    return (
+      afterInterruptedHost(containerRef, children, hostIndex, target, misplacedRole, isFloat) ??
+      beforeListFallback(containerRef, canSpliceHere, children, hostIndex, isFloat)
+    );
   }
 
   const results: FloatInterruption[] = [];
