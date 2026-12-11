@@ -24,6 +24,7 @@ import { getTableAttribute, getTableTextAttribute, setTableAttribute, setTableSu
 
 export const TABLE_STRUCT_NO_HEADERS_CODE = 'TABLE-STRUCT-NO-HEADERS';
 export const TABLE_STRUCT_SUMMARY_MISSING_CODE = 'TABLE-STRUCT-SUMMARY-MISSING';
+export const TABLE_STRUCT_TRAILING_NOTE_CODE = 'TABLE-STRUCT-TRAILING-NOTE';
 
 /** `table-struct_r{objectNumber}` -- the issue element id both fixers resolve. */
 export function tableStructElementId(ref: PDFRef): string {
@@ -752,7 +753,8 @@ export type TableStructSuggestionInput =
   | { kind: 'header-guidance'; table: StructTable }
   | { kind: 'summary-caption'; caption: string; table: StructTable }
   | { kind: 'summary-draft'; tableText: string; table: StructTable }
-  | { kind: 'summary-guidance'; table: StructTable };
+  | { kind: 'summary-guidance'; table: StructTable }
+  | { kind: 'trailing-note-move'; cell: StructTableCell; table: StructTable };
 
 export function planTableStructSuggestion(
   doc: PDFDocument,
@@ -774,6 +776,10 @@ export function planTableStructSuggestion(
     if (table.caption) return { kind: 'summary-caption', caption: table.caption, table };
     const hasText = table.rows.some((r) => r.some((c) => c.text.trim().length > 0));
     return hasText ? { kind: 'summary-draft', tableText: tableAsText(table), table } : { kind: 'summary-guidance', table };
+  }
+  if (code === TABLE_STRUCT_TRAILING_NOTE_CODE) {
+    const cell = planTrailingSourceNoteMove(table);
+    return cell ? { kind: 'trailing-note-move', cell, table } : null;
   }
   return null;
 }

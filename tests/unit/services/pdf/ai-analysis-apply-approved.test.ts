@@ -20,6 +20,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
 vi.mock('../../../../src/services/storage/file-storage.service');
 vi.mock('../../../../src/services/pdf/pdf-modifier.service');
 vi.mock('../../../../src/services/pdf/pdf-structure-writer.service');
+vi.mock('../../../../src/services/pdf/table-struct-check');
 vi.mock('../../../../src/services/pdf/pdf-contrast-writer.service');
 vi.mock('../../../../src/services/pdf/font-tounicode.service');
 vi.mock('../../../../src/services/pdf/remediation-cycle-history.service');
@@ -1491,6 +1492,42 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
 
     expect(pdfStructureWriterService.fixTocStructure).toHaveBeenCalled();
+    expect(result.applied).toBe(1);
+    expect(result.failed).toBe(0);
+  });
+
+  /**
+   * Same real bug class as the three regressions above: table-struct-
+   * trailing-note-move's own dispatch branch and applyTrailingSourceNoteMove
+   * call were added alongside the no-headers/no-summary table-struct-*
+   * fixes, but -- same pre-existing-gap shape as toc-structure-fix above --
+   * the new suggestionType was never added to STRUCTURE_WRITER_TYPES.
+   * applyTrailingSourceNoteMove itself was fully implemented and unit-
+   * tested in isolation (table-struct-check.test.ts) and the validator
+   * code existed too, but nothing in the codebase ever called the fixer
+   * from a real apply attempt -- confirmed live on T1's own certification
+   * run: the fixer never fired even though its target table matched.
+   * Unlike the three regressions above, there was never even a dispatch
+   * branch or a validator issue code for this one before this fix --
+   * both were added together with this test.
+   */
+  it('dispatches a table-struct-trailing-note-move suggestion (no value, rule-based) to applyTrailingSourceNoteMove', async () => {
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'table-struct_r42', suggestionType: 'table-struct-trailing-note-move' },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+    vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+    const { applyTrailingSourceNoteMove } = await import('../../../../src/services/pdf/table-struct-check');
+    vi.mocked(applyTrailingSourceNoteMove).mockReturnValue(
+      { success: true, before: 'Trailing row inside the Table, tagged as a table cell', after: 'Moved out of the Table into a P sibling placed immediately after it' },
+    );
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+    expect(applyTrailingSourceNoteMove).toHaveBeenCalledWith(expect.anything(), 'table-struct_r42');
     expect(result.applied).toBe(1);
     expect(result.failed).toBe(0);
   });
