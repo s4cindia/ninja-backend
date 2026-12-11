@@ -85,10 +85,11 @@
  * siblings split (findAnchor) or its MCID-resorted fallback
  * (tryGeometricAnchor) is never accepted when BOTH bracketing siblings are
  * themselves inline-only types (PDF32000 Table 332 -- Span, Quote, etc, see
- * isInlineOnlySplit). Confirmed real on T1: a /Sect wrapping Figure 6.2 (with
- * its own Alt and Caption) was spliced directly into an /LBody's own /K,
- * between two /Span siblings that are the two literal halves of a word
- * split by hyphenation across a page break -- a screen reader read the
+ * isInlineOnlySplit). Confirmed real on T1: a /Sect wrapping a floated
+ * figure on the title's list page (with its own Alt and Caption) was
+ * spliced directly into an /LBody's own /K, between two /Span siblings that
+ * are the two literal halves of a word split by hyphenation across a page
+ * break -- a screen reader read the
  * figure's own announcement out in the middle of that one word. Two /Span
  * (or other inline-only) siblings are never independently a paragraph-level
  * unit a float may safely sit between; declining there falls through to
@@ -97,9 +98,9 @@
  *
  * A third exception, added for the #1020 follow-up (2026-12-11): that same
  * fallback can itself land ILLEGALLY when it climbs as far as an /LI --
- * canHoldDirectly previously had no restriction there, so the Figure 6.2
- * /Sect above ended up spliced directly into the /LI, right after its own
- * /LBody, which is exactly the shape measure.py's li_illegal_children flags
+ * canHoldDirectly previously had no restriction there, so the floated
+ * figure's /Sect above ended up spliced directly into the /LI, right after
+ * its own /LBody, which is exactly the shape measure.py's li_illegal_children flags
  * and list-structure-legality.ts's own header describes as illegal (an /LI
  * may only hold /Lbl or /LBody). With the new /L, /LI, /TR whitelist below,
  * canSpliceHere is false at that level, so afterInterruptedHost's own
