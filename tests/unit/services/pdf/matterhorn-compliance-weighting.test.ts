@@ -109,6 +109,50 @@ describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () =>
   });
 });
 
+describe('generateMatterhornResults — checkpoint 06 heading-hierarchy bucket excludes non-hierarchy "headings"-categorized issues', () => {
+  // Real-corpus F-27 finding: HEADING-STYLE-MISMATCH (real identity Matterhorn
+  // 01-006 -- a /P styled like a heading, not a hierarchy defect) shares
+  // category:'headings' and a code containing "HEADING" with genuine
+  // heading-hierarchy issues, so a loose category/substring filter swept it
+  // into checkpoint 06's count even though it's correctly listed elsewhere
+  // under its own real checkpoint -- a summary count with no matching listed
+  // issue of that kind.
+  it('does not count a lone HEADING-STYLE-MISMATCH issue toward checkpoint 06', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 })];
+    const results = service.generateMatterhornResults(validation, 10);
+    const headings = results.find(r => r.checkpointId === '06')!;
+    expect(headings.passed).toBe(true);
+    expect(headings.failureCount).toBe(0);
+  });
+
+  it('counts only the real heading-hierarchy issue when a HEADING-STYLE-MISMATCH is also present -- summary count matches listed issues', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [
+      makeIssue({ category: 'headings', code: 'HEADING-SKIP', matterhornCheckpoint: '14-003', pageNumber: 5 }),
+      makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 }),
+    ];
+    const results = service.generateMatterhornResults(validation, 10);
+    const headings = results.find(r => r.checkpointId === '06')!;
+    expect(headings.passed).toBe(false);
+    expect(headings.failureCount).toBe(1);
+  });
+
+  it('still counts every real heading-hierarchy code', () => {
+    const realCodes = [
+      'HEADING-MISSING-H1', 'HEADING-SKIP', 'HEADING-MULTIPLE-H1', 'HEADING-NESTING',
+      'HEADING-FIRST-NOT-H1', 'HEADING-MULTIPLE-IN-NODE', 'HEADING-MIXED-TAG-TYPES', 'HEADING-ISSUE',
+    ];
+    for (const code of realCodes) {
+      const validation = emptyValidation();
+      validation.structureIssues = [makeIssue({ category: 'headings', code, pageNumber: 1 })];
+      const results = service.generateMatterhornResults(validation, 10);
+      const headings = results.find(r => r.checkpointId === '06')!;
+      expect(headings.failureCount).toBe(1);
+    }
+  });
+});
+
 describe('generateMatterhornSummary — weightedCompliance', () => {
   it('is 100 when every checkpoint passed', () => {
     const results = service.generateMatterhornResults(emptyValidation(), 20);

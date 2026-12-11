@@ -1618,8 +1618,33 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     });
 
     // Matterhorn 06: Heading hierarchy (structure issues)
+    //
+    // Explicit code allowlist, not category/substring matching: every code
+    // below is emitted exclusively by pdf-structure.validator.ts's
+    // validateHeadingHierarchy (real heading-outline-order defects).
+    // HEADING-STYLE-MISMATCH (pdf-heading-style-mismatch.validator.ts, real
+    // identity Matterhorn 01-006 -- a /P styled like a heading, not a
+    // hierarchy defect) also carries category:'headings' and its code also
+    // contains the substring "HEADING", so the old `category === 'headings'
+    // || code?.includes('HEADING')` filter silently swept it into this
+    // bucket too, inflating failureCount with an issue that's already
+    // correctly listed under its own real checkpoint elsewhere -- found via
+    // a real-corpus F-27 investigation (summary count with no matching
+    // listed issue). An allowlist (vs. a denylist of just this one code)
+    // keeps the next unrelated "headings"-categorized check from silently
+    // recurring here.
+    const HEADING_HIERARCHY_CODES = new Set([
+      'HEADING-MISSING-H1',
+      'HEADING-SKIP',
+      'HEADING-MULTIPLE-H1',
+      'HEADING-NESTING',
+      'HEADING-FIRST-NOT-H1',
+      'HEADING-MULTIPLE-IN-NODE',
+      'HEADING-MIXED-TAG-TYPES',
+      'HEADING-ISSUE',
+    ]);
     const headingIssues = validation.structureIssues.filter(
-      i => i.category === 'headings' || i.code?.includes('HEADING')
+      i => HEADING_HIERARCHY_CODES.has(i.code)
     );
     const hasProperHeadings = headingIssues.length === 0;
     results.push({
