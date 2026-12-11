@@ -81,17 +81,31 @@
  * compare (page, MCID) positions, honouring each MCR's own /Pg, and ignore a
  * float's leading running head (anchoringRange).
  *
- * A second exception, added for the #1020 follow-up (2026-12-11): a legal
- * splice point is never offered inside a list (canHoldDirectly's /L, /LI,
- * /TR whitelist -- real incident: a /Sect wrapping a floated /Figure landed
- * as a direct child of an /LI, after its /LBody, which is exactly the shape
- * measure.py's li_illegal_children flags and list-structure-legality.ts's
- * own header describes as illegal). Recursing one level deeper still finds
- * a legal split when one exists (confirmed: this is what actually resolves
- * the real incident, inside the /LI's own /LBody); when a list genuinely
- * offers no legal home anywhere inside it, this declines outright rather
- * than guessing at a placement outside the list -- see canHoldDirectly's
- * own doc comment.
+ * Second exception, added for QC finding F-34 (2026-12-11): a between-two-
+ * siblings split (findAnchor) or its MCID-resorted fallback
+ * (tryGeometricAnchor) is never accepted when BOTH bracketing siblings are
+ * themselves inline-only types (PDF32000 Table 332 -- Span, Quote, etc, see
+ * isInlineOnlySplit). Confirmed real on T1: a /Sect wrapping Figure 6.2 (with
+ * its own Alt and Caption) was spliced directly into an /LBody's own /K,
+ * between two /Span siblings that are the two literal halves of a word
+ * split by hyphenation across a page break -- a screen reader read the
+ * figure's own announcement out in the middle of that one word. Two /Span
+ * (or other inline-only) siblings are never independently a paragraph-level
+ * unit a float may safely sit between; declining there falls through to
+ * afterInterruptedHost one level up, which places the float after the
+ * whole enclosing block (the /LBody, /LI or /P) instead of inside it.
+ *
+ * A third exception, added for the #1020 follow-up (2026-12-11): that same
+ * fallback can itself land ILLEGALLY when it climbs as far as an /LI --
+ * canHoldDirectly previously had no restriction there, so the Figure 6.2
+ * /Sect above ended up spliced directly into the /LI, right after its own
+ * /LBody, which is exactly the shape measure.py's li_illegal_children flags
+ * and list-structure-legality.ts's own header describes as illegal (an /LI
+ * may only hold /Lbl or /LBody). With the new /L, /LI, /TR whitelist below,
+ * canSpliceHere is false at that level, so afterInterruptedHost's own
+ * canHoldDirectly check (see its F-34 kidsSurround gate) correctly declines
+ * there too, and the recursive search instead resolves one level deeper,
+ * inside the /LBody itself, where F-34's fallback was always meant to land.
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
@@ -186,8 +200,9 @@ const INLINE_ONLY_CONTAINER_TYPES = new Set(['P', ...INLINE_STRUCT_TYPES]);
 // container (which rejects only non-inline content), these three roles each
 // have a short, fixed whitelist of legal direct children and reject
 // EVERYTHING else -- confirmed real on T1 (QC #1020 follow-up,
-// 2026-12-11): with no check at all, findAnchorRecursive previously spliced
-// a misplaced /Sect (wrapping a floated /Figure) directly into an /LI's own
+// 2026-12-11): with no check at all, findAnchorRecursive (and, after F-34,
+// afterInterruptedHost's own kidsSurround fallback) previously spliced a
+// misplaced /Sect (wrapping a floated /Figure) directly into an /LI's own
 // /K, right after its /LBody, producing exactly the illegal shape
 // list-structure-legality.ts's own header describes (measure.py's
 // li_illegal_children). A /TR holding only /TD/TH is the same shape for
@@ -197,6 +212,11 @@ const LEGAL_CHILDREN_BY_ROLE: Readonly<Record<string, ReadonlySet<string>>> = {
   LI: new Set(['Lbl', 'LBody']),
   TR: new Set(['TD', 'TH']),
 };
+
+/** Struct roles treated as a "float" for isInlineOnlySplit/kidsSurround
+ *  below (QC finding F-34) -- see subtreeContainsFloat's own doc comment
+ *  for why this is deliberately narrow. */
+const FLOAT_ROLES = new Set(['Figure', 'Table']);
 
 /** True when a struct element tagged `containerRole` may legally hold one
  *  tagged `childRole` as a direct struct-element child. Conservative: only
@@ -213,6 +233,29 @@ function canHoldDirectly(containerRole: string | undefined, childRole: string): 
   if (whitelist) return whitelist.has(childRole);
   if (!INLINE_ONLY_CONTAINER_TYPES.has(containerRole)) return true;
   return INLINE_STRUCT_TYPES.has(childRole);
+}
+
+/**
+ * True when `beforeRole` and `afterRole` -- the two siblings a
+ * between-two-siblings split (findAnchor, tryGeometricAnchor) would
+ * bracket a float between -- are BOTH themselves inline-only types
+ * (PDF32000 Table 332). A different question from canHoldDirectly above:
+ * that gates the CONTAINER a float would become a child of; this gates the
+ * SPLIT POINT within an otherwise-legal container, between two of its own
+ * direct children. Two Spans (or other inline-only siblings) are fragments
+ * of ONE continuous inline run -- one per font change, or one per
+ * page-break-induced restart -- never independently a paragraph-level unit
+ * a float may safely sit between. Confirmed real on T1 (QC finding F-34):
+ * an /LBody's own three /Span children are exactly this shape, two of them
+ * the literal halves of a word split by hyphenation across a page break,
+ * with a misplaced /Sect (wrapping a Figure) spliced directly between the
+ * wrong pair. Requires BOTH sides inline, not just one: a float correctly
+ * sits between an ordinary paragraph-level sibling (/TX, /P, /Sect, ...)
+ * and an inline one all the time (e.g. a trailing /Span caption fragment),
+ * and no real instance confirmed so far needs the broader, one-sided rule.
+ */
+function isInlineOnlySplit(beforeRole: string | undefined, afterRole: string | undefined): boolean {
+  return !!beforeRole && !!afterRole && INLINE_STRUCT_TYPES.has(beforeRole) && INLINE_STRUCT_TYPES.has(afterRole);
 }
 
 function getStructTreeRoot(doc: PDFDocument): PDFDict | undefined {
@@ -428,7 +471,42 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * the nearest position that keeps both the paragraph and the float intact.
    *
    * Only when the host genuinely surrounds the float with its OWN content
-   * (own MCIDs both before the float's first position and after its last).
+   * (own MCIDs both before the float's first position and after its last)
+   * -- OR, added for QC finding F-34 (2026-12-11), when `isFloat` and its
+   * own DIRECT STRUCT-ELEMENT CHILDREN include an adjacent (array-order-
+   * consecutive) pair that itself cleanly brackets target (e.g. an /LBody
+   * whose "own content" is entirely wrapped in /Span children, never a raw
+   * MCID directly under its own /K -- T1's real shape): exactly the
+   * bracket findAnchor would otherwise have found one level down, declined
+   * only by isInlineOnlySplit, so it's already confirmed to surround
+   * target -- this is what turns that decline into an actual placement
+   * (after the whole /LBody or /LI, never inside it) instead of a bare
+   * detect-only null.
+   *
+   * This children-bracket signal is deliberately narrower than it could be
+   * in three ways, each one closing a real regression this file's own
+   * tests (or a whole-book proof) caught:
+   *   - Requires an ADJACENT pair (hasAdjacentBracket), not independently
+   *     "some child ends before target" and "some child starts after
+   *     target" -- those can be satisfied by two DIFFERENT, non-adjacent
+   *     children when a host's own kids aren't listed in MCID order (the
+   *     same real T1 shape tryGeometricAnchor's own doc comment
+   *     documents), wrongly treating a geometry-contradicted pair as
+   *     surrounding.
+   *   - Requires canHoldDirectly(hostRole, misplacedRole): a /P (or other
+   *     inline-only container) must stay just as unreachable as a
+   *     PLACEMENT ancestor as it already is as a spliceParent -- otherwise
+   *     this reintroduces the exact T2/T3/T6 heading-in-/P incident
+   *     canHoldDirectly was built to close, just one level removed (after
+   *     the /P instead of inside it).
+   *   - Requires `isFloat` (subtreeContainsFloat on the misplaced element):
+   *     without it, an ordinary misplaced /TX or /H3 sitting among a run of
+   *     /Span siblings under a /TXL would ALSO get pulled into this
+   *     fallback -- real regression on T6 (poorly tagged: many ordinary
+   *     paragraphs/headings sit under a /TXL whose own children are all
+   *     /Span, one per font-change run within a single line), where their
+   *     own plain between-two-siblings placement was already correct.
+   *
    * Floats from the same host that were already relocated after it, and
    * whose content comes earlier, are stepped over, so several floats from
    * one paragraph end up in content order. Declines when the sibling that
@@ -439,13 +517,23 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     children: Array<{ ref: PDFRef; dict: PDFDict; range: SubtreeRange | null }>,
     hostIndex: number,
     target: SubtreeRange,
+    misplacedRole: string,
+    isFloat: boolean,
   ): { afterRef: PDFRef; spliceParent: PDFRef; mode: 'after-interrupted-host' } | null {
     const host = children[hostIndex];
     if (!host.range) return null;
-    const own = ownPositions(host.dict, null);
-    const surrounds =
-      own.some((p) => comparePositions(p, target.first) < 0) && own.some((p) => comparePositions(p, target.last) > 0);
-    if (!surrounds) return null;
+    const ownPos = ownPositions(host.dict, null);
+    const ownSurrounds =
+      ownPos.some((p) => comparePositions(p, target.first) < 0) && ownPos.some((p) => comparePositions(p, target.last) > 0);
+    const hostRole = nameStr(host.dict.get(PDFName.of('S')));
+    const kidsSurround =
+      isFloat &&
+      canHoldDirectly(hostRole, misplacedRole) &&
+      hasAdjacentBracket(
+        directStructChildren(host.dict).map((c) => ({ range: computeRange(c.ref, c.dict, null) })),
+        target,
+      );
+    if (!ownSurrounds && !kidsSurround) return null;
 
     let k = hostIndex;
     while (k + 1 < children.length) {
@@ -485,6 +573,30 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
   }
 
   /**
+   * True when `dict`'s own subtree -- itself or any descendant -- includes
+   * a /Figure or /Table. Scopes the isInlineOnlySplit/kidsSurround checks
+   * below (QC finding F-34) to the "floated figure/table" shape they were
+   * actually confirmed on, never widening them to this function's many
+   * OTHER misplaced-content roles (Story/TX/H2/TXL per this file's own
+   * header, canHoldDirectly's own doc comment). Real regression found on
+   * T6 (poorly tagged): several of its own ordinary, already-correctly-
+   * anchored misplaced /TX and /H3 elements sit under a /TXL whose own
+   * direct children are ALL /Span (one per font-change run within a single
+   * line) -- gating by role keeps their own plain between-two-siblings
+   * splice untouched, exactly as before this fix, while still catching the
+   * real /Figure and /Table instances spliced into that exact same shape.
+   * Depth-bounded, matching this file's own established convention
+   * elsewhere (afterInterruptedHost's own step-over loop, findAnchorRecursive's
+   * depth>4 bound).
+   */
+  function subtreeContainsFloat(dict: PDFDict, depth = 0): boolean {
+    if (depth > 8) return false;
+    const role = nameStr(dict.get(PDFName.of('S')));
+    if (role && FLOAT_ROLES.has(role)) return true;
+    return directStructChildren(dict).some((c) => subtreeContainsFloat(c.dict, depth + 1));
+  }
+
+  /**
    * Finds an unambiguous position for `target` among `siblings` (a
    * container's own direct children, each with its own cached range) to
    * insert immediately after -- page-primary, MCID only as a same-page
@@ -510,10 +622,22 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * requirement is what keeps false positives near zero; this one real
    * boundary case is accepted as an undetected residual rather than
    * loosening the rule.
+   *
+   * A qualifying gap is still skipped (not accepted) when `isFloat` and
+   * isInlineOnlySplit says the two bracketing siblings are themselves
+   * fragments of one inline run (QC finding F-34) -- scanning continues
+   * past it rather than failing outright, in case a different, legitimate
+   * gap exists elsewhere in the same sibling list. `isFloat` (true only
+   * when the misplaced element's own subtree contains a /Figure or
+   * /Table, see subtreeContainsFloat) keeps this scoped to the shape it
+   * was actually confirmed on -- never declining an ordinary misplaced
+   * heading or paragraph's own, already-correct placement among a run of
+   * /Span siblings (real regression caught on T6).
    */
   function findAnchor(
-    siblings: Array<{ ref: PDFRef; range: SubtreeRange | null }>,
-    target: SubtreeRange
+    siblings: Array<{ ref: PDFRef; role?: string; range: SubtreeRange | null }>,
+    target: SubtreeRange,
+    isFloat: boolean,
   ): { afterRef: PDFRef } | null {
     for (let k = 0; k < siblings.length - 1; k++) {
       const before = siblings[k].range;
@@ -525,10 +649,31 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       const afterStartsAfterTarget = comparePositions(after.first, target.last) > 0;
 
       if (beforeEndsBeforeTarget && afterStartsAfterTarget) {
+        if (isFloat && isInlineOnlySplit(siblings[k].role, siblings[k + 1].role)) continue;
         return { afterRef: siblings[k].ref };
       }
     }
     return null;
+  }
+
+  /** Same adjacency test as findAnchor's own between-two check above,
+   *  without the role lookup or isInlineOnlySplit decline -- used by
+   *  afterInterruptedHost (QC finding F-34) to recognize that a host's own
+   *  direct children already bracket target, the exact shape findAnchor
+   *  itself would otherwise have accepted one level down. Deliberately
+   *  requires an ADJACENT (array-order-consecutive) pair, not independently
+   *  "some child ends before" and "some child starts after" -- those can be
+   *  satisfied by two different, non-adjacent children when a host's own
+   *  kids aren't listed in MCID order (see tryGeometricAnchor's own doc
+   *  comment for the confirmed real T1 shape this guards against). */
+  function hasAdjacentBracket(children: Array<{ range: SubtreeRange | null }>, target: SubtreeRange): boolean {
+    for (let k = 0; k < children.length - 1; k++) {
+      const before = children[k].range;
+      const after = children[k + 1].range;
+      if (!before || !after) continue;
+      if (comparePositions(before.last, target.first) < 0 && comparePositions(after.first, target.last) > 0) return true;
+    }
+    return false;
   }
 
   /** True when `inner` falls entirely inside `outer` on both page and MCID
@@ -584,17 +729,24 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * geometry contradicts the MCID inference), rather than splicing into a
    * visually wrong position -- confirmed empirically, not merely designed
    * for.
+   *
+   * Same isInlineOnlySplit skip as findAnchor above, gated by the same
+   * `isFloat` (QC finding F-34) -- this is the other of the two routes to
+   * a between-two-siblings acceptance, so it needs the identical guard or
+   * a float could still reach the same wrong position via this fallback
+   * alone.
    */
   function tryGeometricAnchor(
     containerRef: PDFRef,
-    children: Array<{ ref: PDFRef; range: SubtreeRange | null }>,
+    children: Array<{ ref: PDFRef; role?: string; range: SubtreeRange | null }>,
     target: SubtreeRange,
+    isFloat: boolean,
   ): { afterRef: PDFRef; spliceParent: PDFRef } | null {
     if (target.minPage !== target.maxPage) return null; // keep to the simple, common shape only
 
     const page = target.minPage;
     const onPage = children.filter(
-      (c): c is { ref: PDFRef; range: SubtreeRange } =>
+      (c): c is { ref: PDFRef; role?: string; range: SubtreeRange } =>
         !!c.range && c.range.minPage === page && c.range.maxPage === page,
     );
     if (onPage.length < 2) return null;
@@ -605,6 +757,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       const before = sorted[k].range;
       const after = sorted[k + 1].range;
       if (before.maxMcid < target.minMcid && after.minMcid > target.maxMcid) {
+        if (isFloat && isInlineOnlySplit(sorted[k].role, sorted[k + 1].role)) continue; // not a valid gap -- keep scanning
         if (foundAt !== -1) return null; // ambiguous -- more than one gap fits
         foundAt = k;
       }
@@ -679,6 +832,12 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * spliced into the /P itself. A list that offers no legal home at any
    * depth (every level from the target up to and including the whole /L
    * illegal) simply declines, same as any other undecidable shape here.
+   *
+   * `isFloat` (subtreeContainsFloat on the originally misplaced element,
+   * computed once by the caller) threads through unchanged at every depth
+   * and gates the F-34 inline-run checks in findAnchor, tryGeometricAnchor
+   * and afterInterruptedHost -- see subtreeContainsFloat's own doc comment
+   * for why this is scoped to float content only.
    */
   function findAnchorRecursive(
     containerRef: PDFRef,
@@ -686,12 +845,14 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     target: SubtreeRange,
     depth: number,
     misplacedRole: string,
+    isFloat: boolean,
   ): FloatInterruption["anchor"] {
     if (depth > 4) return null;
 
     const children = directStructChildren(containerDict).map(c => ({
       ref: c.ref,
       dict: c.dict,
+      role: nameStr(c.dict.get(PDFName.of('S'))),
       range: computeRange(c.ref, c.dict, null),
     }));
 
@@ -699,7 +860,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     const canSpliceHere = canHoldDirectly(containerRole, misplacedRole);
 
     if (canSpliceHere) {
-      const direct = findAnchor(children.map(c => ({ ref: c.ref, range: c.range })), target);
+      const direct = findAnchor(children.map(c => ({ ref: c.ref, role: c.role, range: c.range })), target, isFloat);
       if (direct) return { afterRef: direct.afterRef, spliceParent: containerRef };
     }
 
@@ -712,13 +873,13 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     }
     if (hostIndex === -1) {
       return canSpliceHere
-        ? tryGeometricAnchor(containerRef, children.map(c => ({ ref: c.ref, range: c.range })), target)
+        ? tryGeometricAnchor(containerRef, children.map(c => ({ ref: c.ref, role: c.role, range: c.range })), target, isFloat)
         : null;
     }
 
-    const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1, misplacedRole);
+    const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1, misplacedRole, isFloat);
     if (nested) return nested;
-    return canSpliceHere ? afterInterruptedHost(containerRef, children, hostIndex, target) : null;
+    return canSpliceHere ? afterInterruptedHost(containerRef, children, hostIndex, target, misplacedRole, isFloat) : null;
   }
 
   const results: FloatInterruption[] = [];
@@ -798,7 +959,8 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           // review finding on #924), which is reported as usual.
           const placementRange = anchoringRange(children[j].dict, target.range);
           const misplacedRole = nameStr(children[j].dict.get(PDFName.of('S'))) ?? 'Unknown';
-          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0, misplacedRole);
+          const isFloat = subtreeContainsFloat(children[j].dict);
+          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0, misplacedRole, isFloat);
           if (!anchor && isSettledAfterHost(i, j)) {
             claimed.add(j);
             continue;

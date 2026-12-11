@@ -314,6 +314,7 @@ model Job {
   jobCertifications        JobCertification[]
   epubReleaseEvents        JobEpubReleaseEvent[]
   epubBuilds               EpubBuild[]
+  figureAltEdits           FigureAltEdit[]
 
   @@index([tenantId])
   @@index([status])
@@ -3109,6 +3110,31 @@ model JobCertification {
 
   @@index([jobId])
   @@index([jobId, revokedAt])
+}
+
+/// Audit trail for PUT /pdf/:jobId/figures/:ref/alt (the certification
+/// reviewer's Figures panel) -- one row per edit, append-only. Exists
+/// because AiAnalysis rows for an already-applied, already-confirmed
+/// suggestion are pruned on re-audit (see pdf-ai-analysis.controller.ts's
+/// getAnalysis doc comment), so this is the only durable record of a
+/// human correcting an alt text post-apply.
+model FigureAltEdit {
+  id              String   @id @default(cuid())
+  jobId           String
+  job             Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  /// "{objNum}-{gen}" -- structure-tag-inventory.service.ts's elementId
+  /// convention, re-resolved fresh against the current file on every
+  /// request; not a persisted struct-tree identity of its own.
+  elementRef      String
+  pageNumber      Int
+  oldAlt          String?  @db.Text
+  newAlt          String   @db.Text
+  longDescription String?  @db.Text
+  editedById      String
+  editedAt        DateTime @default(now())
+
+  @@index([jobId])
+  @@index([jobId, elementRef])
 }
 
 /// Ninja-side remediation timing for a ComparisonTrial's job. Structural

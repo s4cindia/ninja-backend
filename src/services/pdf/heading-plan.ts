@@ -55,6 +55,15 @@ const MIN_CONTENTS_OPENERS = 2;
 const MIN_TAGGED_OPENERS = 2;
 const MIN_OUTLINE_OPENERS = 3;
 const MIN_LAYOUT_OPENERS = 3;
+/** A "Chapter N" numbering pattern must already be established on this many
+ *  matched chapters before an unmatched label+title pair gets promoted on
+ *  numbering alone (QC T1, chapters whose Contents wording diverges from
+ *  the printed title). */
+const MIN_LABELED_OPENERS_FOR_FALLBACK = 3;
+/** A second opener cluster outside the numbered-chapter range (front/back
+ *  matter) needs this many rows agreeing on size, unless the row is one of
+ *  FRONT_BACK_MATTER_WORDS below. */
+const MIN_FRONT_BACK_MATTER_CLUSTER = 2;
 /** Blocks from the top of a page considered for a layout opener (allows a
  *  running head or folio above it). */
 const LAYOUT_TOP_BLOCKS = 3;
@@ -71,6 +80,40 @@ const LABEL_NUMBER = `(?:\\d{1,3}|[ivxlcdm]{1,7}|${NUMBER_WORD})`;
 export const CHAPTER_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NUMBER}|\\d{1,3})\\s*[.:]?\\s*$`, 'i');
 /** The same label at the start of a longer text ("Chapter 3 Rivers", "3. Rivers"). */
 const LEADING_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NUMBER}|\\d{1,3})\\s*[.:\\u2014\\u2013-]?\\s+`, 'i');
+/** Same shape as CHAPTER_LABEL, but with the number itself captured --
+ *  anchored the same way, so the captured group can only ever be the
+ *  number, never a letter inside the label word itself (naively searching
+ *  "Chapter" for a bare roman numeral would match its own leading "C"). */
+const CHAPTER_LABEL_NUMBER = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+(${LABEL_NUMBER})|(\\d{1,3}))\\s*[.:]?\\s*$`, 'i');
+const NUMBER_WORDS = NUMBER_WORD.split('|');
+
+/** "iv" -> 4, "ix" -> 9. Null on anything that isn't a well-formed roman numeral. */
+function romanToNumber(token: string): number | null {
+  const values: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+  let total = 0;
+  let prevValue = 0;
+  for (const ch of token.toLowerCase().split('').reverse()) {
+    const value = values[ch];
+    if (value === undefined) return null;
+    total += value < prevValue ? -value : value;
+    prevValue = Math.max(prevValue, value);
+  }
+  return total > 0 ? total : null;
+}
+
+/** A chapter-number label's own number, however it's written ("Chapter 3"
+ *  -> 3, "Part IV" -> 4, "Lesson Nine" -> 9, "3" -> 3). Null when the text
+ *  isn't a CHAPTER_LABEL at all, or its number can't be parsed. */
+function parseLabelNumber(text: string): number | null {
+  const m = CHAPTER_LABEL_NUMBER.exec(text);
+  if (!m) return null;
+  const token = m[1] ?? m[2];
+  if (!token) return null;
+  if (/^\d+$/.test(token)) return parseInt(token, 10);
+  if (/^[ivxlcdm]+$/i.test(token)) return romanToNumber(token);
+  const idx = NUMBER_WORDS.indexOf(token.toLowerCase());
+  return idx >= 0 ? idx + 1 : null;
+}
 
 export type HeadingPlanSource = 'contents' | 'outline' | 'tagged-h1' | 'contents-layout' | 'layout' | 'none';
 
@@ -104,6 +147,13 @@ export interface HeadingPlan {
    *  leaves a publisher's outline alone and rebuilds only its own (QC Theme
    *  C3). Absent on plans stored before this field existed. */
   sourceHasOutline?: boolean;
+  /** Every outline/bookmark entry, anywhere in the tree (not just the top
+   *  level, unlike `openers`/`outlineTop`), read once from the ORIGINAL
+   *  upload -- never a bookmark Ninja generated itself (that would be
+   *  circular for rankStyleLevels, which matches a heading zone to its own
+   *  entry here to correct a style-only level). Absent on plans stored
+   *  before this field existed. */
+  outlineEntries?: OutlineTreeEntry[];
 }
 
 /** A run of same-size lines on one page, top to bottom in page order. */
@@ -126,6 +176,24 @@ export interface OutlineEntry {
   page: number;
 }
 
+/**
+ * One outline/bookmark entry, anywhere in the tree (top level or nested),
+ * enough to match a specific heading zone to its own bookmark: by
+ * normalized title (`key`, same convention as every other PlanEntry -- the
+ * raw title text itself is never carried past the read that builds this)
+ * first, and by page + device-space Y second. `y` is the destination's own
+ * "top" coordinate (PDF point space) when its destination type carries one
+ * (/XYZ, /FitH, /FitBH, /FitR); null for /Fit, /FitB, /FitV and /FitBV,
+ * which don't.
+ */
+export interface OutlineTreeEntry {
+  page: number;
+  /** 0 = top level. */
+  depth: number;
+  key: string;
+  y: number | null;
+}
+
 export interface PlanInput {
   bodyFontSize: number;
   /** Every page's blocks, in page order then top to bottom. */
@@ -146,6 +214,9 @@ export interface PlanInput {
   outlineTop?: OutlineEntry[];
   /** Whether the source has an outline at all (even one whose entries do not resolve to pages). */
   sourceHasOutline?: boolean;
+  /** Every outline/bookmark entry, across the WHOLE tree (not just the top
+   *  level, unlike outlineTop). */
+  outlineEntries?: OutlineTreeEntry[];
 }
 
 /** A chapter number or label fused onto the title in a key ("3rivers", "chapter3rivers"). */
@@ -172,7 +243,7 @@ export function headingKey(text: string): string {
 }
 
 /** The key as is, and without a fused leading chapter number or label. */
-function keyVariants(key: string): string[] {
+export function keyVariants(key: string): string[] {
   const bare = key.replace(LEADING_LABEL_KEY, '');
   return bare && bare !== key ? [key, bare] : [key];
 }
@@ -215,13 +286,34 @@ interface OpenerResult {
   labels: Array<{ page: number; text: string }>;
 }
 
+interface MatchedCandidate {
+  b: TextBlock;
+  i: number;
+}
+
+/** The CHAPTER_LABEL block directly before a matched candidate, on the same
+ *  page, when there is one. */
+function labelBeforeCandidate(input: PlanInput, m: MatchedCandidate): TextBlock | null {
+  const prev = input.blocks[m.i - 1];
+  return prev && prev.page === m.b.page && CHAPTER_LABEL.test(prev.text) ? prev : null;
+}
+
+/** Words that open or close a book outside its numbered chapters -- a
+ *  Contents row this generic only earns a second opener cluster (below) on
+ *  its own, without needing a second row the same size to corroborate it,
+ *  since it's never a numbered section heading within a chapter. */
+const FRONT_BACK_MATTER_WORDS = [
+  'conclusion', 'index', 'references', 'bibliography', 'glossary', 'appendix',
+  'preface', 'introduction', 'foreword', 'acknowledgments', 'acknowledgements', 'abouttheauthor',
+];
+
 /** (a) Contents rows matched, in order, to large blocks after the Contents. */
 function openersFromContents(input: PlanInput): OpenerResult | null {
   if (input.contentsRows.length < MIN_CONTENTS_ROWS) return null;
   const minSize = input.bodyFontSize * HEADING_MIN_RATIO;
   const indexed = input.blocks.map((b, i) => ({ b, i }));
   const candidates = indexed.filter(({ b }) => b.page > input.contentsLastPage && b.size >= minSize);
-  const matched: Array<{ b: TextBlock; i: number }> = [];
+  const matched: MatchedCandidate[] = [];
   let cursor = 0;
   for (const row of input.contentsRows) {
     const rowKey = strippedKey(row);
@@ -240,9 +332,106 @@ function openersFromContents(input: PlanInput): OpenerResult | null {
   if (chosen.length < MIN_CONTENTS_OPENERS) return null;
   const labels: OpenerResult['labels'] = [];
   for (const m of chosen) {
-    const prev = input.blocks[m.i - 1];
-    if (prev && prev.page === m.b.page && CHAPTER_LABEL.test(prev.text)) labels.push({ page: prev.page, text: prev.text });
+    const label = labelBeforeCandidate(input, m);
+    if (label) labels.push({ page: label.page, text: label.text });
   }
+
+  // A "Chapter N" label's own title sometimes never matches its Contents
+  // row at all -- the printed title and the Contents' own wording for it
+  // genuinely diverge (confirmed on a real title: as few as ZERO shared
+  // leading characters for some chapters, while every other chapter's row
+  // matches cleanly). Reachable only once the label-numbering pattern is
+  // well established (MIN_LABELED_OPENERS_FOR_FALLBACK already-matched
+  // chapters carry one) -- otherwise one coincidental "Chapter N"-shaped
+  // line elsewhere in the book could get promoted on no real evidence at
+  // all. A label whose own number continues the matched sequence (fills a
+  // gap, or sits one before/after its range) gets its title promoted the
+  // same way, and its label joins the exact same label+opener mechanism
+  // (planRenames/applyHeadingPlan's `kind: 'label'` -> mergeElementInto
+  // join, in heading-plan-writer.ts) the normally-matched chapters already
+  // go through -- nothing else downstream needs to know this one didn't
+  // come from a Contents-row match.
+  const numbered: Array<{ m: MatchedCandidate; label: TextBlock; n: number }> = [];
+  for (const m of chosen) {
+    const label = labelBeforeCandidate(input, m);
+    if (!label) continue;
+    const n = parseLabelNumber(label.text);
+    if (n !== null) numbered.push({ m, label, n });
+  }
+  if (numbered.length >= MIN_LABELED_OPENERS_FOR_FALLBACK) {
+    const matchedNumbers = new Set(numbered.map((x) => x.n));
+    const lo = Math.min(...matchedNumbers) - 1;
+    const hi = Math.max(...matchedNumbers) + 1;
+    const chosenIdx = new Set(chosen.map((m) => m.i));
+    for (let idx = 0; idx < input.blocks.length - 1; idx++) {
+      if (chosenIdx.has(idx) || chosenIdx.has(idx + 1)) continue;
+      const label = input.blocks[idx];
+      const title = input.blocks[idx + 1];
+      if (label.page !== title.page || label.page <= input.contentsLastPage) continue;
+      if (!CHAPTER_LABEL.test(label.text) || CHAPTER_LABEL.test(title.text)) continue;
+      if (title.size < maxSize * OPENER_SIZE_FRACTION) continue;
+      const n = parseLabelNumber(label.text);
+      if (n === null || matchedNumbers.has(n) || n < lo || n > hi) continue;
+      matchedNumbers.add(n);
+      chosen.push({ b: title, i: idx + 1 });
+      labels.push({ page: label.page, text: label.text });
+    }
+    chosen.sort((p, q) => p.i - q.i);
+  }
+
+  // Front/back matter outside the numbered-chapter range. A Contents row
+  // out there (a back-matter "Conclusion", a front-matter "Preface") can
+  // match its own body text cleanly and still get discarded above --
+  // OPENER_SIZE_FRACTION is relative to the single LARGEST matched size in
+  // the whole book, and a front/back-matter section head is routinely a
+  // size or two smaller than a numbered chapter title. A second, smaller
+  // cluster out there is accepted on its own evidence: either several of
+  // its rows agree on that size, or (even just one) it's a word that's
+  // reliably front/back matter, never a numbered section within a chapter.
+  {
+    const chosenIdx = new Set(chosen.map((m) => m.i));
+    // Bounded by NUMBERED chapters specifically, not by every already-
+    // chosen entry -- a chosen entry can itself already be an earlier,
+    // independently-matched front/back-matter heading (one big enough to
+    // clear the ordinary cutoff on its own), and using its index would
+    // wrongly fold a genuine back-matter candidate sitting between it and
+    // the numbered chapters into "within range" (real bug found on T1: a
+    // back-matter row between the last numbered chapter and a LATER,
+    // already-matched back-matter heading was being excluded from the
+    // fringe scan entirely, because the latter's own higher index was
+    // used as lastChapterIdx).
+    const numberedChosen = chosen.filter((m) => labelBeforeCandidate(input, m) !== null);
+    const hasNumberedRange = numberedChosen.length > 0;
+    const firstChapterIdx = hasNumberedRange ? Math.min(...numberedChosen.map((m) => m.i)) : 0;
+    const lastChapterIdx = hasNumberedRange ? Math.max(...numberedChosen.map((m) => m.i)) : -1;
+    // Every chapter but the last has its own trailing (unchosen, smaller)
+    // matches naturally bounded on the far side by the NEXT chapter's own
+    // title index -- already excluded, since that's still inside
+    // [firstChapterIdx, lastChapterIdx]. The LAST chapter has no next
+    // title to bound it, so its own trailing matches spill past
+    // lastChapterIdx into this same fringe. A recurring size already
+    // established INSIDE the chapter range (e.g. every chapter's own
+    // "Measuring X"-style subsection) is what that spillover looks like;
+    // it only lends a RECOGNIZED front/back-matter word its own
+    // promotion below, never an ordinary trailing subsection that merely
+    // happens to share the size.
+    const withinRange = hasNumberedRange ? matched.filter((m) => m.i >= firstChapterIdx && m.i <= lastChapterIdx) : [];
+    const isWithinRangeSize = (size: number) => withinRange.some((m) => Math.abs(m.b.size - size) <= SIZE_TOLERANCE_PT);
+    const fringe = matched.filter((m) => !chosenIdx.has(m.i) && (!hasNumberedRange || m.i < firstChapterIdx || m.i > lastChapterIdx));
+    for (const cluster of clusterSizes(fringe, (m) => m.b.size)) {
+      const knownWordMembers = cluster.filter((m) => FRONT_BACK_MATTER_WORDS.some((w) => keysMatch(w, strippedKey(m.b.text))));
+      const toAdd = isWithinRangeSize(cluster[0].b.size)
+        ? knownWordMembers
+        : cluster.length >= MIN_FRONT_BACK_MATTER_CLUSTER || knownWordMembers.length > 0 ? cluster : [];
+      for (const m of toAdd) {
+        chosen.push(m);
+        const label = labelBeforeCandidate(input, m);
+        if (label) labels.push({ page: label.page, text: label.text });
+      }
+    }
+    chosen.sort((p, q) => p.i - q.i);
+  }
+
   return { openers: chosen.map((m) => ({ page: m.b.page, text: m.b.text, size: m.b.size })), labels };
 }
 
@@ -423,6 +612,7 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
     })),
     sizeLevels: buildSizeLevels(input, others, openerFontSize),
     sourceHasOutline: input.sourceHasOutline ?? (input.outlineTop?.length ?? 0) > 0,
+    outlineEntries: input.outlineEntries,
   };
 }
 

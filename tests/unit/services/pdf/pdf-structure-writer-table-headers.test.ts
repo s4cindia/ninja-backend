@@ -237,30 +237,36 @@ describe('PdfStructureWriterService.fixSimpleTableHeaders mode-based row skip', 
     expect(tagsOfRow(doc, tableRef, 2)).toEqual(['/TH', '/TH', '/TH']);
   });
 
-  it('fails cleanly when the table\'s typical row shape only appears AFTER the leading-row-skip bound', async () => {
-    // Rows 0-3 are each a distinct, one-off cell count; the real majority
-    // shape (5 cells) only starts repeating at row 4, past
-    // MAX_LEADING_ROWS_TO_SKIP -- none of the first 4 rows match the true
-    // mode, so this correctly fails rather than guessing at one of them.
+  it('fails cleanly when the table\'s true (widest) column count only appears AFTER the leading-row-skip bound', async () => {
+    // Rows 0-3 are each a distinct, strictly increasing width; the table's
+    // true column count (5, its widest row) only starts repeating at row
+    // 4, past MAX_LEADING_ROWS_TO_SKIP -- none of the first 4 rows reach
+    // that width, so this correctly fails rather than guessing at one of
+    // them.
     const { doc } = await buildDocWithRows([1, 2, 3, 4, 5, 5, 5]);
 
     const results = pdfStructureWriterService.fixSimpleTableHeaders(doc, [issueFor('table_p1_0')]);
 
     expect(results[0].success).toBe(false);
-    expect(results[0].error).toMatch(/typical/);
+    expect(results[0].error).toMatch(/full \(span-adjusted\) column width/);
   });
 
-  it('fails cleanly rather than guessing when two row-cell-counts are tied for most common (modeOf ambiguity)', async () => {
-    // CodeRabbit finding on PR #560, confirmed real: [1,1,3,3] used to
-    // resolve the tie in favor of the FIRST-seen count (1), which for this
-    // shape means promoting the leading caption/short row instead of the
-    // equally-likely-real 3-cell row that appears just as often.
-    const { doc } = await buildDocWithRows([1, 1, 3, 3]);
+  it('picks the row matching the table\'s true (widest) column count, not whichever width is most frequent', async () => {
+    // [1,1,3,3]: under the OLD modal-cell-count picker (CodeRabbit finding
+    // on PR #560), 1 and 3 are tied for most frequent, so it refused to
+    // guess. The span-adjusted picker asks a different, unambiguous
+    // question instead -- the table's true column count is its widest row
+    // (3, with no colSpan anywhere here, same as raw cell count) -- so row
+    // 2 (the first row within the leading window reaching that width) is
+    // the correct, non-arbitrary pick, not a guess between two equally
+    // likely shapes.
+    const { doc, tableRef } = await buildDocWithRows([1, 1, 3, 3]);
 
     const results = pdfStructureWriterService.fixSimpleTableHeaders(doc, [issueFor('table_p1_0')]);
 
-    expect(results[0].success).toBe(false);
-    expect(results[0].error).toMatch(/typical/);
+    expect(results[0].success).toBe(true);
+    expect(results[0].after).toContain('at row 2');
+    expect(tagsOfRow(doc, tableRef, 2)).toEqual(['/TH', '/TH', '/TH']);
   });
 
   it('preserves true document order for a Table -> [THead, TBody] shape, finding the header inside THead rather than a TBody row', async () => {

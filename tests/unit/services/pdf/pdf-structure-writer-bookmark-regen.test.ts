@@ -160,6 +160,24 @@ describe('PdfStructureWriterService.regenerateGenericBookmarkTitles', () => {
     expect(titleOf(doc, bookmarkRef)).toBe('Section p.1');
   });
 
+  it('does not duplicate a same-page neighbor\'s title onto a generic-shaped-but-real heading (QC T1: undercounting the page broke the ambiguous-page bail)', async () => {
+    const doc = await buildDocWithHeadings(1, [
+      { pageIndex: 0, actualText: 'Section 3' },
+      { pageIndex: 0, actualText: 'Risk Mitigation Strategies' },
+    ]);
+    const genericBookmark = addBookmark(doc, 'Section p.1', 0);
+    const realBookmark = addBookmark(doc, 'Risk Mitigation Strategies', 0);
+
+    const result = await pdfStructureWriterService.regenerateGenericBookmarkTitles(doc, fakeParsedPdf());
+
+    // Two real-text headings share the page (one of them just happens to
+    // also be generic-shaped) -- still ambiguous, still no Y to
+    // disambiguate: bail on both, exactly as with two ordinary headings.
+    expect(result.updated).toBe(0);
+    expect(titleOf(doc, genericBookmark)).toBe('Section p.1');
+    expect(titleOf(doc, realBookmark)).toBe('Risk Mitigation Strategies');
+  });
+
   it('regenerates nested (child) bookmark titles too, not just top-level ones', async () => {
     const doc = await buildDocWithHeadings(2, [
       { pageIndex: 0, actualText: 'Part One' },

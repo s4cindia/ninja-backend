@@ -19,7 +19,7 @@ import { applyHeadingPlan, planRenames, rankStyleLevels, fontForMcid, type Headi
 import { buildHeadingPlanFromBuffer } from '../../../../src/services/pdf/heading-plan-store';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { findHeadingsInParagraphs } from '../../../../src/services/pdf/heading-in-paragraph';
-import type { HeadingPlan } from '../../../../src/services/pdf/heading-plan';
+import type { HeadingPlan, OutlineTreeEntry } from '../../../../src/services/pdf/heading-plan';
 
 const W = 432;
 const H = 648;
@@ -479,6 +479,87 @@ describe('rankStyleLevels: levels from heading style for an untagged source', ()
   });
 });
 
+describe('rankStyleLevels: a matching source-outline entry overrides the style guess (QC T5)', () => {
+  const st = (size: number): HeadingStyle => ({ size, bold: true, caps: false, family: 'Sans' });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+  const oe = (page: number, key: string, depth: number): OutlineTreeEntry => ({ page, key, depth, y: null });
+
+  it('clamps a style-ranked level down to match its OWN matched entry\'s outline depth', () => {
+    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14))];
+    expect(rankStyleLevels([1], entries, 1)).toEqual([2, 3]);
+    // 'b' has its own outline entry, two levels deeper (depth 3, H4) than
+    // the style ranking alone would give it (H3): the outline wins. 'a' has
+    // no outline entry and no calibrated tier shallower than its own (it IS
+    // the shallowest tier in this chapter), so it has no anchor to inherit
+    // from: it falls straight to the chapter's only ceiling, one past the
+    // deepest level anything in the chapter actually matched (H4 -> H5).
+    const levels = rankStyleLevels([1], entries, 1, [oe(3, 'b', 3)]);
+    expect(levels).toEqual([5, 4]);
+  });
+
+  it('leaves a style-ranked level unchanged when its matched entry already agrees', () => {
+    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14))];
+    // Style ranking alone gives 'b' H3; its own outline entry agrees (depth
+    // 2 -> H3). 'a' still has no anchor of its own (nothing shallower than
+    // its tier is calibrated), so it caps at one past 'b''s matched level.
+    const levels = rankStyleLevels([1], entries, 1, [oe(3, 'b', 2)]);
+    expect(levels).toEqual([4, 3]);
+  });
+
+  it('falls back to pure style ranking when no entry matches any zone', () => {
+    const entries = [e(2, 'a', st(16)), e(3, 'b', st(14)), e(4, 'c', st(12))];
+    const withUnrelatedOutline = rankStyleLevels([1], entries, 1, [oe(500, 'zzz', 0)]);
+    expect(withUnrelatedOutline).toEqual(rankStyleLevels([1], entries, 1));
+    expect(withUnrelatedOutline).toEqual([2, 3, 4]);
+  });
+
+  it('matches each zone to its own entry, not the page\'s shallowest depth (no flattening of a section plus its subsections)', () => {
+    const entries = [e(5, 'section', st(16)), e(5, 'subone', st(14)), e(5, 'subtwo', st(14))];
+    const outline = [oe(5, 'section', 1), oe(5, 'subone', 2), oe(5, 'subtwo', 2)];
+    const levels = rankStyleLevels([1], entries, 1, outline);
+    // The section stays shallower than its two subsections (not all three
+    // flattened to depth 1's level, the bug a page-level version of this
+    // fix had); the two subsections share a level with each other.
+    expect(levels[0]).toBeLessThan(levels[1]);
+    expect(levels[1]).toBe(levels[2]);
+    expect(new Set(levels).size).toBe(2);
+  });
+
+  it('keeps an unmatched heading at its tier\'s level even when a later, different-tier heading matches deeper', () => {
+    // 'sibling' shares 'topic''s own style/tier and has no outline entry of
+    // its own; 'detail' is a smaller, different tier, matched two levels
+    // deeper, and comes LATER in the document. Levelling is purely a
+    // function of tier membership now, not document order: 'sibling' stays
+    // at 'topic''s own level regardless of what 'detail' matches to later.
+    const entries = [e(2, 'topic', st(16)), e(3, 'sibling', st(16)), e(4, 'detail', st(12))];
+    const outline = [oe(2, 'topic', 1), oe(4, 'detail', 3)];
+    const levels = rankStyleLevels([1], entries, 1, outline);
+    expect(levels[1]).toBe(levels[0]);
+    expect(levels[2]).toBeGreaterThan(levels[1]);
+  });
+
+  it('caps a whole stack of unmatched tiers at the same ceiling instead of letting them increment layer by layer', () => {
+    const entries = [
+      e(2, 'top', st(20)),   // tier0, matched -> H2: the only outline evidence in the chapter
+      e(3, 'mid1', st(16)),  // tier1, unmatched
+      e(3, 'mid2', st(14)),  // tier2, unmatched
+      e(3, 'mid3', st(12)),  // tier3, unmatched
+      e(3, 'mid4', st(10)),  // tier4, unmatched
+    ];
+    const outline = [oe(2, 'top', 1)];
+    const levels = rankStyleLevels([1], entries, 1, outline);
+    expect(levels[0]).toBe(2);
+    // None of the four smaller, unmatched tiers has any evidence of its
+    // own, nor a calibrated tier directly above it once the other unmatched
+    // tiers in between are skipped (not chained through): all four land on
+    // the same deepest-evidenced-level+1 ceiling, not an incrementing chain
+    // (which would have given them H3, H4, H5, H6).
+    const unmatchedLevels = levels.slice(1);
+    expect(new Set(unmatchedLevels).size).toBe(1);
+    expect(unmatchedLevels[0]).toBe(3);
+  });
+});
+
 describe('fontForMcid', () => {
   it('takes the first Tf inside the marked content', () => {
     expect(fontForMcid('/F1 10 Tf /H2 <</MCID 3>> BDC BT /F7 12 Tf (x) Tj ET EMC', 3)).toBe('F7');
@@ -503,6 +584,11 @@ describe('rankStyleLevels: a banner label in another family', () => {
       e(4, 'item', st(11, true, 'Sans')),
       e(5, 'more', st(12, true, 'Sans')),
     ], 1);
+    // No outline entries at all here, so this chapter has no outline
+    // evidence whatsoever: every zone in it gets exactly the original,
+    // pre-outline style-only level (document-order nesting under the
+    // nearest preceding higher-ranked style) -- unaffected by tiers or
+    // calibration, since there's none to have.
     expect(levels).toEqual([2, 3, 3, 4, 3]);
   });
 
