@@ -363,6 +363,171 @@ describe('findFloatInterruptions', () => {
     });
   });
 
+  // #1026 follow-up (2026-12-11): a float stuck inside a /L that offers no
+  // legal anchor at any depth inside it (the shape the F-34 tests above
+  // decline outright) now escapes to a new, legal position immediately
+  // BEFORE the whole list, in the list's own parent, instead of declining.
+  // Confirmed real on T1 (whole-book proof): the declined float was
+  // landing 10 pages from its own content; it now lands right next to it.
+  describe('escapes before an otherwise-undecidable list instead of declining (#1026 follow-up)', () => {
+    it('places a float immediately before the list when nothing inside it offers a legal anchor', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(doc, 1, '/TX <</MCID 0>> BDC (preceding content)Tj EMC\n/Span <</MCID 1>> BDC (the unbreak-)Tj EMC\n');
+      writePageContent(
+        doc,
+        2,
+        '/Figure <</MCID 2>> BDC (fig)Tj EMC\n' +
+        '/Span <</MCID 3>> BDC (able widgets)Tj EMC\n' +
+        '/TX <</MCID 4>> BDC (sibling LI content)Tj EMC\n'
+      );
+
+      // Same undecidable shape as the F-34 "declines ... (#1020 follow-up)"
+      // test above (hyphenated word split across the page break) -- nothing
+      // legal for the float to splice between at any depth inside the list.
+      const span1 = makeLeaf(doc, 'Span', page1.ref, 1);
+      const span2 = makeLeaf(doc, 'Span', page2.ref, 3);
+      const lbodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([span1, span2]) }));
+      const targetLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyRef }));
+
+      const siblingLiContent = makeLeaf(doc, 'TX', page2.ref, 4);
+      const siblingLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: siblingLiContent }));
+
+      const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([targetLI, siblingLI]) }));
+
+      // A preceding sibling of the list, under a shared, multi-page
+      // container that legally holds both -- the position
+      // beforeListFallback places the float immediately after.
+      const preceding = makeLeaf(doc, 'TX', page1.ref, 0);
+      const containerRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([preceding, listRef]) }));
+
+      const figureInner = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page2.ref, K: PDFNumber.of(2) }));
+      const misplaced = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figureInner }));
+
+      const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([containerRef, misplaced]) }));
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      const results = findFloatInterruptions(doc);
+
+      expect(results).toHaveLength(1);
+      expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
+      expect(results[0].anchor).not.toBeNull();
+      expect(results[0].anchor!.mode).toBe('before-list');
+      expect(results[0].anchor!.afterRef.objectNumber).toBe(preceding.objectNumber);
+      expect(results[0].anchor!.spliceParent.objectNumber).toBe(containerRef.objectNumber);
+    });
+
+    it('does not re-flag a float that already sits immediately before the list (idempotent, no oscillation)', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(doc, 1, '/TX <</MCID 0>> BDC (preceding content)Tj EMC\n/Span <</MCID 1>> BDC (the unbreak-)Tj EMC\n');
+      writePageContent(
+        doc,
+        2,
+        '/Figure <</MCID 2>> BDC (fig)Tj EMC\n' +
+        '/Span <</MCID 3>> BDC (able widgets)Tj EMC\n' +
+        '/TX <</MCID 4>> BDC (sibling LI content)Tj EMC\n'
+      );
+
+      const span1 = makeLeaf(doc, 'Span', page1.ref, 1);
+      const span2 = makeLeaf(doc, 'Span', page2.ref, 3);
+      const lbodyRef = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([span1, span2]) }));
+      const targetLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyRef }));
+      const siblingLiContent = makeLeaf(doc, 'TX', page2.ref, 4);
+      const siblingLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: siblingLiContent }));
+      const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([targetLI, siblingLI]) }));
+
+      const preceding = makeLeaf(doc, 'TX', page1.ref, 0);
+      const figureInner = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page2.ref, K: PDFNumber.of(2) }));
+      const alreadyPlaced = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figureInner }));
+
+      // Float already sits exactly where beforeListFallback would place
+      // it: containerRef's own direct child, immediately before the list
+      // -- a fresh scan over this (the state right after the fix applied)
+      // must not report it as still needing to move.
+      const containerRef = doc.context.register(
+        doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([preceding, alreadyPlaced, listRef]) }),
+      );
+
+      const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: containerRef }));
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      expect(findFloatInterruptions(doc)).toHaveLength(0);
+    });
+
+    it('places two floats escaping the same list from one scan, each with the matching content-order position (batching)', async () => {
+      const doc = await PDFDocument.create();
+      const page1 = doc.addPage([400, 600]);
+      const page2 = doc.addPage([400, 600]);
+      writePageContent(doc, 1, '/TX <</MCID 0>> BDC (preceding)Tj EMC\n');
+      writePageContent(
+        doc,
+        2,
+        '/Span <</MCID 1>> BDC (a1)Tj EMC\n' +
+        '/Figure <</MCID 2>> BDC (figA)Tj EMC\n' +
+        '/Span <</MCID 3>> BDC (a2)Tj EMC\n' +
+        '/Span <</MCID 4>> BDC (b1)Tj EMC\n' +
+        '/Figure <</MCID 5>> BDC (figB)Tj EMC\n' +
+        '/Span <</MCID 6>> BDC (b2)Tj EMC\n'
+      );
+
+      // Each LI's own LBody wraps TWO separate /Span children, with its
+      // float's MCID falling between them -- same "nothing legal at any
+      // depth" hyphenation shape as the single-float test above (a single
+      // /Span with its own two straddling MCIDs would instead be the F-24
+      // "carved out of one host's own content" shape afterInterruptedHost
+      // already resolves -- tried first while writing this test, and a
+      // real reminder why that distinction matters).
+      const spanA1 = makeLeaf(doc, 'Span', page2.ref, 1);
+      const spanA2 = makeLeaf(doc, 'Span', page2.ref, 3);
+      const lbodyA = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([spanA1, spanA2]) }));
+      const liA = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyA }));
+
+      const spanB1 = makeLeaf(doc, 'Span', page2.ref, 4);
+      const spanB2 = makeLeaf(doc, 'Span', page2.ref, 6);
+      const lbodyB = doc.context.register(doc.context.obj({ S: PDFName.of('LBody'), K: doc.context.obj([spanB1, spanB2]) }));
+      const liB = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: lbodyB }));
+
+      const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([liA, liB]) }));
+
+      const preceding = makeLeaf(doc, 'TX', page1.ref, 0);
+      const containerRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([preceding, listRef]) }));
+
+      const figA = makeLeaf(doc, 'Figure', page2.ref, 2);
+      const misplacedA = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figA }));
+      const figB = makeLeaf(doc, 'Figure', page2.ref, 5);
+      const misplacedB = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: figB }));
+
+      const rootRef = doc.context.register(
+        doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([containerRef, misplacedA, misplacedB]) }),
+      );
+      const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
+
+      const results = findFloatInterruptions(doc);
+
+      expect(results).toHaveLength(2);
+      for (const r of results) {
+        expect(r.anchor).not.toBeNull();
+        expect(r.anchor!.mode).toBe('before-list');
+        expect(r.anchor!.afterRef.objectNumber).toBe(preceding.objectNumber);
+        expect(r.anchor!.spliceParent.objectNumber).toBe(containerRef.objectNumber);
+      }
+      // Both resolve to the SAME anchor point -- floatInsertionAnchor
+      // (reading-order-float-batch.ts) is what keeps a shared batch from
+      // colliding there, stepping the later-content float past the
+      // earlier one by each float's own `first` position, exactly as it
+      // already does for afterInterruptedHost's shared anchors.
+      const byObj = new Map(results.map((r) => [r.misplacedRef.objectNumber, r]));
+      expect(byObj.get(misplacedA.objectNumber)!.first).toEqual([2, 2]);
+      expect(byObj.get(misplacedB.objectNumber)!.first).toEqual([2, 5]);
+    });
+  });
+
   // Confirmed real on T2/T3/T6 (QC follow-up, 2026-12-09): a heading landed
   // nested inside a /P because this exact recursion offered it as a legal
   // spliceParent with no role check at all. See heading-in-paragraph.ts's
