@@ -85,15 +85,34 @@
  * siblings split (findAnchor) or its MCID-resorted fallback
  * (tryGeometricAnchor) is never accepted when BOTH bracketing siblings are
  * themselves inline-only types (PDF32000 Table 332 -- Span, Quote, etc, see
- * isInlineOnlySplit). Confirmed real on T1: a /Sect wrapping Figure 6.2 (with
- * its own Alt and Caption) was spliced directly into an /LBody's own /K,
- * between two /Span siblings that are the two literal halves of a word
- * split by hyphenation across a page break -- a screen reader read the
+ * isInlineOnlySplit). Confirmed real on T1: a /Sect wrapping a floated
+ * figure on the title's list page (with its own Alt and Caption) was
+ * spliced directly into an /LBody's own /K, between two /Span siblings that
+ * are the two literal halves of a word split by hyphenation across a page
+ * break -- a screen reader read the
  * figure's own announcement out in the middle of that one word. Two /Span
  * (or other inline-only) siblings are never independently a paragraph-level
  * unit a float may safely sit between; declining there falls through to
  * afterInterruptedHost one level up, which places the float after the
  * whole enclosing block (the /LBody, /LI or /P) instead of inside it.
+ *
+ * A third exception, added for the #1020 follow-up (2026-12-11): that same
+ * fallback can itself land ILLEGALLY when it climbs as far as an /LI --
+ * canHoldDirectly previously had no restriction there, so the floated
+ * figure's /Sect above ended up spliced directly into the /LI, right after
+ * its own /LBody, which is exactly the shape measure.py's li_illegal_children flags
+ * and list-structure-legality.ts's own header describes as illegal (an /LI
+ * may only hold /Lbl or /LBody). With the new /L, /LI, /TR whitelist below,
+ * canSpliceHere is false at that level, so afterInterruptedHost's own
+ * canHoldDirectly check (see its F-34 kidsSurround gate) correctly declines
+ * there too. Confirmed real on T1 (whole-book proof, 2026-12-11): this
+ * specific instance has no legal anchor at ANY depth (the /LBody's own
+ * direct children are all /Span, so isInlineOnlySplit blocks a split there
+ * too) and correctly declines outright -- same "bail rather than guess"
+ * outcome as a /P with no legal split, not a guaranteed resolution one
+ * level deeper. Where a list genuinely does offer a legal destination
+ * somewhere inside it, the recursive search still finds it same as always;
+ * this exception only ever removes an illegal one, never adds a new path.
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
@@ -183,6 +202,24 @@ const MAX_FURNITURE_PROBE = 3;
 const INLINE_STRUCT_TYPES = new Set(['Span', 'Quote', 'Note', 'Reference', 'BibEntry', 'Code', 'Link', 'Annot']);
 const INLINE_ONLY_CONTAINER_TYPES = new Set(['P', ...INLINE_STRUCT_TYPES]);
 
+// ISO 32000-1 14.8.4.3.3 (lists) and Table 337 (table rows), and Acrobat's
+// own "List items"/"Lists"/"Table rows" rules: unlike an inline-only
+// container (which rejects only non-inline content), these three roles each
+// have a short, fixed whitelist of legal direct children and reject
+// EVERYTHING else -- confirmed real on T1 (QC #1020 follow-up,
+// 2026-12-11): with no check at all, findAnchorRecursive (and, after F-34,
+// afterInterruptedHost's own kidsSurround fallback) previously spliced a
+// misplaced /Sect (wrapping a floated /Figure) directly into an /LI's own
+// /K, right after its /LBody, producing exactly the illegal shape
+// list-structure-legality.ts's own header describes (measure.py's
+// li_illegal_children). A /TR holding only /TD/TH is the same shape for
+// table rows, not yet seen misplaced into but declined the same way.
+const LEGAL_CHILDREN_BY_ROLE: Readonly<Record<string, ReadonlySet<string>>> = {
+  L: new Set(['LI', 'L', 'Caption']),
+  LI: new Set(['Lbl', 'LBody']),
+  TR: new Set(['TD', 'TH']),
+};
+
 /** Struct roles treated as a "float" for isInlineOnlySplit/kidsSurround
  *  below (QC finding F-34) -- see subtreeContainsFloat's own doc comment
  *  for why this is deliberately narrow. */
@@ -190,14 +227,18 @@ const FLOAT_ROLES = new Set(['Figure', 'Table']);
 
 /** True when a struct element tagged `containerRole` may legally hold one
  *  tagged `childRole` as a direct struct-element child. Conservative: only
- *  declines the one confirmed-bad shape (an inline-only container, e.g.
- *  /P, holding non-inline content); every other container role is assumed
- *  able to hold anything, since this function relocates many different
- *  roles (Story/Figure/TX/H2/TXL per this file's own header) and a full
+ *  declines the confirmed-bad shapes above (an inline-only container, e.g.
+ *  /P, holding non-inline content; or /L, /LI, /TR holding anything outside
+ *  their own fixed whitelist); every other container role is assumed able
+ *  to hold anything, since this function relocates many different roles
+ *  (Story/Figure/TX/H2/TXL per this file's own header) and a full
  *  containment matrix for every PDF32000 role pair is well beyond what any
  *  real instance so far has required. */
 function canHoldDirectly(containerRole: string | undefined, childRole: string): boolean {
-  if (!containerRole || !INLINE_ONLY_CONTAINER_TYPES.has(containerRole)) return true;
+  if (!containerRole) return true;
+  const whitelist = LEGAL_CHILDREN_BY_ROLE[containerRole];
+  if (whitelist) return whitelist.has(childRole);
+  if (!INLINE_ONLY_CONTAINER_TYPES.has(containerRole)) return true;
   return INLINE_STRUCT_TYPES.has(childRole);
 }
 
@@ -773,9 +814,10 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * Confirmed real and necessary on T1.pdf:
    * every one of its 24 currently-reconfirmed float interruptions declined
    * at the single-level findAnchor check, and every one of those is nested
-   * exactly one level deep (e.g. inside one specific /LI of an /L list, or
-   * one /TX of a /TX run) with a clean between-two-siblings split point
-   * available at that next level down -- not a hypothetical shape.
+   * exactly one level deep (e.g. inside one specific /TX of a /TX run, or --
+   * before canHoldDirectly's /L, /LI, /TR whitelist, see below -- one
+   * specific /LI of an /L list) with a clean between-two-siblings split
+   * point available at that next level down -- not a hypothetical shape.
    *
    * Depth-bounded (not unbounded) as a defensive bound against a malformed
    * or cyclic tree, matching this file's own established convention
@@ -784,16 +826,19 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * resolves at depth 1.
    *
    * `misplacedRole` gates every splice point this function can return
-   * against canHoldDirectly: a /P (or other inline-only container) is never
-   * offered as a spliceParent for non-inline content, regardless of which
-   * of the three strategies below (a direct between-two-siblings split,
+   * against canHoldDirectly: a /P (or other inline-only container), or an
+   * /L/LI/TR outside their own fixed whitelist, is never offered as a
+   * spliceParent for illegal content, regardless of which of the three
+   * strategies below (a direct between-two-siblings split,
    * tryGeometricAnchor's fallback, or afterInterruptedHost one level up)
    * would otherwise have found one there. Recursing one level deeper into
    * `hostIndex` is still always tried even when THIS level is gated --
    * illegal here doesn't imply illegal everywhere -- so a nested /P inside
    * an otherwise-legal container correctly falls back to
    * afterInterruptedHost at the shallower, legal level instead of being
-   * spliced into the /P itself.
+   * spliced into the /P itself. A list that offers no legal home at any
+   * depth (every level from the target up to and including the whole /L
+   * illegal) simply declines, same as any other undecidable shape here.
    *
    * `isFloat` (subtreeContainsFloat on the originally misplaced element,
    * computed once by the caller) threads through unchanged at every depth

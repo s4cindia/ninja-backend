@@ -176,7 +176,7 @@ describe('findFloatInterruptions', () => {
     expect(results[0].anchor!.spliceParent.objectNumber).toBe(flowRef.objectNumber);
   });
 
-  it('finds an anchor one level deeper when the misplaced range is nested inside a single /LI of an /L list (the real, common T1 shape)', async () => {
+  it('finds an anchor one level deeper when the misplaced range is nested inside a single child of a generic multi-page container', async () => {
     const doc = await PDFDocument.create();
     const page1 = doc.addPage([400, 600]);
     const page2 = doc.addPage([400, 600]);
@@ -187,24 +187,28 @@ describe('findFloatInterruptions', () => {
       '/P <</MCID 1>> BDC (misplaced H4)Tj EMC\n' +
       '/P <</MCID 2>> BDC (y)Tj EMC\n'
     );
-    writePageContent(doc, 2, '/P <</MCID 3>> BDC (sibling LI content)Tj EMC\n');
+    writePageContent(doc, 2, '/P <</MCID 3>> BDC (sibling content)Tj EMC\n');
 
     const x = makeLeaf(doc, 'TX', page1.ref, 0);
     const y = makeLeaf(doc, 'TX', page1.ref, 2);
-    const targetLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: doc.context.obj([x, y]) }));
+    // Not /LI/L -- canHoldDirectly's own list whitelist covers that real
+    // shape separately (see the "escapes a list" tests below); /Sect here is
+    // just a generic, unrestricted container, so this test stays about
+    // recursion depth, not list legality.
+    const targetSect = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([x, y]) }));
 
-    const siblingLiContent = makeLeaf(doc, 'TX', page2.ref, 3);
-    const siblingLI = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: siblingLiContent }));
+    const siblingContent = makeLeaf(doc, 'TX', page2.ref, 3);
+    const siblingSect = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: siblingContent }));
 
-    // The /L itself is the top-level container -- multi-page (page1 via
-    // targetLI, page2 via siblingLI) so it directly qualifies as a
+    // The outer /Sect itself is the top-level container -- multi-page (page1
+    // via targetSect, page2 via siblingSect) so it directly qualifies as a
     // candidate container, no extra wrapper needed; matches the real shape
-    // ("container: /L obj1471 ... NESTED inside one direct child: /LI").
-    const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([targetLI, siblingLI]) }));
+    // ("container: /L obj1471 ... NESTED inside one direct child").
+    const groupRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([targetSect, siblingSect]) }));
 
     const misplaced = makeLeaf(doc, 'H4', page1.ref, 1);
 
-    const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([listRef, misplaced]) }));
+    const rootRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([groupRef, misplaced]) }));
     const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
@@ -212,14 +216,14 @@ describe('findFloatInterruptions', () => {
 
     expect(results).toHaveLength(1);
     expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
-    expect(results[0].containerRef.objectNumber).toBe(listRef.objectNumber);
+    expect(results[0].containerRef.objectNumber).toBe(groupRef.objectNumber);
     expect(results[0].anchor).not.toBeNull();
-    // The split point is only found one level down, inside targetLI's own
-    // children -- NOT among listRef's own direct children (targetLI vs.
-    // siblingLI), which is exactly the shape the old single-level findAnchor
+    // The split point is only found one level down, inside targetSect's own
+    // children -- NOT among groupRef's own direct children (targetSect vs.
+    // siblingSect), which is exactly the shape the old single-level findAnchor
     // could never resolve.
     expect(results[0].anchor!.afterRef.objectNumber).toBe(x.objectNumber);
-    expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetLI.objectNumber);
+    expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetSect.objectNumber);
   });
 
   // QC finding F-34 (2026-12-11, T1): a /Sect wrapping a Figure (with its
@@ -229,7 +233,7 @@ describe('findFloatInterruptions', () => {
   // between. isInlineOnlySplit declines the split there; afterInterruptedHost
   // one level up places the figure after the WHOLE /LBody instead.
   describe('declines a between-two-siblings split when both sides are themselves inline fragments (F-34)', () => {
-    it('places a figure after the whole /LBody instead of splicing it between the two halves of a hyphenated word broken across a page boundary', async () => {
+    it('declines rather than placing a figure after the /LBody when doing so would land illegally inside the /LI (#1020 follow-up)', async () => {
       const doc = await PDFDocument.create();
       const page1 = doc.addPage([400, 600]);
       const page2 = doc.addPage([400, 600]);
@@ -269,17 +273,21 @@ describe('findFloatInterruptions', () => {
 
       expect(results).toHaveLength(1);
       expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
-      expect(results[0].anchor).not.toBeNull();
-      // Declined at the /LBody level (both Span1/Span2 are inline
-      // fragments of one hyphenated word); falls back to
-      // afterInterruptedHost one level up, placing the figure after the
-      // WHOLE /LBody within its /LI, never inside it.
-      expect(results[0].anchor!.mode).toBe('after-interrupted-host');
-      expect(results[0].anchor!.afterRef.objectNumber).toBe(lbodyRef.objectNumber);
-      expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetLI.objectNumber);
+      // Declines outright now (#1020 follow-up, canHoldDirectly's /L, /LI,
+      // /TR whitelist, 2026-12-11): afterInterruptedHost's own attempt to
+      // land this after the /LBody, spliced into the /LI's own /K, is
+      // exactly the illegal shape measure.py's li_illegal_children flags
+      // (an /LI may only hold /Lbl or /LBody) -- confirmed real on T1 p85.
+      // Nothing else inside the list offers a legal home either (both
+      // Span1/Span2 are inline fragments of one hyphenated word, so
+      // isInlineOnlySplit declines the only other candidate split too), so
+      // this correctly declines rather than guessing a placement outside
+      // the list -- same "bail rather than guess" discipline as every
+      // other undecidable shape here.
+      expect(results[0].anchor).toBeNull();
     });
 
-    it('places a table after the whole /LBody when its anchor falls between two Span siblings there, even with no literal hyphen involved', async () => {
+    it('declines rather than placing a table after the /LBody when doing so would land illegally inside the /LI (#1020 follow-up)', async () => {
       const doc = await PDFDocument.create();
       const page1 = doc.addPage([400, 600]);
       const page2 = doc.addPage([400, 600]);
@@ -312,10 +320,9 @@ describe('findFloatInterruptions', () => {
 
       expect(results).toHaveLength(1);
       expect(results[0].misplacedRef.objectNumber).toBe(misplaced.objectNumber);
-      expect(results[0].anchor).not.toBeNull();
-      expect(results[0].anchor!.mode).toBe('after-interrupted-host');
-      expect(results[0].anchor!.afterRef.objectNumber).toBe(lbodyRef.objectNumber);
-      expect(results[0].anchor!.spliceParent.objectNumber).toBe(targetLI.objectNumber);
+      // Same decline as the figure/hyphenation case above -- see its own
+      // comment for why.
+      expect(results[0].anchor).toBeNull();
     });
 
     it('still splices directly between two ordinary (non-inline) paragraph-level siblings -- the gate is role-aware, not a blanket ban on every container', async () => {
@@ -454,11 +461,14 @@ describe('findFloatInterruptions', () => {
   // host's own 2 children are listed in an order that does NOT match their
   // own MCID order, so findAnchorRecursive's array-order "between two"
   // check can never bracket the target no matter how deep it recurses.
-  // Fixture shape below mirrors that exactly: hostLI's own children array
-  // is [A (MCID 10), B (MCID 5)] -- array-first but numerically LAST.
+  // Fixture shape below mirrors that exactly, including the /Lbl level --
+  // canHoldDirectly's /LI whitelist (Lbl/LBody only) means the geometric
+  // fallback can only ever run inside the /Lbl, never directly inside the
+  // /LI itself: hostLbl's own children array is [A (MCID 10), B (MCID 5)]
+  // -- array-first but numerically LAST.
   describe('tryGeometricAnchor fallback (MCID-sorted bracket + geometric confirmation)', () => {
     async function buildDoc(aY: number, bY: number, targetY: number): Promise<{
-      doc: PDFDocument; aRef: PDFRef; bRef: PDFRef; targetRef: PDFRef; hostLIRef: PDFRef;
+      doc: PDFDocument; aRef: PDFRef; bRef: PDFRef; targetRef: PDFRef; hostLblRef: PDFRef;
     }> {
       const doc = await PDFDocument.create();
       const page1 = doc.addPage([400, 800]);
@@ -474,7 +484,8 @@ describe('findFloatInterruptions', () => {
 
       const a = makeLeaf(doc, 'P', page1.ref, 10);
       const b = makeLeaf(doc, 'P', page1.ref, 5);
-      const hostLIRef = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: doc.context.obj([a, b]) }));
+      const hostLblRef = doc.context.register(doc.context.obj({ S: PDFName.of('Lbl'), K: doc.context.obj([a, b]) }));
+      const hostLIRef = doc.context.register(doc.context.obj({ S: PDFName.of('LI'), K: hostLblRef }));
       const siblingLeaf = makeLeaf(doc, 'P', page2.ref, 20);
       const flowRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([hostLIRef, siblingLeaf]) }));
 
@@ -484,20 +495,20 @@ describe('findFloatInterruptions', () => {
       const structRoot = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: rootRef }));
       doc.catalog.set(PDFName.of('StructTreeRoot'), structRoot);
 
-      return { doc, aRef: a, bRef: b, targetRef, hostLIRef };
+      return { doc, aRef: a, bRef: b, targetRef, hostLblRef };
     }
 
     it('finds a geometrically-confirmed anchor when the MCID-sorted bracket matches real on-page position', async () => {
       // B (MCID 5, drawn HIGH at y=600) ... Target (y=550) ... A (MCID 10, drawn LOW at y=500)
       // -- MCID order (B < target < A) matches real reading-order position.
-      const { doc, bRef, targetRef, hostLIRef } = await buildDoc(500, 600, 550);
+      const { doc, bRef, targetRef, hostLblRef } = await buildDoc(500, 600, 550);
 
       const results = findFloatInterruptions(doc);
       expect(results).toHaveLength(1);
       expect(results[0].misplacedRef.objectNumber).toBe(targetRef.objectNumber);
       expect(results[0].anchor).not.toBeNull();
       expect(results[0].anchor!.afterRef.objectNumber).toBe(bRef.objectNumber);
-      expect(results[0].anchor!.spliceParent.objectNumber).toBe(hostLIRef.objectNumber);
+      expect(results[0].anchor!.spliceParent.objectNumber).toBe(hostLblRef.objectNumber);
     });
 
     it('declines when the MCID-sorted bracket exists but real geometry contradicts it (the actual T1 shape)', async () => {
