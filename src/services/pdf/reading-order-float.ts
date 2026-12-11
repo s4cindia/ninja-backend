@@ -104,8 +104,14 @@
  * may only hold /Lbl or /LBody). With the new /L, /LI, /TR whitelist below,
  * canSpliceHere is false at that level, so afterInterruptedHost's own
  * canHoldDirectly check (see its F-34 kidsSurround gate) correctly declines
- * there too, and the recursive search instead resolves one level deeper,
- * inside the /LBody itself, where F-34's fallback was always meant to land.
+ * there too. Confirmed real on T1 (whole-book proof, 2026-12-11): this
+ * specific instance has no legal anchor at ANY depth (the /LBody's own
+ * direct children are all /Span, so isInlineOnlySplit blocks a split there
+ * too) and correctly declines outright -- same "bail rather than guess"
+ * outcome as a /P with no legal split, not a guaranteed resolution one
+ * level deeper. Where a list genuinely does offer a legal destination
+ * somewhere inside it, the recursive search still finds it same as always;
+ * this exception only ever removes an illegal one, never adds a new path.
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
