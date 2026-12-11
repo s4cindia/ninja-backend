@@ -37,6 +37,8 @@ interface Fixture {
   table: PDFDict;
   tableRef: PDFRef;
   cells: PDFDict[][];
+  /** The table's own existing Caption child's struct element, when opts.existingCaption was given. */
+  existingCaption?: PDFDict;
 }
 
 /** Builds one page with a caption P and a table, every cell's text in its own MCID. */
@@ -46,6 +48,8 @@ async function build(opts: {
   tableTag?: string;
   tableA?: 'inline-layout';
   cellA?: Record<string, Record<string, number>>; // "r,c" -> table attrs (e.g. ColSpan)
+  /** Gives the table itself a real Caption child (as its first /K entry) -- the F-16 Caption-move guard's "already has one" case. */
+  existingCaption?: string;
 }): Promise<Fixture> {
   const doc = await PDFDocument.create();
   const page = doc.addPage([400, 600]);
@@ -88,11 +92,22 @@ async function build(opts: {
     rowRefs.push(ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('TR'), Pg: pg, K: cellRefs })));
   });
 
-  const table = ctx.obj({ Type: 'StructElem', S: PDFName.of(opts.tableTag ?? 'Table'), Pg: pg, K: rowRefs }) as PDFDict;
+  const tableKids: PDFRef[] = [];
+  let existingCaptionDict: PDFDict | undefined;
+  let existingCaptionRef: PDFRef | undefined;
+  if (opts.existingCaption) {
+    existingCaptionDict = ctx.obj({ Type: 'StructElem', S: PDFName.of('Caption'), Pg: pg, K: PDFNumber.of(mcidText(opts.existingCaption)) }) as PDFDict;
+    existingCaptionRef = ctx.register(existingCaptionDict);
+    tableKids.push(existingCaptionRef);
+  }
+  tableKids.push(...rowRefs);
+
+  const table = ctx.obj({ Type: 'StructElem', S: PDFName.of(opts.tableTag ?? 'Table'), Pg: pg, K: tableKids }) as PDFDict;
   if (opts.tableA === 'inline-layout') {
     table.set(PDFName.of('A'), ctx.obj({ O: PDFName.of('Layout'), Placement: PDFName.of('Block') }));
   }
   const tableRef = ctx.register(table);
+  if (existingCaptionDict) existingCaptionDict.set(PDFName.of('P'), tableRef);
   // Single, non-array /K: the wrapper's only struct child is the table.
   docKids.push(ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('_No_paragraph_style_'), Pg: pg, K: tableRef })));
 
@@ -101,7 +116,7 @@ async function build(opts: {
   const root = ctx.register(ctx.obj({ Type: 'StructTreeRoot', K: docElem, RoleMap: roleMap }));
   doc.catalog.set(PDFName.of('StructTreeRoot'), root);
   writePageContent(doc, 1, content.join('\n'));
-  return { doc, table, tableRef, cells };
+  return { doc, table, tableRef, cells, existingCaption: existingCaptionDict };
 }
 
 const PROSE = [
@@ -269,7 +284,7 @@ describe('applyTrailingSourceNoteMove (F-16)', () => {
     expect(planTrailingSourceNoteMove(t)).toBeNull();
   });
 
-  it('moves a single-cell trailing note row out of the table into a P sibling placed right after it', async () => {
+  it('retags a single-cell trailing note row as the Table\'s own trailing Caption, when the table has none already', async () => {
     const rows = [...MATRIX, ['Adapted from a 2019 industry survey']];
     const { doc, table, tableRef, cells } = await build({ rows });
 
@@ -278,38 +293,38 @@ describe('applyTrailingSourceNoteMove (F-16)', () => {
 
     const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
     expect(result.success).toBe(true);
-    expect(result.after).toMatch(/P sibling/);
+    expect(result.after).toMatch(/Caption/);
 
-    // The TR is gone from the table -- 3 rows remain (header + 2 data rows).
+    // The TR is gone -- 3 rows remain (header + 2 data rows) -- but the
+    // Caption appended in its place keeps the table's own /K at 4 entries.
     const after = findStructTables(doc)[0];
     expect(after.rows).toHaveLength(3);
-    expect(table.get(PDFName.of('K'))).toBeInstanceOf(PDFArray);
-    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(3);
+    const tableK = table.get(PDFName.of('K'));
+    expect(tableK).toBeInstanceOf(PDFArray);
+    const tableKids = (tableK as PDFArray).asArray();
+    expect(tableKids).toHaveLength(4);
 
-    // The note cell itself became a /P, re-parented, /A dropped, and MCID untouched.
+    // The note cell itself became the Table's own last child: retagged
+    // Caption, re-parented to the TABLE (not its old parent), /A dropped,
+    // MCID untouched.
     const noteCell = cells[3][0];
-    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('P'));
+    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('Caption'));
     expect(noteCell.get(PDFName.of('A'))).toBeUndefined();
     expect(noteCell.get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+    expect(doc.context.lookup(tableKids[tableKids.length - 1] as PDFRef)).toBe(noteCell);
+    expect(noteCell.get(PDFName.of('P'))?.toString()).toBe(tableRef.toString());
 
-    // It sits immediately after the table in the table's own parent's /K,
-    // which was a bare scalar ref (the table's single-child wrapper) and
-    // is now promoted to a 2-entry array.
+    // Nothing was inserted into the table's own parent -- its /K stays the
+    // original bare scalar ref to the table, not promoted to an array.
     const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
     const docElem = doc.context.lookup(root.get(PDFName.of('K')) as PDFRef) as PDFDict;
     const docKids = (docElem.get(PDFName.of('K')) as PDFArray).asArray();
     const wrapperRef = docKids[docKids.length - 1] as PDFRef;
     const wrapper = doc.context.lookup(wrapperRef) as PDFDict;
-    const wrapperK = wrapper.get(PDFName.of('K'));
-    expect(wrapperK).toBeInstanceOf(PDFArray);
-    const wrapperKids = (wrapperK as PDFArray).asArray();
-    expect(wrapperKids).toHaveLength(2);
-    expect((wrapperKids[0] as PDFRef).objectNumber).toBe(tableRef.objectNumber);
-    expect(doc.context.lookup(wrapperKids[1] as PDFRef)).toBe(noteCell);
-    expect(noteCell.get(PDFName.of('P'))?.toString()).toBe(wrapperRef.toString());
+    expect(wrapper.get(PDFName.of('K'))).toEqual(tableRef);
   });
 
-  it('moves a lone full-width-cell trailing note row (with empty siblings) out of the table', async () => {
+  it('retags a lone full-width-cell trailing note row (with empty siblings) as the Table\'s own trailing Caption', async () => {
     const rows = [...MATRIX, ['Source: company records', '', '', '', '']];
     const { doc, table, tableRef, cells } = await build({ rows, cellA: { '3,0': { ColSpan: 5 } } });
 
@@ -318,14 +333,103 @@ describe('applyTrailingSourceNoteMove (F-16)', () => {
 
     const after = findStructTables(doc)[0];
     expect(after.rows).toHaveLength(3);
-    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(3);
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(4);
 
     const noteCell = cells[3][0];
-    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('P'));
+    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('Caption'));
+    expect(noteCell.get(PDFName.of('P'))?.toString()).toBe(tableRef.toString());
     // The row's other (always-empty) sibling cells are discarded with the TR.
     for (const empty of cells[3].slice(1)) {
       expect(findStructTables(doc)[0].rows.flat().includes(empty)).toBe(false);
     }
+  });
+
+  it('falls back to a P sibling placed right after the table when the table already has a Caption', async () => {
+    const rows = [...MATRIX, ['Adapted from a 2019 industry survey']];
+    const { doc, table, tableRef, cells, existingCaption } = await build({ rows, existingCaption: 'Existing table caption' });
+    expect(existingCaption).toBeDefined();
+
+    // The existing Caption is the table's first /K entry, ahead of the 4 rows.
+    expect((table.get(PDFName.of('K')) as PDFArray).size()).toBe(5);
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(true);
+    expect(result.after).toMatch(/P sibling/);
+
+    // The TR is gone, the existing Caption is untouched and still the
+    // table's first child -- the table's own /K now holds [Caption, 3 TRs].
+    const after = findStructTables(doc)[0];
+    expect(after.rows).toHaveLength(3);
+    const tableKids = (table.get(PDFName.of('K')) as PDFArray).asArray();
+    expect(tableKids).toHaveLength(4);
+    expect(doc.context.lookup(tableKids[0] as PDFRef)).toBe(existingCaption);
+    expect(existingCaption!.get(PDFName.of('S'))).toEqual(PDFName.of('Caption'));
+
+    // The note cell became a /P sibling placed right after the table in
+    // the table's own parent's /K, exactly the legacy (pre-Caption-move)
+    // behaviour -- never a second Caption on the same table.
+    const noteCell = cells[3][0];
+    expect(noteCell.get(PDFName.of('S'))).toEqual(PDFName.of('P'));
+    expect(noteCell.get(PDFName.of('A'))).toBeUndefined();
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+    const docElem = doc.context.lookup(root.get(PDFName.of('K')) as PDFRef) as PDFDict;
+    const docKids = (docElem.get(PDFName.of('K')) as PDFArray).asArray();
+    const wrapperRef = docKids[docKids.length - 1] as PDFRef;
+    const wrapper = doc.context.lookup(wrapperRef) as PDFDict;
+    const wrapperKids = (wrapper.get(PDFName.of('K')) as PDFArray).asArray();
+    expect(wrapperKids).toHaveLength(2);
+    expect((wrapperKids[0] as PDFRef).objectNumber).toBe(tableRef.objectNumber);
+    expect(doc.context.lookup(wrapperKids[1] as PDFRef)).toBe(noteCell);
+    expect(noteCell.get(PDFName.of('P'))?.toString()).toBe(wrapperRef.toString());
+  });
+
+  it('ParentTree still resolves (page, MCID) to the retagged element after the Caption move', async () => {
+    // Minimal, self-contained fixture with a real /ParentTree (the shared
+    // build() helper above never constructs one) -- same Nums/Kids shape
+    // pdf-table-cell-tree.validator.test.ts uses for the same kind of proof.
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([400, 600]);
+    page.node.set(PDFName.of('StructParents'), doc.context.obj(0));
+    const ctx = doc.context;
+    const pg = page.ref;
+
+    const headerCell = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('TD'), Pg: pg, K: PDFNumber.of(0) }));
+    const headerRow = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('TR'), Pg: pg, K: [headerCell] }));
+    const noteCell = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('TD'), Pg: pg, K: PDFNumber.of(1) }));
+    const noteRow = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('TR'), Pg: pg, K: [noteCell] }));
+    const tableRef = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('Table'), Pg: pg, K: [headerRow, noteRow] }));
+    ctx.lookup(headerCell, PDFDict).set(PDFName.of('P'), headerRow);
+    ctx.lookup(noteCell, PDFDict).set(PDFName.of('P'), noteRow);
+
+    const wrapper = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('P'), Pg: pg, K: tableRef }));
+    const docElem = ctx.register(ctx.obj({ Type: 'StructElem', S: PDFName.of('Document'), K: [wrapper] }));
+    const root = ctx.register(ctx.obj({ Type: 'StructTreeRoot', K: docElem }));
+    doc.catalog.set(PDFName.of('StructTreeRoot'), root);
+
+    // ParentTree: Nums[0] (StructParents key) -> an array indexed by MCID.
+    const pageArrRef = ctx.register(ctx.obj([headerCell, noteCell]));
+    const parentTree = ctx.register(ctx.obj({ Nums: [0, pageArrRef] }));
+    ctx.lookup(root, PDFDict).set(PDFName.of('ParentTree'), parentTree);
+
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC BT /F1 9 Tf 40 560 Td (Header) Tj ET EMC\n/P <</MCID 1>> BDC BT /F1 9 Tf 40 548 Td (Adapted from a 2019 industry survey) Tj ET EMC');
+
+    const result = applyTrailingSourceNoteMove(doc, tableStructElementId(tableRef));
+    expect(result.success).toBe(true);
+
+    // Resolve MCID 1 back to its owning element purely via /ParentTree
+    // (page's /StructParents -> Nums -> MCID index), the same bottom-up
+    // path a real MCID->StructElem lookup uses -- never by walking /P.
+    const structParentsKey = (page.node.get(PDFName.of('StructParents')) as PDFNumber).asNumber();
+    const parentTreeDict = ctx.lookup(root, PDFDict).get(PDFName.of('ParentTree'));
+    const nums = ctx.lookup(parentTreeDict, PDFDict).get(PDFName.of('Nums')) as PDFArray;
+    const numsArr = nums.asArray();
+    const keyIdx = numsArr.findIndex((v) => v instanceof PDFNumber && v.asNumber() === structParentsKey);
+    const pageArr = ctx.lookup(numsArr[keyIdx + 1]) as PDFArray;
+    const resolved = ctx.lookup(pageArr.get(1));
+
+    expect(resolved).toBe(ctx.lookup(noteCell));
+    expect((resolved as PDFDict).get(PDFName.of('S'))).toEqual(PDFName.of('Caption'));
+    expect((resolved as PDFDict).get(PDFName.of('P'))?.toString()).toBe(tableRef.toString());
   });
 
   it('does not move a last row with more than one non-empty cell (real multi-cell data), even if one starts with "Source:"', async () => {

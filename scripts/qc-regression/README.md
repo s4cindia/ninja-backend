@@ -324,6 +324,22 @@ capture measured 0->1 (page 85, an illegal `Sect` child inside an `LI`),
 but this is outside the #1017 explanation and stays an open, unexplained
 regression tracked separately, not folded into this baseline change.
 
+**T1, 2026-12-12 -- table source-note shape, following the Caption fix to
+#1024's `applyTrailingSourceNoteMove`:** PAC 2026 flagged the page-65
+table's moved source note -- a `/P` sibling placed right after the table
+-- as "Possibly inappropriate use of a P structure element", since it
+still sits inside the table's ruled visual frame. The fixer now retags
+that same cell as the table's own trailing `/Caption` (its last child)
+instead, when the table doesn't already have one; a table that already
+has a Caption keeps the old P-after-table placement rather than risking
+two Captions on one Table. This changes the SHAPE of the existing fix, not
+the element count: no struct element is added or removed by this change
+beyond what #1024 already did, so no metrics here needed re-baselining
+for this fix specifically. (`struct_elements` still needs a fresh T1
+baseline capture to absorb #1024/#1026/#1027's cumulative effect --
+tracked separately, deferred per explicit instruction, not part of this
+change.)
+
 ## Corpus size
 
 The full 6-title set is the real gate for a theme PR. A 2-3 title subset

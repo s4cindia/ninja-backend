@@ -12,7 +12,9 @@
  *   only fires at 5+ rows or columns).
  * - TABLE-STRUCT-TRAILING-NOTE: the table's last row is a trailing
  *   source/attribution note (planTrailingSourceNoteMove -- F-16) that
- *   belongs outside the table, structurally, as its own paragraph. Without
+ *   belongs outside the table's rows, structurally, as the table's own
+ *   Caption (or, when the table already has one, as a paragraph placed
+ *   right after it -- PDF/UA allows only one Caption per Table). Without
  *   this issue, applyTrailingSourceNoteMove is unreachable from a real
  *   job: nothing else in the codebase ever called it (confirmed live --
  *   certification run 2 left a real trailing-note row untouched).
@@ -132,8 +134,8 @@ class PdfTableStructValidator {
         issues.push(this.issue({
           code: TABLE_STRUCT_TRAILING_NOTE_CODE,
           severity: 'minor',
-          message: `Table ${label} (${element})'s last row is a source/attribution note, not table data, and belongs outside the table`,
-          suggestion: 'Move the trailing note row out of the table into its own paragraph immediately after the table.',
+          message: `Table ${label} (${element})'s last row is a source/attribution note, not table data, and belongs outside the table's rows`,
+          suggestion: 'Retag the trailing note row as the table\'s own Caption (its last child), or -- if the table already has a Caption -- move it into its own paragraph immediately after the table.',
           element,
           page,
         }));
