@@ -25,7 +25,7 @@ import { pdfParserService } from '../services/pdf/pdf-parser.service';
 import type { ParsedPDF } from '../services/pdf/pdf-parser.service';
 import type { TableInfo } from '../services/pdf/structure-analyzer.service';
 import { TABLE_LIKELY_FORMULA_CODE } from '../services/pdf/validators/pdf-table.validator';
-import { applyTableStructHeaders, applyTableStructSummary } from '../services/pdf/table-struct-check';
+import { applyTableStructHeaders, applyTableStructSummary, applyTrailingSourceNoteMove } from '../services/pdf/table-struct-check';
 import { stripPdfXClaims } from '../services/pdf/pdfx-claim';
 import { repairNestedListsInItems } from '../services/pdf/list-structure-legality';
 
@@ -547,6 +547,9 @@ export class PdfAiAnalysisController {
         modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'table-struct-header-fix') {
         const r = applyTableStructHeaders(doc, elementId);
+        modification = { success: r.success, description: r.after, error: r.error };
+      } else if (suggestionType === 'table-struct-trailing-note-move') {
+        const r = applyTrailingSourceNoteMove(doc, elementId);
         modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'table-artifact-fix') {
         const results = pdfStructureWriterService.markTableAsArtifact(doc, [originalIssue]);

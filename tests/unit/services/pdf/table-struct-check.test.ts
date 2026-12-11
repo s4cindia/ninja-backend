@@ -22,6 +22,7 @@ import {
   tableStructElementId,
   TABLE_STRUCT_NO_HEADERS_CODE,
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
+  TABLE_STRUCT_TRAILING_NOTE_CODE,
 } from '../../../../src/services/pdf/table-struct-check';
 import { attributeDicts, getTableAttribute, getTableTextAttribute, setTableAttribute } from '../../../../src/services/pdf/table-attributes';
 import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
@@ -510,6 +511,32 @@ describe('pdfTableStructValidator', () => {
     const { issues } = await pdfTableStructValidator.validate(parsed(doc), existing);
     expect(issues.map((i) => i.code)).toEqual([TABLE_STRUCT_NO_HEADERS_CODE]);
   });
+
+  // F-16 dispatch gap: applyTrailingSourceNoteMove existed, fully tested in
+  // isolation, and unreachable from any real job -- nothing emitted an
+  // issue for it. Confirmed live on T1's own certification run. This locks
+  // in that the validator now actually raises TABLE_STRUCT_TRAILING_NOTE_CODE
+  // for the exact shape planTrailingSourceNoteMove matches.
+  it('raises TABLE_STRUCT_TRAILING_NOTE_CODE for a table whose last row is a trailing source-note row', async () => {
+    const { doc, tableRef } = await build({
+      rows: [...PROSE, ['Adapted from a 2019 industry survey']],
+      caption: 'Table 4.1 Approaches',
+    });
+    applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    applyTableStructSummary(doc, tableStructElementId(tableRef), 'Approaches by year');
+    const { issues, metadata } = await pdfTableStructValidator.validate(parsed(doc));
+    expect(issues.map((i) => i.code)).toEqual([TABLE_STRUCT_TRAILING_NOTE_CODE]);
+    expect(issues[0].element).toBe(tableStructElementId(tableRef));
+    expect(metadata.tablesWithTrailingNote).toBe(1);
+  });
+
+  it('does not raise TABLE_STRUCT_TRAILING_NOTE_CODE for a normal table with no trailing note row', async () => {
+    const { doc, tableRef } = await build({ rows: PROSE });
+    applyTableStructHeaders(doc, tableStructElementId(tableRef));
+    applyTableStructSummary(doc, tableStructElementId(tableRef), 'Approaches by year');
+    const { issues } = await pdfTableStructValidator.validate(parsed(doc));
+    expect(issues).toEqual([]);
+  });
 });
 
 describe('structureAnalyzerService sees a /Table that is a single non-array /K child', () => {
@@ -587,5 +614,18 @@ describe('suggestions (analyzeTableStructIssue)', () => {
     const { doc, tableRef } = await build({ rows: PROSE });
     applyTableStructHeaders(doc, tableStructElementId(tableRef));
     expect(planTableStructSuggestion(doc, TABLE_STRUCT_NO_HEADERS_CODE, tableStructElementId(tableRef))).toBeNull();
+  });
+
+  it('trailing-note-move is rule-based and auto-applied unless tables are guidance-only', async () => {
+    const { doc, tableRef } = await build({ rows: [...PROSE, ['Adapted from a 2019 industry survey']] });
+    const s = await svc.analyzeTableStructIssue(TABLE_STRUCT_TRAILING_NOTE_CODE, issueFor(TABLE_STRUCT_TRAILING_NOTE_CODE, tableRef), doc, 'summaries-to-pdf-headers-as-guidance');
+    expect(s).toMatchObject({ suggestionType: 'table-struct-trailing-note-move', applyMode: 'apply-to-pdf', model: 'rule-based' });
+    const g = await svc.analyzeTableStructIssue(TABLE_STRUCT_TRAILING_NOTE_CODE, issueFor(TABLE_STRUCT_TRAILING_NOTE_CODE, tableRef), doc, 'guidance-only');
+    expect(g.applyMode).toBe('guidance-only');
+  });
+
+  it('planTableStructSuggestion returns null for TABLE_STRUCT_TRAILING_NOTE_CODE once the note row no longer qualifies', async () => {
+    const { doc, tableRef } = await build({ rows: PROSE });
+    expect(planTableStructSuggestion(doc, TABLE_STRUCT_TRAILING_NOTE_CODE, tableStructElementId(tableRef))).toBeNull();
   });
 });
