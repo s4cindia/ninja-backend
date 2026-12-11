@@ -310,6 +310,20 @@ beyond tolerance), but this is the same pre-existing YOLO zone-detection
 GPU-inference nondeterminism already documented on T4/T6, not an effect
 of #1009/#1010/#1012.
 
+**T1, 2026-12-11 -- heading/bookmark levels, following #1017:** T1's
+baseline (captured 2026-12-08) recorded `h1-h6: 13/65/14/0/0/0`
+(`bookmarks: 92`, `bookmarks_top_level: 13`, `struct_elements: 2824`).
+#1017 promotes chapters 1, 3, and 9 plus the Conclusion to H1 (previously
+a lower level), merges some duplicate labels, and removes 3 duplicate
+bookmarks. Re-measured on a fresh certification capture: `h1-h6:
+17/61/11/0/0/0` (`bookmarks: 89`, `bookmarks_top_level: 17`,
+`struct_elements: 2821`) -- now the new baseline.
+
+`li_illegal_children` was NOT re-baselined in this update -- the same
+capture measured 0->1 (page 85, an illegal `Sect` child inside an `LI`),
+but this is outside the #1017 explanation and stays an open, unexplained
+regression tracked separately, not folded into this baseline change.
+
 ## Corpus size
 
 The full 6-title set is the real gate for a theme PR. A 2-3 title subset
