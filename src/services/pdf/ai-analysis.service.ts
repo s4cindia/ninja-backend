@@ -65,9 +65,11 @@ import { LIST_NESTED_L_IN_LI_CODE, repairNestedListsInItems } from './list-struc
 import {
   applyTableStructHeaders,
   applyTableStructSummary,
+  applyTrailingSourceNoteMove,
   planTableStructSuggestion,
   TABLE_STRUCT_NO_HEADERS_CODE,
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
+  TABLE_STRUCT_TRAILING_NOTE_CODE,
 } from './table-struct-check';
 import type { ParsedPDF } from './pdf-parser.service';
 import type { TextRunMatch } from './contrast-content-stream';
@@ -3896,7 +3898,7 @@ class AiAnalysisService {
       };
     }
 
-    if (code === TABLE_STRUCT_NO_HEADERS_CODE || code === TABLE_STRUCT_SUMMARY_MISSING_CODE) {
+    if (code === TABLE_STRUCT_NO_HEADERS_CODE || code === TABLE_STRUCT_SUMMARY_MISSING_CODE || code === TABLE_STRUCT_TRAILING_NOTE_CODE) {
       const doc = parsed.parsedPdf?.pdfLibDoc;
       if (!doc) return null;
       return this.analyzeTableStructIssue(code, issue, doc, config.tableFixMode);
@@ -5695,6 +5697,15 @@ class AiAnalysisService {
           model: 'rule-based',
           applyMode: 'guidance-only',
           requiresManualReview: true,
+        };
+      case 'trailing-note-move':
+        return {
+          suggestionType: 'table-struct-trailing-note-move',
+          guidance: 'The table\'s last row is a source/attribution note, not table data. It will be moved out of the table into its own paragraph immediately after it.',
+          confidence: 0.9,
+          rationale: 'Rule-based: the last row is either a single cell or the one non-empty cell spans the table\'s full width, and its text starts with a source/attribution pattern ("Adapted from...", "Source:", "Note:") -- see SOURCE_NOTE_RE',
+          model: 'rule-based',
+          applyMode: autoMode,
         };
     }
   }
@@ -8179,7 +8190,7 @@ class AiAnalysisService {
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -8413,6 +8424,9 @@ class AiAnalysisService {
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-struct-summary-fix') {
           const r = applyTableStructSummary(doc, elementId, value);
+          modification = { success: r.success, description: r.after, error: r.error };
+        } else if (suggestionType === 'table-struct-trailing-note-move') {
+          const r = applyTrailingSourceNoteMove(doc, elementId);
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-artifact-fix') {
           // Already applied above, batched with every other table-artifact-fix

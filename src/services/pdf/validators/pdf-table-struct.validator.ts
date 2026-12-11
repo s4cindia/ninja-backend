@@ -10,13 +10,21 @@
  *   attribute dictionary, which is what Acrobat's "Table summary" rule
  *   reads. Raised at any table size (the layout-based TABLE-MISSING-SUMMARY
  *   only fires at 5+ rows or columns).
+ * - TABLE-STRUCT-TRAILING-NOTE: the table's last row is a trailing
+ *   source/attribution note (planTrailingSourceNoteMove -- F-16) that
+ *   belongs outside the table, structurally, as its own paragraph. Without
+ *   this issue, applyTrailingSourceNoteMove is unreachable from a real
+ *   job: nothing else in the codebase ever called it (confirmed live --
+ *   certification run 2 left a real trailing-note row untouched).
  *
  * See table-struct-check.ts for why the layout-based table analysis misses
  * these. To avoid reporting the same defect twice, a table is skipped for a
  * defect when the layout-based table validator already raised an issue for
  * that same element (matched by its `table_p{page}_{index}` id): that older
  * path keeps its richer fixers (bold-evidence orientation, from-scratch
- * rebuild, layout-table artifacting) wherever it already fires.
+ * rebuild, layout-table artifacting) wherever it already fires. No older
+ * path raises anything for a trailing source-note row, so
+ * TABLE-STRUCT-TRAILING-NOTE has no owning-codes dedup list.
  */
 
 import { AuditIssue } from '../../audit/base-audit.service';
@@ -25,8 +33,10 @@ import { logger } from '../../../lib/logger';
 import {
   findStructTables,
   tableStructElementId,
+  planTrailingSourceNoteMove,
   TABLE_STRUCT_NO_HEADERS_CODE,
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
+  TABLE_STRUCT_TRAILING_NOTE_CODE,
 } from '../table-struct-check';
 
 /**
@@ -57,7 +67,7 @@ const SUMMARY_OWNING_CODES = new Set([
 
 export interface TableStructValidationResult {
   issues: AuditIssue[];
-  metadata: { totalTables: number; tablesWithoutHeaders: number; tablesWithoutSummary: number };
+  metadata: { totalTables: number; tablesWithoutHeaders: number; tablesWithoutSummary: number; tablesWithTrailingNote: number };
 }
 
 class PdfTableStructValidator {
@@ -87,6 +97,7 @@ class PdfTableStructValidator {
 
     let noHeaders = 0;
     let noSummary = 0;
+    let trailingNote = 0;
     for (const t of tables) {
       const hasCells = t.rows.some((r) => r.length > 0);
       if (!hasCells) continue;
@@ -116,12 +127,23 @@ class PdfTableStructValidator {
           page,
         }));
       }
+      if (planTrailingSourceNoteMove(t)) {
+        trailingNote++;
+        issues.push(this.issue({
+          code: TABLE_STRUCT_TRAILING_NOTE_CODE,
+          severity: 'minor',
+          message: `Table ${label} (${element})'s last row is a source/attribution note, not table data, and belongs outside the table`,
+          suggestion: 'Move the trailing note row out of the table into its own paragraph immediately after the table.',
+          element,
+          page,
+        }));
+      }
     }
 
     logger.info(
-      `[PdfTableStructValidator] ${tables.length} table(s): ${noHeaders} without header cells, ${noSummary} without a Summary attribute`,
+      `[PdfTableStructValidator] ${tables.length} table(s): ${noHeaders} without header cells, ${noSummary} without a Summary attribute, ${trailingNote} with a trailing source-note row`,
     );
-    return { issues, metadata: { totalTables: tables.length, tablesWithoutHeaders: noHeaders, tablesWithoutSummary: noSummary } };
+    return { issues, metadata: { totalTables: tables.length, tablesWithoutHeaders: noHeaders, tablesWithoutSummary: noSummary, tablesWithTrailingNote: trailingNote } };
   }
 
   private issue(p: {
