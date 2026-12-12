@@ -71,4 +71,12 @@ describe('stripPgUnsafeCharsDeep', () => {
   it('handles a bare string the same as stripPgUnsafeChars', () => {
     expect(stripPgUnsafeCharsDeep(`x${NUL}y`)).toBe('xy');
   });
+
+  it('does not corrupt a Date leaf into {} -- real incident: an audit report\'s auditedAt (a genuine Date at this point) walked as a plain object has zero own enumerable properties, producing {}', () => {
+    const auditedAt = new Date('2026-12-11T10:00:00.000Z');
+    const report = { score: 100, auditedAt };
+    const cleaned = stripPgUnsafeCharsDeep(report);
+    expect(cleaned.auditedAt).toBe(auditedAt);
+    expect(JSON.stringify(cleaned)).toBe('{"score":100,"auditedAt":"2026-12-11T10:00:00.000Z"}');
+  });
 });

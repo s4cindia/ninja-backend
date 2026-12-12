@@ -43,6 +43,16 @@ export function stripPgUnsafeChars(
  * anywhere in the tree (an issue message, an ActualText value, a table
  * cell) can carry a stray NUL byte and abort the entire write. This is
  * the defense-in-depth backstop for that case.
+ *
+ * Only recurses into plain objects (constructor === Object) and arrays.
+ * Real incident: a worker-processed audit report's `auditedAt` (a genuine
+ * Date instance at this point, not yet persisted) went through this
+ * function on its way into job.output; the object branch, before this
+ * guard existed, walked it via Object.entries() same as any plain object.
+ * A Date has zero own enumerable properties, so the result was `{}`,
+ * silently replacing a real timestamp with an empty object in the stored
+ * report. Same fix src/lib/prisma.ts's own stripNulBytes extension already
+ * applies, for the identical reason.
  */
 export function stripPgUnsafeCharsDeep<T>(value: T): T {
   if (typeof value === 'string') {
@@ -51,7 +61,7 @@ export function stripPgUnsafeCharsDeep<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((item) => stripPgUnsafeCharsDeep(item)) as unknown as T;
   }
-  if (value !== null && typeof value === 'object') {
+  if (value !== null && typeof value === 'object' && value.constructor === Object) {
     const result: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       result[key] = stripPgUnsafeCharsDeep(val);

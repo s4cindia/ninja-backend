@@ -1,7 +1,7 @@
 /**
  * PdfAuditService — Matterhorn compliance density-weighting
  *
- * Each of the 8 implemented checkpoints used to be zero-tolerance: one
+ * Each of the 9 implemented checkpoints used to be zero-tolerance: one
  * issue anywhere in a category failed the whole checkpoint identically to
  * a category that's 100% broken, and "Overall Compliance" was just
  * passed/total — a flat count that can't distinguish "almost done" from
@@ -107,8 +107,68 @@ describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () =>
 
   it('gives every checkpoint a 0 ratio on a fully clean document', () => {
     const results = service.generateMatterhornResults(emptyValidation(), 20);
-    expect(results).toHaveLength(8);
+    expect(results).toHaveLength(9);
     expect(results.every(r => r.passed && r.affectedPageRatio === 0)).toBe(true);
+  });
+});
+
+describe('generateMatterhornResults — checkpoint 01 vs 01-006 split (real-corpus certification finding)', () => {
+  // Certification finding: the summary labeled checkpoint "01" as "failed: 1
+  // custom tag mapping(s) resolve to a semantically inappropriate structure
+  // type" when the only real issue present was a HEADING-STYLE-MISMATCH (real
+  // identity 01-006, not a RoleMap tag-mapping problem at all) -- PAC's own
+  // RoleMap check passed clean on the same file. Checkpoint 01 must only ever
+  // count untagged-content issues; 01-006 issues get their own bucket.
+  it('does not count a HEADING-STYLE-MISMATCH (01-006) issue toward checkpoint 01', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [makeIssue({ code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 })];
+    const results = service.generateMatterhornResults(validation, 10);
+    const tagged = results.find(r => r.checkpointId === '01')!;
+    expect(tagged.passed).toBe(true);
+    expect(tagged.failureCount).toBe(0);
+  });
+
+  it('counts a HEADING-STYLE-MISMATCH issue under its own 01-006 bucket, with a description describing a structure-type problem, not a tag mapping', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [makeIssue({ code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 })];
+    const results = service.generateMatterhornResults(validation, 10);
+    const semantic = results.find(r => r.checkpointId === '01-006')!;
+    expect(semantic.passed).toBe(false);
+    expect(semantic.failureCount).toBe(1);
+    expect(semantic.description).not.toMatch(/tag mapping/i);
+  });
+
+  it('still fails checkpoint 01 on genuine untagged content, independent of 01-006', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [makeIssue({ code: 'PDF-UNTAGGED', pageNumber: 1 })];
+    const results = service.generateMatterhornResults(validation, 10);
+    const tagged = results.find(r => r.checkpointId === '01')!;
+    const semantic = results.find(r => r.checkpointId === '01-006')!;
+    expect(tagged.passed).toBe(false);
+    expect(tagged.failureCount).toBe(1);
+    expect(semantic.passed).toBe(true);
+    expect(semantic.failureCount).toBe(0);
+  });
+
+  it('counts a genuine ROLEMAP-*-FLATTENED issue under 01-006, not checkpoint 01', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [makeIssue({ code: 'ROLEMAP-HEADING-FLATTENED', matterhornCheckpoint: '01-006', pageNumber: 2 })];
+    const results = service.generateMatterhornResults(validation, 10);
+    const tagged = results.find(r => r.checkpointId === '01')!;
+    const semantic = results.find(r => r.checkpointId === '01-006')!;
+    expect(tagged.passed).toBe(true);
+    expect(semantic.passed).toBe(false);
+    expect(semantic.failureCount).toBe(1);
+  });
+
+  it('does not double-count a HEADING-IN-PARAGRAPH issue under both 06 and 01-006, even though it carries matterhornCheckpoint 01-006', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [makeIssue({ category: 'headings', code: 'HEADING-IN-PARAGRAPH', matterhornCheckpoint: '01-006', pageNumber: 7 })];
+    const results = service.generateMatterhornResults(validation, 10);
+    const headings = results.find(r => r.checkpointId === '06')!;
+    const semantic = results.find(r => r.checkpointId === '01-006')!;
+    expect(headings.failureCount).toBe(1);
+    expect(semantic.failureCount).toBe(0);
   });
 });
 
@@ -208,13 +268,13 @@ describe('generateMatterhornSummary — weightedCompliance', () => {
     const results = service.generateMatterhornResults(emptyValidation(), 20);
     const summary = service.generateMatterhornSummary(results);
     expect(summary.weightedCompliance).toBe(100);
-    expect(summary.passed).toBe(8);
+    expect(summary.passed).toBe(9);
     expect(summary.failed).toBe(0);
   });
 
   it('matches the old passed/total ratio when checkpoints are either fully clean or fully broken', () => {
     const validation = emptyValidation();
-    // Fail exactly 4 of 8 checkpoints completely (document-level, no pageNumber -> ratio 1).
+    // Fail exactly 4 of 9 checkpoints completely (document-level, no pageNumber -> ratio 1).
     validation.structureIssues = [
       makeIssue({ code: 'PDF-UNTAGGED' }),           // checkpoint 01
       makeIssue({ code: 'PDF-NO-TITLE' }),            // checkpoint 07
@@ -223,9 +283,9 @@ describe('generateMatterhornSummary — weightedCompliance', () => {
     ];
     const results = service.generateMatterhornResults(validation, 20);
     const summary = service.generateMatterhornSummary(results);
-    expect(summary.passed).toBe(4);
+    expect(summary.passed).toBe(5);
     expect(summary.failed).toBe(4);
-    expect(summary.weightedCompliance).toBe(50); // same as the old passed/total in this all-or-nothing case
+    expect(summary.weightedCompliance).toBe(56); // same as the old passed/total (5/9) in this all-or-nothing case
   });
 
   it('moves above the old passed/total floor when a failed checkpoint is only partially affected', () => {
@@ -235,7 +295,7 @@ describe('generateMatterhornSummary — weightedCompliance', () => {
     const results = service.generateMatterhornResults(validation, 20);
     const summary = service.generateMatterhornSummary(results);
 
-    expect(summary.passed).toBe(7);
+    expect(summary.passed).toBe(8);
     expect(summary.failed).toBe(1);
     // Old-style compliance would report 7/8 = 87.5% -> 88; weighted should be higher
     // since the one failed checkpoint is ~99% clean, not 0% clean.
@@ -253,7 +313,11 @@ describe('generateMatterhornSummary — weightedCompliance', () => {
     lightlyAffected.altTextIssues = [makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 1 })];
 
     const heavilyAffected = emptyValidation();
-    heavilyAffected.altTextIssues = Array.from({ length: 15 }, (_, i) =>
+    // 50 (not 15) -- with a 9th always-clean checkpoint now diluting any
+    // one partial-credit checkpoint's visible effect, 15 issues no longer
+    // pushes the rounded headline far enough below the lightly-affected
+    // case's rounded headline to keep this assertion meaningful.
+    heavilyAffected.altTextIssues = Array.from({ length: 50 }, (_, i) =>
       makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 1, id: `alt-${i}` })
     );
 

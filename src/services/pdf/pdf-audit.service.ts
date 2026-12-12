@@ -1538,6 +1538,24 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
   private generateMatterhornResults(validation: PdfValidationResult, pageCount: number): MatterhornCheckResult[] {
     const results: MatterhornCheckResult[] = [];
 
+    // Shared with the 06 (heading hierarchy) bucket below -- hoisted here so
+    // both this function's 01-006 bucket and its 06 bucket can agree on
+    // which codes HEADING-IN-PARAGRAPH/-MANUAL belong to, without double-
+    // counting the same issue under both. See the 06 bucket's own comment
+    // for why HEADING-STYLE-MISMATCH is deliberately NOT in this set.
+    const HEADING_HIERARCHY_CODES = new Set([
+      'HEADING-MISSING-H1',
+      'HEADING-SKIP',
+      'HEADING-MULTIPLE-H1',
+      'HEADING-NESTING',
+      'HEADING-FIRST-NOT-H1',
+      'HEADING-MULTIPLE-IN-NODE',
+      'HEADING-MIXED-TAG-TYPES',
+      'HEADING-ISSUE',
+      'HEADING-IN-PARAGRAPH',
+      'HEADING-IN-PARAGRAPH-MANUAL',
+    ]);
+
     // Matterhorn 01: Tagged PDF
     // CodeRabbit finding on PR #592, confirmed real: this filter didn't
     // include matterhornCheckpoint '01-005' at all -- both
@@ -1553,33 +1571,54 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // condition, '01-007', and is deliberately NOT included here: a suspect
     // tag structure is a document-level warning flag, not evidence the
     // document itself is untagged.
-    // '01-006' (Matterhorn: "structure type ... not semantically
-    // appropriate") added here for PdfRoleMapIntegrityValidator's
-    // ROLEMAP-*-FLATTENED issues -- a document can carry ONLY this kind
-    // (genuinely has real structure, just with some custom tags mapped to
-    // the wrong standard type) without any '01-004'/'01-005'/PDF-UNTAGGED
-    // issue at all, which the generic "Document is not tagged" wording
-    // below would badly mischaracterize -- confirmed live on
-    // T1.pdf (2502 real structure elements,
-    // zero untagged-content issues, yet this exact gap).
+    //
+    // '01-006' issues (Matterhorn: "structure type ... not semantically
+    // appropriate") used to be folded into THIS bucket for
+    // PdfRoleMapIntegrityValidator's ROLEMAP-*-FLATTENED issues specifically.
+    // But matterhornCheckpoint '01-006' is shared by five different
+    // validators (ROLEMAP-*-FLATTENED, HEADING-STYLE-MISMATCH,
+    // HEADING-IN-PARAGRAPH[-MANUAL], SPAN-ILLEGAL-NESTING[-MANUAL],
+    // TABLE-IN-PARAGRAPH[-MANUAL]) -- all genuinely checkpoint 01-006 per the
+    // real spec, but NOT all "custom tag mapping" problems, so folding them
+    // all into this bucket's hardcoded RoleMap-flavoured description
+    // mislabeled any of the other four. Found via a real-corpus certification
+    // review: T1 had exactly one 01-006 issue (HEADING-STYLE-MISMATCH), and
+    // the summary showed it as "1 custom tag mapping(s) resolve to a
+    // semantically inappropriate structure type" even though PAC's own
+    // RoleMap check passed clean (2952/0) -- no tag-mapping issue existed at
+    // all. 01-006 issues now get their own bucket, below, so each keeps its
+    // real identity instead of borrowing this one's wording.
     const untaggedIssues = validation.structureIssues.filter(
       i => i.code === 'PDF-UNTAGGED' || i.matterhornCheckpoint === '01-004' || i.matterhornCheckpoint === '01-005'
     );
-    const roleMapIssues = validation.structureIssues.filter(i => i.matterhornCheckpoint === '01-006');
-    const combinedIssues = [...untaggedIssues, ...roleMapIssues];
-    const isTagged = combinedIssues.length === 0;
-    const description = isTagged
-      ? 'Document is tagged'
-      : untaggedIssues.length > 0
-        ? 'Document is not tagged'
-        : `${roleMapIssues.length} custom tag mapping(s) resolve to a semantically inappropriate structure type (e.g. a heading or caption style mapped to a plain paragraph) -- content is tagged, but not correctly`;
+    const isTagged = untaggedIssues.length === 0;
     results.push({
       checkpointId: '01',
       passed: isTagged,
-      failureCount: combinedIssues.length,
-      description,
+      failureCount: untaggedIssues.length,
+      description: isTagged ? 'Document is tagged' : 'Document is not tagged',
       wcagMapping: ['1.3.1', '4.1.2'],
-      affectedPageRatio: this.calculateAffectedPageRatio(combinedIssues, pageCount),
+      affectedPageRatio: this.calculateAffectedPageRatio(untaggedIssues, pageCount),
+    });
+
+    // Matterhorn 01-006: "The structure type and attributes of a structure
+    // element are not semantically appropriate for the structure element."
+    // Excludes HEADING-IN-PARAGRAPH/-MANUAL, which carry this same
+    // matterhornCheckpoint but are already counted under checkpoint 06
+    // (heading hierarchy) below, by code -- not double-counted here.
+    const semanticallyInappropriateIssues = validation.structureIssues.filter(
+      i => i.matterhornCheckpoint === '01-006' && !HEADING_HIERARCHY_CODES.has(i.code)
+    );
+    const hasAppropriateStructureTypes = semanticallyInappropriateIssues.length === 0;
+    results.push({
+      checkpointId: '01-006',
+      passed: hasAppropriateStructureTypes,
+      failureCount: semanticallyInappropriateIssues.length,
+      description: hasAppropriateStructureTypes
+        ? 'Structure types are semantically appropriate'
+        : `${semanticallyInappropriateIssues.length} structure element(s) use a role or tag that resolves to a semantically inappropriate structure type`,
+      wcagMapping: ['1.3.1', '4.1.2'],
+      affectedPageRatio: this.calculateAffectedPageRatio(semanticallyInappropriateIssues, pageCount),
     });
 
     // Matterhorn 07: Document metadata
@@ -1634,19 +1673,9 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // a real-corpus F-27 investigation (summary count with no matching
     // listed issue). An allowlist (vs. a denylist of just this one code)
     // keeps the next unrelated "headings"-categorized check from silently
-    // recurring here.
-    const HEADING_HIERARCHY_CODES = new Set([
-      'HEADING-MISSING-H1',
-      'HEADING-SKIP',
-      'HEADING-MULTIPLE-H1',
-      'HEADING-NESTING',
-      'HEADING-FIRST-NOT-H1',
-      'HEADING-MULTIPLE-IN-NODE',
-      'HEADING-MIXED-TAG-TYPES',
-      'HEADING-ISSUE',
-      'HEADING-IN-PARAGRAPH',
-      'HEADING-IN-PARAGRAPH-MANUAL',
-    ]);
+    // recurring here. (HEADING_HIERARCHY_CODES itself is hoisted to the top
+    // of this function -- the 01-006 bucket above needs to exclude these
+    // same two codes so neither bucket double-counts the other's issues.)
     const headingIssues = validation.structureIssues.filter(
       i => HEADING_HIERARCHY_CODES.has(i.code)
     );
@@ -1740,6 +1769,8 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         switch (checkpointId) {
           case '01':
             return '✓ Document is properly tagged with PDF/UA structure tags, enabling screen readers and assistive technologies to navigate the content correctly.';
+          case '01-006':
+            return '✓ Structure elements use roles and tags whose structure type is semantically appropriate for their content.';
           case '04':
             return '✓ Lists are properly tagged with list structure elements, allowing screen readers to announce list boundaries and item counts.';
           case '06':
@@ -1760,12 +1791,9 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
       } else {
         switch (checkpointId) {
           case '01':
-            // Reuses the checkpoint's own description rather than a second,
-            // separately-hardcoded string here -- it already distinguishes
-            // a genuinely untagged document from one that's tagged but with
-            // some custom tag mapped to a semantically wrong type (see
-            // where checkpointId '01' is pushed, above).
-            return `✗ ${result.description}. ${result.failureCount} issue(s) found.`;
+            return `✗ Document is not tagged, or some content is tagged as an Artifact when it should carry real structure. ${result.failureCount} issue(s) found.`;
+          case '01-006':
+            return `✗ ${result.failureCount} structure element(s) use a role or tag that resolves to a semantically inappropriate structure type (e.g. a custom style mapped to the wrong base type, a heading style applied to a non-heading element, or an element nested somewhere its type doesn't allow).`;
           case '04':
             return `✗ ${result.failureCount} list structure issue(s) found. Lists need proper markup (L, LI, Lbl, LBody tags) so screen readers can announce list boundaries and item counts.`;
           case '06':
