@@ -54,6 +54,8 @@ export interface HeadingBlock extends BlockBase {
   kind: 'heading';
   level: HeadingLevel;
   inlines: Inline[];
+  /** Tag names of the grouping elements around the heading, innermost first (the raw tag; "Index" for an Index element). */
+  sectionTags?: string[];
 }
 
 export interface ParaBlock extends BlockBase {
@@ -138,6 +140,14 @@ export type Block = HeadingBlock | ParaBlock | BlockQuoteBlock | ListBlock | Tab
 
 // ─── Divisions (one XHTML file each) ─────────────────────────────────────
 
+/** What a division is (book-model-semantics.ts); the writer maps it to a DPUB-ARIA role and epub:type. */
+export type DivisionType =
+  | 'preface' | 'foreword' | 'introduction' | 'prologue' | 'acknowledgments' | 'dedication'
+  | 'part' | 'chapter' | 'conclusion' | 'epilogue' | 'afterword'
+  | 'appendix' | 'glossary' | 'bibliography' | 'index' | 'colophon';
+
+export type DivisionMatter = 'front' | 'body' | 'back';
+
 export interface BookDivision {
   /** "d001", "d002", ... in reading order. */
   id: string;
@@ -147,6 +157,11 @@ export interface BookDivision {
   continuation: boolean;
   startPageIndex: number | null;
   blocks: Block[];
+  /** Set by classifyDivisions; null when neither its tags nor its heading say (and always for a continuation). */
+  type?: DivisionType | null;
+  /** Where `type` came from. */
+  typeSource?: 'tag' | 'heading' | null;
+  matter?: DivisionMatter;
 }
 
 // ─── Report ──────────────────────────────────────────────────────────────
@@ -189,6 +204,8 @@ export interface ConversionStats {
   asides: number;
   /** Raw tags converted as paragraphs (or passed through inline) because they map to no standard type. */
   unknownTags: Record<string, number>;
+  /** Divisions by type ("none": no type), continuations not counted. */
+  divisionTypes: Record<string, number>;
   coverage: TextCoverage;
 }
 

@@ -350,6 +350,45 @@ describe('buildBookModel: end to end from synthetic tagged PDFs', () => {
     expect(m.report.stats.coverage.ratio).toBe(1);
   });
 
+  it('records the grouping tags around each heading and types the divisions from tag names, then heading text (Phase 2, PR A)', async () => {
+    const pdf = await buildTaggedPdf({
+      lang: 'en-GB',
+      title: 'Synthetic Book',
+      pages: [
+        mc('H1', 0, 'Description', '{F2}', 720) + mc('P', 1, 'About this book.', '{F1}', 700),
+        mc('H1', 0, 'Opening Remarks', '{F2}', 720) + mc('P', 1, 'First chapter text.', '{F1}', 700),
+        mc('H1', 0, 'Chapter 2', '{F2}', 720) + mc('P', 1, 'Second chapter text.', '{F1}', 700),
+        mc('H1', 0, 'References', '{F2}', 720) + mc('P', 1, 'A reference.', '{F1}', 700),
+        mc('H1', 0, 'Register', '{F2}', 720) + mc('P', 1, 'An entry, 3', '{F1}', 700),
+      ],
+      roleMap: { Story: 'Sect', Chapter: 'Sect' },
+      tree: [{
+        tag: 'Document', kids: [
+          { tag: 'Story', kids: [{ tag: 'H1', page: 0, kids: [{ mcid: 0 }] }, { tag: 'P', page: 0, kids: [{ mcid: 1 }] }] },
+          { tag: 'Chapter', kids: [{ tag: 'H1', page: 1, kids: [{ mcid: 0 }] }, { tag: 'P', page: 1, kids: [{ mcid: 1 }] }] },
+          { tag: 'Story', kids: [{ tag: 'H1', page: 2, kids: [{ mcid: 0 }] }, { tag: 'P', page: 2, kids: [{ mcid: 1 }] }] },
+          { tag: 'Sect', kids: [{ tag: 'H1', page: 3, kids: [{ mcid: 0 }] }, { tag: 'P', page: 3, kids: [{ mcid: 1 }] }] },
+          { tag: 'Index', kids: [{ tag: 'H1', page: 4, kids: [{ mcid: 0 }] }, { tag: 'P', page: 4, kids: [{ mcid: 1 }] }] },
+        ],
+      }],
+    });
+
+    const m = await buildBookModel(await readTaggedPdfTree(pdf));
+
+    const headings = m.divisions.map((d) => d.blocks[0] as HeadingBlock);
+    expect(headings.map((h) => h.sectionTags)).toEqual([
+      ['Story', 'Document'], ['Chapter', 'Document'], ['Story', 'Document'], ['Sect', 'Document'], ['Index', 'Document'],
+    ]);
+    expect(m.divisions.map((d) => [d.type, d.typeSource, d.matter])).toEqual([
+      [null, null, 'front'],
+      ['chapter', 'tag', 'body'],
+      ['chapter', 'heading', 'body'],
+      ['bibliography', 'heading', 'back'],
+      ['index', 'tag', 'back'],
+    ]);
+    expect(m.report.stats.divisionTypes).toEqual({ none: 1, chapter: 2, bibliography: 1, index: 1 });
+  });
+
   it('refuses a synthetic PDF with no language', async () => {
     const pdf = await buildTaggedPdf({ pages: [mc('P', 0, 'Text')], tree: [{ tag: 'P', kids: [{ mcid: 0 }] }] });
     await expect(buildBookModel(await readTaggedPdfTree(pdf))).rejects.toMatchObject({ code: 'LANGUAGE_MISSING' });

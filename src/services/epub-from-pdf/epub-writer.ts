@@ -23,14 +23,20 @@
  * until hazard confirmation exists. Never written here: dcterms:conformsTo
  * and a11y:certifiedBy (added at release, after the checks).
  *
- * Page-list, landmarks, cover and note references are Phase 2.
+ * Section semantics (Phase 2, PR A): each division's type becomes a DPUB-ARIA
+ * role and epub:type on its <section>, its matter (front/body/back) an
+ * epub:type on <body>, and the nav gets a landmarks list (bodymatter and
+ * the first preface, introduction, bibliography, glossary, appendix and
+ * index). No "toc" landmark: the nav document is not in the spine, and
+ * EPUBCheck refuses a link to a non-spine document (RSC-011). Page-list, cover and note references are later Phase 2 PRs.
  */
 
 import JSZip from 'jszip';
 import { createHash } from 'crypto';
 import { createReadStream, createWriteStream, promises as fs } from 'fs';
 import path from 'path';
-import type { Block, BookModel, ConversionIssue, Inline, IssueSeverity } from './book-model';
+import type { Block, BookDivision, BookModel, ConversionIssue, DivisionType, Inline, IssueSeverity } from './book-model';
+import { DIVISION_SEMANTICS } from './book-model-semantics';
 import type { ImageAsset } from './figure-images';
 import { inlineText } from './book-model-inlines';
 import { blocksToXhtml, EpubWriterError, langAttrs, xmlAttr, xmlText, type XhtmlContext } from './epub-xhtml';
@@ -108,7 +114,7 @@ const CONTAINER = `<?xml version="1.0" encoding="UTF-8"?>
 
 const fileOf = (divisionId: string) => `${divisionId}.xhtml`;
 
-function xhtmlDocument(lang: string, title: string, body: string, cssHref: string): string {
+function xhtmlDocument(lang: string, title: string, body: string, cssHref: string, bodyType?: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"${langAttrs(lang)}>
@@ -117,7 +123,7 @@ function xhtmlDocument(lang: string, title: string, body: string, cssHref: strin
 <title>${xmlText(title)}</title>
 <link rel="stylesheet" type="text/css" href="${cssHref}"/>
 </head>
-<body>
+<body${bodyType ? ` epub:type="${bodyType}"` : ''}>
 ${body}
 </body>
 </html>
@@ -158,16 +164,53 @@ function tocToXhtml(entries: TocEntry[], indent: string): string {
   return `${indent}<ol>\n${items.join('\n')}\n${indent}</ol>`;
 }
 
-function navDocument(lang: string, toc: TocEntry[]): string {
+interface Landmark { epubType: string; href: string; text: string; english: boolean }
+
+/** Landmark types listed after toc and bodymatter, each for its first division only. */
+const LANDMARK_TYPES: DivisionType[] = ['preface', 'introduction', 'bibliography', 'glossary', 'appendix', 'index'];
+const LANDMARK_FALLBACK_TEXT: Record<string, string> = {
+  bodymatter: 'Start of content', preface: 'Preface', introduction: 'Introduction', bibliography: 'Bibliography',
+  glossary: 'Glossary', appendix: 'Appendix', index: 'Index',
+};
+
+/** bodymatter and the typed divisions, in reading order. */
+function buildLandmarks(model: BookModel): Landmark[] {
+  const marks: Landmark[] = [];
+  const seen = new Set<string>();
+  const add = (epubType: string, d: BookDivision) => {
+    if (seen.has(epubType)) return;
+    seen.add(epubType);
+    const text = d.title?.trim();
+    marks.push({ epubType, href: `text/${fileOf(d.id)}`, text: text || LANDMARK_FALLBACK_TEXT[epubType], english: !text });
+  };
+  for (const d of model.divisions) {
+    if (d.matter === 'body') add('bodymatter', d);
+    if (d.type && LANDMARK_TYPES.includes(d.type)) add(DIVISION_SEMANTICS[d.type].epubType, d);
+  }
+  return marks;
+}
+
+function navDocument(lang: string, toc: TocEntry[], model: BookModel): string {
   const primary = lang.split('-')[0].toLowerCase();
   const known = NAV_TITLES[primary];
-  // A heading in another language than the book's says so.
-  const titleLang = known ? '' : ' lang="en" xml:lang="en"';
+  // Text in another language than the book's says so.
+  const en = ' lang="en" xml:lang="en"';
+  const bookIsEnglish = primary === 'en';
+  const titleLang = known ? '' : en;
   const title = known ?? NAV_TITLES.en;
+  const landmarks = buildLandmarks(model).map((m) =>
+    `  <li><a epub:type="${m.epubType}" href="${xmlAttr(m.href)}"${m.english && !bookIsEnglish ? en : ''}>${xmlText(m.text)}</a></li>`);
+  const landmarksNav = landmarks.length === 0 ? '' : `
+<nav epub:type="landmarks" id="landmarks" aria-labelledby="landmarks-title" hidden="hidden">
+<h2 id="landmarks-title"${bookIsEnglish ? '' : en}>Landmarks</h2>
+<ol>
+${landmarks.join('\n')}
+</ol>
+</nav>`;
   const body = `<nav epub:type="toc" role="doc-toc" id="toc" aria-labelledby="toc-title">
 <h1 id="toc-title"${titleLang}>${xmlText(title)}</h1>
 ${tocToXhtml(toc, '')}
-</nav>`;
+</nav>${landmarksNav}`;
   return xhtmlDocument(lang, title, body, 'css/book.css');
 }
 
@@ -378,16 +421,19 @@ export async function writeEpub(
     };
     const first = d.blocks[0];
     const labelledBy = first && first.kind === 'heading' && first.id ? ` aria-labelledby="${xmlAttr(first.id)}"` : '';
-    const body = `<section id="${d.id}"${labelledBy}>\n${blocksToXhtml(d.blocks, ctx)}\n</section>`;
+    const sem = d.type ? DIVISION_SEMANTICS[d.type] : null;
+    const semantics = sem ? ` role="${sem.role}" epub:type="${sem.epubType}"` : '';
+    const body = `<section id="${d.id}"${semantics}${labelledBy}>\n${blocksToXhtml(d.blocks, ctx)}\n</section>`;
     const docTitle = d.title ? `${d.title} - ${title}` : title;
-    add(`OEBPS/text/${fileOf(d.id)}`, xhtmlDocument(lang, docTitle, body, '../css/book.css'));
+    const bodyType = d.matter ? `${d.matter}matter` : undefined;
+    add(`OEBPS/text/${fileOf(d.id)}`, xhtmlDocument(lang, docTitle, body, '../css/book.css', bodyType));
     manifest.push({ id: d.id, href: `text/${fileOf(d.id)}`, mediaType: 'application/xhtml+xml' });
     spine.push(d.id);
     await yieldToEventLoop();
   }
 
   const toc = buildToc(model, title);
-  add('OEBPS/nav.xhtml', navDocument(lang, toc));
+  add('OEBPS/nav.xhtml', navDocument(lang, toc, model));
   add('OEBPS/css/book.css', CSS);
 
   // Each image file once, however many figures use it.
