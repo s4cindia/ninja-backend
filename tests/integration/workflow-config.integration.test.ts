@@ -326,15 +326,32 @@ describe('Workflow Configuration Integration Tests', () => {
     });
 
     it('should PATCH workflow configuration', async () => {
-      // Mock current settings
-      vi.mocked(prisma.tenant.findUnique).mockResolvedValue({
-        id: tenantId,
-        settings: {
-          workflow: {
-            enabled: false,
+      // The controller fetches current settings once (disabled), persists
+      // the update via prisma.tenant.update, then re-fetches via
+      // getEffectiveConfig -- which calls findUnique again -- to build its
+      // response. A single mockResolvedValue would make that second fetch
+      // return the same (stale, disabled) settings, since this mock has no
+      // real DB behind it to reflect the update. Sequence it instead.
+      vi.mocked(prisma.tenant.findUnique)
+        .mockResolvedValueOnce({
+          id: tenantId,
+          settings: {
+            workflow: {
+              enabled: false,
+            },
           },
-        },
-      } as any);
+        } as any)
+        .mockResolvedValueOnce({
+          id: tenantId,
+          settings: {
+            workflow: {
+              enabled: true,
+              hitlGates: {
+                AWAITING_AI_REVIEW: 60000,
+              },
+            },
+          },
+        } as any);
 
       // Mock update
       vi.mocked(prisma.tenant.update).mockResolvedValue({
