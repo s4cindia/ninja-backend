@@ -426,6 +426,42 @@ describe('buildBookModel: end to end from synthetic tagged PDFs', () => {
     expect(m.report.stats.pageBreaks).toEqual({ markers: 4, atContent: 3, stacked: 1, atEnd: 0 });
   });
 
+  it('links the locators of a tagged Index to their pages in a synthetic PDF, never a number in the term (Phase 2, PR C)', async () => {
+    const pdf = await buildTaggedPdf({
+      lang: 'en-GB',
+      pageLabels: [{ start: 0, style: 'r' }, { start: 2, style: 'D' }],
+      pages: [
+        mc('H1', 0, 'Preface', '{F2}', 740) + mc('P', 1, 'Front text.', '{F1}', 720),
+        mc('P', 0, 'More front text.', '{F1}', 740),
+        mc('H1', 0, 'Chapter 1', '{F2}', 740) + mc('P', 1, 'Chapter text.', '{F1}', 720),
+        mc('H1', 0, 'Index', '{F2}', 740) + mc('LBody', 1, 'Alpha, 1, 2', '{F1}', 720) + mc('LBody', 2, 'Treaty of 1919, i-ii', '{F1}', 700)
+          + mc('LBody', 3, 'Beta. See Alpha', '{F1}', 680),
+      ],
+      tree: [{
+        tag: 'Document', kids: [
+          { tag: 'H1', page: 0, kids: [{ mcid: 0 }] }, { tag: 'P', page: 0, kids: [{ mcid: 1 }] }, { tag: 'P', page: 1, kids: [{ mcid: 0 }] },
+          { tag: 'H1', page: 2, kids: [{ mcid: 0 }] }, { tag: 'P', page: 2, kids: [{ mcid: 1 }] },
+          { tag: 'Index', page: 3, kids: [
+            { tag: 'H1', page: 3, kids: [{ mcid: 0 }] },
+            { tag: 'L', page: 3, kids: [1, 2, 3].map((mcid) => ({ tag: 'LI', page: 3, kids: [{ tag: 'LBody', page: 3, kids: [{ mcid }] }] })) },
+          ] },
+        ],
+      }],
+    });
+
+    const m = await buildBookModel(await readTaggedPdfTree(pdf));
+
+    const index = m.divisions[2];
+    expect([index.type, index.typeSource]).toEqual(['index', 'tag']);
+    const entries = (index.blocks.find((b) => b.kind === 'list') as ListBlock).items.map((i) => (i.blocks[0] as ParaBlock).inlines);
+    const page = (pageIndex: number, s: string) => ({ kind: 'link', target: { kind: 'page', pageIndex }, children: [{ kind: 'text', text: s }] });
+    expect(entries[0]).toEqual([{ kind: 'text', text: 'Alpha, ' }, page(2, '1'), { kind: 'text', text: ', ' }, page(3, '2')]);
+    expect(entries[1]).toEqual([{ kind: 'text', text: 'Treaty of 1919, ' }, page(0, 'i-ii')]);
+    expect(entries[2]).toEqual([{ kind: 'text', text: 'Beta. See Alpha' }]);
+    expect(m.report.stats.index).toEqual({ divisions: 1, entries: 3, locators: 3, linked: 3, unmatched: {} });
+    expect(issue(m, 'INDEX_LOCATORS_UNMATCHED')).toBeUndefined();
+  });
+
   it('refuses a synthetic PDF with no language', async () => {
     const pdf = await buildTaggedPdf({ pages: [mc('P', 0, 'Text')], tree: [{ tag: 'P', kids: [{ mcid: 0 }] }] });
     await expect(buildBookModel(await readTaggedPdfTree(pdf))).rejects.toMatchObject({ code: 'LANGUAGE_MISSING' });

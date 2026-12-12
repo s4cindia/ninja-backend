@@ -226,7 +226,6 @@ async function finish(
   await prisma.epubBuild.update({ where: { id: buildId }, data: { ...data, status, finishedAt: new Date() } });
 }
 
-/** A UUID derived from the PDF job id, so every rebuild of one job keeps the same placeholder identifier. */
 /**
  * pageBreakSource for a book with page-break markers (Phase 2, PR B; Q1).
  * Until the print ISBN is captured (PR E), the PDF's XMP document id names
@@ -247,6 +246,7 @@ export function pageBreakSourceFor(model: BookModel): { source: string | null; i
   };
 }
 
+/** A UUID derived from the PDF job id, so every rebuild of one job keeps the same placeholder identifier. */
 export function placeholderUuidFor(pdfJobId: string): string {
   const h = createHash('sha256').update(`epub-placeholder:${pdfJobId}`).digest('hex');
   const variant = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
