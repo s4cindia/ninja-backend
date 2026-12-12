@@ -40,6 +40,7 @@ import type {
 } from './book-model';
 import { assembleInlines, type InlineToken, type Wrapper } from './book-model-inlines';
 import { DEFAULT_MAX_DIVISION_CHARS, splitIntoDivisions } from './book-model-divisions';
+import { classifyDivisions } from './book-model-semantics';
 import type { TaggedPdfTree, TreeContent, TreeElement, TreeFont, TreeNode, TreeObjectRef } from './tagged-pdf-tree-reader';
 import { createYielder } from '../../utils/event-loop-lag';
 
@@ -122,7 +123,8 @@ interface Ctx {
 }
 
 /** What an element inherits from its ancestors. */
-interface Env { lang: string; sectDepth: number }
+/** sectionTags: tag names of the grouping elements around, innermost first (for division semantics). */
+interface Env { lang: string; sectDepth: number; sectionTags: string[] }
 
 function report(ctx: Ctx, code: string, severity: IssueSeverity, message: string, sample?: string): void {
   const issue = ctx.issues.get(code) ?? { severity, message, count: 0, samples: [] };
@@ -391,7 +393,8 @@ class Converter {
     if (GROUPING.has(role) || STRAY.has(role)) {
       if (STRAY.has(role)) report(this.ctx, 'STRAY_STRUCTURE', 'warning', 'List or table parts outside a list or table were converted as plain content.', where(el));
       const inner = this.containerFlow();
-      const sectEnv = SECTIONING.has(role) ? { ...childEnv, sectDepth: childEnv.sectDepth + 1 } : childEnv;
+      const groupEnv = { ...childEnv, sectionTags: [role === 'Index' ? 'Index' : el.rawTag, ...childEnv.sectionTags] };
+      const sectEnv = SECTIONING.has(role) ? { ...groupEnv, sectDepth: groupEnv.sectDepth + 1 } : groupEnv;
       await this.walkFlow(el.children, sectEnv, inner);
       const blocks = this.finish(inner);
       // A grouping element's own language applies to every block in it.
@@ -454,6 +457,7 @@ class Converter {
           kind: 'heading', level: level!, inlines, pageIndex, lang,
           id: id ?? `h-${String(++this.ctx.headingSeq).padStart(4, '0')}`,
         };
+        if (env.sectionTags.length > 0) heading.sectionTags = env.sectionTags;
         return heading;
       }
       return this.paraFrom(tokens, pageIndex, first ? id : null, lang, stripBold);
@@ -757,7 +761,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
   for (const id of ctx.usedIds) if (/^h-\d+$/.test(id)) ctx.headingSeq = Math.max(ctx.headingSeq, Number(id.slice(2)));
 
   const converter = new Converter(ctx);
-  const env: Env = { lang: language, sectDepth: 0 };
+  const env: Env = { lang: language, sectDepth: 0, sectionTags: [] };
   const flow = new Flow((tokens, pageIndex) => {
     const { inlines, plainText, lineEndHyphens } = assembleInlines(tokens);
     ctx.lineEndHyphens += lineEndHyphens;
@@ -771,6 +775,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
   }
 
   const { divisions, splitLevel, sizeSplits } = splitIntoDivisions(blocks, options.maxDivisionChars ?? DEFAULT_MAX_DIVISION_CHARS);
+  const divisionTypes = classifyDivisions(divisions);
 
   const denominator = sourceChars - ctx.figureChars - ctx.dropped;
   const ratio = denominator <= 0 ? 1 : Math.min(1, ctx.converted / denominator);
@@ -818,6 +823,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
     links: ctx.links,
     asides: 0,
     unknownTags: ctx.unknownTags,
+    divisionTypes,
     coverage: { sourceChars, convertedChars: ctx.converted, figureChars: ctx.figureChars, droppedChars: ctx.dropped, ratio },
   };
   countBlocks(blocks, stats);

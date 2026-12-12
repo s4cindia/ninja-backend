@@ -149,7 +149,7 @@ describe('writeEpub', () => {
 
     expect(d002).toContain('<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en-GB" xml:lang="en-GB">');
     expect(d002).toContain('<title>Chapter One - A Synthetic Book</title>');
-    expect(d002).toMatch(/<section id="d002" aria-labelledby="h-\d+">\n<h2 id="h-\d+">Chapter One<\/h2>/);
+    expect(d002).toMatch(/<section id="d002" role="doc-chapter" epub:type="chapter" aria-labelledby="h-\d+">\n<h2 id="h-\d+">Chapter One<\/h2>/);
     expect(d002).toMatch(/<h3 id="h-\d+">A section<\/h3>/);
     expect(d002).toMatch(/<a href="d003\.xhtml#h-\d+">link to chapter two<\/a>/);
     expect(d002).toContain('<span lang="de-DE" xml:lang="de-DE"><em>Guten Tag</em></span>');
@@ -158,6 +158,44 @@ describe('writeEpub', () => {
     expect(d002).toContain('<td>42 &amp; more</td>');
     expect(d002).toContain('<figure><img src="../images/img-0001.jpg" alt="A colour gradient" width="250" height="170"/><figcaption>Figure 1: A gradient</figcaption></figure>');
     expect(d003).toContain('<p>Closing text.</p>');
+  });
+
+  it('marks section types and front/body matter, and lists landmarks in the nav (Phase 2, PR A)', async () => {
+    const out = path.join(tmp, 'landmarks.epub');
+    await writeEpub(model, assets, PUB, out);
+    const epub = await open(out);
+    const [d001, d002, nav] = await Promise.all([epub.text('OEBPS/text/d001.xhtml'), epub.text('OEBPS/text/d002.xhtml'), epub.text('OEBPS/nav.xhtml')]);
+
+    // The book-title division names no type: front matter, no role.
+    expect(d001).toContain('<body epub:type="frontmatter">');
+    expect(d001).toMatch(/<section id="d001" aria-labelledby=/);
+    expect(d002).toContain('<body epub:type="bodymatter">');
+
+    const landmarks = nav.slice(nav.indexOf('<nav epub:type="landmarks"'));
+    expect(landmarks).toContain('<nav epub:type="landmarks" id="landmarks" aria-labelledby="landmarks-title" hidden="hidden">');
+    expect(landmarks.replace(/\s+/g, ' ')).toContain(
+      '<ol> <li><a epub:type="bodymatter" href="text/d002.xhtml">Chapter One</a></li> </ol>');
+    expect(landmarks).not.toContain('nav.xhtml'); // the nav is not in the spine (EPUBCheck RSC-011)
+  });
+
+  it('lists typed divisions as landmarks once each, and marks English fallback text in a non-English book', async () => {
+    const typed: BookModel = structuredClone(model);
+    const [d1, d2, d3] = typed.divisions;
+    Object.assign(d1, { type: 'preface', matter: 'front' });
+    Object.assign(d2, { type: 'chapter', matter: 'body' });
+    Object.assign(d3, { type: 'index', matter: 'back', title: null });
+    typed.metadata.language = 'sv';
+    const out = path.join(tmp, 'landmarks-typed.epub');
+    await writeEpub(typed, assets, PUB, out);
+    const epub = await open(out);
+    const nav = (await epub.text('OEBPS/nav.xhtml')).replace(/\s+/g, ' ');
+    expect(nav).toContain(
+      '<ol> <li><a epub:type="preface" href="text/d001.xhtml">A Synthetic Book</a></li> ' +
+      '<li><a epub:type="bodymatter" href="text/d002.xhtml">Chapter One</a></li> ' +
+      '<li><a epub:type="index" href="text/d003.xhtml" lang="en" xml:lang="en">Index</a></li>');
+    expect(nav).toContain('<h2 id="landmarks-title" lang="en" xml:lang="en">Landmarks</h2>');
+    expect(await epub.text('OEBPS/text/d003.xhtml')).toContain('<section id="d003" role="doc-index" epub:type="index"');
+    expect(await epub.text('OEBPS/text/d003.xhtml')).toContain('<body epub:type="backmatter">');
   });
 
   it('uses the placeholder identifier without an ISBN, and leaves the caller\'s model unchanged', async () => {
@@ -181,9 +219,15 @@ describe('writeEpub', () => {
       console.warn('EPUBCHECK_JAR not set: skipping the EPUBCheck run locally.');
       return;
     }
-    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub')];
+    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub')];
     await writeEpub(model, assets, PUB, outs[0]);
     await writeEpub(model, assets, { ...PUB, isbn: null, creators: [], publisher: null }, outs[1]);
+    // Every section role, front/back matter and English fallback landmark text in a non-English book.
+    const typed: BookModel = structuredClone(model);
+    Object.assign(typed.divisions[0], { type: 'preface', matter: 'front' });
+    Object.assign(typed.divisions[2], { type: 'index', matter: 'back', title: null });
+    typed.metadata.language = 'sv';
+    await writeEpub(typed, assets, PUB, outs[2]);
 
     for (const epub of outs) {
       const report = `${epub}.json`;
