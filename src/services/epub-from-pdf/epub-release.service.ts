@@ -24,7 +24,10 @@
  *   - the EPUB job's stored file is still the one its audit checked.
  * Releasing then writes the conformance claim (dcterms:conformsTo,
  * a11y:certifiedBy, optional a11y:certifierCredential) into the audited
- * EPUB's OPF only, re-runs EPUBCheck on the result (must be clean), stores
+ * EPUB's OPF only, together with the confirmed creators, publisher and
+ * hazards and the accessibility features and summary re-derived from the
+ * EPUB's content (Phase 2, PR F); re-runs EPUBCheck (must be clean) and Ace
+ * (must run, with no critical or serious violations) on the result; stores
  * it as a new File, and records that file and its sha256 on the job and the
  * release event. The converter itself never claims conformance.
  *
@@ -55,7 +58,8 @@ import os from 'os';
 import path from 'path';
 import { createHash } from 'crypto';
 import { epubAuditService } from '../epub/epub-audit.service';
-import { EPUB_CONFORMANCE_CLAIM, EpubStampError, stampAccessibilityClaim } from './epub-accessibility-stamp';
+import { EPUB_CONFORMANCE_CLAIM, EpubStampError, stampAccessibilityClaim, type ReleaseMetadata } from './epub-accessibility-stamp';
+import { runAce } from '../epub/ace-client.service';
 import { storeEpubFile } from './epub-build.service';
 import { publicationReleaseProblems } from './epub-publication.service';
 
@@ -115,6 +119,7 @@ const releaseSelect = {
   epubReleasedById: true, epubReleasedAt: true, epubReleaseCertificationId: true, epubReleasedIsbn: true,
   epubReleaseChecklist: true, epubReleasedFileId: true, epubReleasedSha256: true,
   epubPublicationConfirmedAt: true, epubHazardsConfirmedAt: true,
+  epubCreators: true, epubPublisher: true, epubAccessibilityHazards: true, epubAccessibilitySummary: true,
 } as const;
 
 type ReleaseJob = Prisma.JobGetPayload<{ select: typeof releaseSelect }>;
@@ -282,9 +287,23 @@ function releaseBlocked(problems: EpubReleaseProblem[]): AppError {
   );
 }
 
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+/** The confirmed values the stamp writes (PR F); release requires them confirmed. */
+export function releaseMetadataOf(job: Pick<ReleaseJob, 'epubCreators' | 'epubPublisher' | 'epubAccessibilityHazards' | 'epubAccessibilitySummary'>): ReleaseMetadata {
+  return {
+    creators: strings(job.epubCreators),
+    publisher: job.epubPublisher?.trim() || null,
+    hazards: strings(job.epubAccessibilityHazards),
+    summaryOverride: job.epubAccessibilitySummary?.trim() || null,
+  };
+}
+
 /**
- * Writes the claim into the audited EPUB's OPF, re-runs EPUBCheck on the
- * result (any error or fatal blocks the release), and stores it as a File.
+ * Writes the claim and the release metadata into the audited EPUB's OPF,
+ * re-runs EPUBCheck (any error or fatal blocks the release) and Ace (it
+ * must run, with no critical or serious violations) on the result, and
+ * stores it as a File.
  */
 async function stampAndStore(
   job: ReleaseJob,
@@ -294,7 +313,7 @@ async function stampAndStore(
 ): Promise<{ fileId: string; sha256: string }> {
   let stamped: Buffer;
   try {
-    stamped = await stampAccessibilityClaim(epub.bytes, claim);
+    stamped = await stampAccessibilityClaim(epub.bytes, claim, releaseMetadataOf(job));
   } catch (error) {
     if (error instanceof EpubStampError) {
       throw releaseBlocked([{ code: 'EPUB_STAMP_FAILED', message: `The conformance claim could not be written: ${error.message}` }]);
@@ -315,6 +334,18 @@ async function stampAndStore(
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+
+  // Ace on the stamped file too (Q4): it must run, and pass.
+  const ace = await runAce(stamped, epub.fileName);
+  if (ace.status !== 'ran') {
+    throw releaseBlocked([{ code: 'RELEASED_EPUB_ACE_NOT_RUN', message: `Ace did not run on the EPUB with its release metadata (${ace.reason}); try the release again.` }]);
+  }
+  const blocking = ace.result.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious');
+  if (blocking.length > 0) {
+    const sample = [...new Set(blocking.map((v) => v.rule))].slice(0, 3).join(', ');
+    throw releaseBlocked([{ code: 'RELEASED_EPUB_ACE_VIOLATIONS', message: `Ace reports ${blocking.length} critical or serious violation(s) in the EPUB with its release metadata: ${sample}` }]);
+  }
+  logger.info(`[EpubRelease] Job ${job.id}: stamped EPUB passed EPUBCheck and Ace (${ace.durationMs} ms)`);
 
   const stored = await storeEpubFile(job.tenantId, epub.fileName, stamped, {
     sourcePdfJobId: job.id, epubJobId: epub.epubJobId, sourceFileId: epub.sourceFileId, releasedById: actor.id,

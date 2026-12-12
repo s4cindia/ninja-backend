@@ -31,6 +31,8 @@ vi.mock('../../../../src/services/epub-from-pdf/epub-accessibility-stamp', async
 vi.mock('../../../../src/services/epub/epub-audit.service', () => ({
   epubAuditService: { checkEpubFile: vi.fn() },
 }));
+// PR F: Ace re-runs on the stamped file.
+vi.mock('../../../../src/services/epub/ace-client.service', () => ({ runAce: vi.fn() }));
 vi.mock('../../../../src/services/epub-from-pdf/epub-build.service', () => ({
   storeEpubFile: vi.fn(async () => ({ id: 'released-file-1' })),
 }));
@@ -43,6 +45,7 @@ import { getCertificationState } from '../../../../src/services/certification/ce
 import { stampAccessibilityClaim, EpubStampError } from '../../../../src/services/epub-from-pdf/epub-accessibility-stamp';
 import { epubAuditService } from '../../../../src/services/epub/epub-audit.service';
 import { storeEpubFile } from '../../../../src/services/epub-from-pdf/epub-build.service';
+import { runAce } from '../../../../src/services/epub/ace-client.service';
 import { createHash } from 'crypto';
 import {
   getEpubReleaseState,
@@ -68,6 +71,7 @@ function job(over: Record<string, unknown> = {}) {
     epubReleasedById: null, epubReleasedAt: null, epubReleaseCertificationId: null, epubReleasedIsbn: null,
     epubReleaseChecklist: null,
     epubPublicationConfirmedAt: new Date(0), epubHazardsConfirmedAt: new Date(0),
+    epubCreators: ['Ada Example'], epubPublisher: 'Example Press', epubAccessibilityHazards: ['none'], epubAccessibilitySummary: null,
     ...over,
   };
 }
@@ -105,6 +109,7 @@ beforeEach(() => {
   createEvent.mockResolvedValue({} as never);
   findEvents.mockResolvedValue([] as never);
   vi.mocked(epubAuditService.checkEpubFile).mockResolvedValue({ isValid: true, epubVersion: '3.3', errors: [], warnings: [], fatalErrors: [] } as never);
+  vi.mocked(runAce).mockResolvedValue({ status: 'ran', durationMs: 5, result: { score: 100, violations: [], metadata: {}, outlines: {} } } as never);
 });
 afterEach(() => setEpubBuildStatusProvider(null));
 
@@ -149,7 +154,9 @@ describe('releaseEpub', () => {
       certifiedBy: 'Example Certifiers Ltd',
       certifierCredential: 'Cert #42',
       modified: expect.any(Date),
-    });
+    }, { creators: ['Ada Example'], publisher: 'Example Press', hazards: ['none'], summaryOverride: null });
+    // PR F: Ace on the stamped bytes.
+    expect(runAce).toHaveBeenCalledWith(Buffer.from('PK stamped epub'), 'Book.epub');
     expect(epubAuditService.checkEpubFile).toHaveBeenCalledWith(expect.stringMatching(/released\.epub$/));
     expect(storeEpubFile).toHaveBeenCalledWith('tenant-1', 'Book.epub', Buffer.from('PK stamped epub'), {
       sourcePdfJobId: 'job-1', epubJobId: 'epub-job-1', sourceFileId: 'file-1', releasedById: 'leader-1',
@@ -181,6 +188,28 @@ describe('releaseEpub', () => {
     expect(error.details.problems).toEqual([{ code: 'RELEASED_EPUB_INVALID', message: expect.stringContaining('RSC-005') }]);
     expect(storeEpubFile).not.toHaveBeenCalled();
     expect(updateJob).not.toHaveBeenCalled();
+  });
+
+  it('is blocked, and records nothing, when Ace fails or finds serious violations in the stamped EPUB (PR F)', async () => {
+    given();
+    vi.mocked(runAce).mockResolvedValueOnce({ status: 'not-run', reason: 'timeout', message: 'timed out', durationMs: 1 } as never);
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['RELEASED_EPUB_ACE_NOT_RUN']);
+    vi.mocked(runAce).mockResolvedValueOnce({
+      status: 'ran', durationMs: 1,
+      result: { score: 50, violations: [{ rule: 'metadata-accessmode', impact: 'serious' }, { rule: 'x', impact: 'minor' }], metadata: {}, outlines: {} },
+    } as never);
+    const error = await releaseEpub('job-1', LEADER, { checklist: CHECKLIST }).catch((e) => e);
+    expect(error.details.problems).toEqual([{ code: 'RELEASED_EPUB_ACE_VIOLATIONS', message: expect.stringContaining('1 critical or serious violation(s)') }]);
+    expect(storeEpubFile).not.toHaveBeenCalled();
+    expect(updateJob).not.toHaveBeenCalled();
+  });
+
+  it('passes the operator\'s summary as typed, and refuses hazards confirmed as "unknown" (PR F)', async () => {
+    given({ jobOver: { epubAccessibilitySummary: '  An invented summary.  ' } });
+    await releaseEpub('job-1', LEADER, { checklist: CHECKLIST });
+    expect(vi.mocked(stampAccessibilityClaim).mock.calls[0][2]).toMatchObject({ summaryOverride: 'An invented summary.' });
+    given({ jobOver: { epubAccessibilityHazards: ['unknown'] } });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['HAZARDS_UNKNOWN']);
   });
 
   it('is blocked when the claim cannot be written', async () => {
