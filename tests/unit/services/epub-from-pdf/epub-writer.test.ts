@@ -13,7 +13,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import JSZip from 'jszip';
-import { buildTaggedPdf, figureImage, mc, type SynthImage } from './fixtures/build-tagged-pdf';
+import { buildTaggedPdf, figureImage, mc, type SynthImage, type SynthPdf } from './fixtures/build-tagged-pdf';
 import { readTaggedPdfTree } from '../../../../src/services/epub-from-pdf/tagged-pdf-tree-reader';
 import { buildBookModel } from '../../../../src/services/epub-from-pdf/pdf-to-book-model';
 import { collectImageRefs, extractFigureImages, type ImageAsset } from '../../../../src/services/epub-from-pdf/figure-images';
@@ -35,10 +35,14 @@ function gradient(width: number, height: number): SynthImage {
 let tmp: string;
 let model: BookModel;
 let assets: Record<string, ImageAsset>;
+/** The same book with page labels (i, ii, 1) and an XMP document id (Phase 2, PR B). */
+let paged: BookModel;
+let pagedAssets: Record<string, ImageAsset>;
+const DOC_ID = 'xmp.did:synthetic-doc';
 
 beforeAll(async () => {
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'epub-writer-'));
-  const pdf = await buildTaggedPdf({
+  const spec: SynthPdf = {
     lang: 'en-GB',
     title: 'A Synthetic Book',
     xobjects: { Photo: gradient(250, 170) },
@@ -73,10 +77,14 @@ beforeAll(async () => {
         { tag: 'P', page: 2, kids: [{ mcid: 1 }] },
       ],
     }],
-  });
+  };
+  const pdf = await buildTaggedPdf(spec);
   model = await buildBookModel(await readTaggedPdfTree(pdf));
   const images = await extractFigureImages(pdf, collectImageRefs(model), path.join(tmp, 'work'));
   assets = images.assets;
+  const pagedPdf = await buildTaggedPdf({ ...spec, pageLabels: [{ start: 0, style: 'r' }, { start: 2, style: 'D' }], xmpIds: { documentId: DOC_ID } });
+  paged = await buildBookModel(await readTaggedPdfTree(pagedPdf));
+  pagedAssets = (await extractFigureImages(pagedPdf, collectImageRefs(paged), path.join(tmp, 'work-paged'))).assets;
 }, 60_000);
 
 afterAll(async () => { await fs.rm(tmp, { recursive: true, force: true }); });
@@ -198,6 +206,51 @@ describe('writeEpub', () => {
     expect(await epub.text('OEBPS/text/d003.xhtml')).toContain('<body epub:type="backmatter">');
   });
 
+  it('writes a page-break marker per page before the heading it opens, a page-list, and pageBreakSource (Phase 2, PR B)', async () => {
+    const out = path.join(tmp, 'paged.epub');
+    const result = await writeEpub(paged, pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, out);
+    const epub = await open(out);
+    const marker = (label: string) => `<div epub:type="pagebreak" role="doc-pagebreak" id="page-${label}" aria-label="${label}"></div>`;
+
+    const files = await Promise.all(['d001', 'd002', 'd003'].map((d) => epub.text(`OEBPS/text/${d}.xhtml`)));
+    expect(files[0]).toMatch(new RegExp(`<section [^>]*>\n${marker('i')}\n<h1`));
+    expect(files[1]).toMatch(new RegExp(`<section [^>]*>\n${marker('ii')}\n<h2`));
+    expect(files[2]).toMatch(new RegExp(`<section [^>]*>\n${marker('1')}\n<h2`));
+    expect(files.join('').match(/epub:type="pagebreak"/g)).toHaveLength(3);
+    // An internal link to a page lands on its marker.
+    expect(files[1]).toContain('<a href="d003.xhtml#page-1">link to chapter two</a>');
+    // Never directly inside a list or table, or between list items or rows.
+    expect(files.join('')).not.toMatch(/<(ul|ol|table|thead|tbody|tfoot|tr)\b[^>]*>\s*<(div|span) epub:type="pagebreak"|<\/(li|tr)>\s*<(div|span) epub:type="pagebreak"/);
+
+    const nav = (await epub.text('OEBPS/nav.xhtml')).replace(/\s+/g, ' ');
+    expect(nav).toContain('<nav epub:type="page-list" id="page-list" aria-labelledby="page-list-title" hidden="hidden"> <h2 id="page-list-title">Pages</h2> ' +
+      '<ol> <li><a href="text/d001.xhtml#page-i">i</a></li> <li><a href="text/d002.xhtml#page-ii">ii</a></li> <li><a href="text/d003.xhtml#page-1">1</a></li> </ol> </nav>');
+
+    const opf = await epub.text('OEBPS/package.opf');
+    expect(opf).toContain(`<meta property="pageBreakSource">${DOC_ID}</meta>`);
+    expect(opf).toContain('<meta property="schema:accessibilityFeature">pageBreakMarkers</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityFeature">pageNavigation</meta>');
+    expect(result).toMatchObject({ pageListEntries: 3, pageLinks: { resolved: 1, unresolved: 0 } });
+    expect(result.issues.map((i) => i.code)).not.toContain('PAGE_SOURCE_MISSING');
+  });
+
+  it('warns when a page-list has no pageBreakSource, and writes no page-list or page features without page labels', async () => {
+    const out = path.join(tmp, 'paged-no-source.epub');
+    const result = await writeEpub(paged, pagedAssets, PUB, out);
+    expect(result.issues.find((i) => i.code === 'PAGE_SOURCE_MISSING')).toMatchObject({ severity: 'warning', count: 1 });
+    expect(await (await open(out)).text('OEBPS/package.opf')).not.toContain('pageBreakSource');
+
+    const plainOut = path.join(tmp, 'unpaged.epub');
+    const plain = await writeEpub(model, assets, { ...PUB, pageBreakSource: DOC_ID }, plainOut);
+    const epub = await open(plainOut);
+    expect(await epub.text('OEBPS/nav.xhtml')).not.toContain('page-list');
+    const opf = await epub.text('OEBPS/package.opf');
+    expect(opf).not.toContain('pageBreakSource');
+    expect(opf).not.toContain('pageBreakMarkers');
+    expect(plain).toMatchObject({ pageListEntries: 0, pageLinks: { resolved: 1, unresolved: 0 } });
+    expect(plain.issues.map((i) => i.code)).not.toContain('PAGE_SOURCE_MISSING');
+  });
+
   it('uses the placeholder identifier without an ISBN, and leaves the caller\'s model unchanged', async () => {
     const before = JSON.stringify(model);
     const result = await writeEpub(model, assets, { ...PUB, isbn: null }, path.join(tmp, 'placeholder.epub'));
@@ -219,7 +272,7 @@ describe('writeEpub', () => {
       console.warn('EPUBCHECK_JAR not set: skipping the EPUBCheck run locally.');
       return;
     }
-    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub')];
+    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub'), path.join(tmp, 'check-paged.epub')];
     await writeEpub(model, assets, PUB, outs[0]);
     await writeEpub(model, assets, { ...PUB, isbn: null, creators: [], publisher: null }, outs[1]);
     // Every section role, front/back matter and English fallback landmark text in a non-English book.
@@ -228,6 +281,8 @@ describe('writeEpub', () => {
     Object.assign(typed.divisions[2], { type: 'index', matter: 'back', title: null });
     typed.metadata.language = 'sv';
     await writeEpub(typed, assets, PUB, outs[2]);
+    // Page-break markers, page-list and pageBreakSource.
+    await writeEpub(paged, pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, outs[3]);
 
     for (const epub of outs) {
       const report = `${epub}.json`;

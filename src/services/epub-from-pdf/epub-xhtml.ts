@@ -16,6 +16,9 @@
  *   aside       sidebar: <aside>; note: <aside role="note"> (note
  *               references and footnote semantics are Phase 2; epub:type
  *               footnote would hide the note in some reading systems)
+ *   pagebreak   <div epub:type="pagebreak" role="doc-pagebreak" id
+ *               aria-label="label"> between blocks, <span ...> in text
+ *               (Phase 2, PR B); the writer gives each its id and label
  *
  * Inline: em, strong, span lang, abbr title, links to web addresses (http,
  * https, mailto, ftp, tel; others are dropped and reported) and to pages
@@ -33,6 +36,8 @@ export class EpubWriterError extends Error {
 }
 
 export interface XhtmlContext {
+  /** Markup for the page-break marker of `pageIndex` ('' when the page has none). */
+  pageBreak(pageIndex: number, block: boolean): string;
   /** "d003.xhtml#id" for a page target, or null when no block starts on or after that page. */
   resolvePage(pageIndex: number): string | null;
   assets: Record<string, ImageAsset>;
@@ -77,6 +82,7 @@ export function inlinesToXhtml(inlines: Inline[], ctx: XhtmlContext): string {
   for (const i of inlines) {
     switch (i.kind) {
       case 'text': out += xmlText(i.text); break;
+      case 'pagebreak': out += ctx.pageBreak(i.pageIndex, false); break;
       case 'em': out += `<em>${inlinesToXhtml(i.children, ctx)}</em>`; break;
       case 'strong': out += `<strong>${inlinesToXhtml(i.children, ctx)}</strong>`; break;
       case 'span': out += `<span${langAttrs(i.lang)}>${inlinesToXhtml(i.children, ctx)}</span>`; break;
@@ -251,6 +257,7 @@ export function blockToXhtml(b: Block, ctx: XhtmlContext): string {
     case 'list': return listToXhtml(b, ctx);
     case 'table': return tableToXhtml(b, ctx);
     case 'figure': return figureToXhtml(b, ctx);
+    case 'pagebreak': return ctx.pageBreak(b.pageIndex, true);
     case 'aside': return b.role === 'note'
       ? `<aside class="note" role="note"${attrs}>\n${blocksToXhtml(b.blocks, ctx)}\n</aside>`
       : `<aside${attrs}>\n${blocksToXhtml(b.blocks, ctx)}\n</aside>`;

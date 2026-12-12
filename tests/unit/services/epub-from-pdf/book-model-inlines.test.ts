@@ -94,3 +94,38 @@ describe('assembleInlines', () => {
     expect((tokens[0] as { text: string }).text).toBe(`end${SHY}`);
   });
 });
+
+describe('assembleInlines: page-break markers (Phase 2, PR B)', () => {
+  const pg = (pageIndex: number): InlineToken => ({ t: 'page', pageIndex });
+  const pb = (pageIndex: number) => ({ kind: 'pagebreak', pageIndex });
+  const text = (s: string) => ({ kind: 'text', text: s });
+
+  it('puts a marker before the first text from its page, after the space between the lines', () => {
+    const r = assembleInlines([pg(0), t('The end of a page'), br, pg(1), t('and the next.')]);
+    expect(r.inlines).toEqual([pb(0), text('The end of a page '), pb(1), text('and the next.')]);
+    expect(r.plainText).toBe('The end of a page and the next.');
+    expect(inlineText(r.inlines)).toBe(r.plainText);
+  });
+
+  it('never splits a word hyphenated across the page turn: the marker goes after the word', () => {
+    expect(assembleInlines([t(`a hyphen${SHY}`), br, pg(4), t('ated word')]).inlines).toEqual([text('a hyphenated '), pb(4), text('word')]);
+    const hard = assembleInlines([t('East-'), br, pg(5), t('West'), t(' side')]);
+    expect(hard.inlines).toEqual([text('East-West '), pb(5), text('side')]);
+    // No space after the word in this block: the marker ends the block.
+    expect(assembleInlines([t(`hyphen${SHY}`), br, pg(6), t('ated')]).inlines).toEqual([text('hyphenated'), pb(6)]);
+  });
+
+  it('keeps a marker with no text after it at the end, and a marker inside a style only when the text on both sides shares it', () => {
+    expect(assembleInlines([t('Last words'), br, pg(2), t('  ')]).inlines).toEqual([text('Last words'), pb(2)]);
+    expect(assembleInlines([t('plain '), pg(3), t('italic', { italic: true })]).inlines)
+      .toEqual([text('plain '), pb(3), { kind: 'em', children: [text('italic')] }]);
+    expect(assembleInlines([t('one ', { italic: true }), pg(3), t('two', { italic: true })]).inlines)
+      .toEqual([{ kind: 'em', children: [text('one '), pb(3), text('two')] }]);
+  });
+
+  it('gives only markers (no text) for a block with no visible text', () => {
+    const r = assembleInlines([pg(1), t('  ')]);
+    expect(r.plainText).toBe('');
+    expect(r.inlines).toEqual([pb(1)]);
+  });
+});

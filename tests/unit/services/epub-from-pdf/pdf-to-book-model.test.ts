@@ -50,7 +50,7 @@ const linkTo = (o: { uri?: string; page?: number; contents?: string }): TreeObje
 
 function tree(root: TreeNode[], o: Partial<TaggedPdfTree> = {}): TaggedPdfTree {
   return {
-    pageCount: 10, marked: true, lang: 'en-GB', infoTitle: 'Synthetic Title', xmpTitle: null, pageLabels: null, outline: [],
+    pageCount: 10, marked: true, lang: 'en-GB', infoTitle: 'Synthetic Title', xmpTitle: null, xmpDocumentId: null, pageLabels: null, outline: [],
     root,
     fonts: [
       { name: 'Synth-Regular', bold: false, italic: false, black: false },
@@ -387,6 +387,43 @@ describe('buildBookModel: end to end from synthetic tagged PDFs', () => {
       ['index', 'tag', 'back'],
     ]);
     expect(m.report.stats.divisionTypes).toEqual({ none: 1, chapter: 2, bibliography: 1, index: 1 });
+  });
+
+  it('places one page-break marker per labelled page in a synthetic PDF, stacking a blank page (Phase 2, PR B)', async () => {
+    const pdf = await buildTaggedPdf({
+      lang: 'en-GB',
+      pageLabels: [{ start: 0, style: 'r' }, { start: 2, style: 'D' }],
+      xmpIds: { documentId: 'xmp.did:synthetic-doc' },
+      pages: [
+        mc('H1', 0, 'Front Matter', '{F2}', 740) + mc('P', 1, 'Front text.', '{F1}', 720),
+        '',
+        mc('H1', 0, 'Chapter 1', '{F2}', 740) + mc('P', 1, 'The chapter starts', '{F1}', 720),
+        mc('P', 0, 'and ends.', '{F1}', 740),
+      ],
+      tree: [{
+        tag: 'Document', kids: [
+          { tag: 'H1', page: 0, kids: [{ mcid: 0 }] },
+          { tag: 'P', page: 0, kids: [{ mcid: 1 }] },
+          { tag: 'H1', page: 2, kids: [{ mcid: 0 }] },
+          { tag: 'P', page: 2, kids: [{ mcid: 1 }, { mcid: 0, page: 3 }] },
+        ],
+      }],
+    });
+
+    const m = await buildBookModel(await readTaggedPdfTree(pdf));
+
+    expect(m.source.pageLabels).toEqual(['i', 'ii', '1', '2']);
+    expect(m.source.documentId).toBe('xmp.did:synthetic-doc');
+    const kinds = (blocks: Block[]) => blocks.map((b) => (b.kind === 'pagebreak' ? `pagebreak:${b.pageIndex}` : b.kind));
+    expect(kinds(m.divisions[0].blocks)).toEqual(['pagebreak:0', 'heading', 'para']);
+    // The blank page's marker is stacked before the chapter's, both before its heading, in its file.
+    expect(kinds(m.divisions[1].blocks)).toEqual(['pagebreak:1', 'pagebreak:2', 'heading', 'para']);
+    const para = m.divisions[1].blocks[3] as ParaBlock;
+    expect(para.inlines).toEqual([
+      { kind: 'text', text: 'The chapter starts ' }, { kind: 'pagebreak', pageIndex: 3 }, { kind: 'text', text: 'and ends.' },
+    ]);
+    expect(inlineText(para.inlines)).toBe('The chapter starts and ends.');
+    expect(m.report.stats.pageBreaks).toEqual({ markers: 4, atContent: 3, stacked: 1, atEnd: 0 });
   });
 
   it('refuses a synthetic PDF with no language', async () => {

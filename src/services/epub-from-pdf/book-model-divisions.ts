@@ -43,6 +43,8 @@ export function blockSize(block: Block): number {
     }
     case 'figure':
       return 300 + (block.alt?.length ?? 0) + (block.caption ? inlineText(block.caption).length : 0);
+    case 'pagebreak':
+      return BLOCK_OVERHEAD;
   }
 }
 

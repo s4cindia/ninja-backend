@@ -182,6 +182,16 @@ describe('readTaggedPdfTree', () => {
     ]);
   });
 
+  it('reads the XMP document id, else the instance id, as attribute or element (Phase 2, PR B)', async () => {
+    const read = async (xmpIds: { documentId?: string; instanceId?: string; asElements?: boolean } | undefined) =>
+      (await readTaggedPdfTree(await buildTaggedPdf({ pages: [''], tree: [], xmpIds }))).xmpDocumentId;
+    expect(await read({ documentId: 'xmp.did:synthetic-1', instanceId: 'xmp.iid:synthetic-2' })).toBe('xmp.did:synthetic-1');
+    expect(await read({ documentId: 'uuid:synthetic-3', asElements: true })).toBe('uuid:synthetic-3');
+    expect(await read({ instanceId: 'xmp.iid:synthetic-4' })).toBe('xmp.iid:synthetic-4');
+    expect(await read({})).toBeNull();
+    expect(await read(undefined)).toBeNull();
+  });
+
   it('reports an untagged PDF as an empty tree with no language, labels or bookmarks', async () => {
     const tree = await readTaggedPdfTree(await buildTaggedPdf({ pages: ['BT {F1} 12 Tf 72 700 Td (Hello) Tj ET'], untagged: true }));
 

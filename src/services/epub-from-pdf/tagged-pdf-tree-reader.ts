@@ -149,6 +149,8 @@ export interface TaggedPdfTree {
   lang: string | null;
   infoTitle: string | null;
   xmpTitle: string | null;
+  /** XMP xmpMM:DocumentID (else InstanceID), or null. */
+  xmpDocumentId: string | null;
   /** Printed page labels by page index, or null when the PDF defines none. */
   pageLabels: string[] | null;
   outline: OutlineEntry[];
@@ -215,19 +217,34 @@ function mergeAttributeObjects(doc: PDFDocument, value: unknown, into: Record<st
 
 // ─── Document-level facts ────────────────────────────────────────────────
 
-function readXmpTitle(doc: PDFDocument, catalog: PDFDict): string | null {
+const unescapeXml = (s: string) =>
+  s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').trim();
+
+function readXmp(catalog: PDFDict): string | null {
   try {
     const meta = catalog.lookup(PDFName.of('Metadata'));
     if (!(meta instanceof PDFStream)) return null;
     const bytes = meta instanceof PDFRawStream ? decodePDFRawStream(meta).decode() : meta.getContents();
-    const xml = Buffer.from(bytes).toString('utf8');
-    const m = /<dc:title>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/i.exec(xml);
-    if (!m) return null;
-    const title = m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').trim();
-    return title || null;
+    return Buffer.from(bytes).toString('utf8');
   } catch {
     return null;
   }
+}
+
+function readXmpTitle(xml: string | null): string | null {
+  const m = xml ? /<dc:title>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/i.exec(xml) : null;
+  return m ? unescapeXml(m[1]) || null : null;
+}
+
+/** xmpMM:DocumentID, else xmpMM:InstanceID; written as an attribute or as an element. */
+function readXmpDocumentId(xml: string | null): string | null {
+  if (!xml) return null;
+  for (const name of ['DocumentID', 'InstanceID']) {
+    const m = new RegExp(`xmpMM:${name}\\s*=\\s*"([^"]*)"`).exec(xml) ?? new RegExp(`<xmpMM:${name}>([^<]*)</xmpMM:${name}>`).exec(xml);
+    const id = m ? unescapeXml(m[1]) : '';
+    if (id) return id;
+  }
+  return null;
 }
 
 function readRoleMap(doc: PDFDocument, root: PDFDict): Map<string, string> {
@@ -600,6 +617,7 @@ export async function readTaggedPdfTree(bytes: Uint8Array): Promise<TaggedPdfTre
   const catalog = doc.catalog;
   const markInfo = catalog.lookup(PDFName.of('MarkInfo'));
   const marked = markInfo instanceof PDFDict && (markInfo.get(PDFName.of('Marked')) as PDFBool | undefined)?.asBoolean?.() === true;
+  const xmp = readXmp(catalog);
 
   const stats: TaggedPdfTreeStats = {
     elements: 0, contentRefs: 0, contentRefsFound: 0, objectRefs: 0, maxDepth: 0, nonStandardTags: {}, skipped: 0,
@@ -631,7 +649,8 @@ export async function readTaggedPdfTree(bytes: Uint8Array): Promise<TaggedPdfTre
       marked,
       lang: textOf(catalog.lookup(PDFName.of('Lang'))),
       infoTitle: doc.getTitle() ?? null,
-      xmpTitle: readXmpTitle(doc, catalog),
+      xmpTitle: readXmpTitle(xmp),
+      xmpDocumentId: readXmpDocumentId(xmp),
       pageLabels: pdfParserService.extractPageLabels(doc, pages.length) ?? null,
       outline: await readOutline(text.outlineRaw, text.getDestination, text.getPageIndex),
       root,
