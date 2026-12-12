@@ -62,7 +62,8 @@ vi.mock('../../src/middleware/auth.middleware', async (importOriginal) => {
 describe('Workflow Configuration Integration Tests', () => {
   const tenantId = 'test-tenant-123';
   const userId = 'test-user-123';
-  const fileId = 'test-file-123';
+  // createJobSchema (src/schemas/job.schemas.ts) requires a UUID.
+  const fileId = 'a1b2c3d4-e5f6-4789-a123-456789abcdef';
   const workflowId = 'test-workflow-123';
 
   beforeEach(() => {
@@ -86,7 +87,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -96,9 +97,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
         })
         .expect(201);
 
@@ -122,7 +123,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -148,9 +149,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
         })
         .expect(201);
 
@@ -174,7 +175,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -200,9 +201,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
           options: {
             workflow: {
               workflowEnabled: true,
@@ -231,7 +232,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -241,9 +242,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
           options: {
             workflow: {
               workflowEnabled: false,
@@ -272,7 +273,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -288,9 +289,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
         })
         .expect(201);
 
