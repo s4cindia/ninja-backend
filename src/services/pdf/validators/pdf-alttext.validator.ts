@@ -111,6 +111,18 @@ export const REDUNDANT_ALT_TEXT_PREFIXES = [
 // reuse the SAME "too short" threshold instead of inventing a second one.
 export const MIN_ALT_TEXT_LENGTH = 3;
 
+// Certification finding F-22 follow-up: this note, and the manual triage it
+// goes with, applies to EVERY alt-text issue code an image with
+// writeTargetUnresolved can raise (MATTERHORN-13-001, MATTERHORN-13-004,
+// ALT-TEXT-QUALITY, ALT-TEXT-REDUNDANT-PREFIX) -- not just the no-alt-text
+// case. All four are applied through the same shared setAltText write path,
+// which falls back to a positional guess among the page's Figures when its
+// own exact MCID match fails (the same gap this image's Figure was only
+// found at all via a fallback). Approving any one of them risks writing
+// into the wrong Figure on a page with more than one.
+const WRITE_TARGET_UNRESOLVED_NOTE =
+  'This image\'s owning Figure could only be located by a fallback check -- automated remediation cannot currently target it, so this must be fixed manually in the authoring tool.';
+
 class PDFAltTextValidator {
   private issueCounter = 0;
   private readonly GENERIC_ALT_TEXT = [
@@ -226,10 +238,22 @@ class PDFAltTextValidator {
     // anatomy diagram, producing an AI "quality improvement" suggestion
     // that accurately described the stock photo while being presented as a
     // fix for the whole shared Figure's alt text.
-    const allImages: Array<{ image: ImageInfo; pageSize: { width: number; height: number }; groupImageIds: string[] }> = [];
+    const allImages: Array<{ image: ImageInfo; pageSize: { width: number; height: number }; groupImageIds: string[]; pageImageOrdinal: number }> = [];
     const groupEntryIndexByKey = new Map<string, number>();
     for (const pageImages of documentImages.pages) {
+      // 1-based position of this image among every image reported on THIS
+      // page, in document order -- NOT image.index (the occurrence ordinal
+      // of a single xObjectName's own repeated invocations; see ImageInfo's
+      // own doc comment). A page with three DIFFERENT-named images (Im0,
+      // Im1, Im2) gives each image.index === 0 (first/only invocation of
+      // its own name), which made every one of them report "Image 1" in
+      // the issue location -- confirmed real (certification finding F-22):
+      // three distinct images on one page all citing the same wrong
+      // location. This counter instead reflects their real, distinct
+      // positions (1, 2, 3) regardless of how many names are involved.
+      let pageImageOrdinal = 0;
       for (const image of pageImages.images) {
+        pageImageOrdinal++;
         const pageSize = pageDims.get(image.pageNumber) ?? { width: 0, height: 0 };
         if (image.figureGroupKey != null) {
           const groupKey = `${image.pageNumber}:${image.figureGroupKey}`;
@@ -240,7 +264,7 @@ class PDFAltTextValidator {
           }
           groupEntryIndexByKey.set(groupKey, allImages.length);
         }
-        allImages.push({ image, pageSize, groupImageIds: [image.id] });
+        allImages.push({ image, pageSize, groupImageIds: [image.id], pageImageOrdinal });
       }
     }
 
@@ -291,8 +315,8 @@ class PDFAltTextValidator {
       while (true) {
         const i = nextIndex++;
         if (i >= allImages.length) return;
-        const { image, pageSize, groupImageIds } = allImages[i];
-        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds, draftSuggestionsForMissingAltText);
+        const { image, pageSize, groupImageIds, pageImageOrdinal } = allImages[i];
+        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds, draftSuggestionsForMissingAltText, pageImageOrdinal);
         // +groupImageIds.length, not +1 -- a merged shared-Figure entry is
         // one work unit but covers several real images, and totalImages
         // above is the real per-image count (documentImages.totalImages),
@@ -348,6 +372,11 @@ class PDFAltTextValidator {
    * `image` (including `image.id` itself); length 1 when unshared. See
    * ImageInfo's own figureGroupKey doc comment and the allImages
    * construction above for why a shared group is collapsed to one call.
+   * @param pageImageOrdinal - This image's real 1-based position among every
+   * image on its page (document order) -- used for the issue's reported
+   * location. Deliberately NOT image.index + 1 (see allImages' own doc
+   * comment on pageImageOrdinal for the real, confirmed "every image says
+   * Image 1" bug this replaces).
    * @returns Array of issues for this image (and implicitly, its whole group)
    */
   private async validateImage(
@@ -355,7 +384,8 @@ class PDFAltTextValidator {
     useAI: boolean,
     pageSize: { width: number; height: number },
     groupImageIds: string[] = [image.id],
-    draftSuggestionsForMissingAltText: boolean = true
+    draftSuggestionsForMissingAltText: boolean = true,
+    pageImageOrdinal: number = image.index + 1
   ): Promise<AuditIssue[]> {
     const issues: AuditIssue[] = [];
 
@@ -393,7 +423,18 @@ class PDFAltTextValidator {
       let suggestion: string;
       let triage: IssueTriage | undefined;
 
-      if (useAI && draftSuggestionsForMissingAltText && image.base64 && !isShared) {
+      // This image's Figure was only found via image-extractor.service.ts's
+      // own corrected-tokenizer fallback (see ImageInfo.writeTargetUnresolved's
+      // own doc comment) -- pdfModifierService.resolveFigureForImage, and
+      // therefore setAltText's write path, cannot resolve it. Drafting an
+      // AI suggestion here would be a false promise: approving it later
+      // would fail silently, since setAltText has no way to find this
+      // image's Figure to write into. Flag this explicitly as manual
+      // instead of attempting to draft anything.
+      if (image.writeTargetUnresolved) {
+        triage = this.writeTargetUnresolvedTriage();
+        suggestion = `Add descriptive alternative text to the image. Alt text should convey the same information as the image. ${WRITE_TARGET_UNRESOLVED_NOTE}`;
+      } else if (useAI && draftSuggestionsForMissingAltText && image.base64 && !isShared) {
         const classified = await this.classifyAndGenerateAltText(image);
         if (classified.blocked) {
           // Content flagged by Gemini's safety filter -- no classification
@@ -435,7 +476,7 @@ class PDFAltTextValidator {
         code: 'MATTERHORN-13-001',
         message: `Image on page ${image.pageNumber} has no alternative text${sharedNote}`,
         wcagCriteria: ['1.1.1'],
-        location: `Page ${image.pageNumber}, Image ${image.index + 1}`,
+        location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
         suggestion,
         category: 'alt-text',
         element: image.id,
@@ -458,8 +499,16 @@ class PDFAltTextValidator {
     }
 
     // Assess alt text quality. useAI gated on !isShared -- see this
-    // method's own isShared doc comment above.
-    const quality = await this.assessAltTextQuality(image, useAI && !isShared);
+    // method's own isShared doc comment above. Also gated on
+    // !writeTargetUnresolved -- an AI-drafted replacement would only be
+    // discarded below in favor of WRITE_TARGET_UNRESOLVED_NOTE anyway, so
+    // skip the call rather than spend it for nothing.
+    const quality = await this.assessAltTextQuality(image, useAI && !isShared && !image.writeTargetUnresolved);
+
+    // See WRITE_TARGET_UNRESOLVED_NOTE's own comment: applies to every code
+    // below, not just the no-alt-text case above, since all of them write
+    // through the same setAltText path.
+    const writeTargetTriage = image.writeTargetUnresolved ? this.writeTargetUnresolvedTriage() : undefined;
 
     // Check for generic alt text (serious issue)
     if (quality.hasGenericText) {
@@ -469,14 +518,17 @@ class PDFAltTextValidator {
         code: 'MATTERHORN-13-004',
         message: `Image on page ${image.pageNumber} has generic alt text: "${image.altText}"${sharedNote}`,
         wcagCriteria: ['1.1.1'],
-        location: `Page ${image.pageNumber}, Image ${image.index + 1}`,
-        suggestion: quality.suggestedAltText || 'Replace generic alt text with a meaningful description of the image content.',
+        location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
+        suggestion: image.writeTargetUnresolved
+          ? `Replace generic alt text with a meaningful description of the image content. ${WRITE_TARGET_UNRESOLVED_NOTE}`
+          : quality.suggestedAltText || 'Replace generic alt text with a meaningful description of the image content.',
         category: 'alt-text',
         element: image.id,
         context: `Current alt text: "${image.altText}"${sharedNote}`,
         pageNumber: image.pageNumber,
         matterhornCheckpoint: '13-004',
         matterhornHow: 'M',
+        triage: writeTargetTriage,
         boundingBox: {
           x: image.position.x,
           y: image.position.y,
@@ -498,12 +550,15 @@ class PDFAltTextValidator {
         code: 'ALT-TEXT-QUALITY',
         message: `Image on page ${image.pageNumber} has alt text quality issues: ${issueDescription}${sharedNote}`,
         wcagCriteria: ['1.1.1'],
-        location: `Page ${image.pageNumber}, Image ${image.index + 1}`,
-        suggestion: quality.suggestedAltText || this.getQualityImprovementSuggestion(quality),
+        location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
+        suggestion: image.writeTargetUnresolved
+          ? `${this.getQualityImprovementSuggestion(quality)} ${WRITE_TARGET_UNRESOLVED_NOTE}`
+          : quality.suggestedAltText || this.getQualityImprovementSuggestion(quality),
         category: 'alt-text',
         element: image.id,
         context: `Current alt text: "${image.altText}"${sharedNote}`,
         pageNumber: image.pageNumber,
+        triage: writeTargetTriage,
         boundingBox: {
           x: image.position.x,
           y: image.position.y,
@@ -523,12 +578,15 @@ class PDFAltTextValidator {
         code: 'ALT-TEXT-REDUNDANT-PREFIX',
         message: `Image on page ${image.pageNumber} has redundant prefix in alt text${sharedNote}`,
         wcagCriteria: ['1.1.1'],
-        location: `Page ${image.pageNumber}, Image ${image.index + 1}`,
-        suggestion: `Remove the redundant prefix. Alt text: "${image.altText}"`,
+        location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
+        suggestion: image.writeTargetUnresolved
+          ? `Remove the redundant prefix. Alt text: "${image.altText}" ${WRITE_TARGET_UNRESOLVED_NOTE}`
+          : `Remove the redundant prefix. Alt text: "${image.altText}"`,
         category: 'alt-text',
         element: image.id,
         context: `Current alt text: "${image.altText}"${sharedNote}`,
         pageNumber: image.pageNumber,
+        triage: writeTargetTriage,
         boundingBox: {
           x: image.position.x,
           y: image.position.y,
@@ -795,6 +853,16 @@ Respond with ONLY the alt text, no additional explanation.`;
       logger.warn(`[PDFAltTextValidator] Failed to generate AI suggestion:`, error);
       return 'Add descriptive alternative text to the image.';
     }
+  }
+
+  /**
+   * Shared manual-triage object for an image whose Figure was only located
+   * via image-extractor.service.ts's own fallback (writeTargetUnresolved) --
+   * see WRITE_TARGET_UNRESOLVED_NOTE's own comment for why this applies to
+   * every alt-text issue code, not only the no-alt-text one.
+   */
+  private writeTargetUnresolvedTriage(): IssueTriage {
+    return { disposition: 'manual', method: 'heuristic', confidence: 1 };
   }
 
   /**

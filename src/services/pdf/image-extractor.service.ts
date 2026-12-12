@@ -408,6 +408,25 @@ export interface ImageInfo {
    * setAltText (last write wins, since all N ids resolve to one dict).
    */
   figureGroupKey?: number | null;
+  /**
+   * True when this image's altText/isDecorative above came ONLY from this
+   * file's own corrected-tokenizer fallback (resolveFigureViaCorrectedMcidScan),
+   * because pdfModifierService.resolveFigureForImage's own EXACT match could
+   * not resolve a Figure for this image. setAltText (the shared write path)
+   * hits the identical gap at apply time and then falls back to a
+   * POSITIONAL guess among the page's Figures -- correct only by
+   * coincidence when the page has exactly one Figure, otherwise a real risk
+   * of silently writing into the wrong one. A caller that needs to WRITE
+   * this image's alt text (an operator approving an AI-drafted suggestion,
+   * or a future remediation pass) must not assume setAltText can target it
+   * reliably; see this field's producing code for the real, confirmed case
+   * this guards (a nested, name-referenced BDC marked-content span,
+   * PDF32000-1 14.6.2, that desyncs resolveFigureForImage's own BDC/EMC
+   * stack tracking by exactly one level). Undefined (not false) when
+   * resolveFigureForImage itself already succeeded -- the normal,
+   * unambiguous case.
+   */
+  writeTargetUnresolved?: boolean;
 }
 
 export interface PageImages {
@@ -598,6 +617,21 @@ class ImageExtractorService {
             ? this.extractImagePlacementsFromContent(pageContent, viewport.height, imageXObjectNames)
             : [];
 
+          // Figures declaring THIS page directly via their own /Pg entry --
+          // used only by resolveFigureViaCorrectedMcidScan's fallback below.
+          // Deliberately a simple direct-/Pg filter, not a full re-
+          // implementation of resolveElementPageRef's recursive-child/
+          // resolvesToPageViaMcid fallback chain (private to
+          // pdf-modifier.service.ts, and out of scope for this narrow,
+          // detection-only fallback) -- MCID numbering is page-scoped, so
+          // matching a corrected MCID against figures from the WRONG page
+          // would risk a false match; a Figure with no direct /Pg simply
+          // stays unresolved by this fallback, same outcome as today.
+          const figuresOnThisPage = (options.precomputedFigures ?? []).filter((fig) => {
+            const pg = fig.get(PDFName.of('Pg'));
+            return pg instanceof PDFRef && pg.toString() === pdfLibPage.ref.toString();
+          });
+
           for (const [name, ref] of entries) {
             try {
               const xObject = parsedPdf.pdfLibDoc.context.lookup(ref);
@@ -660,11 +694,27 @@ class ImageExtractorService {
                     // -- see resolveFigureForImage's own doc comment for why this must be
                     // the single shared resolution used by both detection and writing.
                     const imageId = `img_p${pageNumber}_${occurrence}_${xObjectName}`;
-                    const figureDict = pdfModifierService.resolveFigureForImage(
+                    let figureDict = pdfModifierService.resolveFigureForImage(
                       parsedPdf.pdfLibDoc,
                       imageId,
                       options.precomputedFigures
                     );
+                    // resolveFigureForImage is the authoritative resolution,
+                    // shared with setAltText's write path -- only fall back
+                    // to this file's own corrected-tokenizer scan when it
+                    // finds nothing, and flag the result so a caller never
+                    // assumes setAltText can target this same image (see
+                    // ImageInfo.writeTargetUnresolved's own doc comment).
+                    let writeTargetUnresolved = false;
+                    if (!figureDict && pageContent) {
+                      figureDict = this.resolveFigureViaCorrectedMcidScan(
+                        pageContent,
+                        figuresOnThisPage,
+                        xObjectName,
+                        occurrence
+                      );
+                      if (figureDict) writeTargetUnresolved = true;
+                    }
                     const structInfo: FigureAltInfo | undefined = figureDict
                       ? this.extractFigureInfo(figureDict)
                       : undefined;
@@ -680,7 +730,8 @@ class ImageExtractorService {
                       options,
                       structInfo?.altText,
                       structInfo?.isDecorative,
-                      figureGroupKey
+                      figureGroupKey,
+                      writeTargetUnresolved
                     );
 
                     // Real incident (2026-09-26): processImage -> decodeStreamBytes
@@ -882,6 +933,99 @@ class ImageExtractorService {
     return info;
   }
 
+  /**
+   * Detection-only fallback for when pdfModifierService.resolveFigureForImage
+   * returns null: re-resolves the image's owning Figure using a corrected
+   * MCID-for-XObject tokenizer, trying every /Figure already known to be on
+   * this page (figuresOnPage) for one whose /K is this MCID.
+   *
+   * Confirmed real root cause this closes (certification finding F-22,
+   * MATTERHORN-13-001 false positives on a real title's images): that
+   * function's own BDC/EMC stack walk only recognizes the INLINE-dictionary
+   * form of the BDC operator (`<< /MCID n >> BDC`, PDF32000-1 14.6.2). The
+   * SAME operator also has a legal NAME-referenced form -- `/Tag /PropName
+   * BDC`, where PropName is looked up in the page's /Properties resource
+   * subdictionary -- used by some producers to wrap an image's `Do`
+   * invocation in an INNER, non-MCID marked-content span (confirmed real:
+   * `/PlacedGraphic /MC0 BDC`) nested one level inside the Figure's own
+   * MCID span. That inner open is invisible to the unfixed tokenizer (it
+   * matches neither the dict-BDC nor the BMC alternative), but its matching
+   * EMC still pops -- wrongly closing the OUTER, real MCID span one EMC
+   * early. The image's `Do` call then appears to sit outside any marked
+   * content at all, even though the PDF is genuinely, correctly tagged
+   * (consistent with PAC/Acrobat passing this file's tagged-content checks
+   * while this codebase's own content-stream-only heuristic missed it).
+   *
+   * Deliberately NOT a fix to mcidForXObject/resolveFigureForImage
+   * themselves: those are shared with setAltText's write path, and a
+   * backend-wide change freeze is in effect for remediation code during
+   * this PR. This stays scoped to detection: a title whose image this
+   * resolves (that resolveFigureForImage itself could not) must be flagged
+   * via ImageInfo.writeTargetUnresolved, not silently treated as fully
+   * resolved -- see that field's own doc comment.
+   */
+  private resolveFigureViaCorrectedMcidScan(
+    pageContent: string,
+    figuresOnPage: PDFDict[],
+    xObjectName: string,
+    occurrence: number
+  ): PDFDict | null {
+    const mcid = this.correctedMcidForXObject(pageContent, xObjectName, occurrence);
+    if (mcid === null) return null;
+    return figuresOnPage.find((fig) => this.structElemHasMcidLocal(fig, mcid)) ?? null;
+  }
+
+  /**
+   * Same algorithm as pdf-modifier.service.ts's own mcidForXObject, except
+   * the tokenizer also recognizes the name-referenced BDC form (`/Tag
+   * /PropName BDC`) as a marked-content open that carries no MCID of its
+   * own -- the same treatment the dict-form tokenizer already gives a plain
+   * BMC. See resolveFigureViaCorrectedMcidScan's own doc comment for why
+   * this exists as a separate copy instead of a shared fix.
+   */
+  private correctedMcidForXObject(content: string, xObjectName: string, occurrence = 0): number | null {
+    const re = /<<((?:(?!>>).)*)>>\s*BDC|\/[\w.#+-]+\s+BMC|\/[\w.#+-]+\s+\/[\w.#+-]+\s+BDC|\bEMC\b|\/([\w.#+-]+)\s+Do\b/g;
+    const stack: number[] = [];
+    let seen = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) {
+      if (m[2] !== undefined) {                              // `/name Do`
+        if (m[2] === xObjectName) {
+          if (seen === occurrence) {
+            for (let i = stack.length - 1; i >= 0; i--) if (stack[i] >= 0) return stack[i];
+            return null;
+          }
+          seen++;
+        }
+      } else if (m[0].endsWith('BDC') && m[1] !== undefined) { // dict-form BDC (may or may not carry /MCID)
+        const mcidMatch = /\/MCID\s+(\d+)/.exec(m[1]);
+        stack.push(mcidMatch ? Number(mcidMatch[1]) : -1);
+      } else if (m[0].endsWith('BMC') || m[0].endsWith('BDC')) { // plain BMC, or name-referenced BDC -- neither carries its own MCID
+        stack.push(-1);
+      } else {
+        stack.pop();                                          // EMC
+      }
+    }
+    return null;
+  }
+
+  /** Local copy of pdf-modifier.service.ts's structElemHasMcid (same shared-function boundary as above). */
+  private structElemHasMcidLocal(elem: PDFDict, mcid: number): boolean {
+    const k = elem.get(PDFName.of('K'));
+    if (k instanceof PDFNumber) return k.asNumber() === mcid;
+    if (k instanceof PDFArray) {
+      for (let i = 0; i < k.size(); i++) {
+        const item = k.get(i);
+        if (item instanceof PDFNumber && item.asNumber() === mcid) return true;
+        if (item instanceof PDFDict) {
+          const m = item.get(PDFName.of('MCID'));
+          if (m instanceof PDFNumber && m.asNumber() === mcid) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private multiplyTransforms(t1: number[], t2: number[]): number[] {
     return [
       t1[0] * t2[0] + t1[2] * t2[1],
@@ -903,7 +1047,8 @@ class ImageExtractorService {
     options: { includeBase64: boolean; maxImageSize: number },
     altText?: string,
     isDecorative?: boolean,
-    figureGroupKey?: number | null
+    figureGroupKey?: number | null,
+    writeTargetUnresolved?: boolean
   ): Promise<ImageInfo | null> {
     try {
       const dict = xObject.dict;
@@ -993,6 +1138,7 @@ class ImageExtractorService {
         altText,
         isDecorative,
         figureGroupKey,
+        writeTargetUnresolved: writeTargetUnresolved || undefined,
       };
 
       if (options.includeBase64 && imageData && (format === 'jpeg' || format === 'png')) {

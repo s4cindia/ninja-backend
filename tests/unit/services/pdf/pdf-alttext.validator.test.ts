@@ -710,6 +710,114 @@ describe('PDFAltTextValidator', () => {
       expect(result.summary.total).toBe(4);
     });
   });
+
+  describe('issue location (certification finding F-22)', () => {
+    it('reports each distinct image\'s own real position on the page, not image.index + 1', async () => {
+      // Three DIFFERENT-named XObjects on one page each have their own
+      // occurrence index 0 (first/only invocation of their own name) --
+      // image.index + 1 would report "Image 1" for all three. Confirmed
+      // real: three distinct images on one page all citing the same wrong
+      // location in a certification report.
+      const mockParsedPdf = createMockParsedPdf();
+      const mockDocImages = createMockDocumentImages([
+        createMockImage(74, 0, undefined, false),
+        createMockImage(74, 0, undefined, false),
+        createMockImage(74, 0, undefined, false),
+      ].map((img, i) => ({ ...img, id: `img_p74_0_Im${i}` })));
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(imageExtractorService.extractImages).mockResolvedValue(mockDocImages);
+
+      const result = await pdfAltTextValidator.validateFromFile('/path/to/test.pdf', false);
+
+      const locations = result.issues
+        .filter(i => i.code === 'MATTERHORN-13-001')
+        .map(i => i.location);
+      expect(locations).toEqual(['Page 74, Image 1', 'Page 74, Image 2', 'Page 74, Image 3']);
+    });
+  });
+
+  describe('write-target-unresolved flag (certification finding F-22)', () => {
+    it('flags a no-alt issue as manual, not AI-draftable, when the image\'s Figure was only found via the detection-only fallback', async () => {
+      const mockParsedPdf = createMockParsedPdf();
+      const mockDocImages = createMockDocumentImages([
+        { ...createMockImage(72, 0, undefined, false), writeTargetUnresolved: true },
+      ]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(imageExtractorService.extractImages).mockResolvedValue(mockDocImages);
+
+      const result = await pdfAltTextValidator.validateFromFile('/path/to/test.pdf', false);
+
+      const issue = result.issues.find(i => i.code === 'MATTERHORN-13-001');
+      expect(issue).toBeDefined();
+      expect(issue?.triage?.disposition).toBe('manual');
+      expect(issue?.suggestion).toContain('manually');
+    });
+
+    it('does not set the manual flag for an ordinary no-alt image (fallback not needed)', async () => {
+      const mockParsedPdf = createMockParsedPdf();
+      const mockDocImages = createMockDocumentImages([
+        createMockImage(1, 0, undefined, false),
+      ]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(imageExtractorService.extractImages).mockResolvedValue(mockDocImages);
+
+      const result = await pdfAltTextValidator.validateFromFile('/path/to/test.pdf', false);
+
+      const issue = result.issues.find(i => i.code === 'MATTERHORN-13-001');
+      expect(issue).toBeDefined();
+      expect(issue?.triage).toBeUndefined();
+    });
+
+    it('flags a fallback-resolved image\'s GENERIC alt text as manual too (not just the no-alt-text case)', async () => {
+      const mockParsedPdf = createMockParsedPdf();
+      const mockDocImages = createMockDocumentImages([
+        { ...createMockImage(72, 0, 'image', false), writeTargetUnresolved: true },
+      ]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(imageExtractorService.extractImages).mockResolvedValue(mockDocImages);
+
+      const result = await pdfAltTextValidator.validateFromFile('/path/to/test.pdf', true);
+
+      const issue = result.issues.find(i => i.code === 'MATTERHORN-13-004');
+      expect(issue).toBeDefined();
+      expect(issue?.triage?.disposition).toBe('manual');
+      expect(issue?.suggestion).toContain('fallback check');
+    });
+
+    it('flags a fallback-resolved image\'s quality issue as manual with NO AI-drafted replacement text, and skips the AI call entirely', async () => {
+      const mockParsedPdf = createMockParsedPdf();
+      const mockDocImages = createMockDocumentImages([
+        { ...createMockImageWithBase64(72, 0, 'ab', false, 'base64data', 'image/jpeg'), writeTargetUnresolved: true },
+      ]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(imageExtractorService.extractImages).mockResolvedValue(mockDocImages);
+
+      // useAI=true -- without the writeTargetUnresolved guard, "too short"
+      // alt text with base64 present would reach assessAltTextWithAI
+      // (geminiService.analyzeImageWithSchema) and populate
+      // quality.suggestedAltText. Confirms both that it's skipped and that
+      // the issue still carries no drafted replacement.
+      const result = await pdfAltTextValidator.validateFromFile('/path/to/test.pdf', true);
+
+      expect(geminiService.analyzeImageWithSchema).not.toHaveBeenCalled();
+
+      const issue = result.issues.find(i => i.code === 'ALT-TEXT-QUALITY');
+      expect(issue).toBeDefined();
+      expect(issue?.triage?.disposition).toBe('manual');
+      expect(issue?.suggestion).toContain('fallback check');
+      expect(issue?.suggestion).not.toMatch(/AI suggestion/i);
+    });
+  });
 });
 
 // Helper functions to create mock data
