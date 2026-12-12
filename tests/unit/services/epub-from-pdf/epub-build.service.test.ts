@@ -50,7 +50,10 @@ const h = vi.hoisted(() => {
       return { count: rows.length };
     }),
   });
+  // FigureAltEdit rows (PR J): read-only here.
+  const figureAltEdits: Record<string, unknown>[] = [];
   const prisma: Record<string, unknown> = {
+    figureAltEdit: { findMany: vi.fn(async ({ where }: { where: { jobId: string } }) => figureAltEdits.filter((r) => r.jobId === where.jobId)) },
     epubBuild: model('epubBuild'),
     job: model('job'),
     jobCertification: model('jobCertification'),
@@ -59,7 +62,7 @@ const h = vi.hoisted(() => {
   };
   prisma.$transaction = vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma));
   return {
-    db, prisma,
+    db, prisma, figureAltEdits,
     certificationState: vi.fn(),
     downloadFile: vi.fn(),
     uploads: [] as { key: string; buffer: Buffer }[],
@@ -111,7 +114,7 @@ const minutesAgo = (m: number) => new Date(Date.now() - m * 60 * 1000);
 
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-async function bookPdf(options: { lang?: string; emptyAlt?: boolean; creators?: string[]; pageLabels?: boolean } = {}): Promise<Uint8Array> {
+async function bookPdf(options: { lang?: string; emptyAlt?: boolean; figureAlt?: string; creators?: string[]; pageLabels?: boolean } = {}): Promise<Uint8Array> {
   return buildTaggedPdf({
     lang: options.lang,
     ...(options.creators && { xmpCreators: options.creators }),
@@ -122,7 +125,9 @@ async function bookPdf(options: { lang?: string; emptyAlt?: boolean; creators?: 
       tag: 'Document',
       kids: [
         { tag: 'H1', kids: [{ mcid: 0 }] },
-        options.emptyAlt ? { tag: 'Figure', alt: '', kids: [{ mcid: 1 }] } : { tag: 'P', kids: [{ mcid: 1 }] },
+        options.emptyAlt || options.figureAlt
+          ? { tag: 'Figure', alt: options.figureAlt ?? '', kids: [{ mcid: 1 }] }
+          : { tag: 'P', kids: [{ mcid: 1 }] },
       ],
     }],
   });
@@ -149,6 +154,7 @@ async function queuedBuild(): Promise<string> {
 
 beforeEach(() => {
   Object.values(h.db).forEach((m) => m.clear());
+  h.figureAltEdits.length = 0;
   h.uploads.length = 0;
   vi.clearAllMocks();
   h.queuesAvailable.mockReturnValue(true);
@@ -316,6 +322,63 @@ describe('runEpubBuild', () => {
       mimeType: 'image/png', metadata: expect.objectContaining({ epubCover: 'pdf-page', sha256: cover.sha256, epubBuildId: buildId }),
     });
   }, 60000);
+
+  describe('long descriptions (PR J)', () => {
+    const LONG = 'A synthetic long description of an invented diagram: two boxes joined by one arrow.';
+    const SHORT = 'Two boxes joined by an arrow';
+    const edit = (over: Record<string, unknown> = {}) => ({
+      jobId: 'pdf-1', elementRef: '9-0', pageNumber: 1, newAlt: LONG, longDescription: LONG, shortAlt: SHORT, editedAt: new Date(0), ...over,
+    });
+    const chapterOf = async (buildId: string) => {
+      const zip = await JSZip.loadAsync(h.uploads[0].buffer);
+      const name = Object.keys(zip.files).find((f) => /OEBPS\/text\/(?!cover).+\.xhtml$/.test(f) && !f.endsWith('nav.xhtml'))!;
+      return { xhtml: await zip.file(name)!.async('string'), build: h.db.epubBuild.get(buildId)! };
+    };
+
+    it('gives the image the short alt and the long text a <details> it points to, and claims longDescription', async () => {
+      seed(await bookPdf({ lang: 'en', figureAlt: LONG }));
+      h.figureAltEdits.push(edit());
+      const buildId = await queuedBuild();
+      expect(await runEpubBuild(buildId)).toBe('SUCCEEDED');
+
+      const { xhtml, build } = await chapterOf(buildId);
+      expect(xhtml).toMatch(new RegExp(`<img [^>]*alt="${SHORT}" aria-details="(desc-[^"]+)"`));
+      const id = /aria-details="([^"]+)"/.exec(xhtml)![1];
+      expect(xhtml).toContain(`<details id="${id}"><summary>Description</summary><p>${LONG}</p></details>`);
+      const stats = build.stats as { longDescriptions: Record<string, number>; epub: { accessibility: { features: string[] }; contentFacts: Record<string, number> } };
+      expect(stats.longDescriptions).toEqual({ stored: 1, applied: 1, withoutShortAlt: 0, ambiguous: 0, unmatched: 0 });
+      expect(stats.epub.accessibility.features).toContain('longDescription');
+      expect(stats.epub.contentFacts.longDescriptions).toBe(1);
+    }, 60000);
+
+    it.each([
+      ['no short alt stored', edit({ shortAlt: null }), 'LONG_DESCRIPTION_WITHOUT_SHORT_ALT'],
+      ['a different page', edit({ pageNumber: 2 }), 'LONG_DESCRIPTION_UNMATCHED'],
+      ['text that differs from /Alt', edit({ newAlt: `${LONG} More.`, longDescription: `${LONG} More.` }), 'LONG_DESCRIPTION_UNMATCHED'],
+    ])('keeps /Alt as the alt, with a warning, for %s', async (_case, row, code) => {
+      seed(await bookPdf({ lang: 'en', figureAlt: LONG }));
+      h.figureAltEdits.push(row);
+      const buildId = await queuedBuild();
+      expect(await runEpubBuild(buildId)).toBe('SUCCEEDED');
+
+      const { xhtml, build } = await chapterOf(buildId);
+      expect(xhtml).toContain(`alt="${LONG}"`);
+      expect(xhtml).not.toContain('<details');
+      expect(xhtml).not.toContain('aria-details');
+      expect(build.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code, severity: 'warning', count: 1 })]));
+      expect((build.stats as { epub: { accessibility: { features: string[] } } }).epub.accessibility.features).not.toContain('longDescription');
+    }, 60000);
+
+    it('never picks between two different short alts for the same text and page', async () => {
+      seed(await bookPdf({ lang: 'en', figureAlt: LONG }));
+      h.figureAltEdits.push(edit(), edit({ elementRef: '10-0', shortAlt: 'Another short alt' }));
+      const buildId = await queuedBuild();
+      expect(await runEpubBuild(buildId)).toBe('SUCCEEDED');
+      const { xhtml, build } = await chapterOf(buildId);
+      expect(xhtml).toContain(`alt="${LONG}"`);
+      expect(build.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'LONG_DESCRIPTION_AMBIGUOUS' })]));
+    }, 60000);
+  });
 
   describe('cover (PR G)', () => {
     const png = () => sharp({ create: { width: 1000, height: 1600, channels: 3, background: '#336699' } }).png().toBuffer();

@@ -178,13 +178,17 @@ describe('PdfFiguresController.updateFigureAlt', () => {
         oldAlt: 'old alt',
         newAlt: 'A corrected description',
         longDescription: null,
+        shortAlt: 'A corrected description',
         editedById: 'user-1',
       },
     });
     expect(remediationCycleLockService.releaseLock).toHaveBeenCalledWith('job-1', 7);
     expect(res.json).toHaveBeenCalledWith({
       success: true,
-      data: { ref: '10-0', pageNumber: 5, alt: 'A corrected description', before: 'old alt', editedAt: new Date('2026-12-10T00:00:00Z') },
+      data: {
+        ref: '10-0', pageNumber: 5, alt: 'A corrected description', shortAlt: 'A corrected description', longDescription: null,
+        before: 'old alt', editedAt: new Date('2026-12-10T00:00:00Z'),
+      },
     });
   });
 
@@ -197,7 +201,12 @@ describe('PdfFiguresController.updateFigureAlt', () => {
     expect(next).not.toHaveBeenCalled();
     expect(writeFigureAlt).toHaveBeenCalledWith(expect.anything(), '10-0', 'A much fuller structural description of the figure');
     expect(prisma.figureAltEdit.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ longDescription: 'A much fuller structural description of the figure' }),
+      data: expect.objectContaining({
+        newAlt: 'A much fuller structural description of the figure',
+        longDescription: 'A much fuller structural description of the figure',
+        // The short alt the operator typed is kept, though /Alt holds the long text (PR J).
+        shortAlt: 'short form',
+      }),
     }));
   });
 
@@ -267,5 +276,171 @@ describe('PdfFiguresController.updateFigureAlt', () => {
     expect(fileStorageService.saveRemediatedFile).not.toHaveBeenCalled();
     expect(remediationCycleLockService.releaseLock).toHaveBeenCalledWith('job-1', 7);
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+  });
+});
+
+// ─── Short alt and long description (EPUB-from-PDF Phase 2, PR J) ───────
+
+const BBOX = { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 };
+const LONG = 'A synthetic long description: three bars rise from left to right, the last one twice the height of the first.';
+const SHORT = 'Bar chart of three rising bars';
+
+function figureWithAlt(alt: string | null, mcids: number[] = []) {
+  return { ref: '10-0', pageNumber: 5, bbox: BBOX, alt, caption: null, mcids };
+}
+
+describe('PdfFiguresController.listFigures -- short alt and long description', () => {
+  let next: NextFunction;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    next = vi.fn();
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.user.findMany).mockResolvedValue([]);
+  });
+
+  async function list() {
+    const res = makeRes();
+    await pdfFiguresController.listFigures(makeReq(), res, next);
+    expect(next).not.toHaveBeenCalled();
+    return (res.json as any).mock.calls[0][0].data.figures[0];
+  }
+
+  it('returns the stored short alt as alt, and the long description from the edit (the reload bug)', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt(LONG)] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([
+      { elementRef: '10-0', editedById: 'user-1', editedAt: new Date(), newAlt: LONG, longDescription: LONG, shortAlt: SHORT },
+    ] as any);
+    const f = await list();
+    expect(f.alt).toBe(SHORT);
+    expect(f.shortAlt).toBe(SHORT);
+    expect(f.pdfAlt).toBe(LONG);
+    expect(f.longDescription).toBe(LONG);
+    expect(f.longDescriptionSource).toBe('edit');
+    expect(f.altIsLongDescription).toBe(true);
+  });
+
+  it("falls back to the AI's long description, with no short alt", async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt(LONG, [42])] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueFingerprint: 'C:figure_p5_mc42:5', extendedAlt: LONG, requiresManualReview: false, manualReviewCompletedAt: null },
+    ] as any);
+    const res = makeRes();
+    await pdfFiguresController.listFigures(makeReq({ job: { id: 'job-1', output: { auditReport: { issues: [{ code: 'C', element: 'figure_p5_mc42', pageNumber: 5 }] } } } }), res, next);
+    const f = (res.json as any).mock.calls[0][0].data.figures[0];
+    expect(f.alt).toBe(LONG);
+    expect(f.shortAlt).toBeNull();
+    expect(f.longDescriptionSource).toBe('ai');
+    expect(f.altIsLongDescription).toBe(true);
+  });
+
+  it('ignores a stale edit once /Alt has changed since', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt('A different alt written later')] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([
+      { elementRef: '10-0', editedById: 'user-1', editedAt: new Date(), newAlt: LONG, longDescription: LONG, shortAlt: SHORT },
+    ] as any);
+    const f = await list();
+    expect(f.alt).toBe('A different alt written later');
+    expect(f.shortAlt).toBeNull();
+    expect(f.longDescription).toBeNull();
+    expect(f.altIsLongDescription).toBe(false);
+  });
+
+  it('reports a plain alt edit (no long description) as it is', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt(SHORT)] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([
+      { elementRef: '10-0', editedById: 'user-1', editedAt: new Date(), newAlt: SHORT, longDescription: null, shortAlt: SHORT },
+    ] as any);
+    const f = await list();
+    expect(f.alt).toBe(SHORT);
+    expect(f.shortAlt).toBeNull();
+    expect(f.longDescription).toBeNull();
+    expect(f.altIsLongDescription).toBe(false);
+  });
+});
+
+describe('PdfFiguresController.updateFigureShortAlt (database only)', () => {
+  let next: NextFunction;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    next = vi.fn();
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.figureAltEdit.create).mockResolvedValue({ editedAt: new Date('2026-12-13T00:00:00Z') } as any);
+  });
+
+  it('stores the short alt without writing the PDF or taking the remediation lock', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt(LONG)] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([
+      { elementRef: '10-0', editedById: 'user-2', editedAt: new Date(), newAlt: LONG, longDescription: LONG, shortAlt: null },
+    ] as any);
+    const res = makeRes();
+    await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt: `  ${SHORT} ` } }), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(prisma.figureAltEdit.create).toHaveBeenCalledWith({
+      data: { jobId: 'job-1', elementRef: '10-0', pageNumber: 5, oldAlt: LONG, newAlt: LONG, longDescription: LONG, shortAlt: SHORT, editedById: 'user-1' },
+    });
+    expect(writeFigureAlt).not.toHaveBeenCalled();
+    expect(fileStorageService.saveRemediatedFile).not.toHaveBeenCalled();
+    expect(remediationCycleLockService.acquireLock).not.toHaveBeenCalled();
+    expect(prisma.job.update).not.toHaveBeenCalled();
+    expect((res.json as any).mock.calls[0][0].data).toMatchObject({ ref: '10-0', shortAlt: SHORT, longDescription: LONG, pdfWritten: false });
+  });
+
+  it("works for an AI long description applied as /Alt", async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt(LONG, [42])] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueFingerprint: 'C:figure_p5_mc42:5', extendedAlt: LONG, requiresManualReview: false, manualReviewCompletedAt: null },
+    ] as any);
+    const req = makeReq({
+      body: { shortAlt: SHORT },
+      job: { id: 'job-1', output: { auditReport: { issues: [{ code: 'C', element: 'figure_p5_mc42', pageNumber: 5 }] } } },
+    });
+    await pdfFiguresController.updateFigureShortAlt(req, makeRes(), next);
+    expect(next).not.toHaveBeenCalled();
+    expect(prisma.figureAltEdit.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ longDescription: LONG, shortAlt: SHORT }) }));
+  });
+
+  it('refuses (409) when /Alt is no longer the stored long description', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt('Changed since')] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([
+      { elementRef: '10-0', editedById: 'user-2', editedAt: new Date(), newAlt: LONG, longDescription: LONG, shortAlt: null },
+    ] as any);
+    await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt: SHORT } }), makeRes(), next);
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: 'ALT_NOT_LONG_DESCRIPTION' }));
+    expect(prisma.figureAltEdit.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses (409) a figure with no long description at all', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt(SHORT)] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([]);
+    await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt: SHORT } }), makeRes(), next);
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
+  });
+
+  it.each([
+    ['empty', '   '],
+    ['generic', 'figure'],
+    ['too long', 'x'.repeat(126)],
+  ])('rejects a %s short alt before loading the PDF', async (_what, shortAlt) => {
+    await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt } }), makeRes(), next);
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+    expect(listFiguresInDoc).not.toHaveBeenCalled();
+  });
+
+  it('rejects a short alt identical to the long description', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt('Two bars side by side')] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([
+      { elementRef: '10-0', editedById: 'user-2', editedAt: new Date(), newAlt: 'Two bars side by side', longDescription: 'Two bars side by side', shortAlt: null },
+    ] as any);
+    await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt: 'Two bars side by side' } }), makeRes(), next);
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+  });
+
+  it('404s a ref that is not a figure in the current PDF', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([]);
+    await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt: SHORT } }), makeRes(), next);
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }));
   });
 });
