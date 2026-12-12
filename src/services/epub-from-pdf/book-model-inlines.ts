@@ -296,6 +296,6 @@ export function inlinesToTokens(inlines: Inline[], nextKey: () => number): TextT
 /** Plain text of an inline tree. */
 export function inlineText(inlines: Inline[]): string {
   let s = '';
-  for (const i of inlines) s += i.kind === 'text' ? i.text : i.kind === 'pagebreak' ? '' : inlineText(i.children);
+  for (const i of inlines) s += i.kind === 'text' ? i.text : i.kind === 'pagebreak' ? '' : i.kind === 'break' ? ' ' : inlineText(i.children);
   return s;
 }

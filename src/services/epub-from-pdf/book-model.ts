@@ -43,7 +43,13 @@ export type Inline =
    */
   | { kind: 'noteref'; ref: number; note: number | null; children: Inline[] }
   /** Where a printed page starts, inside running text (Phase 2, PR B). The writer gives it its label and id. */
-  | { kind: 'pagebreak'; pageIndex: number };
+  | { kind: 'pagebreak'; pageIndex: number }
+  /**
+   * A line break (<br/>): between a table's title and its source note in one
+   * caption. children is always empty, so walkers that recurse into children
+   * need no case for it.
+   */
+  | { kind: 'break'; children: [] };
 
 // ─── Blocks ──────────────────────────────────────────────────────────────
 

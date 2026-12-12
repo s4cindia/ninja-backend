@@ -56,6 +56,11 @@ describe('inlinesToXhtml', () => {
     expect(inlinesToXhtml([{ kind: 'link', target: { kind: 'page', pageIndex: 9 }, children: [t('gone')] }], c)).toBe('gone');
     expect(c.reported).toEqual(['LINK_TARGET_UNRESOLVED']);
   });
+
+  it('writes a line break as <br />', () => {
+    expect(inlinesToXhtml([t('Title'), { kind: 'break', children: [] }, t('Source: invented')], ctx()))
+      .toBe('Title<br />Source: invented');
+  });
 });
 
 describe('blockToXhtml: lists', () => {

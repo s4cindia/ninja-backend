@@ -287,10 +287,187 @@ describe('buildBookModel: lists, tables, figures', () => {
     expect(m.report.stats.coverage).toMatchObject({ figureChars: 'chartlabelE=mc2'.length, ratio: 1 });
   });
 
+  it('attaches a caption one grouping level up without reporting it as unattached', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('Figure', [txt('')], { alt: 'A synthetic diagram', page: 4 }),
+      el('Sect', [el('Caption', [txt('A caption in its own section', { page: 4 })], { page: 4 })], { page: 4 }),
+    ])]));
+    const [fig] = allBlocks(m) as FigureBlock[];
+    expect(inlineText(fig.caption!)).toBe('A caption in its own section');
+    expect(allBlocks(m)).toHaveLength(1);
+    expect(issue(m, 'CAPTION_UNATTACHED')).toBeUndefined();
+  });
+
+  it('reports a caption still a paragraph at the end exactly once, with its page', async () => {
+    const m = await buildBookModel(tree([el('Document', [
+      el('P', [txt('Text before.')]),
+      el('Sect', [el('Caption', [txt('A caption with nothing beside it', { page: 6 })], { page: 6 })], { page: 6 }),
+      el('P', [txt('Text after.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['Text before.', 'A caption with nothing beside it', 'Text after.']);
+    expect(issue(m, 'CAPTION_UNATTACHED')).toMatchObject({ severity: 'warning', count: 1, samples: ['page 7'] });
+  });
+
   it('reports a figure without alt text as an error', async () => {
     const m = await buildBookModel(tree([el('Figure', [txt('')], { page: 3, id: 'fig-x' }), el('P', [txt('Text.')])]));
     expect(issue(m, 'FIGURE_WITHOUT_ALT')).toMatchObject({ severity: 'error', count: 1, samples: ['Figure on page 4 (id fig-x)'] });
     expect(m.report.issues[0].severity).toBe('error');
+  });
+});
+
+describe('buildBookModel: table titles tagged P', () => {
+  const rows = () => [el('TR', [el('TD', [txt('Cell A')]), el('TD', [txt('Cell B')])])];
+
+  it('makes a short, entirely bold P alone with a table its title, before the source-note caption', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('P', [txt('An invented grid of values', { font: BOLD })]),
+      el('Table', [...rows(), el('Caption', [el('P', [txt('Source: an invented survey.')])])], { attrs: { Summary: 'Two invented cells' } }),
+    ])]));
+    expect(allBlocks(m)).toHaveLength(1);
+    const table = allBlocks(m)[0] as TableBlock;
+    expect(table.caption).toEqual([
+      { kind: 'text', text: 'An invented grid of values' }, { kind: 'break', children: [] }, { kind: 'text', text: 'Source: an invented survey.' },
+    ]);
+    expect(inlineText(table.caption!)).toBe('An invented grid of values Source: an invented survey.');
+    expect(issue(m, 'TABLE_TITLE_INFERRED')).toMatchObject({ severity: 'info', count: 1 });
+    expect(m.report.stats.coverage.ratio).toBe(1);
+  });
+
+  it('makes the title the whole caption when the table has none', async () => {
+    const m = await buildBookModel(tree([el('Sect', [el('P', [txt('Invented totals', { font: BOLD })]), el('Table', rows())])]));
+    expect(allBlocks(m)).toHaveLength(1);
+    expect(inlineText((allBlocks(m)[0] as TableBlock).caption!)).toBe('Invented totals');
+  });
+
+  it('leaves a short P that is not entirely bold as a paragraph', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('P', [txt('Partly bold ', { font: BOLD, eol: false }), txt('lead-in')]),
+      el('Table', rows()),
+    ])]));
+    const [p, table] = allBlocks(m);
+    expect(p.kind).toBe('para');
+    expect((table as TableBlock).caption).toBeNull();
+    expect(issue(m, 'TABLE_TITLE_INFERRED')).toBeUndefined();
+  });
+
+  it('does not add a second title to a table with a title caption', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('P', [txt('A bold line', { font: BOLD })]),
+      el('Table', [el('Caption', [txt('The tagged title')]), ...rows()]),
+    ])]));
+    const [p, table] = allBlocks(m);
+    expect(textOf(p)).toBe('A bold line');
+    expect(inlineText((table as TableBlock).caption!)).toBe('The tagged title');
+    expect(issue(m, 'TABLE_TITLE_INFERRED')).toBeUndefined();
+  });
+
+  it('keeps the title paragraph\'s own language in the caption', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('P', [txt('Ein erfundener Titel', { font: BOLD })], { lang: 'de-DE' }),
+      el('Table', rows()),
+    ])]));
+    const table = allBlocks(m)[0] as TableBlock;
+    expect(table.caption).toEqual([{ kind: 'span', lang: 'de-DE', children: [{ kind: 'text', text: 'Ein erfundener Titel' }] }]);
+  });
+
+  it('infers no title from a bold P that holds a nested table', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('P', [txt('A bold line', { font: BOLD }), el('Table', rows())]),
+      el('Table', rows()),
+    ])]));
+    expect(allBlocks(m).filter((b) => b.kind === 'table').every((b) => (b as TableBlock).caption === null)).toBe(true);
+    expect(issue(m, 'TABLE_TITLE_INFERRED')).toBeUndefined();
+  });
+
+  it('infers nothing when the group holds more than the P and the table, or the P is long', async () => {
+    const long = 'An invented bold sentence that goes on '.repeat(5);
+    const m = await buildBookModel(tree([el('Document', [
+      el('Sect', [el('P', [txt('A bold line', { font: BOLD })]), el('Table', rows()), el('P', [txt('After the table.')])]),
+      el('Sect', [el('P', [txt(long, { font: BOLD })]), el('Table', rows())]),
+    ])]));
+    expect(allBlocks(m).map((b) => b.kind)).toEqual(['para', 'table', 'para', 'para', 'table']);
+    expect(issue(m, 'TABLE_TITLE_INFERRED')).toBeUndefined();
+  });
+});
+
+describe('buildBookModel: printed lists dropped with their headings and labels', () => {
+  const tocItem = (s: string) => el('TOCI', [txt(s)]);
+
+  it('drops the heading of a printed contents and of a list of lists with its labels, reporting them', async () => {
+    const m = await buildBookModel(tree([el('Document', [
+      el('H1', [txt('An Invented Book')]),
+      el('P', [txt('An invented subtitle')]),
+      el('Sect', [
+        el('H2', [txt('Invented contents')]),
+        el('TOC', [tocItem('One .... 1'), tocItem('Two .... 2')]),
+        el('H2', [txt('Invented lists')]),
+        el('P', [txt('Charts')]),
+        el('TOC', [tocItem('Chart A .... 1')]),
+        el('P', [txt('Grids')]),
+        el('TOC', [tocItem('Grid A .... 2')]),
+      ]),
+      el('H1', [txt('Chapter one')]),
+      el('P', [txt('Body text.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['An Invented Book', 'An invented subtitle', 'Chapter one', 'Body text.']);
+    expect(issue(m, 'TOC_LEFTOVERS_DROPPED')).toMatchObject({ severity: 'info', count: 4 });
+    expect(issue(m, 'TOC_DROPPED')).toMatchObject({ count: 3 });
+    expect(m.report.stats.coverage.ratio).toBe(1);
+  });
+
+  it('drops a heading whose section is only a group holding the printed list', async () => {
+    const m = await buildBookModel(tree([el('Document', [
+      el('H2', [txt('Invented contents')]),
+      el('Div', [el('P', [txt('Chapters')]), el('TOC', [tocItem('One .... 1')])]),
+      el('H2', [txt('A real section')]),
+      el('P', [txt('Body text.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['A real section', 'Body text.']);
+  });
+
+  it('keeps a part heading followed by its part contents and a deeper chapter heading', async () => {
+    const m = await buildBookModel(tree([el('Document', [
+      el('H1', [txt('Invented part')]),
+      el('TOC', [tocItem('Chapter one .... 1'), tocItem('Chapter two .... 9')]),
+      el('H2', [txt('Chapter one')]),
+      el('P', [txt('Body text.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['Invented part', 'Chapter one', 'Body text.']);
+    expect(issue(m, 'TOC_DROPPED')).toMatchObject({ count: 1 });
+    expect(issue(m, 'TOC_LEFTOVERS_DROPPED')).toBeUndefined();
+  });
+
+  it('ends a generic H heading\'s section at any heading', async () => {
+    const m = await buildBookModel(tree([el('Document', [
+      el('H', [txt('Invented contents')]),
+      el('TOC', [tocItem('One .... 1')]),
+      el('H2', [txt('A real section')]),
+      el('P', [txt('Body text.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['A real section', 'Body text.']);
+  });
+
+  it('keeps a P before a printed list when its ActualText is long', async () => {
+    const spoken = 'An invented replacement text that is far longer than any label would be.';
+    const m = await buildBookModel(tree([el('Document', [
+      el('H1', [txt('Invented part')]),
+      el('P', [txt('X')], { actualText: spoken }),
+      el('TOC', [tocItem('One .... 1')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['Invented part', spoken]);
+    expect(issue(m, 'TOC_LEFTOVERS_DROPPED')).toBeUndefined();
+  });
+
+  it('keeps a heading with other content beside the printed list, and a long paragraph before it', async () => {
+    const long = 'An invented paragraph of real prose that introduces the chapter in more than a few words.';
+    const m = await buildBookModel(tree([el('Document', [
+      el('H1', [txt('Invented part')]),
+      el('P', [txt(long)]),
+      el('TOC', [tocItem('One .... 1')]),
+      el('P', [txt('More prose after the list.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['Invented part', long, 'More prose after the list.']);
+    expect(issue(m, 'TOC_LEFTOVERS_DROPPED')).toBeUndefined();
   });
 });
 
