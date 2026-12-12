@@ -1468,7 +1468,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     const triagedTableCount = triagedTableIssues.length;
     const reportPageCount = parsed?.metadata.pageCount || 1;
     const adjustedMatterhornResults = validation.matterhornResults.map(r =>
-      r.checkpointId === '11'
+      r.checkpointId === '11-001'
         ? {
             ...r,
             failureCount: triagedTableCount,
@@ -1593,7 +1593,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     );
     const isTagged = untaggedIssues.length === 0;
     results.push({
-      checkpointId: '01',
+      checkpointId: '01-001',
       passed: isTagged,
       failureCount: untaggedIssues.length,
       description: isTagged ? 'Document is tagged' : 'Document is not tagged',
@@ -1625,7 +1625,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     const titleIssues = validation.structureIssues.filter(i => i.code === 'WCAG-2.4.2' || i.code === 'PDF-NO-TITLE');
     const hasTitle = titleIssues.length === 0;
     results.push({
-      checkpointId: '07',
+      checkpointId: '07-001',
       passed: hasTitle,
       failureCount: titleIssues.length,
       description: hasTitle ? 'Document has a title' : 'Document title is missing',
@@ -1637,7 +1637,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     const languageIssues = validation.structureIssues.filter(i => i.code === 'MATTERHORN-11-001' || i.code === 'PDF-NO-LANGUAGE');
     const hasLanguage = languageIssues.length === 0;
     results.push({
-      checkpointId: '16',
+      checkpointId: '16-001',
       passed: hasLanguage,
       failureCount: languageIssues.length,
       description: hasLanguage ? 'Natural language is specified' : 'Natural language is not specified',
@@ -1648,7 +1648,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // Matterhorn 11: Tables
     const tablesStructured = validation.tableIssues.length === 0;
     results.push({
-      checkpointId: '11',
+      checkpointId: '11-001',
       passed: tablesStructured,
       failureCount: validation.tableIssues.length,
       description: tablesStructured ? 'Tables are properly structured' : 'Tables lack proper structure',
@@ -1681,7 +1681,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     );
     const hasProperHeadings = headingIssues.length === 0;
     results.push({
-      checkpointId: '06',
+      checkpointId: '06-001',
       passed: hasProperHeadings,
       failureCount: headingIssues.length,
       description: hasProperHeadings ? 'Heading hierarchy is proper' : 'Heading hierarchy issues detected',
@@ -1695,7 +1695,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     );
     const hasLogicalOrder = readingOrderIssues.length === 0;
     results.push({
-      checkpointId: '09',
+      checkpointId: '09-001',
       passed: hasLogicalOrder,
       failureCount: readingOrderIssues.length,
       description: hasLogicalOrder ? 'Reading order is logical' : 'Reading order issues detected',
@@ -1717,7 +1717,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     const missingAltTextIssues = validation.altTextIssues.filter(i => i.code === 'MATTERHORN-13-001');
     const hasAltText = missingAltTextIssues.length === 0;
     results.push({
-      checkpointId: '13',
+      checkpointId: '13-001',
       passed: hasAltText,
       failureCount: missingAltTextIssues.length,
       description: hasAltText ? 'All images have alternative text' : 'Images missing alternative text',
@@ -1731,7 +1731,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     );
     const hasProperLists = listIssues.length === 0;
     results.push({
-      checkpointId: '04',
+      checkpointId: '04-001',
       passed: hasProperLists,
       failureCount: listIssues.length,
       description: hasProperLists ? 'Lists are properly tagged' : 'List structure issues detected',
@@ -1767,46 +1767,46 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
 
       if (result.passed) {
         switch (checkpointId) {
-          case '01':
+          case '01-001':
             return '✓ Document is properly tagged with PDF/UA structure tags, enabling screen readers and assistive technologies to navigate the content correctly.';
           case '01-006':
             return '✓ Structure elements use roles and tags whose structure type is semantically appropriate for their content.';
-          case '04':
+          case '04-001':
             return '✓ Lists are properly tagged with list structure elements, allowing screen readers to announce list boundaries and item counts.';
-          case '06':
+          case '06-001':
             return '✓ Heading hierarchy is logical and properly structured, enabling users to navigate by headings and understand document structure.';
-          case '07':
+          case '07-001':
             return '✓ Document metadata includes a title field, helping users identify the document when viewing multiple files.';
-          case '09':
+          case '09-001':
             return '✓ Reading order is logical and follows the intended content flow, ensuring assistive technologies present content in the correct sequence.';
-          case '11':
+          case '11-001':
             return '✓ Tables are properly structured with headers, allowing screen readers to convey relationships between data cells.';
-          case '13':
+          case '13-001':
             return '✓ All images have appropriate alternative text descriptions for users who cannot see visual content.';
-          case '16':
+          case '16-001':
             return '✓ Natural language is specified in the document metadata, enabling proper text-to-speech pronunciation.';
           default:
             return '✓ This checkpoint passed validation.';
         }
       } else {
         switch (checkpointId) {
-          case '01':
+          case '01-001':
             return `✗ Document is not tagged, or some content is tagged as an Artifact when it should carry real structure. ${result.failureCount} issue(s) found.`;
           case '01-006':
             return `✗ ${result.failureCount} structure element(s) use a role or tag that resolves to a semantically inappropriate structure type (e.g. a custom style mapped to the wrong base type, a heading style applied to a non-heading element, or an element nested somewhere its type doesn't allow).`;
-          case '04':
+          case '04-001':
             return `✗ ${result.failureCount} list structure issue(s) found. Lists need proper markup (L, LI, Lbl, LBody tags) so screen readers can announce list boundaries and item counts.`;
-          case '06':
+          case '06-001':
             return `✗ ${result.failureCount} heading hierarchy issue(s) found. Headings must follow logical hierarchy (H1→H2→H3) without skipping levels to maintain document structure.`;
-          case '07':
+          case '07-001':
             return `✗ Document title is missing from metadata. This makes it harder for users to identify the document when viewing multiple files or in document lists. ${result.failureCount} issue(s) found.`;
-          case '09':
+          case '09-001':
             return `✗ ${result.failureCount} reading order issue(s) found. Content must flow in a logical sequence so assistive technologies present information in the correct order.`;
-          case '11':
+          case '11-001':
             return `✗ ${result.failureCount} table(s) lack proper structure. Tables need header cells and proper markup so screen readers can convey relationships between data.`;
-          case '13':
+          case '13-001':
             return `✗ ${result.failureCount} image(s) missing alternative text. Screen reader users cannot access visual information without text descriptions.`;
-          case '16':
+          case '16-001':
             return `✗ Natural language is not specified. This prevents text-to-speech engines from using the correct pronunciation rules. ${result.failureCount} issue(s) found.`;
           default:
             return `✗ This checkpoint failed validation. ${result.failureCount} issue(s) found.`;
