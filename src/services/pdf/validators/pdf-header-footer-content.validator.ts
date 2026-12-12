@@ -183,10 +183,10 @@ const POSITION_TOLERANCE_PT = 8;
 // the same slot) must appear on at least this many pages...
 const MIN_VARIANT_PAGES = 3;
 // ...AND its own pages must be reasonably contiguous (not scattered across
-// the whole document) -- verified against T1.pdf:
-// the two real motivating variants ("a field guide to rivers", 67
-// pages spanning 145; "who really needs marketers", 6 pages spanning 11)
-// clear this with room (0.462 and 0.545), while a short two-page coincidence
+// the whole document) -- verified against a real corpus title: two real
+// motivating per-chapter-varying running-head variants (one spanning most
+// of a chapter, one spanning a much shorter chapter) both clear this with
+// room (ratios in the 0.45-0.55 range), while a short two-page coincidence
 // (e.g. a front/back-matter section title recurring at the same slot) does
 // not reliably clear it.
 const MIN_VARIANT_CONTIGUITY_RATIO = 0.4;
