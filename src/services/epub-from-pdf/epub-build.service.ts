@@ -37,7 +37,7 @@ import { fileStorageService } from '../storage/file-storage.service';
 import { getCertificationState } from '../certification/certification.service';
 import { sha256Hex } from '../certification/remediated-file-hash';
 import { enqueueEpubAudit } from '../epub/epub-audit-job.service';
-import type { ConversionIssue } from './book-model';
+import type { BookModel, ConversionIssue } from './book-model';
 import { BookModelError, buildBookModel } from './pdf-to-book-model';
 import { collectImageRefs, extractFigureImages } from './figure-images';
 import { EpubWriterError, writeEpub } from './epub-writer';
@@ -227,6 +227,26 @@ async function finish(
 }
 
 /** A UUID derived from the PDF job id, so every rebuild of one job keeps the same placeholder identifier. */
+/**
+ * pageBreakSource for a book with page-break markers (Phase 2, PR B; Q1).
+ * Until the print ISBN is captured (PR E), the PDF's XMP document id names
+ * the source of the page numbers, with a build warning the release
+ * checklist shows; with neither, the writer warns PAGE_SOURCE_MISSING.
+ * Release is not blocked either way.
+ */
+export function pageBreakSourceFor(model: BookModel): { source: string | null; issue: ConversionIssue | null } {
+  if (model.report.stats.pageBreaks.markers === 0) return { source: null, issue: null };
+  const id = model.source.documentId?.trim();
+  if (!id) return { source: null, issue: null };
+  return {
+    source: id,
+    issue: {
+      code: 'PAGE_SOURCE_FROM_PDF_ID', severity: 'warning', count: 1, samples: [],
+      message: 'The page list names the PDF\'s document id as the source of its page numbers; the print edition\'s ISBN is not set.',
+    },
+  };
+}
+
 export function placeholderUuidFor(pdfJobId: string): string {
   const h = createHash('sha256').update(`epub-placeholder:${pdfJobId}`).digest('hex');
   const variant = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
@@ -323,10 +343,13 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
 
     // ── writing ──
     const epubPath = path.join(workDir, 'book.epub');
+    const pageSource = pageBreakSourceFor(model);
+    if (pageSource.issue) issues.push(pageSource.issue);
     const written = await runStage('writing', () =>
       writeEpub(model, images.assets, {
         isbn: epubIsbnDigits(pdfJob.epubIsbn),
         placeholderUuid: placeholderUuidFor(pdfJob.id),
+        pageBreakSource: pageSource.source,
       }, epubPath),
     );
     extra.epub = {
@@ -334,6 +357,8 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
       identifier: written.identifier,
       placeholderIdentifier: written.placeholderIdentifier,
       navEntries: written.navEntries,
+      pageListEntries: written.pageListEntries,
+      pageLinks: written.pageLinks,
       files: written.files.length,
     };
     addIssues(written.issues, 'WRITE_ERRORS');

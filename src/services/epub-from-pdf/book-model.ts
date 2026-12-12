@@ -35,7 +35,9 @@ export type Inline =
   | { kind: 'span'; lang: string; children: Inline[] }
   /** An abbreviation with its expansion (/E). */
   | { kind: 'abbr'; title: string; children: Inline[] }
-  | { kind: 'link'; target: LinkTarget; children: Inline[] };
+  | { kind: 'link'; target: LinkTarget; children: Inline[] }
+  /** Where a printed page starts, inside running text (Phase 2, PR B). The writer gives it its label and id. */
+  | { kind: 'pagebreak'; pageIndex: number };
 
 // ─── Blocks ──────────────────────────────────────────────────────────────
 
@@ -136,7 +138,18 @@ export interface AsideBlock extends BlockBase {
   blocks: Block[];
 }
 
-export type Block = HeadingBlock | ParaBlock | BlockQuoteBlock | ListBlock | TableBlock | FigureBlock | AsideBlock;
+/**
+ * Where a printed page starts, between blocks (Phase 2, PR B): before a
+ * heading, figure or table that opens the page. Only ever in a list of
+ * blocks (a division, aside, quote, list item or table cell), never
+ * directly in a list or table.
+ */
+export interface PageBreakBlock extends BlockBase {
+  kind: 'pagebreak';
+  pageIndex: number;
+}
+
+export type Block = HeadingBlock | ParaBlock | BlockQuoteBlock | ListBlock | TableBlock | FigureBlock | AsideBlock | PageBreakBlock;
 
 // ─── Divisions (one XHTML file each) ─────────────────────────────────────
 
@@ -191,6 +204,17 @@ export interface TextCoverage {
   ratio: number;
 }
 
+export interface PageBreakStats {
+  /** Markers in the model: one per labelled page. */
+  markers: number;
+  /** Placed where the page's first content is. */
+  atContent: number;
+  /** Pages with no converted content of their own (blank, or only a dropped TOC), stacked before the next page's marker. */
+  stacked: number;
+  /** Stacked at the end of the book (no later page has a marker). */
+  atEnd: number;
+}
+
 export interface ConversionStats {
   divisions: number;
   /** The heading level chapters were split at, or null (no level occurs more than once). */
@@ -206,6 +230,8 @@ export interface ConversionStats {
   unknownTags: Record<string, number>;
   /** Divisions by type ("none": no type), continuations not counted. */
   divisionTypes: Record<string, number>;
+  /** Page-break markers (none when the PDF has no page labels). */
+  pageBreaks: PageBreakStats;
   coverage: TextCoverage;
 }
 
@@ -229,6 +255,8 @@ export interface BookModel {
     pageLabels: string[] | null;
     /** The PDF's bookmarks, for comparison with the heading-built nav. */
     outline: OutlineEntry[];
+    /** XMP xmpMM:DocumentID (else InstanceID): identifies the source PDF when no print ISBN is known (pageBreakSource). */
+    documentId: string | null;
   };
   report: ConversionReport;
 }

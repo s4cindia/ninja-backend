@@ -20,6 +20,13 @@
  *      header set in bold is styling, not emphasis);
  *   4. builds the nested inline tree: <strong>/<em> from fonts, inside
  *      the link, span and abbr wrappers.
+ *
+ * Page-break markers (Phase 2, PR B) ride on the text token that starts the
+ * page (`pagesBefore`) and come out as `pagebreak` inlines just before that
+ * text. A marker never splits a word: when a page turns inside a word
+ * hyphenated across it, the marker moves to just after that word. A marker
+ * whose token ends up empty moves to the next token; one with no text after
+ * it at all stays at the end of the block.
  */
 
 import type { Inline, LinkTarget } from './book-model';
@@ -36,9 +43,12 @@ export interface TextToken {
   italic: boolean;
   /** Outermost first. */
   wrappers: Wrapper[];
+  /** Page-break markers just before this text (page indices). */
+  pagesBefore?: number[];
 }
 
-export type InlineToken = TextToken | { t: 'break' };
+/** `page`: a printed page starts here (a page-break marker candidate). */
+export type InlineToken = TextToken | { t: 'break' } | { t: 'page'; pageIndex: number };
 
 export interface AssembledInlines {
   inlines: Inline[];
@@ -65,28 +75,43 @@ function joinBreaks(tokens: InlineToken[]): { out: TextToken[]; lineEndHyphens: 
   const out: TextToken[] = [];
   let pendingBreak = false;
   let lineEndHyphens = 0;
+  let pages: number[] = [];
+  /** A word joined across a break is still open: a marker waits for its end. */
+  let wordOpen = false;
 
   for (const token of tokens) {
     if (token.t === 'break') {
       if (out.length > 0) pendingBreak = true;
       continue;
     }
-    if (token.text === '') continue;
+    if (token.t === 'page') {
+      pages.push(token.pageIndex);
+      continue;
+    }
+    if (token.text === '') {
+      if (token.pagesBefore) pages.push(...token.pagesBefore);
+      continue;
+    }
     const tok: TextToken = { ...token };
+    if (tok.pagesBefore) pages.push(...tok.pagesBefore);
+    delete tok.pagesBefore;
     if (pendingBreak) {
       pendingBreak = false;
+      wordOpen = false; // a break ends a word unless a hyphen joins it below
       const prev = out[out.length - 1];
       const prevTrimmed = prev.text.replace(/[ \t\n\r\f\v]+$/, '');
       const next = tok.text.replace(/^[ \t\n\r\f\v]+/, '');
       if (prevTrimmed.endsWith(SOFT_HYPHEN)) {
         prev.text = prevTrimmed.slice(0, -1);
         tok.text = next;
+        wordOpen = true;
       } else if (/\S-$/.test(prevTrimmed) && next !== '') {
         // A hard hyphen ending a line continues the token: a compound or range ("East-West", "10-20").
         // Letter-hyphen-lowercase may instead be hyphenation for the line ("hyphen-ation"): counted.
         if (/\p{L}-$/u.test(prevTrimmed) && /^\p{Ll}/u.test(next)) lineEndHyphens++;
         prev.text = prevTrimmed;
         tok.text = next;
+        wordOpen = true;
       } else if (!/\s$/.test(prev.text) && !/^\s/.test(tok.text)) {
         out.push({
           t: 'text',
@@ -97,8 +122,29 @@ function joinBreaks(tokens: InlineToken[]): { out: TextToken[]; lineEndHyphens: 
         });
       }
     }
+    if (wordOpen) {
+      const end = tok.text.search(/\s/);
+      if (end < 0) {
+        // Still inside the word: a marker waits for its end, never splitting it.
+        out.push(tok);
+        continue;
+      }
+      wordOpen = false;
+      if (pages.length > 0 && end > 0) {
+        out.push({ ...tok, text: tok.text.slice(0, end) });
+        out.push({ ...tok, text: tok.text.slice(end), pagesBefore: pages });
+        pages = [];
+        continue;
+      }
+    }
+    if (pages.length > 0) {
+      tok.pagesBefore = pages;
+      pages = [];
+    }
     out.push(tok);
   }
+  // Markers with no text after them stay at the end of the block.
+  if (pages.length > 0) out.push({ t: 'text', text: '', bold: false, italic: false, wrappers: [], pagesBefore: pages });
   return { out, lineEndHyphens };
 }
 
@@ -106,20 +152,36 @@ function joinBreaks(tokens: InlineToken[]): { out: TextToken[]; lineEndHyphens: 
 function normaliseWhitespace(tokens: TextToken[]): TextToken[] {
   let prevEndsWithSpace = true; // trims the block's leading whitespace
   const out: TextToken[] = [];
+  let pages: number[] = [];
   for (const tok of tokens) {
     let text = tok.text.split(SOFT_HYPHEN).join('').replace(COLLAPSIBLE, ' ');
     if (prevEndsWithSpace) text = text.replace(/^ /, '');
+    if (tok.pagesBefore) pages.push(...tok.pagesBefore);
     if (text === '') continue;
     prevEndsWithSpace = text.endsWith(' ');
-    out.push({ ...tok, text });
+    const kept: TextToken = { ...tok, text };
+    delete kept.pagesBefore;
+    if (pages.length > 0) {
+      // A marker before a space goes after it: the space belongs to the text before.
+      if (text.startsWith(' ') && text.length > 1) {
+        out.push({ ...kept, text: ' ' });
+        kept.text = text.slice(1);
+      }
+      kept.pagesBefore = pages;
+      pages = [];
+    }
+    out.push(kept);
   }
   // Trailing whitespace of the block.
   while (out.length > 0) {
     const last = out[out.length - 1];
     last.text = last.text.replace(/ $/, '');
     if (last.text !== '') break;
+    if (last.pagesBefore) pages.unshift(...last.pagesBefore);
     out.pop();
   }
+  // Markers with no text after them: kept at the end, on an empty token.
+  if (pages.length > 0) out.push({ t: 'text', text: '', bold: false, italic: false, wrappers: [], pagesBefore: pages });
   return out;
 }
 
@@ -168,6 +230,9 @@ function buildTree(tokens: TextToken[]): Inline[] {
     let common = 0;
     while (common < open.length && common < chain.length && open[common].key === chain[common].key) common++;
     open.length = common;
+    // Markers sit at the deepest wrapper the text before and after share.
+    for (const pageIndex of tok.pagesBefore ?? []) current().push({ kind: 'pagebreak', pageIndex });
+    if (tok.text === '') continue;
     for (let i = common; i < chain.length; i++) {
       const node = chain[i].make();
       current().push(node);
@@ -175,7 +240,7 @@ function buildTree(tokens: TextToken[]): Inline[] {
     }
     const siblings = current();
     const last = siblings[siblings.length - 1];
-    if (last && last.kind === 'text') last.text += tok.text;
+    if (last && last.kind === 'text' && !tok.pagesBefore) last.text += tok.text;
     else siblings.push({ kind: 'text', text: tok.text });
   }
   return root;
@@ -195,6 +260,6 @@ export function assembleInlines(tokens: InlineToken[], options: { stripWholeBloc
 /** Plain text of an inline tree. */
 export function inlineText(inlines: Inline[]): string {
   let s = '';
-  for (const i of inlines) s += i.kind === 'text' ? i.text : inlineText(i.children);
+  for (const i of inlines) s += i.kind === 'text' ? i.text : i.kind === 'pagebreak' ? '' : inlineText(i.children);
   return s;
 }

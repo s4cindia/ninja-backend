@@ -88,7 +88,7 @@ vi.mock('../../../../src/queues', () => ({
 vi.mock('../../../../src/services/epub/epub-audit-job.service', () => ({ enqueueEpubAudit: h.enqueueEpubAudit }));
 
 import {
-  startEpubBuild, runEpubBuild, epubBuildConverter, placeholderUuidFor, epubFileNameFor, epubIsbnDigits,
+  startEpubBuild, runEpubBuild, epubBuildConverter, placeholderUuidFor, epubFileNameFor, epubIsbnDigits, pageBreakSourceFor,
 } from '../../../../src/services/epub-from-pdf/epub-build.service';
 import { epubFromPdfConfig } from '../../../../src/config/epub-from-pdf.config';
 
@@ -370,5 +370,17 @@ describe('helpers', () => {
     expect(epubIsbnDigits('978-1-86197-271-2')).toBe('9781861972712');
     expect(epubIsbnDigits('978-1-86197-271-3')).toBeNull();
     expect(epubIsbnDigits(null)).toBeNull();
+  });
+
+  it('names the PDF\'s XMP document id as pageBreakSource, with a warning, only when the book has page markers (Phase 2, PR B)', () => {
+    const modelWith = (markers: number, documentId: string | null) => ({
+      source: { pageCount: 3, pageLabels: null, outline: [], documentId },
+      report: { stats: { pageBreaks: { markers, atContent: markers, stacked: 0, atEnd: 0 } }, issues: [] },
+    }) as unknown as Parameters<typeof pageBreakSourceFor>[0];
+    const withId = pageBreakSourceFor(modelWith(3, ' xmp.did:synthetic-doc '));
+    expect(withId.source).toBe('xmp.did:synthetic-doc');
+    expect(withId.issue).toMatchObject({ code: 'PAGE_SOURCE_FROM_PDF_ID', severity: 'warning', count: 1 });
+    expect(pageBreakSourceFor(modelWith(3, null))).toEqual({ source: null, issue: null });
+    expect(pageBreakSourceFor(modelWith(0, 'xmp.did:synthetic-doc'))).toEqual({ source: null, issue: null });
   });
 });

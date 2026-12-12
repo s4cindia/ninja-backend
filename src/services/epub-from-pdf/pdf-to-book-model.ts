@@ -41,6 +41,7 @@ import type {
 import { assembleInlines, type InlineToken, type Wrapper } from './book-model-inlines';
 import { DEFAULT_MAX_DIVISION_CHARS, splitIntoDivisions } from './book-model-divisions';
 import { classifyDivisions } from './book-model-semantics';
+import { placePageBreaks } from './book-model-pagebreaks';
 import type { TaggedPdfTree, TreeContent, TreeElement, TreeFont, TreeNode, TreeObjectRef } from './tagged-pdf-tree-reader';
 import { createYielder } from '../../utils/event-loop-lag';
 
@@ -187,6 +188,8 @@ class Flow {
   tokens: InlineToken[] = [];
   firstPage: number | null = null;
   lastPage: number | null = null;
+  /** The page of the last page-break candidate in this flow. */
+  markedPage: number | null = null;
   private deferred: Block[] = [];
   private pieces = 0;
 
@@ -268,6 +271,7 @@ class Converter {
   private pushContent(node: TreeContent, flow: Flow, state: InlineState): void {
     if (flow.lastPage !== null && node.pageIndex !== null && node.pageIndex !== flow.lastPage) flow.tokens.push({ t: 'break' });
     if (node.pageIndex !== null) {
+      if (node.runs.some((r) => r.text !== '')) this.pageStarts(node.pageIndex, flow);
       flow.lastPage = node.pageIndex;
       if (flow.firstPage === null) flow.firstPage = node.pageIndex;
     }
@@ -365,6 +369,7 @@ class Converter {
     if (el.actualText !== null) {
       // /ActualText replaces the element's content (ISO 32000-1 §14.9.4).
       this.ctx.converted += contentChars(el);
+      if (el.pageIndex !== null && el.actualText !== '') this.pageStarts(el.pageIndex, flow);
       if (flow.firstPage === null && el.pageIndex !== null) flow.firstPage = el.pageIndex;
       flow.tokens.push({ t: 'text', text: el.actualText.normalize('NFC'), bold: inner.bold, italic: inner.italic, wrappers });
       return;
@@ -377,6 +382,16 @@ class Converter {
       const fallback = linkObject.contents ?? linkObject.uri;
       if (fallback) flow.tokens.push({ t: 'text', text: fallback, bold: inner.bold, italic: inner.italic, wrappers });
     }
+  }
+
+  /**
+   * Text from `pageIndex` follows: a page-break candidate (Phase 2, PR B)
+   * when the flow's text so far was on another page. placePageBreaks keeps
+   * the first candidate of each page in reading order and drops the rest.
+   */
+  private pageStarts(pageIndex: number, flow: Flow): void {
+    if (pageIndex !== flow.markedPage) flow.tokens.push({ t: 'page', pageIndex });
+    flow.markedPage = pageIndex;
   }
 
   // ─── Block elements ────────────────────────────────────────────────────
@@ -719,6 +734,7 @@ function countBlocks(blocks: Block[], stats: ConversionStats): void {
       case 'figure': stats.figures++; break;
       case 'aside': stats.asides++; countBlocks(b.blocks, stats); break;
       case 'blockquote': countBlocks(b.blocks, stats); break;
+      case 'pagebreak': break;
     }
   }
 }
@@ -776,6 +792,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
 
   const { divisions, splitLevel, sizeSplits } = splitIntoDivisions(blocks, options.maxDivisionChars ?? DEFAULT_MAX_DIVISION_CHARS);
   const divisionTypes = classifyDivisions(divisions);
+  const pageBreaks = placePageBreaks(divisions, tree.pageLabels);
 
   const denominator = sourceChars - ctx.figureChars - ctx.dropped;
   const ratio = denominator <= 0 ? 1 : Math.min(1, ctx.converted / denominator);
@@ -824,6 +841,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
     asides: 0,
     unknownTags: ctx.unknownTags,
     divisionTypes,
+    pageBreaks,
     coverage: { sourceChars, convertedChars: ctx.converted, figureChars: ctx.figureChars, droppedChars: ctx.dropped, ratio },
   };
   countBlocks(blocks, stats);
@@ -835,7 +853,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
   return {
     metadata: { title, language },
     divisions,
-    source: { pageCount: tree.pageCount, pageLabels: tree.pageLabels, outline: tree.outline },
+    source: { pageCount: tree.pageCount, pageLabels: tree.pageLabels, outline: tree.outline, documentId: tree.xmpDocumentId },
     report: { stats, issues },
   };
 }

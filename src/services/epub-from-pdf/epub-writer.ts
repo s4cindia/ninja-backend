@@ -28,7 +28,14 @@
  * epub:type on <body>, and the nav gets a landmarks list (bodymatter and
  * the first preface, introduction, bibliography, glossary, appendix and
  * index). No "toc" landmark: the nav document is not in the spine, and
- * EPUBCheck refuses a link to a non-spine document (RSC-011). Page-list, cover and note references are later Phase 2 PRs.
+ * EPUBCheck refuses a link to a non-spine document (RSC-011).
+ *
+ * Pages (Phase 2, PR B): each page-break marker the converter placed gets an
+ * id from its printed label (page-xii, page-12) and aria-label; the nav gets
+ * a hidden page-list in page order, and the package a pageBreakSource
+ * naming the paginated source (given by the caller: the print ISBN, or for
+ * now the PDF's XMP document id). Internal links to a page land on its
+ * marker. Cover and note references are later Phase 2 PRs.
  */
 
 import JSZip from 'jszip';
@@ -59,6 +66,8 @@ export interface EpubPublication {
   publisher?: string | null;
   /** dcterms:modified; defaults to now. */
   modified?: Date;
+  /** What the page-list's page numbers come from (pageBreakSource): urn:isbn: of the print edition, or another identifier. */
+  pageBreakSource?: string | null;
 }
 
 export interface EpubAccessibilityMetadata {
@@ -80,6 +89,10 @@ export interface EpubWriteResult {
   accessibility: EpubAccessibilityMetadata;
   /** Entries in the nav's table of contents. */
   navEntries: number;
+  /** Entries in the nav's page-list (0: none written). */
+  pageListEntries: number;
+  /** Internal links to a page: written as links, or kept as plain text (no content on or after the page). */
+  pageLinks: { resolved: number; unresolved: number };
   /** Paths inside the zip, in order. */
   files: string[];
   issues: ConversionIssue[];
@@ -190,7 +203,22 @@ function buildLandmarks(model: BookModel): Landmark[] {
   return marks;
 }
 
-function navDocument(lang: string, toc: TocEntry[], model: BookModel): string {
+interface PageMarker { pageIndex: number; label: string; id: string; file: string }
+
+function pageListNav(markers: PageMarker[], bookIsEnglish: boolean): string {
+  if (markers.length === 0) return '';
+  const en = bookIsEnglish ? '' : ' lang="en" xml:lang="en"';
+  const items = markers.map((m) => `  <li><a href="text/${xmlAttr(m.file)}#${xmlAttr(m.id)}">${xmlText(m.label)}</a></li>`);
+  return `
+<nav epub:type="page-list" id="page-list" aria-labelledby="page-list-title" hidden="hidden">
+<h2 id="page-list-title"${en}>Pages</h2>
+<ol>
+${items.join('\n')}
+</ol>
+</nav>`;
+}
+
+function navDocument(lang: string, toc: TocEntry[], model: BookModel, markers: PageMarker[]): string {
   const primary = lang.split('-')[0].toLowerCase();
   const known = NAV_TITLES[primary];
   // Text in another language than the book's says so.
@@ -210,16 +238,16 @@ ${landmarks.join('\n')}
   const body = `<nav epub:type="toc" role="doc-toc" id="toc" aria-labelledby="toc-title">
 <h1 id="toc-title"${titleLang}>${xmlText(title)}</h1>
 ${tocToXhtml(toc, '')}
-</nav>${landmarksNav}`;
+</nav>${landmarksNav}${pageListNav(markers, bookIsEnglish)}`;
   return xhtmlDocument(lang, title, body, 'css/book.css');
 }
 
 // ─── Accessibility metadata ──────────────────────────────────────────────
 
-interface BookFacts { figures: number; tables: number; headings: number; lists: number }
+interface BookFacts { figures: number; tables: number; headings: number; lists: number; pages: number }
 
-function factsOf(model: BookModel): BookFacts {
-  const facts: BookFacts = { figures: 0, tables: 0, headings: 0, lists: 0 };
+function factsOf(model: BookModel, pages: number): BookFacts {
+  const facts: BookFacts = { figures: 0, tables: 0, headings: 0, lists: 0, pages };
   const visit = (blocks: Block[]) => {
     for (const b of blocks) {
       if (b.kind === 'figure') facts.figures++;
@@ -240,6 +268,7 @@ function accessibilityOf(facts: BookFacts): EpubAccessibilityMetadata {
   const features = ['tableOfContents', 'readingOrder'];
   if (facts.headings > 0) features.unshift('structuralNavigation');
   if (facts.figures > 0) features.push('alternativeText');
+  if (facts.pages > 0) features.push('pageBreakMarkers', 'pageNavigation');
   const parts = [
     'This EPUB was converted from a PDF certified as accessible (PDF/UA).',
     facts.headings > 0
@@ -248,6 +277,7 @@ function accessibilityOf(facts: BookFacts): EpubAccessibilityMetadata {
   ];
   if (facts.figures > 0) parts.push(`Its ${facts.figures} image${facts.figures === 1 ? ' has' : 's have'} alternative text.`);
   if (facts.tables > 0) parts.push(`Its ${facts.tables} table${facts.tables === 1 ? ' has' : 's have'} marked-up header cells.`);
+  if (facts.pages > 0) parts.push('Page-break markers and a page list give the page numbers of the source.');
   parts.push('Hazards have not yet been assessed.');
   return { accessModes, accessModeSufficient, features, hazards: ['unknown'], summary: parts.join(' ') };
 }
@@ -258,7 +288,7 @@ interface ManifestItem { id: string; href: string; mediaType: string; properties
 
 function packageDocument(args: {
   identifier: string; title: string; lang: string; creators: string[]; publisher: string | null; modified: Date;
-  a11y: EpubAccessibilityMetadata; manifest: ManifestItem[]; spine: string[];
+  pageBreakSource: string | null; a11y: EpubAccessibilityMetadata; manifest: ManifestItem[]; spine: string[];
 }): string {
   const meta: string[] = [
     `<dc:identifier id="pub-id">${xmlText(args.identifier)}</dc:identifier>`,
@@ -267,6 +297,7 @@ function packageDocument(args: {
     ...args.creators.map((c, i) => `<dc:creator id="creator-${i + 1}">${xmlText(c)}</dc:creator>`),
     ...(args.publisher ? [`<dc:publisher>${xmlText(args.publisher)}</dc:publisher>`] : []),
     `<meta property="dcterms:modified">${args.modified.toISOString().replace(/\.\d{3}Z$/, 'Z')}</meta>`,
+    ...(args.pageBreakSource ? [`<meta property="pageBreakSource">${xmlText(args.pageBreakSource)}</meta>`] : []),
     ...args.a11y.accessModes.map((m) => `<meta property="schema:accessMode">${m}</meta>`),
     ...args.a11y.accessModeSufficient.map((m) => `<meta property="schema:accessModeSufficient">${m}</meta>`),
     ...args.a11y.features.map((f) => `<meta property="schema:accessibilityFeature">${f}</meta>`),
@@ -293,13 +324,14 @@ ${spine.map((s) => `  ${s}`).join('\n')}
 
 // ─── Internal page links ─────────────────────────────────────────────────
 
-/** Every page an internal link points at. */
-function linkedPages(model: BookModel): Set<number> {
+/** Every page an internal link points at, and how many such links there are. */
+function linkedPages(model: BookModel): { pages: Set<number>; links: number } {
   const pages = new Set<number>();
+  let links = 0;
   const inl = (inlines: Inline[]) => {
     for (const i of inlines) {
-      if (i.kind === 'link' && i.target.kind === 'page') pages.add(i.target.pageIndex);
-      if (i.kind !== 'text') inl(i.children);
+      if (i.kind === 'link' && i.target.kind === 'page') { pages.add(i.target.pageIndex); links++; }
+      if ('children' in i) inl(i.children);
     }
   };
   const visit = (blocks: Block[]) => {
@@ -314,25 +346,70 @@ function linkedPages(model: BookModel): Set<number> {
     }
   };
   for (const d of model.divisions) visit(d.blocks);
-  return pages;
+  return { pages, links };
 }
 
 /**
  * Gives each linked page an anchor: the first main-flow block that starts on
  * that page, else the first after it. Assigns ids where the block has none.
  */
-function anchorPages(model: BookModel, pages: Set<number>, newId: (p: string) => string): Map<number, string> {
+function anchorPages(model: BookModel, pages: Set<number>, newId: (p: string) => string, markers: Map<number, PageMarker>): Map<number, string> {
   const anchors = new Map<number, string>();
-  if (pages.size === 0) return anchors;
+  for (const page of pages) {
+    const m = markers.get(page);
+    if (m) anchors.set(page, `${m.file}#${m.id}`);
+  }
+  if (anchors.size === pages.size) return anchors;
   const flat: { block: Block; file: string }[] = [];
   for (const d of model.divisions) for (const b of d.blocks) flat.push({ block: b, file: fileOf(d.id) });
   for (const page of pages) {
+    if (anchors.has(page)) continue;
     const hit = flat.find((f) => f.block.pageIndex === page) ?? flat.find((f) => f.block.pageIndex !== null && f.block.pageIndex > page);
     if (!hit) continue;
     if (!hit.block.id) hit.block.id = newId(`page-${page + 1}`);
     anchors.set(page, `${hit.file}#${hit.block.id}`);
   }
   return anchors;
+}
+
+// ─── Page-break markers ──────────────────────────────────────────────────
+
+/**
+ * Every page-break marker in the book, by page: its id (from the printed
+ * label, unique in the book) and file. Labels come from the PDF's page
+ * labels; a page without one is numbered from 1.
+ */
+function pageMarkers(model: BookModel, newId: (p: string) => string): Map<number, PageMarker> {
+  const markers = new Map<number, PageMarker>();
+  const labels = model.source.pageLabels ?? [];
+  let file = '';
+  const add = (pageIndex: number) => {
+    if (markers.has(pageIndex)) return;
+    const label = labels[pageIndex]?.trim() || String(pageIndex + 1);
+    const slug = label.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || String(pageIndex + 1);
+    markers.set(pageIndex, { pageIndex, label, id: newId(`page-${slug}`), file });
+  };
+  const inl = (inlines: Inline[]) => {
+    for (const i of inlines) {
+      if (i.kind === 'pagebreak') add(i.pageIndex);
+      else if ('children' in i) inl(i.children);
+    }
+  };
+  const visit = (blocks: Block[]) => {
+    for (const b of blocks) {
+      if (b.kind === 'pagebreak') add(b.pageIndex);
+      else if (b.kind === 'heading' || b.kind === 'para') inl(b.inlines);
+      else if (b.kind === 'table') { if (b.caption) inl(b.caption); for (const r of [...b.head, ...b.body, ...b.foot]) for (const c of r.cells) visit(c.blocks); }
+      else if (b.kind === 'figure' && b.caption) inl(b.caption);
+      else if (b.kind === 'list') for (const it of b.items) visit(it.blocks);
+      else if (b.kind === 'aside' || b.kind === 'blockquote') visit(b.blocks);
+    }
+  };
+  for (const d of model.divisions) {
+    file = fileOf(d.id);
+    visit(d.blocks);
+  }
+  return markers;
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────
@@ -390,7 +467,13 @@ export async function writeEpub(
     return id;
   };
 
-  const anchors = anchorPages(model, linkedPages(model), newId);
+  const markers = pageMarkers(model, newId);
+  const linked = linkedPages(model);
+  const anchors = anchorPages(model, linked.pages, newId, markers);
+  const pageBreakSource = publication.pageBreakSource?.trim() || null;
+  if (markers.size > 0 && !pageBreakSource) {
+    report('PAGE_SOURCE_MISSING', 'warning', 'The book has a page list but nothing names the edition its page numbers come from (pageBreakSource).');
+  }
 
   const zip = new JSZip();
   const files: string[] = [];
@@ -412,6 +495,12 @@ export async function writeEpub(
       assets,
       newId,
       report,
+      pageBreak: (page, block) => {
+        const m = markers.get(page);
+        if (!m) return '';
+        const tag = block ? 'div' : 'span';
+        return `<${tag} epub:type="pagebreak" role="doc-pagebreak" id="${xmlAttr(m.id)}" aria-label="${xmlAttr(m.label)}"></${tag}>`;
+      },
       resolvePage: (page) => {
         const target = anchors.get(page);
         if (!target) return null;
@@ -433,7 +522,8 @@ export async function writeEpub(
   }
 
   const toc = buildToc(model, title);
-  add('OEBPS/nav.xhtml', navDocument(lang, toc, model));
+  const pageList = [...markers.values()].sort((a, b) => a.pageIndex - b.pageIndex);
+  add('OEBPS/nav.xhtml', navDocument(lang, toc, model, pageList));
   add('OEBPS/css/book.css', CSS);
 
   // Each image file once, however many figures use it.
@@ -445,10 +535,10 @@ export async function writeEpub(
     manifest.push({ id: `img-${path.basename(asset.href).replace(/\.[^.]+$/, '')}`, href: asset.href, mediaType: asset.mediaType });
   }
 
-  const a11y = accessibilityOf(factsOf(model));
+  const a11y = accessibilityOf(factsOf(model, markers.size));
   add('OEBPS/package.opf', packageDocument({
     identifier, title, lang, creators: publication.creators ?? [], publisher: publication.publisher ?? null,
-    modified: publication.modified ?? new Date(), a11y, manifest, spine,
+    modified: publication.modified ?? new Date(), pageBreakSource: markers.size > 0 ? pageBreakSource : null, a11y, manifest, spine,
   }));
 
   await fs.mkdir(path.dirname(outPath), { recursive: true });
@@ -467,6 +557,7 @@ export async function writeEpub(
   const { size } = await fs.stat(outPath);
 
   const order: IssueSeverity[] = ['error', 'warning', 'info'];
+  const unresolvedLinks = issues.get('LINK_TARGET_UNRESOLVED')?.count ?? 0;
   return {
     filePath: outPath,
     bytes: size,
@@ -475,6 +566,8 @@ export async function writeEpub(
     placeholderIdentifier,
     accessibility: a11y,
     navEntries: countEntries(toc),
+    pageListEntries: pageList.length,
+    pageLinks: { resolved: linked.links - unresolvedLinks, unresolved: unresolvedLinks },
     files,
     issues: [...issues.entries()].map(([code, i]) => ({ code, ...i })).sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity)),
   };
