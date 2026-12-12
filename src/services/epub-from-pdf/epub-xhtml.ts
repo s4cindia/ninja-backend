@@ -12,7 +12,8 @@
  *   table       <table> with <caption>, thead/tbody/tfoot, th scope, rowspan,
  *               colspan, headers; /Summary as a visually hidden description
  *               (aria-describedby)
- *   figure      <figure><img alt> + <figcaption>
+ *   figure      <figure><img alt> + <figcaption>; with a long description
+ *               (PR J), <img aria-details> + <details><summary>Description
  *   aside       sidebar: <aside>; note: <aside role="note">. A note a
  *               reference links to (Phase 2, PR D): a footnote is <aside
  *               role="doc-footnote" epub:type="footnote">; a run of
@@ -259,9 +260,19 @@ function figureToXhtml(fig: FigureBlock, ctx: XhtmlContext): string {
     throw new EpubWriterError('FIGURE_WITHOUT_ALT', `Figure ${fig.image.id} has no alt text; the build must not reach the writer with conversion errors.`);
   }
   const cls = fig.formula ? ' class="formula"' : '';
-  const img = `<img src="../${xmlAttr(asset.href)}" alt="${xmlAttr(fig.alt)}" width="${asset.width}" height="${asset.height}"/>`;
+  // A long description (PR J): the short alt on the image, the long text in
+  // a <details> it points to. figcaption stays the figure's last child.
+  const descId = fig.longDescription ? `desc-${fig.image.id}` : null;
+  const details = descId ? `<details id="${xmlAttr(descId)}"><summary${ctx.englishAttrs}>Description</summary>${longDescriptionToXhtml(fig.longDescription!)}</details>` : '';
+  const img = `<img src="../${xmlAttr(asset.href)}" alt="${xmlAttr(fig.alt)}"${descId ? ` aria-details="${xmlAttr(descId)}"` : ''} width="${asset.width}" height="${asset.height}"/>`;
   const caption = fig.caption ? `<figcaption>${inlinesToXhtml(fig.caption, ctx)}</figcaption>` : '';
-  return `<figure${idAttr(fig.id)}${langAttrs(fig.lang)}${cls}>${img}${caption}</figure>`;
+  return `<figure${idAttr(fig.id)}${langAttrs(fig.lang)}${cls}>${img}${details}${caption}</figure>`;
+}
+
+/** Paragraphs at blank lines; other line breaks kept. */
+function longDescriptionToXhtml(text: string): string {
+  return text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)
+    .map((p) => `<p>${p.split('\n').map((l) => xmlText(l.trim())).join('<br/>')}</p>`).join('');
 }
 
 // ─── Blocks ──────────────────────────────────────────────────────────────

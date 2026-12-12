@@ -135,6 +135,12 @@ export interface FigureBlock extends BlockBase {
   formula: boolean;
   caption: Inline[] | null;
   image: ImageRef;
+  /**
+   * The certified /Alt, when it is a stored long description and a short
+   * alt was stored next to it (PR J, figure-long-descriptions.ts); alt is
+   * then that short alt. Written as a <details> the image points to.
+   */
+  longDescription?: string;
 }
 
 export interface AsideBlock extends BlockBase {

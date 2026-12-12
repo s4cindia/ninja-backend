@@ -10,7 +10,7 @@ import { authenticate } from '../middleware/auth.middleware';
 import { authorizeJob, authorizeJobForReview } from '../middleware/authorize-job.middleware';
 import { validate } from '../middleware/validate.middleware';
 import { pdfFiguresController } from '../controllers/pdf-figures.controller';
-import { getFiguresSchema, updateFigureAltSchema } from '../schemas/pdf-figures.schemas';
+import { getFiguresSchema, updateFigureAltSchema, updateFigureShortAltSchema } from '../schemas/pdf-figures.schemas';
 
 const router = Router();
 
@@ -42,6 +42,23 @@ router.put(
   authorizeJob,
   validate(updateFigureAltSchema),
   (req, res, next) => pdfFiguresController.updateFigureAlt(req, res, next)
+);
+
+/**
+ * PUT /api/v1/pdf/:jobId/figures/:ref/short-alt
+ * Adds or edits the short alt of a figure whose /Alt is exactly its stored
+ * long description -- database only: the PDF is not written, so its
+ * certification stands. 409 ALT_NOT_LONG_DESCRIPTION when /Alt no longer
+ * matches (EPUB-from-PDF Phase 2, PR J).
+ *
+ * @body shortAlt - The short alt (non-empty, generic text rejected)
+ */
+router.put(
+  '/:jobId/figures/:ref/short-alt',
+  authenticate,
+  authorizeJob,
+  validate(updateFigureShortAltSchema),
+  (req, res, next) => pdfFiguresController.updateFigureShortAlt(req, res, next)
 );
 
 export default router;

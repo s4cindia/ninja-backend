@@ -52,6 +52,7 @@ import { normaliseCreators } from './epub-publication.service';
 import { getEffectiveAiRemediationConfig } from '../pdf/ai-remediation-tenant-config.service';
 import { epubFromPdfConfig } from '../../config/epub-from-pdf.config';
 import type { EpubConverter, EpubGenerationRequest } from './epub-generation.service';
+import { applyLongDescriptions, storedLongDescriptionsOf } from './figure-long-descriptions';
 
 export type EpubBuildStage = 'reading' | 'model' | 'images' | 'writing' | 'storing' | 'handing-off';
 export type EpubBuildStatus = 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';
@@ -460,6 +461,14 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
     // The PDF's XMP creators: the prefill GET /epub-metadata offers (PR E).
     extra.source = { xmpCreators: model.source.creators };
     addIssues(model.report.issues, 'CONVERSION_ERRORS');
+    // Long descriptions (PR J): the short alts stored next to them, joined
+    // to figures by exact /Alt text and page. Misses are warnings only.
+    const longDescriptions = applyLongDescriptions(model, storedLongDescriptionsOf(await prisma.figureAltEdit.findMany({
+      where: { jobId: pdfJob.id },
+      select: { elementRef: true, pageNumber: true, newAlt: true, longDescription: true, shortAlt: true, editedAt: true },
+    })));
+    extra.longDescriptions = longDescriptions.stats;
+    addIssues(longDescriptions.issues, 'CONVERSION_ERRORS');
 
     // ── images ── (figures, then the cover)
     const { images, cover } = await runStage('images', async () => ({

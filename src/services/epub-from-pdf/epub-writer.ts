@@ -288,7 +288,7 @@ function factsOf(model: BookModel, tocEntries: number, pageBreakMarkers: number,
   facts.noteRefs = matched ? matched.ref + matched.link + matched.label : 0;
   const visit = (blocks: Block[]) => {
     for (const b of blocks) {
-      if (b.kind === 'figure') facts.images++;
+      if (b.kind === 'figure') { facts.images++; if (b.longDescription) facts.longDescriptions++; }
       else if (b.kind === 'heading') facts.headings++;
       else if (b.kind === 'table') { facts.tables++; for (const r of [...b.head, ...b.body, ...b.foot]) for (const c of r.cells) visit(c.blocks); }
       else if (b.kind === 'list') { for (const i of b.items) visit(i.blocks); }

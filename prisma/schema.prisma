@@ -3160,6 +3160,10 @@ model FigureAltEdit {
   oldAlt          String?  @db.Text
   newAlt          String   @db.Text
   longDescription String?  @db.Text
+  /// The short alt the operator typed (PR J). /Alt holds longDescription
+  /// when one is given, so this is the only place the short text lives;
+  /// the EPUB uses it as the image's alt next to a <details> description.
+  shortAlt        String?  @db.Text
   editedById      String
   editedAt        DateTime @default(now())
 

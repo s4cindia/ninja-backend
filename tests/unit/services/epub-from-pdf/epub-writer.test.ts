@@ -94,6 +94,18 @@ beforeAll(async () => {
 
 afterAll(async () => { await fs.rm(tmp, { recursive: true, force: true }); });
 
+const LONG_DESC_P1 = 'A synthetic long description: the colour runs from dark on the left to light on the right.';
+const LONG_DESC_P2 = 'A second paragraph &amp; an ampersand.';
+
+/** The model with the gradient figure given a long description (PR J). */
+function withLongDescription(m: BookModel): BookModel {
+  const copy: BookModel = structuredClone(m);
+  const fig = copy.divisions.flatMap((d) => d.blocks).find((b) => b.kind === 'figure' && b.alt === 'A colour gradient');
+  if (!fig || fig.kind !== 'figure') throw new Error('fixture: the gradient figure is missing');
+  fig.longDescription = 'A synthetic long description: the colour runs from dark on the left to light on the right.\n\nA second paragraph & an ampersand.';
+  return copy;
+}
+
 async function open(file: string) {
   const zip = await JSZip.loadAsync(await fs.readFile(file));
   return { zip, text: (name: string) => zip.file(name)!.async('string') };
@@ -324,6 +336,23 @@ describe('writeEpub', () => {
     await expect(writeEpub(model, {}, PUB, out)).rejects.toBeInstanceOf(EpubWriterError);
   });
 
+  it('writes a long description as <details> the image points to, and claims longDescription (PR J)', async () => {
+    const out = path.join(tmp, 'longdesc.epub');
+    const result = await writeEpub(withLongDescription(model), assets, PUB, out);
+    const epub = await open(out);
+    const d002 = await epub.text('OEBPS/text/d002.xhtml');
+    expect(d002).toContain(
+      '<figure><img src="../images/img-0001.jpg" alt="A colour gradient" aria-details="desc-img-0001" width="250" height="170"/>'
+      + `<details id="desc-img-0001"><summary>Description</summary><p>${LONG_DESC_P1}</p><p>${LONG_DESC_P2}</p></details>`
+      + '<figcaption>Figure 1: A gradient</figcaption></figure>',
+    );
+    expect(result.contentFacts.longDescriptions).toBe(1);
+    expect(await epub.text('OEBPS/package.opf')).toContain('<meta property="schema:accessibilityFeature">longDescription</meta>');
+    // Without one: no details, no claim.
+    const plain = await writeEpub(model, assets, PUB, path.join(tmp, 'no-longdesc.epub'));
+    expect(plain.contentFacts.longDescriptions).toBe(0);
+  });
+
   it('passes EPUBCheck with no errors', async () => {
     const jar = process.env.EPUBCHECK_JAR;
     if (!jar) {
@@ -331,7 +360,7 @@ describe('writeEpub', () => {
       console.warn('EPUBCHECK_JAR not set: skipping the EPUBCheck run locally.');
       return;
     }
-    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub'), path.join(tmp, 'check-paged.epub'), path.join(tmp, 'check-index.epub'), path.join(tmp, 'check-notes.epub')];
+    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub'), path.join(tmp, 'check-paged.epub'), path.join(tmp, 'check-index.epub'), path.join(tmp, 'check-notes.epub'), path.join(tmp, 'check-longdesc.epub')];
     await writeEpub(model, assets, PUB, outs[0]);
     await writeEpub(model, assets, { ...PUB, isbn: null, creators: [], publisher: null }, outs[1]);
     // Every section role, front/back matter and English fallback landmark text in a non-English book.
@@ -350,6 +379,10 @@ describe('writeEpub', () => {
     await writeEpub(withIndex, pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, outs[4]);
     // Noterefs, a footnote, cross-file endnotes and backlinks.
     await writeEpub(notesModel, {}, PUB, outs[5]);
+    // A long description: <img aria-details> + <details> (PR J), in a non-English book.
+    const described = withLongDescription(model);
+    described.metadata.language = 'sv';
+    await writeEpub(described, assets, PUB, outs[6]);
 
     for (const epub of outs) {
       const report = `${epub}.json`;

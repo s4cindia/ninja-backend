@@ -36,4 +36,8 @@ describe('Figures review route authorization', () => {
   it('PUT /:jobId/figures/:ref/alt stays owner/ADMIN only (it mutates the PDF)', () => {
     expect(authFor(pdfFiguresRoutes, 'put', '/:jobId/figures/:ref/alt')).toBe(authorizeJob);
   });
+
+  it('PUT /:jobId/figures/:ref/short-alt is owner/ADMIN only, like the alt edit (PR J)', () => {
+    expect(authFor(pdfFiguresRoutes, 'put', '/:jobId/figures/:ref/short-alt')).toBe(authorizeJob);
+  });
 });

@@ -4,6 +4,13 @@
  * Certification-reviewer visibility into a job's Figures, independent of
  * AiAnalysis's own suggestion-row lifecycle -- see figure-review.service.ts's
  * header comment for why this exists at all.
+ *
+ * Short alt and long description (EPUB-from-PDF Phase 2, PR J): when an
+ * operator gives a long description, /Alt holds it (unchanged), and the
+ * short alt they typed is kept on FigureAltEdit.shortAlt -- the PDF has no
+ * place for both. GET reports the two separately; PUT .../short-alt adds or
+ * edits the short alt of a figure whose /Alt is still exactly its stored
+ * long description, in the database only (no PDF write, so no revocation).
  */
 
 import { Request, Response, NextFunction } from 'express';
@@ -30,6 +37,84 @@ function parseFigurePageMcid(element: string | null | undefined): { page: number
   return { page: parseInt(match[1], 10), mcid: parseInt(match[2], 10) };
 }
 
+type JobOutput = Record<string, unknown>;
+type ListedFigure = ReturnType<typeof listFiguresInDoc>[number];
+
+/** The job's current PDF (remediated if there is one) and its fileName. */
+async function loadJobPdf(jobId: string, output: JobOutput) {
+  const fileName = (output.fileName as string | undefined) ?? 'document.pdf';
+  let pdfBuffer = await fileStorageService.getRemediatedFile(jobId, fileName).catch(() => null);
+  if (!pdfBuffer) pdfBuffer = await fileStorageService.getFile(jobId, fileName);
+  if (!pdfBuffer) throw AppError.notFound('PDF file not found in storage');
+  return { fileName, doc: await pdfModifierService.loadPDF(pdfBuffer) };
+}
+
+/**
+ * AiAnalysis rows by "{page}:{mcid}" (for onManualReviewList and the AI's
+ * long description) and the latest FigureAltEdit per ref -- joined by
+ * (page, mcid), the same fingerprint->issue enrichment pattern
+ * getApplyFailureReport already uses (pdf-remediation.controller.ts), since
+ * AiAnalysis rows don't store page/element directly.
+ */
+async function loadFigureContext(jobId: string, output: JobOutput) {
+  const currentIssues = ((output.auditReport as { issues?: AuditIssue[] } | undefined)?.issues ?? []) as AuditIssue[];
+  const issueByFingerprint = new Map(currentIssues.map((i) => [buildIssueFingerprint(i), i]));
+
+  const analysisRows = await prisma.aiAnalysis.findMany({
+    where: { jobId },
+    select: { issueFingerprint: true, extendedAlt: true, requiresManualReview: true, manualReviewCompletedAt: true },
+  });
+  // Keyed "{page}:{mcid}" -- only rows whose matched issue resolves to a
+  // Figure's mc-form element id are reachable here; rows for a
+  // positional ("figure_p{page}_{index}") id are skipped, since
+  // listFiguresInDoc already omits any Figure with no resolvable MCID
+  // (extractStructureTagsForPage's own documented convention) -- there
+  // would be nothing on our side to match a positional id against.
+  const analysisByPageMcid = new Map<string, (typeof analysisRows)[number]>();
+  for (const row of analysisRows) {
+    const issue = row.issueFingerprint ? issueByFingerprint.get(row.issueFingerprint) : undefined;
+    const parsed = parseFigurePageMcid(issue?.element);
+    if (parsed) analysisByPageMcid.set(`${parsed.page}:${parsed.mcid}`, row);
+  }
+
+  // Edit history: most recent edit per ref (append-only table, so the
+  // latest row per elementRef is "the current edit" for display).
+  const edits = await prisma.figureAltEdit.findMany({
+    where: { jobId },
+    orderBy: { editedAt: 'desc' },
+    select: { elementRef: true, editedById: true, editedAt: true, newAlt: true, longDescription: true, shortAlt: true },
+  });
+  const latestEditByRef = new Map<string, (typeof edits)[number]>();
+  for (const edit of edits) {
+    if (!latestEditByRef.has(edit.elementRef)) latestEditByRef.set(edit.elementRef, edit);
+  }
+
+  /** The figure's alt texts: what /Alt holds, the long description, the short alt. */
+  const altsOf = (figure: ListedFigure) => {
+    const matchedAnalysis = figure.mcids
+      .map((mcid) => analysisByPageMcid.get(`${figure.pageNumber}:${mcid}`))
+      .find((row) => row !== undefined);
+    const lastEdit = latestEditByRef.get(figure.ref);
+    // An edit counts only while /Alt is still what it wrote: a later change
+    // by another path (an AI apply, a re-tag) makes its texts stale.
+    const liveEdit = lastEdit && figure.alt !== null && figure.alt === lastEdit.newAlt ? lastEdit : undefined;
+    const editLong = liveEdit?.longDescription ?? null;
+    const longDescription = editLong ?? matchedAnalysis?.extendedAlt ?? null;
+    const shortAlt = editLong ? liveEdit?.shortAlt ?? null : null;
+    return {
+      matchedAnalysis,
+      lastEdit,
+      longDescription,
+      longDescriptionSource: (editLong ? 'edit' : matchedAnalysis?.extendedAlt ? 'ai' : null) as 'edit' | 'ai' | null,
+      shortAlt,
+      /** /Alt is exactly the long description: a short alt can be added in the database only. */
+      altIsLongDescription: figure.alt !== null && longDescription !== null && figure.alt === longDescription,
+    };
+  };
+
+  return { edits, altsOf };
+}
+
 class PdfFiguresController {
   /**
    * GET /pdf/:jobId/figures
@@ -39,52 +124,10 @@ class PdfFiguresController {
       const job = req.job!;
       const jobId = job.id;
 
-      const output = (job.output ?? {}) as Record<string, unknown>;
-      const fileName = (output.fileName as string | undefined) ?? 'document.pdf';
-
-      let pdfBuffer = await fileStorageService.getRemediatedFile(jobId, fileName).catch(() => null);
-      if (!pdfBuffer) pdfBuffer = await fileStorageService.getFile(jobId, fileName);
-      if (!pdfBuffer) throw AppError.notFound('PDF file not found in storage');
-
-      const doc = await pdfModifierService.loadPDF(pdfBuffer);
+      const output = (job.output ?? {}) as JobOutput;
+      const { doc } = await loadJobPdf(jobId, output);
       const figures = listFiguresInDoc(doc);
-
-      // Cross-reference AiAnalysis for onManualReviewList + whether a long
-      // description is attached -- joined by (page, mcid), the same
-      // fingerprint->issue enrichment pattern getApplyFailureReport already
-      // uses (pdf-remediation.controller.ts), since AiAnalysis rows don't
-      // store page/element directly.
-      const currentIssues = ((output.auditReport as { issues?: AuditIssue[] } | undefined)?.issues ?? []) as AuditIssue[];
-      const issueByFingerprint = new Map(currentIssues.map((i) => [buildIssueFingerprint(i), i]));
-
-      const analysisRows = await prisma.aiAnalysis.findMany({
-        where: { jobId },
-        select: { issueFingerprint: true, extendedAlt: true, requiresManualReview: true, manualReviewCompletedAt: true },
-      });
-      // Keyed "{page}:{mcid}" -- only rows whose matched issue resolves to a
-      // Figure's mc-form element id are reachable here; rows for a
-      // positional ("figure_p{page}_{index}") id are skipped, since
-      // listFiguresInDoc already omits any Figure with no resolvable MCID
-      // (extractStructureTagsForPage's own documented convention) -- there
-      // would be nothing on our side to match a positional id against.
-      const analysisByPageMcid = new Map<string, (typeof analysisRows)[number]>();
-      for (const row of analysisRows) {
-        const issue = row.issueFingerprint ? issueByFingerprint.get(row.issueFingerprint) : undefined;
-        const parsed = parseFigurePageMcid(issue?.element);
-        if (parsed) analysisByPageMcid.set(`${parsed.page}:${parsed.mcid}`, row);
-      }
-
-      // Edit history: most recent edit per ref (append-only table, so the
-      // latest row per elementRef is "the current edit" for display).
-      const edits = await prisma.figureAltEdit.findMany({
-        where: { jobId },
-        orderBy: { editedAt: 'desc' },
-        select: { elementRef: true, editedById: true, editedAt: true },
-      });
-      const latestEditByRef = new Map<string, (typeof edits)[number]>();
-      for (const edit of edits) {
-        if (!latestEditByRef.has(edit.elementRef)) latestEditByRef.set(edit.elementRef, edit);
-      }
+      const { edits, altsOf } = await loadFigureContext(jobId, output);
       const editorIds = [...new Set(edits.map((e) => e.editedById))];
       const editors = editorIds.length > 0
         ? await prisma.user.findMany({ where: { id: { in: editorIds } }, select: { id: true, email: true, firstName: true, lastName: true } })
@@ -93,20 +136,24 @@ class PdfFiguresController {
 
       const data = figures.map((figure) => {
         const altTrimmed = figure.alt?.trim() ?? '';
-        const matchedAnalysis = figure.mcids
-          .map((mcid) => analysisByPageMcid.get(`${figure.pageNumber}:${mcid}`))
-          .find((row) => row !== undefined);
+        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, altIsLongDescription } = altsOf(figure);
         const onManualReviewList = !!matchedAnalysis?.requiresManualReview && matchedAnalysis.manualReviewCompletedAt === null;
-        const lastEdit = latestEditByRef.get(figure.ref);
         const editor = lastEdit ? editorById.get(lastEdit.editedById) : undefined;
 
         return {
           ref: figure.ref,
           pageNumber: figure.pageNumber,
           bbox: figure.bbox,
-          alt: figure.alt,
-          longDescription: matchedAnalysis?.extendedAlt ?? null,
-          hasLongDescription: !!matchedAnalysis?.extendedAlt,
+          // The short alt when one is stored (PR J): /Alt holds the long
+          // description then, which used to come back here as the alt.
+          alt: shortAlt ?? figure.alt,
+          shortAlt,
+          /** What the PDF's /Alt actually holds. */
+          pdfAlt: figure.alt,
+          longDescription,
+          longDescriptionSource,
+          hasLongDescription: !!longDescription,
+          altIsLongDescription,
           caption: figure.caption,
           flags: {
             missing: figure.alt === null,
@@ -165,14 +212,8 @@ class PdfFiguresController {
       lockAcquired = true;
       cycleNumber = lock.cycleNumber!;
 
-      const output = (job.output ?? {}) as Record<string, unknown>;
-      const fileName = (output.fileName as string | undefined) ?? 'document.pdf';
-
-      let pdfBuffer = await fileStorageService.getRemediatedFile(jobId, fileName).catch(() => null);
-      if (!pdfBuffer) pdfBuffer = await fileStorageService.getFile(jobId, fileName);
-      if (!pdfBuffer) throw AppError.notFound('PDF file not found in storage');
-
-      const doc = await pdfModifierService.loadPDF(pdfBuffer);
+      const output = (job.output ?? {}) as JobOutput;
+      const { fileName, doc } = await loadJobPdf(jobId, output);
 
       // The long description, when present, IS the real accessible
       // description that ends up in /Alt -- same precedent as "Approve &
@@ -212,6 +253,9 @@ class PdfFiguresController {
           oldAlt: writeResult.before,
           newAlt: newAltText,
           longDescription: longDescriptionTrimmed || null,
+          // What the operator typed as the short alt (PR J); /Alt above is
+          // unchanged (the long text when there is one).
+          shortAlt: altTrimmed,
           editedById: req.user.id,
         },
       });
@@ -224,6 +268,8 @@ class PdfFiguresController {
           ref,
           pageNumber,
           alt: newAltText,
+          shortAlt: altTrimmed,
+          longDescription: longDescriptionTrimmed || null,
           before: writeResult.before,
           editedAt: editRow.editedAt,
         },
@@ -234,6 +280,75 @@ class PdfFiguresController {
       if (lockAcquired && jobIdForFinally && cycleNumber !== undefined) {
         await remediationCycleLockService.releaseLock(jobIdForFinally, cycleNumber);
       }
+    }
+  }
+
+  /**
+   * PUT /pdf/:jobId/figures/:ref/short-alt (PR J)
+   *
+   * Adds or edits the short alt of a figure whose /Alt is exactly its stored
+   * long description (from a FigureAltEdit, or the AI's long description
+   * applied as /Alt). Database only: the PDF is read, never written, so the
+   * certification stands. Refused (409) once /Alt no longer matches -- the
+   * short alt would then describe something else; edit the alt instead.
+   */
+  async updateFigureShortAlt(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      if (!req.user) throw AppError.unauthorized('Not authenticated');
+      const job = req.job!;
+      const jobId = job.id;
+      const { ref } = req.params;
+      const { shortAlt } = req.body as { shortAlt?: string };
+
+      if (!looksLikeElementRef(ref)) throw AppError.badRequest('Invalid figure ref');
+      const shortTrimmed = shortAlt?.trim() ?? '';
+      if (!shortTrimmed) throw AppError.badRequest('short alt text must not be empty');
+      if (shortTrimmed.length > SHORT_ALT_MAX_LENGTH) {
+        throw AppError.badRequest(`short alt text must be ${SHORT_ALT_MAX_LENGTH} characters or fewer`);
+      }
+      if (isGenericAltText(shortTrimmed)) {
+        throw AppError.badRequest('short alt text is too generic to save -- describe what the figure actually shows');
+      }
+
+      const output = (job.output ?? {}) as JobOutput;
+      const { doc } = await loadJobPdf(jobId, output);
+      const figure = listFiguresInDoc(doc).find((f) => f.ref === ref);
+      if (!figure) throw AppError.notFound('Figure not found in the current PDF');
+
+      const { altsOf } = await loadFigureContext(jobId, output);
+      const { longDescription, altIsLongDescription } = altsOf(figure);
+      if (!altIsLongDescription || longDescription === null) {
+        throw AppError.conflict(
+          "This figure's alt text in the PDF is not its stored long description (any more), so a short alt can't be added without changing the PDF. Edit the figure's alt text instead.",
+          'ALT_NOT_LONG_DESCRIPTION',
+        );
+      }
+      if (shortTrimmed === longDescription.trim()) {
+        throw AppError.badRequest('The short alt must be shorter than the long description, not the same text');
+      }
+
+      // Append-only, like every edit: records the same /Alt and long text
+      // (nothing in the PDF changes) with the new short alt.
+      const editRow = await prisma.figureAltEdit.create({
+        data: {
+          jobId,
+          elementRef: ref,
+          pageNumber: figure.pageNumber,
+          oldAlt: figure.alt,
+          newAlt: figure.alt!,
+          longDescription,
+          shortAlt: shortTrimmed,
+          editedById: req.user.id,
+        },
+      });
+      logger.info(`[PdfFigures] Stored a short alt (database only) for ${ref} in job ${jobId}`);
+
+      res.json({
+        success: true,
+        data: { ref, pageNumber: figure.pageNumber, shortAlt: shortTrimmed, longDescription, pdfWritten: false, editedAt: editRow.editedAt },
+      });
+    } catch (error) {
+      next(error);
     }
   }
 }

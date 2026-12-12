@@ -20,3 +20,14 @@ export const updateFigureAltSchema = {
     longDescription: z.string().optional(),
   }),
 };
+
+/** PUT /pdf/:jobId/figures/:ref/short-alt (PR J): database only. */
+export const updateFigureShortAltSchema = {
+  params: z.object({
+    jobId: z.string().min(1, 'Job ID is required'),
+    ref: z.string().min(1, 'Figure ref is required'),
+  }),
+  body: z.object({
+    shortAlt: z.string().min(1, 'shortAlt is required'),
+  }).strict(),
+};
