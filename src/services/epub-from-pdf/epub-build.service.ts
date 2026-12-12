@@ -11,9 +11,11 @@
  *     reading      certified PDF bytes re-hashed against the certification,
  *                  then the tag tree read in a worker thread
  *     model        Book Model
- *     images       figure images
+ *     images       figure images, and the cover (PR G): the publisher's
+ *                  upload, else page 1 rendered
  *     writing      the EPUB file
- *     storing      the EPUB stored as a File (UPLOADED)
+ *     storing      the EPUB stored as a File (UPLOADED), and a rendered
+ *                  cover too (reusing the confirmed one when identical)
  *     handing-off  an EPUB_ACCESSIBILITY job for that file, linked to the
  *                  PDF job, queued for audit through 5a's path
  *
@@ -39,7 +41,10 @@ import { sha256Hex } from '../certification/remediated-file-hash';
 import { enqueueEpubAudit } from '../epub/epub-audit-job.service';
 import type { BookModel, ConversionIssue } from './book-model';
 import { BookModelError, buildBookModel } from './pdf-to-book-model';
-import { collectImageRefs, extractFigureImages } from './figure-images';
+import { collectImageRefs, extractFigureImages, renderPageImage } from './figure-images';
+import { coverImageHref, type EpubCover } from './epub-writer';
+import { storedCover, type EpubBuildCover, type EpubCoverSource } from './epub-cover.service';
+import { loadEpubAuditFile, readFileBuffer } from '../epub/epub-audit-job.service';
 import { EpubWriterError, writeEpub } from './epub-writer';
 import { readTaggedPdfTreeInThread, TreeReaderThreadError } from './tree-reader-thread';
 import { effectivePrintIsbn, isValidIsbn13 } from './epub-settings';
@@ -180,13 +185,24 @@ export async function storeEpubFile(
   buffer: Buffer,
   metadata: Record<string, string>,
 ) {
+  return storeBuildFile(tenantId, fileName, buffer, 'application/epub+zip', metadata);
+}
+
+/** Stores a file a build made (an EPUB, a rendered cover) as a File (UPLOADED). */
+export async function storeBuildFile(
+  tenantId: string,
+  fileName: string,
+  buffer: Buffer,
+  mimeType: string,
+  metadata: Record<string, string | number>,
+) {
   let location: { storageType: 'S3' | 'LOCAL'; key: string };
   if (s3Service.isConfigured()) {
-    location = { storageType: 'S3', key: await s3Service.uploadBuffer(tenantId, fileName, buffer, 'application/epub+zip') };
+    location = { storageType: 'S3', key: await s3Service.uploadBuffer(tenantId, fileName, buffer, mimeType) };
   } else {
     const dir = path.join(process.cwd(), 'uploads', 'epub-builds', tenantId);
     await fs.promises.mkdir(dir, { recursive: true });
-    const local = path.join(dir, `${nanoid()}.epub`);
+    const local = path.join(dir, `${nanoid()}${path.extname(fileName)}`);
     await fs.promises.writeFile(local, buffer);
     location = { storageType: 'LOCAL', key: local };
   }
@@ -196,7 +212,7 @@ export async function storeEpubFile(
       tenantId,
       filename: fileName,
       originalName: fileName,
-      mimeType: 'application/epub+zip',
+      mimeType,
       size: buffer.length,
       path: location.key,
       storageType: location.storageType,
@@ -282,8 +298,94 @@ export function epubFileNameFor(pdfFileName: unknown): string {
   return `${base.replace(/\.pdf$/i, '')}.epub`;
 }
 
+/** The cover for a build: what goes into the EPUB, and what the build records. */
+export interface PreparedCover {
+  epub: EpubCover;
+  source: EpubCoverSource;
+  /** The upload's File; null for a render (stored after the EPUB, when it is new). */
+  fileId: string | null;
+  buffer: Buffer;
+  sha256: string;
+  width: number;
+  height: number;
+}
+
+const issue = (code: string, severity: ConversionIssue['severity'], message: string): ConversionIssue =>
+  ({ code, severity, message, count: 1, samples: [] });
+
+/**
+ * The publisher's uploaded cover (its stored bytes, checked against the
+ * sha256 recorded at upload; an error when it can't be read), else page 1
+ * of the certified PDF rendered (a warning when that fails: the EPUB is
+ * built without a cover, and release is blocked until it has one).
+ */
+export async function prepareCover(
+  job: { epubCoverSource: string | null; epubCoverFileId: string | null },
+  pdfBytes: Uint8Array,
+  workDir: string,
+): Promise<{ cover: PreparedCover | null; issues: ConversionIssue[] }> {
+  if (job.epubCoverSource === 'upload') {
+    const stored = await storedCover(job.epubCoverFileId);
+    let buffer: Buffer | null = null;
+    if (stored) {
+      try {
+        buffer = await readFileBuffer(await loadEpubAuditFile(stored.fileId));
+      } catch (error) {
+        logger.warn(`[EpubBuild] Cover file ${stored.fileId} could not be read: ${messageOf(error)}`);
+      }
+    }
+    const sha256 = buffer ? sha256Hex(buffer) : null;
+    if (!stored || !buffer || !stored.sha256 || sha256 !== stored.sha256 || (stored.mediaType !== 'image/jpeg' && stored.mediaType !== 'image/png')) {
+      return { cover: null, issues: [issue('COVER_UNAVAILABLE', 'error', 'The uploaded cover could not be read back as it was uploaded. Upload the cover again and rebuild.')] };
+    }
+    const mediaType = stored.mediaType as EpubCover['mediaType'];
+    const filePath = path.join(workDir, path.basename(coverImageHref(mediaType)));
+    await fs.promises.writeFile(filePath, buffer);
+    return {
+      cover: { epub: { filePath, mediaType }, source: 'upload', fileId: stored.fileId, buffer, sha256: sha256!, width: stored.width ?? 0, height: stored.height ?? 0 },
+      issues: [],
+    };
+  }
+  try {
+    const page = await renderPageImage(pdfBytes, 0);
+    const filePath = path.join(workDir, path.basename(coverImageHref(page.mediaType)));
+    await fs.promises.writeFile(filePath, page.buffer);
+    return {
+      cover: { epub: { filePath, mediaType: page.mediaType }, source: 'pdf-page', fileId: null, buffer: page.buffer, sha256: page.sha256, width: page.width, height: page.height },
+      issues: [],
+    };
+  } catch (error) {
+    return { cover: null, issues: [issue('COVER_RENDER_FAILED', 'warning', `Page 1 could not be rendered as the cover (${messageOf(error)}); the EPUB has no cover. Upload one and rebuild.`)] };
+  }
+}
+
 function stageErrors(issues: ConversionIssue[]): ConversionIssue[] {
   return issues.filter((i) => i.severity === 'error');
+}
+
+/**
+ * The cover as the build records it (stats.cover). A render identical to
+ * the job's current cover File (a rebuild from the same PDF) reuses it, so
+ * a confirmed page-1 cover stays confirmed; a new render is stored.
+ */
+async function recordCover(
+  job: { id: string; tenantId: string; epubCoverFileId: string | null },
+  cover: PreparedCover,
+  buildId: string,
+): Promise<EpubBuildCover> {
+  let fileId = cover.fileId;
+  if (!fileId) {
+    const current = await storedCover(job.epubCoverFileId);
+    fileId = current?.sha256 === cover.sha256
+      ? current.fileId
+      : (await storeBuildFile(job.tenantId, `cover${path.extname(cover.epub.filePath)}`, cover.buffer, cover.epub.mediaType, {
+        epubCover: 'pdf-page', pdfJobId: job.id, epubBuildId: buildId, sha256: cover.sha256, width: cover.width, height: cover.height,
+      })).id;
+  }
+  return {
+    source: cover.source, fileId, sha256: cover.sha256, mediaType: cover.epub.mediaType,
+    width: cover.width, height: cover.height, bytes: cover.buffer.length,
+  };
 }
 
 /**
@@ -331,6 +433,7 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
       select: {
         id: true, tenantId: true, userId: true, productId: true, assignedById: true, assignedAt: true, input: true, output: true,
         epubIsbn: true, printIsbn: true, product: { select: { isbn: true } }, epubCreators: true, epubPublisher: true,
+        epubCoverSource: true, epubCoverFileId: true,
       },
     });
 
@@ -358,10 +461,14 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
     extra.source = { xmpCreators: model.source.creators };
     addIssues(model.report.issues, 'CONVERSION_ERRORS');
 
-    // ── images ──
-    const images = await runStage('images', () => extractFigureImages(pdfBytes, collectImageRefs(model), workDir));
+    // ── images ── (figures, then the cover)
+    const { images, cover } = await runStage('images', async () => ({
+      images: await extractFigureImages(pdfBytes, collectImageRefs(model), workDir),
+      cover: await prepareCover(pdfJob, pdfBytes, workDir),
+    }));
     extra.images = images.stats;
     addIssues(images.issues, 'IMAGE_ERRORS');
+    addIssues(cover.issues, 'COVER_ERRORS');
 
     // ── writing ──
     const epubPath = path.join(workDir, 'book.epub');
@@ -377,6 +484,7 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
         pageBreakSource: pageSource.source,
         creators: publication.creators,
         publisher: publication.publisher,
+        cover: cover.cover?.epub ?? null,
       }, epubPath),
     );
     extra.epub = {
@@ -393,9 +501,11 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
     // ── storing ──
     const input = (pdfJob.input && typeof pdfJob.input === 'object' ? pdfJob.input : {}) as Record<string, unknown>;
     const fileName = epubFileNameFor(input.fileName);
-    const file = await runStage('storing', async () =>
-      storeEpubFile(pdfJob.tenantId, fileName, await fs.promises.readFile(epubPath), { sourcePdfJobId: pdfJob.id, epubBuildId: buildId }),
-    );
+    const file = await runStage('storing', async () => {
+      const stored = await storeEpubFile(pdfJob.tenantId, fileName, await fs.promises.readFile(epubPath), { sourcePdfJobId: pdfJob.id, epubBuildId: buildId });
+      if (cover.cover) extra.cover = await recordCover(pdfJob, cover.cover, buildId);
+      return stored;
+    });
 
     // ── handing-off ──
     const epubJob = await runStage('handing-off', async () => {

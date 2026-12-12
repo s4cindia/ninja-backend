@@ -18,6 +18,7 @@ export const updateEpubMetadataSchema = {
     summary: z.string().max(4000).nullable().optional(),
     confirmPublication: z.literal(true).optional(),
     confirmHazards: z.literal(true).optional(),
+    confirmCover: z.literal(true).optional(),
   }).strict().refine(
     (b) => Object.values(b).some((v) => v !== undefined),
     { message: 'Provide at least one field to change or confirm' },
@@ -25,3 +26,24 @@ export const updateEpubMetadataSchema = {
 };
 
 export type UpdateEpubMetadataBody = z.infer<typeof updateEpubMetadataSchema['body']>;
+
+// ─── Cover (PR G) ────────────────────────────────────────────────────────
+
+const coverFileName = z.string().min(1).max(255).regex(/\.(jpe?g|png)$/i, 'The cover must be a .jpg, .jpeg or .png file');
+
+export const epubCoverUploadUrlSchema = {
+  params: jobParams,
+  body: z.object({ filename: coverFileName }).strict(),
+};
+
+export const epubCoverConfirmSchema = {
+  params: jobParams,
+  body: z.object({
+    // Returned by upload-url; selects this upload's own staging key.
+    uploadId: z.string().uuid('uploadId must be the value returned by upload-url'),
+    originalFileName: coverFileName,
+  }).strict(),
+};
+
+export type EpubCoverUploadUrlBody = z.infer<typeof epubCoverUploadUrlSchema['body']>;
+export type EpubCoverConfirmBody = z.infer<typeof epubCoverConfirmSchema['body']>;

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SYNTHETIC_ISBN_A, SYNTHETIC_ISBN_B, withWrongCheckDigit } from '../../fixtures/synthetic-isbn';
 import { createHash } from 'crypto';
 import JSZip from 'jszip';
+import sharp from 'sharp';
 import { buildTaggedPdf, mc } from './fixtures/build-tagged-pdf';
 
 // ─── In-memory stand-ins ─────────────────────────────────────────────────
@@ -66,6 +67,7 @@ const h = vi.hoisted(() => {
     queueGetJob: vi.fn(),
     queuesAvailable: vi.fn(() => true),
     enqueueEpubAudit: vi.fn(async () => {}),
+    readFileBuffer: vi.fn(),
   };
 });
 
@@ -86,7 +88,12 @@ vi.mock('../../../../src/queues', () => ({
   areQueuesAvailable: h.queuesAvailable,
   getEpubBuildQueue: () => ({ add: h.queueAdd, getJob: h.queueGetJob }),
 }));
-vi.mock('../../../../src/services/epub/epub-audit-job.service', () => ({ enqueueEpubAudit: h.enqueueEpubAudit }));
+vi.mock('../../../../src/services/epub/epub-audit-job.service', () => ({
+  enqueueEpubAudit: h.enqueueEpubAudit,
+  // PR G: reading an uploaded cover back.
+  loadEpubAuditFile: vi.fn(async (id: string) => h.db.file.get(id)),
+  readFileBuffer: h.readFileBuffer,
+}));
 // The tenant's default publisher (PR E).
 const tenantConfig = vi.hoisted(() => ({ epubDefaultPublisher: null as string | null }));
 vi.mock('../../../../src/services/pdf/ai-remediation-tenant-config.service', () => ({
@@ -266,8 +273,9 @@ describe('runEpubBuild', () => {
       expect(s).toMatchObject({ durationMs: expect.any(Number), maxEventLoopLagMs: expect.any(Number) });
     }
 
+    // Stored: the EPUB, then its cover (page 1 rendered, PR G).
+    expect(h.uploads).toHaveLength(2);
     // Stored EPUB: the bytes the row's hash describes, a real EPUB with the placeholder identifier.
-    expect(h.uploads).toHaveLength(1);
     const epub = h.uploads[0].buffer;
     expect(build.epubSha256).toBe(sha(epub));
     const zip = await JSZip.loadAsync(epub);
@@ -290,7 +298,62 @@ describe('runEpubBuild', () => {
     // The PDF job keeps its output and gains the link.
     expect(h.db.job.get('pdf-1')!.output).toEqual({ remediatedFileUrl: 'remediated/key.pdf', score: 97, derivedEpubJobId: epubJob.id });
     expect(h.enqueueEpubAudit).toHaveBeenCalledWith(epubJob, file);
+
+    // The cover (PR G): page 1 rendered, in the EPUB, stored as a File and recorded on the build.
+    const cover = (build.stats as { cover: Record<string, unknown> }).cover;
+    expect(cover).toMatchObject({ source: 'pdf-page', mediaType: 'image/png', fileId: expect.any(String), sha256: expect.any(String) });
+    expect(Math.max(cover.width as number, cover.height as number)).toBe(1600);
+    const inEpub = await zip.file('OEBPS/images/cover.png')!.async('nodebuffer');
+    expect(sha(new Uint8Array(inEpub))).toBe(cover.sha256);
+    expect(h.uploads[1].buffer.equals(inEpub)).toBe(true);
+    expect(h.db.file.get(cover.fileId as string)).toMatchObject({
+      mimeType: 'image/png', metadata: expect.objectContaining({ epubCover: 'pdf-page', sha256: cover.sha256, epubBuildId: buildId }),
+    });
   }, 60000);
+
+  describe('cover (PR G)', () => {
+    const png = () => sharp({ create: { width: 1000, height: 1600, channels: 3, background: '#336699' } }).png().toBuffer();
+    const coverOf = (buildId: string) => (h.db.epubBuild.get(buildId)!.stats as { cover?: Record<string, unknown> }).cover;
+
+    it("uses the publisher's upload as uploaded, and stores no render", async () => {
+      const upload = await png();
+      seed(await bookPdf({ lang: 'en' }), { epubCoverSource: 'upload', epubCoverFileId: 'cover-up' });
+      h.db.file.set('cover-up', {
+        id: 'cover-up', mimeType: 'image/png', storageType: 'S3', storagePath: 'job-storage/pdf-1/epub-cover/confirmed/x.png',
+        metadata: { sha256: sha(new Uint8Array(upload)), width: 1000, height: 1600 },
+      });
+      h.readFileBuffer.mockResolvedValue(upload);
+      const buildId = await queuedBuild();
+      expect(await runEpubBuild(buildId)).toBe('SUCCEEDED');
+      expect(h.uploads).toHaveLength(1);
+      const zip = await JSZip.loadAsync(h.uploads[0].buffer);
+      expect((await zip.file('OEBPS/images/cover.png')!.async('nodebuffer')).equals(upload)).toBe(true);
+      expect(coverOf(buildId)).toMatchObject({ source: 'upload', fileId: 'cover-up', sha256: sha(new Uint8Array(upload)), width: 1000, height: 1600 });
+    }, 60000);
+
+    it('fails the build when the upload no longer reads back as uploaded', async () => {
+      seed(await bookPdf({ lang: 'en' }), { epubCoverSource: 'upload', epubCoverFileId: 'cover-up' });
+      h.db.file.set('cover-up', { id: 'cover-up', mimeType: 'image/png', storageType: 'S3', storagePath: 'k', metadata: { sha256: 'not-this' } });
+      h.readFileBuffer.mockResolvedValue(await png());
+      const buildId = await queuedBuild();
+      expect(await runEpubBuild(buildId)).toBe('FAILED');
+      expect(h.db.epubBuild.get(buildId)).toMatchObject({ stage: 'images', errorCode: 'COVER_ERRORS' });
+      expect(h.uploads).toHaveLength(0);
+    }, 60000);
+
+    it('a rebuild from the same PDF reuses the confirmed render, so its confirmation still holds', async () => {
+      const pdf = await bookPdf({ lang: 'en' });
+      seed(pdf);
+      const first = await queuedBuild();
+      await runEpubBuild(first);
+      const render = coverOf(first)!;
+      seed(pdf, { epubCoverSource: 'pdf-page', epubCoverFileId: render.fileId, epubCoverConfirmedAt: new Date() });
+      const second = await queuedBuild();
+      expect(await runEpubBuild(second)).toBe('SUCCEEDED');
+      expect(coverOf(second)).toEqual(render);
+      expect(h.uploads).toHaveLength(3); // two EPUBs, one render
+    }, 60000);
+  });
 
   it('writes the job\'s EPUB ISBN as the identifier when it is valid', async () => {
     seed(await bookPdf({ lang: 'en' }), { epubIsbn: '978-0-306-40615-7' });
