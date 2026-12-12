@@ -72,7 +72,7 @@ describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () =>
       makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 2 }),
     ];
     const results = service.generateMatterhornResults(validation, 4);
-    const altText = results.find(r => r.checkpointId === '13')!;
+    const altText = results.find(r => r.checkpointId === '13-001')!;
     expect(altText.passed).toBe(false);
     // Each page has 1 issue -> contributes 0.25; (0.25 + 0.25) / 4 = 0.125
     expect(altText.affectedPageRatio).toBeCloseTo(0.125);
@@ -82,7 +82,7 @@ describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () =>
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ code: 'PDF-UNTAGGED', pageNumber: undefined })];
     const results = service.generateMatterhornResults(validation, 50);
-    const tagged = results.find(r => r.checkpointId === '01')!;
+    const tagged = results.find(r => r.checkpointId === '01-001')!;
     expect(tagged.passed).toBe(false);
     expect(tagged.affectedPageRatio).toBe(1);
   });
@@ -91,7 +91,7 @@ describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () =>
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ code: 'TAGGED-CONTENT-INSIDE-ARTIFACT', matterhornCheckpoint: '01-004', pageNumber: 3 })];
     const results = service.generateMatterhornResults(validation, 10);
-    const tagged = results.find(r => r.checkpointId === '01')!;
+    const tagged = results.find(r => r.checkpointId === '01-001')!;
     expect(tagged.passed).toBe(false);
     expect(tagged.failureCount).toBe(1);
   });
@@ -100,7 +100,7 @@ describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () =>
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ code: 'MATTERHORN-01-007', matterhornCheckpoint: '01-007', pageNumber: 1 })];
     const results = service.generateMatterhornResults(validation, 10);
-    const tagged = results.find(r => r.checkpointId === '01')!;
+    const tagged = results.find(r => r.checkpointId === '01-001')!;
     expect(tagged.passed).toBe(true);
     expect(tagged.failureCount).toBe(0);
   });
@@ -123,7 +123,7 @@ describe('generateMatterhornResults — checkpoint 01 vs 01-006 split (real-corp
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 })];
     const results = service.generateMatterhornResults(validation, 10);
-    const tagged = results.find(r => r.checkpointId === '01')!;
+    const tagged = results.find(r => r.checkpointId === '01-001')!;
     expect(tagged.passed).toBe(true);
     expect(tagged.failureCount).toBe(0);
   });
@@ -142,7 +142,7 @@ describe('generateMatterhornResults — checkpoint 01 vs 01-006 split (real-corp
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ code: 'PDF-UNTAGGED', pageNumber: 1 })];
     const results = service.generateMatterhornResults(validation, 10);
-    const tagged = results.find(r => r.checkpointId === '01')!;
+    const tagged = results.find(r => r.checkpointId === '01-001')!;
     const semantic = results.find(r => r.checkpointId === '01-006')!;
     expect(tagged.passed).toBe(false);
     expect(tagged.failureCount).toBe(1);
@@ -154,7 +154,7 @@ describe('generateMatterhornResults — checkpoint 01 vs 01-006 split (real-corp
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ code: 'ROLEMAP-HEADING-FLATTENED', matterhornCheckpoint: '01-006', pageNumber: 2 })];
     const results = service.generateMatterhornResults(validation, 10);
-    const tagged = results.find(r => r.checkpointId === '01')!;
+    const tagged = results.find(r => r.checkpointId === '01-001')!;
     const semantic = results.find(r => r.checkpointId === '01-006')!;
     expect(tagged.passed).toBe(true);
     expect(semantic.passed).toBe(false);
@@ -165,7 +165,7 @@ describe('generateMatterhornResults — checkpoint 01 vs 01-006 split (real-corp
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ category: 'headings', code: 'HEADING-IN-PARAGRAPH', matterhornCheckpoint: '01-006', pageNumber: 7 })];
     const results = service.generateMatterhornResults(validation, 10);
-    const headings = results.find(r => r.checkpointId === '06')!;
+    const headings = results.find(r => r.checkpointId === '06-001')!;
     const semantic = results.find(r => r.checkpointId === '01-006')!;
     expect(headings.failureCount).toBe(1);
     expect(semantic.failureCount).toBe(0);
@@ -184,7 +184,7 @@ describe('generateMatterhornResults — checkpoint 06 heading-hierarchy bucket e
     const validation = emptyValidation();
     validation.structureIssues = [makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 })];
     const results = service.generateMatterhornResults(validation, 10);
-    const headings = results.find(r => r.checkpointId === '06')!;
+    const headings = results.find(r => r.checkpointId === '06-001')!;
     expect(headings.passed).toBe(true);
     expect(headings.failureCount).toBe(0);
   });
@@ -196,7 +196,7 @@ describe('generateMatterhornResults — checkpoint 06 heading-hierarchy bucket e
       makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 }),
     ];
     const results = service.generateMatterhornResults(validation, 10);
-    const headings = results.find(r => r.checkpointId === '06')!;
+    const headings = results.find(r => r.checkpointId === '06-001')!;
     expect(headings.passed).toBe(false);
     expect(headings.failureCount).toBe(1);
   });
@@ -211,7 +211,7 @@ describe('generateMatterhornResults — checkpoint 06 heading-hierarchy bucket e
       const validation = emptyValidation();
       validation.structureIssues = [makeIssue({ category: 'headings', code, pageNumber: 1 })];
       const results = service.generateMatterhornResults(validation, 10);
-      const headings = results.find(r => r.checkpointId === '06')!;
+      const headings = results.find(r => r.checkpointId === '06-001')!;
       expect(headings.failureCount).toBe(1);
     }
   });
@@ -226,7 +226,7 @@ describe('generateMatterhornResults — checkpoint 06 heading-hierarchy bucket e
       makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 }),
     ];
     const results = service.generateMatterhornResults(validation, 10);
-    const headings = results.find(r => r.checkpointId === '06')!;
+    const headings = results.find(r => r.checkpointId === '06-001')!;
     expect(headings.passed).toBe(false);
     expect(headings.failureCount).toBe(1);
   });
@@ -246,7 +246,7 @@ describe('generateMatterhornResults — checkpoint 13 (alt text) counts only MAT
       makeIssue({ code: 'ALT-TEXT-QUALITY', pageNumber: 5 }),
     ];
     const results = service.generateMatterhornResults(validation, 10);
-    const altText = results.find(r => r.checkpointId === '13')!;
+    const altText = results.find(r => r.checkpointId === '13-001')!;
     expect(altText.passed).toBe(false);
     expect(altText.failureCount).toBe(1);
   });
@@ -256,7 +256,7 @@ describe('generateMatterhornResults — checkpoint 13 (alt text) counts only MAT
       const validation = emptyValidation();
       validation.altTextIssues = [makeIssue({ code, pageNumber: 2 })];
       const results = service.generateMatterhornResults(validation, 10);
-      const altText = results.find(r => r.checkpointId === '13')!;
+      const altText = results.find(r => r.checkpointId === '13-001')!;
       expect(altText.passed).toBe(true);
       expect(altText.failureCount).toBe(0);
     }
@@ -278,6 +278,19 @@ describe('generateMatterhornSummary — checkpoint display id', () => {
     const summary = service.generateMatterhornSummary(results);
     const ids = summary.categories.flatMap(c => c.checkpoints.map(cp => cp.id));
     expect(ids).toEqual(['01-001', '01-006']);
+  });
+
+  // Regression guard for the fix at the source (generateMatterhornResults):
+  // every one of the 9 real checkpoints it produces must carry a full id,
+  // not just the new 01-006 bucket -- otherwise the other 8 collide with
+  // real, differently-meaning Matterhorn ids the same way 01-006 did.
+  it('shows all nine real checkpoint ids for a full synthetic audit, not category-only values', () => {
+    const results = service.generateMatterhornResults(emptyValidation(), 20);
+    const summary = service.generateMatterhornSummary(results);
+    const ids = summary.categories.flatMap(c => c.checkpoints.map(cp => cp.id));
+    expect([...ids].sort()).toEqual(
+      ['01-001', '01-006', '04-001', '06-001', '07-001', '09-001', '11-001', '13-001', '16-001'].sort()
+    );
   });
 });
 
