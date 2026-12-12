@@ -1844,7 +1844,13 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
       const category = categoriesMap.get(categoryId)!;
       const affectedPageRatio = result.affectedPageRatio ?? (result.passed ? 0 : 1);
       category.checkpoints.push({
-        id: `${categoryId}-${String(category.checkpoints.length + 1).padStart(3, '0')}`,
+        // Use the real checkpointId, not the checkpoint's position in this
+        // category's list -- that sequential scheme collided with real,
+        // differently-meaning Matterhorn ids (a 2nd result under category
+        // '01' displayed as "01-002", which is itself a distinct real
+        // checkpoint -- "real content marked as artifact" -- not whatever
+        // that 2nd result actually was).
+        id: result.checkpointId,
         description: result.description,
         status: result.passed ? 'passed' : 'failed',
         issueCount: result.failureCount,
