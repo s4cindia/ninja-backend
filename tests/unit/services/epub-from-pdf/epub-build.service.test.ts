@@ -299,6 +299,12 @@ describe('runEpubBuild', () => {
     expect(h.db.job.get('pdf-1')!.output).toEqual({ remediatedFileUrl: 'remediated/key.pdf', score: 97, derivedEpubJobId: epubJob.id });
     expect(h.enqueueEpubAudit).toHaveBeenCalledWith(epubJob, file);
 
+    // What the EPUB claims and the facts it came from, for GET /epub-build and /epub-metadata.
+    const epubStats = (build.stats as { epub: { accessibility: Record<string, string[]>; contentFacts: Record<string, number> } }).epub;
+    expect(epubStats.accessibility.features).toEqual(expect.arrayContaining(['readingOrder', 'alternativeText']));
+    expect(epubStats.accessibility.accessModes).toEqual(['textual', 'visual']);
+    expect(epubStats.contentFacts).toMatchObject({ images: 1, imagesWithoutAlt: 0, headings: 1 });
+
     // The cover (PR G): page 1 rendered, in the EPUB, stored as a File and recorded on the build.
     const cover = (build.stats as { cover: Record<string, unknown> }).cover;
     expect(cover).toMatchObject({ source: 'pdf-page', mediaType: 'image/png', fileId: expect.any(String), sha256: expect.any(String) });

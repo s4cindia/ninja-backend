@@ -10,7 +10,10 @@
  *     operator states them. Confirmed on their own.
  *   - accessibility summary: null = the generated text. No confirmation of
  *     its own: the release checklist's "accessibility summary and metadata
- *     were checked" covers it.
+ *     were checked" covers it. GET also returns the generated text, from
+ *     the content facts the latest successful build recorded, as release
+ *     would write it given the hazards' confirmation (null for a build that
+ *     didn't record them).
  *   - cover (PR G; epub-cover.service.ts): the publisher's upload, else
  *     page 1 rendered by the build. Confirmed on its own; any change of
  *     cover clears that, and needs a rebuild.
@@ -35,6 +38,7 @@ import { AppError } from '../../utils/app-error';
 import { isTeamLeaderOfExecutive } from '../../utils/team-roster';
 import { getEffectiveAiRemediationConfig } from '../pdf/ai-remediation-tenant-config.service';
 import { effectivePrintIsbn, type EffectivePrintIsbn } from './epub-settings';
+import { generatedAccessibilitySummary, type ContentFacts } from './epub-accessibility-metadata';
 import {
   coverPreviewUrl, coverToConfirm, latestBuildCover, storedCover, type EpubBuildCover, type EpubCoverSource,
 } from './epub-cover.service';
@@ -153,6 +157,8 @@ export interface EpubMetadataState {
   summary: {
     /** The operator's text; null = the generated summary is used. */
     override: string | null;
+    /** The generated summary (latest successful build); null: no build, or one that didn't record its content facts. */
+    generated: string | null;
   };
   cover: EpubCoverState;
   printIsbn: EffectivePrintIsbn;
@@ -222,12 +228,47 @@ async function coverStateOf(job: PublicationJob): Promise<EpubCoverState> {
   };
 }
 
+const FACT_KEYS: (keyof ContentFacts)[] = [
+  'headings', 'tocEntries', 'images', 'imagesWithoutAlt', 'tables', 'pageBreakMarkers', 'pageListEntries',
+  'indexLinks', 'noteRefs', 'longDescriptions',
+];
+
+/** The content facts a build recorded (stats.epub.contentFacts), or null when it didn't. */
+export function contentFactsOf(stats: unknown): ContentFacts | null {
+  const f = (stats as { epub?: { contentFacts?: Record<string, unknown> } } | null)?.epub?.contentFacts;
+  if (!f || !FACT_KEYS.every((k) => typeof f[k] === 'number')) return null;
+  return Object.fromEntries(FACT_KEYS.map((k) => [k, f[k]])) as unknown as ContentFacts;
+}
+
+export interface ClaimedAccessibility { accessModes: string[]; accessModeSufficient: string[]; features: string[] }
+
+/** What a build's EPUB claims (stats.epub.accessibility), or null when it didn't record it. */
+export function claimedAccessibilityOf(stats: unknown): ClaimedAccessibility | null {
+  const a = (stats as { epub?: { accessibility?: Record<string, unknown> } } | null)?.epub?.accessibility;
+  const list = (v: unknown) => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : null);
+  const accessModes = list(a?.accessModes);
+  const accessModeSufficient = list(a?.accessModeSufficient);
+  const features = list(a?.features);
+  return accessModes && accessModeSufficient && features ? { accessModes, accessModeSufficient, features } : null;
+}
+
+async function generatedSummaryFor(job: PublicationJob): Promise<string | null> {
+  const build = await prisma.epubBuild.findFirst({
+    where: { pdfJobId: job.id, status: 'SUCCEEDED' },
+    orderBy: { createdAt: 'desc' },
+    select: { stats: true },
+  });
+  const facts = contentFactsOf(build?.stats ?? null);
+  return facts ? generatedAccessibilitySummary(facts, { hazardsConfirmed: !!job.epubHazardsConfirmedAt }) : null;
+}
+
 async function stateOf(job: PublicationJob, viewer: EpubMetadataActor): Promise<EpubMetadataState> {
-  const [config, prefill, canConfirm, cover] = await Promise.all([
+  const [config, prefill, canConfirm, cover, generated] = await Promise.all([
     getEffectiveAiRemediationConfig(job.tenantId),
     xmpCreatorsPrefill(job.id),
     isLeader(viewer, job.userId),
     coverStateOf(job),
+    generatedSummaryFor(job),
   ]);
   const own = stringList(job.epubCreators);
   const tenantDefault = config.epubDefaultPublisher?.trim() || null;
@@ -249,7 +290,7 @@ async function stateOf(job: PublicationJob, viewer: EpubMetadataActor): Promise<
       confirmed: confirmation(job.epubHazardsConfirmedById, job.epubHazardsConfirmedAt),
       allowed: ACCESSIBILITY_HAZARDS,
     },
-    summary: { override: job.epubAccessibilitySummary },
+    summary: { override: job.epubAccessibilitySummary, generated },
     cover,
     printIsbn: effectivePrintIsbn(job.printIsbn, job.product?.isbn, job.epubIsbn),
     viewerCanConfirm: canConfirm,
@@ -434,6 +475,9 @@ export interface EpubBuildSummary {
   stage: string | null;
   errorCode: string | null;
   epubSha256: string | null;
+  /** The EPUB job (its audit) and the EPUB file; null when the build didn't get that far. */
+  epubJobId: string | null;
+  epubFileId: string | null;
   createdAt: Date;
   finishedAt: Date | null;
 }
@@ -446,8 +490,8 @@ export interface EpubBuildState {
     issues: unknown;
     stats: unknown;
     features: EpubBuildFeatures | null;
-    epubFileId: string | null;
-    epubJobId: string | null;
+    /** What the EPUB claims (schema.org accessMode, accessibilityFeature); null for builds that didn't record it. */
+    claims: ClaimedAccessibility | null;
     startedAt: Date | null;
   }) | null;
   /** Every earlier build, newest first. */
@@ -468,7 +512,8 @@ export async function getEpubBuildState(jobId: string): Promise<EpubBuildState> 
   ]);
   const summary = (b: BuildRow, i: number): EpubBuildSummary => ({
     id: b.id, version: total - i, certificationId: b.certificationId, trigger: b.trigger, status: b.status,
-    stage: b.stage, errorCode: b.errorCode, epubSha256: b.epubSha256, createdAt: b.createdAt, finishedAt: b.finishedAt,
+    stage: b.stage, errorCode: b.errorCode, epubSha256: b.epubSha256, epubJobId: b.epubJobId, epubFileId: b.epubFileId,
+    createdAt: b.createdAt, finishedAt: b.finishedAt,
   });
   const [first, ...rest] = rows;
   return {
@@ -480,8 +525,7 @@ export async function getEpubBuildState(jobId: string): Promise<EpubBuildState> 
           issues: first.issues ?? [],
           stats: first.stats,
           features: buildFeatures(first.stats),
-          epubFileId: first.epubFileId,
-          epubJobId: first.epubJobId,
+          claims: claimedAccessibilityOf(first.stats),
           startedAt: first.startedAt,
         }
       : null,

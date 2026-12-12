@@ -495,6 +495,13 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
       pageListEntries: written.pageListEntries,
       pageLinks: written.pageLinks,
       files: written.files.length,
+      // What the EPUB claims, and the facts it was derived from (GET /epub-build, /epub-metadata).
+      accessibility: {
+        accessModes: written.accessibility.accessModes,
+        accessModeSufficient: written.accessibility.accessModeSufficient,
+        features: written.accessibility.features,
+      },
+      contentFacts: written.contentFacts,
     };
     addIssues(written.issues, 'WRITE_ERRORS');
 
