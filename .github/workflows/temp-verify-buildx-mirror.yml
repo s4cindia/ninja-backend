@@ -11,7 +11,13 @@ name: "TEMP: Verify buildx mirror without Docker Hub"
 # itself (and its log) stays visible under Actions by its run ID.
 
 on:
-  workflow_dispatch: {}
+  # workflow_dispatch only works once a workflow file exists on the
+  # default branch, which this one deliberately never will -- push to
+  # this exact branch name instead. Never matches main, so this can never
+  # collide with (or stand in for) a real deploy trigger.
+  push:
+    branches:
+      - fix/staging-buildkit-dockerhub-mirror
 
 jobs:
   verify:
