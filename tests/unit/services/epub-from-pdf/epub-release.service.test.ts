@@ -26,8 +26,18 @@ vi.mock('../../../../src/services/certification/certification.service', () => ({
 // 5b-3: the claim stamp, EPUBCheck on the stamped file, and storing it.
 vi.mock('../../../../src/services/epub-from-pdf/epub-accessibility-stamp', async (orig) => {
   const actual = await orig<typeof import('../../../../src/services/epub-from-pdf/epub-accessibility-stamp')>();
-  return { ...actual, stampAccessibilityClaim: vi.fn(async () => Buffer.from('PK stamped epub')) };
+  return {
+    ...actual,
+    stampAccessibilityClaim: vi.fn(async () => Buffer.from('PK stamped epub')),
+    // PR G: the cover image in the audited EPUB.
+    coverImageSha256: vi.fn(async () => 'cover-sha'),
+  };
 });
+// PR G: the confirmed cover, and whether it is the built one.
+vi.mock('../../../../src/services/epub-from-pdf/epub-cover.service', () => ({
+  coverBuildProblem: vi.fn(async () => null),
+  storedCover: vi.fn(async () => ({ fileId: 'cover-file-1', sha256: 'cover-sha' })),
+}));
 vi.mock('../../../../src/services/epub/epub-audit.service', () => ({
   epubAuditService: { checkEpubFile: vi.fn() },
 }));
@@ -42,7 +52,8 @@ import { isTeamLeaderOfExecutive } from '../../../../src/utils/team-roster';
 import { canTakeTeamLeaderAction } from '../../../../src/utils/authorization';
 import { getEffectiveAiRemediationConfig } from '../../../../src/services/pdf/ai-remediation-tenant-config.service';
 import { getCertificationState } from '../../../../src/services/certification/certification.service';
-import { stampAccessibilityClaim, EpubStampError } from '../../../../src/services/epub-from-pdf/epub-accessibility-stamp';
+import { coverImageSha256, stampAccessibilityClaim, EpubStampError } from '../../../../src/services/epub-from-pdf/epub-accessibility-stamp';
+import { coverBuildProblem } from '../../../../src/services/epub-from-pdf/epub-cover.service';
 import { epubAuditService } from '../../../../src/services/epub/epub-audit.service';
 import { storeEpubFile } from '../../../../src/services/epub-from-pdf/epub-build.service';
 import { runAce } from '../../../../src/services/epub/ace-client.service';
@@ -71,6 +82,7 @@ function job(over: Record<string, unknown> = {}) {
     epubReleasedById: null, epubReleasedAt: null, epubReleaseCertificationId: null, epubReleasedIsbn: null,
     epubReleaseChecklist: null,
     epubPublicationConfirmedAt: new Date(0), epubHazardsConfirmedAt: new Date(0),
+    epubCoverConfirmedAt: new Date(0), epubCoverFileId: 'cover-file-1',
     epubCreators: ['Ada Example'], epubPublisher: 'Example Press', epubAccessibilityHazards: ['none'], epubAccessibilitySummary: null,
     ...over,
   };
@@ -261,6 +273,25 @@ describe('releaseEpub', () => {
     expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED']);
     given({ jobOver: { epubHazardsConfirmedAt: null } });
     expect((await getEpubReleaseState('job-1', LEADER)).blockers.map((b) => b.code)).toEqual(['HAZARDS_NOT_CONFIRMED']);
+  });
+
+  it('needs the cover confirmed, and the confirmed cover in the built EPUB (PR G)', async () => {
+    given({ jobOver: { epubCoverConfirmedAt: null } });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['COVER_NOT_CONFIRMED']);
+
+    given();
+    vi.mocked(coverBuildProblem).mockResolvedValueOnce({ code: 'COVER_NOT_IN_BUILD', message: 'rebuild' });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['COVER_NOT_IN_BUILD']);
+    expect(vi.mocked(coverBuildProblem).mock.calls[0][1]).toBe('cert-1');
+
+    // The build's record agrees, but the audited EPUB's own cover image doesn't: nothing is stamped.
+    given();
+    vi.mocked(coverImageSha256).mockResolvedValueOnce('another-sha');
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['COVER_NOT_IN_BUILD']);
+    vi.mocked(coverImageSha256).mockResolvedValueOnce(null);
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['COVER_NOT_IN_BUILD']);
+    expect(stampAccessibilityClaim).not.toHaveBeenCalled();
+    expect(updateJob).not.toHaveBeenCalled();
   });
 
   it('needs a built EPUB whose checks passed (none exists in Phase 0)', async () => {

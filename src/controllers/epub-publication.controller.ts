@@ -6,7 +6,12 @@
  *       cover and print ISBN, with prefills, confirmations and the release
  *       rules they decide.
  *   PUT /pdf/:jobId/epub-metadata -- edit any of them and/or confirm
- *       (confirmPublication, confirmHazards).
+ *       (confirmPublication, confirmHazards, confirmCover).
+ *   POST /pdf/:jobId/epub-cover/upload-url, POST .../confirm -- upload the
+ *       publisher's cover (PR G); DELETE /pdf/:jobId/epub-cover -- back to
+ *       page 1. Each answers the new metadata state plus coverChange
+ *       ({ rebuildRequired, message }): a changed cover reaches the EPUB
+ *       only with a rebuild.
  *   GET /pdf/:jobId/epub-build -- the latest build (status, stage, issues,
  *       stats, features) and every earlier one.
  */
@@ -16,7 +21,8 @@ import { AuthenticatedRequest } from '../types/authenticated-request';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
 import { getEpubBuildState, getEpubMetadata, updateEpubMetadata } from '../services/epub-from-pdf/epub-publication.service';
-import type { UpdateEpubMetadataBody } from '../schemas/epub-publication.schemas';
+import { confirmEpubCoverUpload, getEpubCoverUploadUrl, resetEpubCoverToPdfPage } from '../services/epub-from-pdf/epub-cover.service';
+import type { EpubCoverConfirmBody, EpubCoverUploadUrlBody, UpdateEpubMetadataBody } from '../schemas/epub-publication.schemas';
 
 function sendError(res: Response, err: unknown, fallbackMessage: string, logLabel: string): Response {
   if (err instanceof AppError) {
@@ -49,6 +55,35 @@ export class EpubPublicationController {
       return res.status(200).json({ success: true, data: await updateEpubMetadata(req.params.jobId, actorOf(req), body) });
     } catch (err) {
       return sendError(res, err, 'Failed to update EPUB metadata', 'updateMetadata');
+    }
+  }
+
+  async getCoverUploadUrl(req: AuthenticatedRequest, res: Response): Promise<Response> {
+    try {
+      const { filename } = req.body as EpubCoverUploadUrlBody;
+      return res.status(200).json({ success: true, data: await getEpubCoverUploadUrl(req.params.jobId, filename) });
+    } catch (err) {
+      return sendError(res, err, 'Failed to generate the cover upload URL', 'getCoverUploadUrl');
+    }
+  }
+
+  async confirmCoverUpload(req: AuthenticatedRequest, res: Response): Promise<Response> {
+    try {
+      const coverChange = await confirmEpubCoverUpload(req.params.jobId, req.body as EpubCoverConfirmBody);
+      const state = await getEpubMetadata(req.params.jobId, actorOf(req));
+      return res.status(200).json({ success: true, data: { ...state, coverChange } });
+    } catch (err) {
+      return sendError(res, err, 'Failed to confirm the cover upload', 'confirmCoverUpload');
+    }
+  }
+
+  async resetCover(req: AuthenticatedRequest, res: Response): Promise<Response> {
+    try {
+      const coverChange = await resetEpubCoverToPdfPage(req.params.jobId);
+      const state = await getEpubMetadata(req.params.jobId, actorOf(req));
+      return res.status(200).json({ success: true, data: { ...state, coverChange } });
+    } catch (err) {
+      return sendError(res, err, 'Failed to reset the cover', 'resetCover');
     }
   }
 

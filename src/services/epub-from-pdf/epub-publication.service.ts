@@ -11,7 +11,9 @@
  *   - accessibility summary: null = the generated text. No confirmation of
  *     its own: the release checklist's "accessibility summary and metadata
  *     were checked" covers it.
- *   - cover: fields only here (the upload and its confirmation are PR G).
+ *   - cover (PR G; epub-cover.service.ts): the publisher's upload, else
+ *     page 1 rendered by the build. Confirmed on its own; any change of
+ *     cover clears that, and needs a rebuild.
  *
  * Confirming stores the values confirmed on the job (a prefill becomes the
  * job's own value, so a later change to the tenant default or the PDF
@@ -23,8 +25,8 @@
  * ahead. Anyone who may edit the job's EPUB settings (owner, Team Leader,
  * ADMIN) may edit the values.
  *
- * Release is blocked until creators/publisher and hazards are confirmed
- * (publicationReleaseProblems, used by epub-release.service.ts).
+ * Release is blocked until creators/publisher, hazards and the cover are
+ * confirmed (publicationReleaseProblems, used by epub-release.service.ts).
  */
 
 import { Prisma } from '@prisma/client';
@@ -33,6 +35,9 @@ import { AppError } from '../../utils/app-error';
 import { isTeamLeaderOfExecutive } from '../../utils/team-roster';
 import { getEffectiveAiRemediationConfig } from '../pdf/ai-remediation-tenant-config.service';
 import { effectivePrintIsbn, type EffectivePrintIsbn } from './epub-settings';
+import {
+  coverPreviewUrl, coverToConfirm, latestBuildCover, storedCover, type EpubBuildCover, type EpubCoverSource,
+} from './epub-cover.service';
 
 /** schema.org accessibilityHazard values (the EPUB Accessibility 1.1 vocabulary). */
 export const ACCESSIBILITY_HAZARDS = [
@@ -149,12 +154,25 @@ export interface EpubMetadataState {
     /** The operator's text; null = the generated summary is used. */
     override: string | null;
   };
-  /** Fields only until PR G adds the upload. */
-  cover: { fileId: string | null; source: string | null; confirmed: Confirmation | null };
+  cover: EpubCoverState;
   printIsbn: EffectivePrintIsbn;
   viewerCanConfirm: boolean;
   /** The release rules these settings decide (empty when met). */
   releaseBlockers: { code: string; message: string }[];
+}
+
+export interface EpubCoverState {
+  /** The cover chosen: the publisher's upload, else page 1 rendered at build. */
+  source: EpubCoverSource;
+  /** The upload; for a page-1 cover, the confirmed render (null until confirmed). */
+  fileId: string | null;
+  confirmed: Confirmation | null;
+  /** The cover in the latest successful build (null: none yet, or it has no cover). */
+  latestBuild: Pick<EpubBuildCover, 'source' | 'fileId' | 'sha256' | 'mediaType' | 'width' | 'height'> | null;
+  /** The latest build exists and its cover is not the one chosen: rebuild to put it in. */
+  rebuildRequired: boolean;
+  /** A short-lived link to the chosen cover's image (for a page-1 cover, the latest build's render). */
+  previewUrl: string | null;
 }
 
 export interface EpubMetadataActor { id: string; role?: string }
@@ -168,6 +186,7 @@ export function publicationReleaseProblems(job: {
   epubPublicationConfirmedAt: Date | null;
   epubHazardsConfirmedAt: Date | null;
   epubAccessibilityHazards?: unknown;
+  epubCoverConfirmedAt: Date | null;
 }): { code: string; message: string }[] {
   const problems: { code: string; message: string }[] = [];
   if (!job.epubPublicationConfirmedAt) {
@@ -179,14 +198,36 @@ export function publicationReleaseProblems(job: {
     // Confirmed before PR F refused "unknown": a release must state the hazards (PR F).
     problems.push({ code: 'HAZARDS_UNKNOWN', message: 'The confirmed hazards say "unknown"; state the hazards and confirm them again before release.' });
   }
+  if (!job.epubCoverConfirmedAt) {
+    problems.push({ code: 'COVER_NOT_CONFIRMED', message: "Confirm the EPUB's cover before release." });
+  }
   return problems;
 }
 
+async function coverStateOf(job: PublicationJob): Promise<EpubCoverState> {
+  const source: EpubCoverSource = job.epubCoverSource === 'upload' ? 'upload' : 'pdf-page';
+  const [latest, chosen] = await Promise.all([latestBuildCover(job.id), storedCover(job.epubCoverFileId)]);
+  const built = latest?.cover ?? null;
+  const inBuild = !!built && built.source === source && (source === 'pdf-page' || built.sha256 === chosen?.sha256);
+  const preview = source === 'upload' ? chosen : await storedCover(built?.source === 'pdf-page' ? built.fileId : null);
+  return {
+    source,
+    fileId: job.epubCoverFileId,
+    confirmed: confirmation(job.epubCoverConfirmedById, job.epubCoverConfirmedAt),
+    latestBuild: built
+      ? { source: built.source, fileId: built.fileId, sha256: built.sha256, mediaType: built.mediaType, width: built.width, height: built.height }
+      : null,
+    rebuildRequired: !!latest && !inBuild,
+    previewUrl: await coverPreviewUrl(preview),
+  };
+}
+
 async function stateOf(job: PublicationJob, viewer: EpubMetadataActor): Promise<EpubMetadataState> {
-  const [config, prefill, canConfirm] = await Promise.all([
+  const [config, prefill, canConfirm, cover] = await Promise.all([
     getEffectiveAiRemediationConfig(job.tenantId),
     xmpCreatorsPrefill(job.id),
     isLeader(viewer, job.userId),
+    coverStateOf(job),
   ]);
   const own = stringList(job.epubCreators);
   const tenantDefault = config.epubDefaultPublisher?.trim() || null;
@@ -209,11 +250,7 @@ async function stateOf(job: PublicationJob, viewer: EpubMetadataActor): Promise<
       allowed: ACCESSIBILITY_HAZARDS,
     },
     summary: { override: job.epubAccessibilitySummary },
-    cover: {
-      fileId: job.epubCoverFileId,
-      source: job.epubCoverSource,
-      confirmed: confirmation(job.epubCoverConfirmedById, job.epubCoverConfirmedAt),
-    },
+    cover,
     printIsbn: effectivePrintIsbn(job.printIsbn, job.product?.isbn, job.epubIsbn),
     viewerCanConfirm: canConfirm,
     releaseBlockers: publicationReleaseProblems(job),
@@ -237,6 +274,11 @@ export interface EpubMetadataUpdate {
   confirmPublication?: boolean;
   /** Confirm the hazards as they stand after this update. */
   confirmHazards?: boolean;
+  /**
+   * Confirm the cover chosen: the upload, or page 1 as the latest build
+   * rendered it. Changing the cover is done by its own endpoints.
+   */
+  confirmCover?: boolean;
 }
 
 const sameList = (a: string[] | null, b: string[] | null) =>
@@ -249,9 +291,10 @@ function unprocessable(code: string, message: string): AppError {
 /**
  * Applies edits, then any confirmations, in one write. Returns the new
  * state. Confirming needs the Team Leader or an ADMIN (403 NOT_TEAM_LEADER),
- * at least one creator and a publisher (422 PUBLICATION_INCOMPLETE), and a
+ * at least one creator and a publisher (422 PUBLICATION_INCOMPLETE), a
  * coherent hazard list other than "unknown" (422 HAZARDS_MISSING /
- * INVALID_HAZARDS / HAZARDS_UNKNOWN).
+ * INVALID_HAZARDS / HAZARDS_UNKNOWN), and a cover to confirm (422
+ * COVER_MISSING / COVER_NOT_RENDERED).
  */
 export async function updateEpubMetadata(jobId: string, actor: EpubMetadataActor, update: EpubMetadataUpdate): Promise<EpubMetadataState> {
   const job = await loadJob(jobId);
@@ -283,7 +326,7 @@ export async function updateEpubMetadata(jobId: string, actor: EpubMetadataActor
     data.epubAccessibilitySummary = update.summary?.trim() || null;
   }
 
-  if ((update.confirmPublication || update.confirmHazards) && !await isLeader(actor, job.userId)) {
+  if ((update.confirmPublication || update.confirmHazards || update.confirmCover) && !await isLeader(actor, job.userId)) {
     throw new AppError("Only the job owner's Team Leader or an admin can confirm the EPUB's metadata.", 403, 'NOT_TEAM_LEADER');
   }
 
@@ -319,6 +362,14 @@ export async function updateEpubMetadata(jobId: string, actor: EpubMetadataActor
   } else if (clearHazards) {
     data.epubHazardsConfirmedById = null;
     data.epubHazardsConfirmedAt = null;
+  }
+
+  if (update.confirmCover) {
+    const cover = await coverToConfirm(job);
+    data.epubCoverFileId = cover.fileId;
+    data.epubCoverSource = cover.source;
+    data.epubCoverConfirmedById = actor.id;
+    data.epubCoverConfirmedAt = now;
   }
 
   if (Object.keys(data).length === 0) return stateOf(job, actor);

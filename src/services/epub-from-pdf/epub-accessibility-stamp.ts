@@ -26,6 +26,7 @@
  */
 
 import JSZip from 'jszip';
+import { createHash } from 'crypto';
 import {
   accessModesFor,
   accessibilityFeaturesFor,
@@ -184,11 +185,7 @@ async function contentFactsOf(zip: JSZip, opfPath: string, opf: string): Promise
   return scanEpubContent(nav, docs);
 }
 
-/**
- * Returns a new EPUB with the claim (and, when given, the release metadata)
- * in its package document; every other entry is unchanged.
- */
-export async function stampAccessibilityClaim(epub: Buffer, claim: AccessibilityClaim, release?: ReleaseMetadata): Promise<Buffer> {
+async function openPackage(epub: Buffer): Promise<{ zip: JSZip; opfPath: string; opf: string }> {
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(epub);
@@ -199,8 +196,29 @@ export async function stampAccessibilityClaim(epub: Buffer, claim: Accessibility
   const opfPath = container ? /<rootfile\b[^>]*\bfull-path="([^"]+)"/.exec(container)?.[1] : undefined;
   const opfEntry = opfPath ? zip.file(opfPath) : null;
   if (!opfPath || !opfEntry) throw new EpubStampError('OPF_NOT_FOUND', 'The EPUB has no package document.');
+  return { zip, opfPath, opf: await opfEntry.async('string') };
+}
 
-  const opf = await opfEntry.async('string');
+/**
+ * The sha256 of the EPUB's cover image (the manifest item with properties
+ * "cover-image"), or null when it has none (PR G: release checks it is the
+ * confirmed cover).
+ */
+export async function coverImageSha256(epub: Buffer): Promise<string | null> {
+  const { zip, opfPath, opf } = await openPackage(epub);
+  const item = (opf.match(/<item\b[^>]*>/g) ?? []).find((i) => /\bproperties="[^"]*\bcover-image\b/.test(i));
+  const href = item ? /\bhref="([^"]+)"/.exec(item)?.[1] : undefined;
+  const base = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
+  const bytes = href ? await zip.file(base + decodeURIComponent(href))?.async('nodebuffer') : undefined;
+  return bytes ? createHash('sha256').update(bytes).digest('hex') : null;
+}
+
+/**
+ * Returns a new EPUB with the claim (and, when given, the release metadata)
+ * in its package document; every other entry is unchanged.
+ */
+export async function stampAccessibilityClaim(epub: Buffer, claim: AccessibilityClaim, release?: ReleaseMetadata): Promise<Buffer> {
+  const { zip, opfPath, opf } = await openPackage(epub);
   const stampedOpf = stampPackageDocument(opf, claim, release
     ? { metadata: release, accessibility: stampedAccessibility(await contentFactsOf(zip, opfPath, opf), release) }
     : undefined);

@@ -1,6 +1,6 @@
 /**
- * Phase 2, PR E: the EPUB's publication settings (creators, publisher,
- * hazards, summary, cover fields, print ISBN), their prefills and
+ * Phase 2, PRs E and G: the EPUB's publication settings (creators,
+ * publisher, hazards, summary, cover, print ISBN), their prefills and
  * confirmations, and the build history. Synthetic data only; the ISBNs
  * are synthetic checksum-valid ones.
  */
@@ -10,9 +10,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('../../../../src/lib/prisma', () => ({
   default: {
     job: { findUnique: vi.fn(), update: vi.fn() },
-    epubBuild: { findMany: vi.fn(), count: vi.fn() },
+    epubBuild: { findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
+    file: { findUnique: vi.fn() },
   },
 }));
+vi.mock('@aws-sdk/s3-request-presigner', () => ({ getSignedUrl: vi.fn(async () => 'https://signed.example/cover') }));
 vi.mock('../../../../src/utils/team-roster', () => ({ isTeamLeaderOfExecutive: vi.fn() }));
 vi.mock('../../../../src/services/pdf/ai-remediation-tenant-config.service', () => ({
   getEffectiveAiRemediationConfig: vi.fn(),
@@ -40,6 +42,8 @@ const ADMIN = { id: 'admin-1', role: 'ADMIN' };
 const findJob = vi.mocked(prisma.job.findUnique);
 const updateJob = vi.mocked(prisma.job.update);
 const findBuilds = vi.mocked(prisma.epubBuild.findMany);
+const findLatestBuild = vi.mocked(prisma.epubBuild.findFirst);
+const findFile = vi.mocked(prisma.file.findUnique);
 
 function job(over: Record<string, unknown> = {}) {
   return {
@@ -65,7 +69,21 @@ function given({ jobOver = {} as Record<string, unknown>, tenantPublisher = null
   }) as never);
   vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ epubDefaultPublisher: tenantPublisher } as never);
   findBuilds.mockResolvedValue((xmpCreators ? [{ stats: { source: { xmpCreators } } }] : []) as never);
+  findLatestBuild.mockResolvedValue(null as never);
+  findFile.mockResolvedValue(null as never);
 }
+
+/** The latest successful build, with the cover it used (PR G). */
+const builtCover = (source: 'upload' | 'pdf-page', fileId: string, sha256: string) =>
+  findLatestBuild.mockResolvedValue({
+    id: 'build-1', stats: { cover: { source, fileId, sha256, mediaType: 'image/png', width: 1000, height: 1600, bytes: 10 } },
+  } as never);
+
+/** Stored cover Files by id. */
+const files = (byId: Record<string, string>) =>
+  findFile.mockImplementation((async ({ where }: { where: { id: string } }) => byId[where.id]
+    ? { id: where.id, mimeType: 'image/png', metadata: { sha256: byId[where.id], width: 1000, height: 1600 }, storagePath: `k/${where.id}`, deletedAt: null }
+    : null) as never);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -107,9 +125,9 @@ describe('GET epub-metadata', () => {
     expect(s.publicationConfirmed).toBeNull();
     expect(s.hazards).toMatchObject({ value: null, confirmed: null });
     expect(s.summary).toEqual({ override: null });
-    expect(s.cover).toEqual({ fileId: null, source: null, confirmed: null });
+    expect(s.cover).toMatchObject({ fileId: null, source: 'pdf-page', confirmed: null });
     expect(s.viewerCanConfirm).toBe(false);
-    expect(s.releaseBlockers.map((b) => b.code)).toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED']);
+    expect(s.releaseBlockers.map((b) => b.code)).toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED', 'COVER_NOT_CONFIRMED']);
   });
 
   it('with nothing to prefill (no XMP creators, no tenant publisher) the operator types both', async () => {
@@ -160,7 +178,7 @@ describe('PUT epub-metadata', () => {
     });
     expect(row.epubPublicationConfirmedAt).toBeInstanceOf(Date);
     expect(s.publicationConfirmed).toMatchObject({ byId: 'leader-1' });
-    expect(s.releaseBlockers.map((b) => b.code)).toEqual(['HAZARDS_NOT_CONFIRMED']);
+    expect(s.releaseBlockers.map((b) => b.code)).toEqual(['HAZARDS_NOT_CONFIRMED', 'COVER_NOT_CONFIRMED']);
   });
 
   it('only the Team Leader or an admin may confirm; the owner gets 403 and nothing is written', async () => {
@@ -221,14 +239,73 @@ describe('PUT epub-metadata', () => {
   });
 });
 
+describe('cover (PR G)', () => {
+  it('defaults to page 1; before any build there is nothing to rebuild or preview', async () => {
+    given();
+    const { cover } = await getEpubMetadata('job-1', OWNER);
+    expect(cover).toMatchObject({ source: 'pdf-page', fileId: null, confirmed: null, latestBuild: null, rebuildRequired: false, previewUrl: null });
+  });
+
+  it("previews page 1 as the latest build rendered it, and needs no rebuild", async () => {
+    given();
+    builtCover('pdf-page', 'render-1', 'sha-render');
+    files({ 'render-1': 'sha-render' });
+    const { cover } = await getEpubMetadata('job-1', OWNER);
+    expect(cover).toMatchObject({ source: 'pdf-page', rebuildRequired: false, previewUrl: 'https://signed.example/cover' });
+    expect(cover.latestBuild).toMatchObject({ source: 'pdf-page', fileId: 'render-1' });
+  });
+
+  it('says a rebuild is needed when the chosen cover is not the built one', async () => {
+    given({ jobOver: { epubCoverSource: 'upload', epubCoverFileId: 'upload-2' } });
+    files({ 'upload-2': 'sha-2', 'upload-1': 'sha-1' });
+    builtCover('pdf-page', 'render-1', 'sha-render');
+    expect((await getEpubMetadata('job-1', OWNER)).cover.rebuildRequired).toBe(true);
+    builtCover('upload', 'upload-1', 'sha-1');
+    expect((await getEpubMetadata('job-1', OWNER)).cover.rebuildRequired).toBe(true);
+    builtCover('upload', 'upload-2', 'sha-2');
+    expect((await getEpubMetadata('job-1', OWNER)).cover.rebuildRequired).toBe(false);
+
+    given({ jobOver: { epubCoverSource: 'pdf-page' } });
+    builtCover('upload', 'upload-1', 'sha-1');
+    expect((await getEpubMetadata('job-1', OWNER)).cover.rebuildRequired).toBe(true);
+  });
+
+  it('confirming page 1 needs a build, and links the render it made', async () => {
+    given();
+    expect(await errorOf(updateEpubMetadata('job-1', LEADER, { confirmCover: true }))).toMatchObject({ statusCode: 422, code: 'COVER_NOT_RENDERED' });
+    builtCover('upload', 'upload-1', 'sha-1');
+    expect(await errorOf(updateEpubMetadata('job-1', LEADER, { confirmCover: true }))).toMatchObject({ statusCode: 422, code: 'COVER_NOT_RENDERED' });
+
+    builtCover('pdf-page', 'render-1', 'sha-render');
+    files({ 'render-1': 'sha-render' });
+    const state = await updateEpubMetadata('job-1', LEADER, { confirmCover: true });
+    expect(row).toMatchObject({ epubCoverFileId: 'render-1', epubCoverSource: 'pdf-page', epubCoverConfirmedById: 'leader-1' });
+    expect(state.cover.confirmed?.byId).toBe('leader-1');
+    expect(state.releaseBlockers.map((b) => b.code)).not.toContain('COVER_NOT_CONFIRMED');
+  });
+
+  it('confirming an upload confirms that file; only the Team Leader or an admin may', async () => {
+    given({ jobOver: { epubCoverSource: 'upload', epubCoverFileId: 'upload-1' } });
+    files({ 'upload-1': 'sha-1' });
+    expect(await errorOf(updateEpubMetadata('job-1', OWNER, { confirmCover: true }))).toMatchObject({ statusCode: 403, code: 'NOT_TEAM_LEADER' });
+    expect(updateJob).not.toHaveBeenCalled();
+    await updateEpubMetadata('job-1', ADMIN, { confirmCover: true });
+    expect(row).toMatchObject({ epubCoverFileId: 'upload-1', epubCoverSource: 'upload', epubCoverConfirmedById: 'admin-1' });
+
+    given({ jobOver: { epubCoverSource: 'upload', epubCoverFileId: null } });
+    expect(await errorOf(updateEpubMetadata('job-1', LEADER, { confirmCover: true }))).toMatchObject({ statusCode: 422, code: 'COVER_MISSING' });
+  });
+});
+
 describe('release rules', () => {
-  it('needs creators/publisher and hazards confirmed', () => {
-    expect(publicationReleaseProblems({ epubPublicationConfirmedAt: null, epubHazardsConfirmedAt: null }).map((p) => p.code))
-      .toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED']);
-    expect(publicationReleaseProblems({ epubPublicationConfirmedAt: new Date(), epubHazardsConfirmedAt: new Date() })).toEqual([]);
+  it('needs creators/publisher, hazards and the cover confirmed', () => {
+    const none = { epubPublicationConfirmedAt: null, epubHazardsConfirmedAt: null, epubCoverConfirmedAt: null };
+    const all = { epubPublicationConfirmedAt: new Date(), epubHazardsConfirmedAt: new Date(), epubCoverConfirmedAt: new Date() };
+    expect(publicationReleaseProblems(none).map((p) => p.code))
+      .toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED', 'COVER_NOT_CONFIRMED']);
+    expect(publicationReleaseProblems(all)).toEqual([]);
     // Confirmed as "unknown" before PR F refused it.
-    expect(publicationReleaseProblems({ epubPublicationConfirmedAt: new Date(), epubHazardsConfirmedAt: new Date(), epubAccessibilityHazards: ['unknown'] })
-      .map((p) => p.code)).toEqual(['HAZARDS_UNKNOWN']);
+    expect(publicationReleaseProblems({ ...all, epubAccessibilityHazards: ['unknown'] }).map((p) => p.code)).toEqual(['HAZARDS_UNKNOWN']);
   });
 });
 

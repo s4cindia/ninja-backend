@@ -24,6 +24,10 @@
  * Event loop: pdfjs decodes and renders on the calling thread in Node; the
  * orchestrator (PR 5b) runs this stage in a worker thread. Between figures
  * and pages it yields; sharp encodes off the main thread.
+ *
+ * Cover (Phase 2, PR G): renderPageImage renders a whole page (page 1, for
+ * the EPUB's cover when the publisher has not uploaded one) with the same
+ * region render the figures use.
  */
 
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
@@ -396,7 +400,70 @@ async function renderRegion(
   return { ...encoded, downscaled: encoded.downscaled || scale < opts.renderScale, renderScale: scale * (encoded.width / width) };
 }
 
+function openPdf(pdfBytes: Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
+  return pdfjsLib.getDocument({
+    data: pdfBytes.slice(),
+    useSystemFonts: true,
+    isEvalSupported: false,
+    isOffscreenCanvasSupported: false,
+    standardFontDataUrl: pdfjsDataDir('standard_fonts'),
+    cMapUrl: pdfjsDataDir('cmaps'),
+    cMapPacked: true,
+    wasmUrl: pdfjsDataDir('wasm'),
+    iccUrl: pdfjsDataDir('iccs'),
+  }).promise;
+}
+
 // ─── Public API ──────────────────────────────────────────────────────────
+
+/** A whole page rendered as an image (the EPUB's cover, PR G). */
+export interface RenderedPage {
+  buffer: Buffer;
+  mediaType: ImageAsset['mediaType'];
+  width: number;
+  height: number;
+  sha256: string;
+}
+
+/** Long side of a rendered cover: large enough for a reading system's library view and full-screen cover. */
+export const COVER_RENDER_LONG_SIDE = 1600;
+
+/**
+ * Renders one page (0-based) whole, at `longSide` pixels on its long side,
+ * with the figure region render (PNG, or JPEG when the PNG would be large).
+ * Throws when the page doesn't exist or renders to nothing.
+ */
+export async function renderPageImage(
+  pdfBytes: Uint8Array,
+  pageIndex: number,
+  longSide: number = COVER_RENDER_LONG_SIDE,
+): Promise<RenderedPage> {
+  ensureCanvasFontAliases();
+  const pdf = await openPdf(pdfBytes);
+  try {
+    if (pageIndex < 0 || pageIndex >= pdf.numPages) throw new Error(`page ${pageIndex + 1} does not exist`);
+    const page = await pdf.getPage(pageIndex + 1);
+    try {
+      const view = page.view as Rect;
+      const pageLongSide = Math.max(Math.abs(view[2] - view[0]), Math.abs(view[3] - view[1]));
+      const encoded = await renderRegion(page, view, {
+        // The size caps, not the scale, set the size: any scale reaching longSide.
+        renderScale: Math.max(1, longSide / pageLongSide) * 2,
+        maxLongSide: longSide,
+        maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
+      });
+      if (!encoded) throw new Error(`page ${pageIndex + 1} rendered to nothing`);
+      return {
+        buffer: encoded.buffer, mediaType: encoded.mediaType, width: encoded.width, height: encoded.height,
+        sha256: createHash('sha256').update(encoded.buffer).digest('hex'),
+      };
+    } finally {
+      page.cleanup();
+    }
+  } finally {
+    await pdf.destroy();
+  }
+}
 
 /**
  * Writes an image file for every ImageRef into `<outDir>/images/` and returns
@@ -450,17 +517,7 @@ export async function extractFigureImages(
   const imagesDir = path.join(outDir, 'images');
   await fs.mkdir(imagesDir, { recursive: true });
 
-  const pdf = await pdfjsLib.getDocument({
-    data: pdfBytes.slice(),
-    useSystemFonts: true,
-    isEvalSupported: false,
-    isOffscreenCanvasSupported: false,
-    standardFontDataUrl: pdfjsDataDir('standard_fonts'),
-    cMapUrl: pdfjsDataDir('cmaps'),
-    cMapPacked: true,
-    wasmUrl: pdfjsDataDir('wasm'),
-    iccUrl: pdfjsDataDir('iccs'),
-  }).promise;
+  const pdf = await openPdf(pdfBytes);
 
   try {
     for (const pageIndex of [...byPage.keys()].sort((a, b) => a - b)) {

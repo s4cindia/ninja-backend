@@ -45,8 +45,12 @@
  *
  * Notes (Phase 2, PR D): references the converter matched to a note
  * (book-model-notes.ts) get ids and link to the note, and the note back
- * to its first reference, across files where needed. Cover is a later
- * Phase 2 PR.
+ * to its first reference, across files where needed.
+ *
+ * Cover (Phase 2, PR G): given a cover image (the publisher's upload or page
+ * 1 rendered), it is stored as images/cover.<ext> with properties
+ * "cover-image", and text/cover.xhtml -- the image alone, alt "Cover of
+ * <title>" -- goes first in the spine, with a "cover" landmark.
  */
 
 import { accessModesFor, accessibilityFeaturesFor, generatedAccessibilitySummary, type ContentFacts } from './epub-accessibility-metadata';
@@ -81,7 +85,19 @@ export interface EpubPublication {
   modified?: Date;
   /** What the page-list's page numbers come from (pageBreakSource): urn:isbn: of the print edition, or another identifier. */
   pageBreakSource?: string | null;
+  /** The cover image (PR G); none: the EPUB has no cover. */
+  cover?: EpubCover | null;
 }
+
+export interface EpubCover {
+  /** The image file on disk, written into the EPUB as is. */
+  filePath: string;
+  mediaType: 'image/jpeg' | 'image/png';
+}
+
+/** Where the cover goes inside OEBPS/. */
+export const COVER_DOCUMENT_HREF = 'text/cover.xhtml';
+export const coverImageHref = (mediaType: EpubCover['mediaType']) => `images/cover.${mediaType === 'image/jpeg' ? 'jpg' : 'png'}`;
 
 export interface EpubAccessibilityMetadata {
   accessModes: string[];
@@ -127,6 +143,8 @@ aside { margin: 1em 0; padding: 0.5em 1em; border: 1px solid #999; }
 aside.note { border: none; border-top: 1px solid #999; padding: 0.5em 0 0; font-size: 0.9em; }
 ol.labelled, ul.labelled { list-style: none; padding-left: 0; }
 .lbl { margin-right: 0.25em; }
+div.cover { margin: 0; text-align: center; }
+div.cover img { max-height: 100vh; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 `;
 
@@ -199,9 +217,9 @@ const LANDMARK_FALLBACK_TEXT: Record<string, string> = {
   glossary: 'Glossary', appendix: 'Appendix', index: 'Index',
 };
 
-/** bodymatter and the typed divisions, in reading order. */
-function buildLandmarks(model: BookModel): Landmark[] {
-  const marks: Landmark[] = [];
+/** cover (when there is one), bodymatter and the typed divisions, in reading order. */
+function buildLandmarks(model: BookModel, hasCover: boolean): Landmark[] {
+  const marks: Landmark[] = hasCover ? [{ epubType: 'cover', href: COVER_DOCUMENT_HREF, text: 'Cover', english: true }] : [];
   const seen = new Set<string>();
   const add = (epubType: string, d: BookDivision) => {
     if (seen.has(epubType)) return;
@@ -231,7 +249,7 @@ ${items.join('\n')}
 </nav>`;
 }
 
-function navDocument(lang: string, toc: TocEntry[], model: BookModel, markers: PageMarker[]): string {
+function navDocument(lang: string, toc: TocEntry[], model: BookModel, markers: PageMarker[], hasCover: boolean): string {
   const primary = lang.split('-')[0].toLowerCase();
   const known = NAV_TITLES[primary];
   // Text in another language than the book's says so.
@@ -239,7 +257,7 @@ function navDocument(lang: string, toc: TocEntry[], model: BookModel, markers: P
   const bookIsEnglish = primary === 'en';
   const titleLang = known ? '' : en;
   const title = known ?? NAV_TITLES.en;
-  const landmarks = buildLandmarks(model).map((m) =>
+  const landmarks = buildLandmarks(model, hasCover).map((m) =>
     `  <li><a epub:type="${m.epubType}" href="${xmlAttr(m.href)}"${m.english && !bookIsEnglish ? en : ''}>${xmlText(m.text)}</a></li>`);
   const landmarksNav = landmarks.length === 0 ? '' : `
 <nav epub:type="landmarks" id="landmarks" aria-labelledby="landmarks-title" hidden="hidden">
@@ -258,9 +276,10 @@ ${tocToXhtml(toc, '')}
 // ─── Accessibility metadata ──────────────────────────────────────────────
 
 /** The content facts the accessibility metadata rules need, from the model (epub-accessibility-metadata.ts). */
-function factsOf(model: BookModel, tocEntries: number, pageBreakMarkers: number, pageListEntries: number): ContentFacts {
+function factsOf(model: BookModel, tocEntries: number, pageBreakMarkers: number, pageListEntries: number, hasCover: boolean): ContentFacts {
   const facts: ContentFacts = {
-    headings: 0, tocEntries, images: 0, imagesWithoutAlt: 0, tables: 0, pageBreakMarkers, pageListEntries,
+    // The cover is an image with alt text too.
+    headings: 0, tocEntries, images: hasCover ? 1 : 0, imagesWithoutAlt: 0, tables: 0, pageBreakMarkers, pageListEntries,
     indexLinks: indexHasLinks(model.divisions) ? 1 : 0, noteRefs: 0, longDescriptions: 0,
   };
   const matched = model.report.stats.notes?.matched;
@@ -535,6 +554,18 @@ export async function writeEpub(
   ];
   const spine: string[] = [];
 
+  const cover = publication.cover ?? null;
+  if (cover) {
+    const englishAttrs = lang.split('-')[0].toLowerCase() === 'en' ? '' : ' lang="en" xml:lang="en"';
+    const imageHref = coverImageHref(cover.mediaType);
+    const body = `<div class="cover"><img src="../${imageHref}" role="doc-cover" alt="${xmlAttr(`Cover of ${title}`)}"${englishAttrs}/></div>`;
+    add(`OEBPS/${COVER_DOCUMENT_HREF}`, xhtmlDocument(lang, title, body, '../css/book.css', 'cover'));
+    add(`OEBPS/${imageHref}`, createReadStream(cover.filePath));
+    manifest.push({ id: 'cover', href: COVER_DOCUMENT_HREF, mediaType: 'application/xhtml+xml' });
+    manifest.push({ id: 'cover-image', href: imageHref, mediaType: cover.mediaType, properties: 'cover-image' });
+    spine.push('cover');
+  }
+
   for (const d of model.divisions) {
     const here = (a: Anchor) => (a.file === fileOf(d.id) ? `#${a.id}` : `${a.file}#${a.id}`);
     const ctx: XhtmlContext = {
@@ -580,7 +611,7 @@ export async function writeEpub(
 
   const toc = buildToc(model, title);
   const pageList = [...markers.values()].sort((a, b) => a.pageIndex - b.pageIndex);
-  add('OEBPS/nav.xhtml', navDocument(lang, toc, model, pageList));
+  add('OEBPS/nav.xhtml', navDocument(lang, toc, model, pageList, !!cover));
   add('OEBPS/css/book.css', CSS);
 
   // Each image file once, however many figures use it.
@@ -592,7 +623,7 @@ export async function writeEpub(
     manifest.push({ id: `img-${path.basename(asset.href).replace(/\.[^.]+$/, '')}`, href: asset.href, mediaType: asset.mediaType });
   }
 
-  const a11y = accessibilityOf(factsOf(model, countEntries(toc), markers.size, pageList.length));
+  const a11y = accessibilityOf(factsOf(model, countEntries(toc), markers.size, pageList.length, !!cover));
   add('OEBPS/package.opf', packageDocument({
     identifier, title, lang, creators: publication.creators ?? [], publisher: publication.publisher ?? null,
     modified: publication.modified ?? new Date(), pageBreakSource: markers.size > 0 ? pageBreakSource : null, a11y, manifest, spine,

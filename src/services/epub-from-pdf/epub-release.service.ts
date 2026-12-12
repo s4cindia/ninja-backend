@@ -18,8 +18,9 @@
  *     (EpubBuildStatusProvider: Ace ran, EPUBCheck clean, no critical or
  *     serious Ace violations);
  *   - the tenant's certifying organisation is set (5b-3);
- *   - the EPUB's creators/publisher and its accessibility hazards are
- *     confirmed (Phase 2, PR E; epub-publication.service.ts);
+ *   - the EPUB's creators/publisher, its accessibility hazards and its
+ *     cover are confirmed (Phase 2, PRs E and G; epub-publication.service.ts),
+ *     and the confirmed cover is the one in the built EPUB (PR G);
  *   - the confirmed release checklist;
  *   - the EPUB job's stored file is still the one its audit checked.
  * Releasing then writes the conformance claim (dcterms:conformsTo,
@@ -58,7 +59,8 @@ import os from 'os';
 import path from 'path';
 import { createHash } from 'crypto';
 import { epubAuditService } from '../epub/epub-audit.service';
-import { EPUB_CONFORMANCE_CLAIM, EpubStampError, stampAccessibilityClaim, type ReleaseMetadata } from './epub-accessibility-stamp';
+import { coverImageSha256, EPUB_CONFORMANCE_CLAIM, EpubStampError, stampAccessibilityClaim, type ReleaseMetadata } from './epub-accessibility-stamp';
+import { coverBuildProblem, storedCover } from './epub-cover.service';
 import { runAce } from '../epub/ace-client.service';
 import { storeEpubFile } from './epub-build.service';
 import { publicationReleaseProblems } from './epub-publication.service';
@@ -118,7 +120,7 @@ const releaseSelect = {
   id: true, type: true, tenantId: true, userId: true, produceAccessibleEpub: true, epubIsbn: true,
   epubReleasedById: true, epubReleasedAt: true, epubReleaseCertificationId: true, epubReleasedIsbn: true,
   epubReleaseChecklist: true, epubReleasedFileId: true, epubReleasedSha256: true,
-  epubPublicationConfirmedAt: true, epubHazardsConfirmedAt: true,
+  epubPublicationConfirmedAt: true, epubHazardsConfirmedAt: true, epubCoverConfirmedAt: true, epubCoverFileId: true,
   epubCreators: true, epubPublisher: true, epubAccessibilityHazards: true, epubAccessibilitySummary: true,
 } as const;
 
@@ -183,6 +185,8 @@ async function releaseProblems(
     } else if (!build.checksPassed) {
       problems.push(build.problem ?? { code: 'EPUB_CHECKS_NOT_PASSED', message: "The EPUB's checks have not passed yet." });
     }
+    const cover = await coverBuildProblem(job, active.id);
+    if (cover) problems.push(cover);
   }
   return problems;
 }
@@ -300,8 +304,8 @@ export function releaseMetadataOf(job: Pick<ReleaseJob, 'epubCreators' | 'epubPu
 }
 
 /**
- * Writes the claim and the release metadata into the audited EPUB's OPF,
- * re-runs EPUBCheck (any error or fatal blocks the release) and Ace (it
+ * Checks the audited EPUB's cover image is the confirmed cover (by sha256),
+ * writes the claim and the release metadata into its OPF, re-runs EPUBCheck (any error or fatal blocks the release) and Ace (it
  * must run, with no critical or serious violations) on the result, and
  * stores it as a File.
  */
@@ -313,6 +317,11 @@ async function stampAndStore(
 ): Promise<{ fileId: string; sha256: string }> {
   let stamped: Buffer;
   try {
+    // The build's stats said so (releaseProblems); the bytes must agree.
+    const [inEpub, confirmed] = await Promise.all([coverImageSha256(epub.bytes), storedCover(job.epubCoverFileId)]);
+    if (!inEpub || !confirmed?.sha256 || inEpub !== confirmed.sha256) {
+      throw releaseBlocked([{ code: 'COVER_NOT_IN_BUILD', message: "The EPUB's cover image is not the confirmed cover; rebuild the EPUB or confirm its cover again." }]);
+    }
     stamped = await stampAccessibilityClaim(epub.bytes, claim, releaseMetadataOf(job));
   } catch (error) {
     if (error instanceof EpubStampError) {
