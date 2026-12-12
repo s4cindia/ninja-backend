@@ -340,6 +340,50 @@ baseline capture to absorb #1024/#1026/#1027's cumulative effect --
 tracked separately, deferred per explicit instruction, not part of this
 change.)
 
+**T1, 2026-12-12 -- `struct_elements`, absorbing #1024/#1026/#1027/#1029's
+cumulative effect (closes the item deferred above):** measured against the
+real T1 certification output rather than a local simulation --
+`T1-cert-2.pdf` (pre-#1024, `struct_elements: 2821`, the prior baseline)
+vs. `T1-cert-4-final-b.pdf` (post-#1024/#1026/#1027/#1029, `struct_elements:
+2820`) -- confirming #1024's own predicted -1 (its `applyTrailingSourceNoteMove`
+fixer unlinks a trailing note row's `/TR` without deleting the object,
+making it struct-tree-unreachable) with no further change from #1026,
+#1027, or #1029. This same pair of real captures also closes the
+2026-12-11 `li_illegal_children` open regression above: the newer capture
+re-measures it at 0, matching this baseline's existing (unchanged) value --
+consistent with #1026's `canHoldDirectly` whitelist tightening resolving
+the page-85 case.
+
+Two more real-capture differences were found on the same pair and are
+**not** folded into this change: `alt_median_chars` (243 -> 267) and
+`alt_over_250_chars` (5 -> 8, breaching this baseline's own zero
+tolerance). Neither #1024/#1026/#1027/#1029 touches alt-text generation --
+the two captures most likely reflect two independent AI alt-text draft
+passes rather than a code regression, but this is not confirmed. Left as
+an open, unexplained item rather than silently re-baselined or dismissed.
+
+**T2-T6, 2026-12-12 -- confirmed unchanged by #1024/#1026/#1027/#1029:**
+T2-T5 have no trailing source-note tables at all (`findStructTables` +
+`planTrailingSourceNoteMove` against each title's own capture2 output: 0
+matches on all four), so #1024/#1029 do not apply. T2-T5 also already sit
+at the `li_illegal_children`/`l_illegal_children` floor (0/0) in their
+current baselines, so #1026/#1027 have nothing left to improve there.
+
+T6 has 59 struct tables but none match the trailing-note shape either
+(#1024/#1029 confirmed unchanged there too). For #1026/#1027, a DB-free
+whole-book proof against T6's own capture2 output (the file behind its
+current baseline) ran the real `findFloatInterruptions` /
+`fixReadingOrderFloatInterruption` scan-apply-rescan loop to convergence:
+11 of 158 found float interruptions resolved (3 rounds), improving
+`reading_order_backward_jumps` 610 -> 606 (now re-baselined -- see the
+file's own `changeLog`). `li_illegal_children` (25) and `l_illegal_children`
+(82) were unchanged by this run. This contradicts this repo's own
+`docs/qc/intended-baseline-changes.md` #1026/#1027 rows for T6 (423 -> 388
+/ 87 -> 0), which don't match T6's current baseline at all and most likely
+predate a since-superseded T6 re-baseline -- corrected there rather than
+reconciled here, since this update's own measurement is against T6's
+current, real baseline file.
+
 ## Corpus size
 
 The full 6-title set is the real gate for a theme PR. A 2-3 title subset
