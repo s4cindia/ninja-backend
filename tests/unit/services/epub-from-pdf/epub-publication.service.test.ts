@@ -25,6 +25,8 @@ import { isTeamLeaderOfExecutive } from '../../../../src/utils/team-roster';
 import { getEffectiveAiRemediationConfig } from '../../../../src/services/pdf/ai-remediation-tenant-config.service';
 import {
   buildFeatures,
+  claimedAccessibilityOf,
+  contentFactsOf,
   getEpubBuildState,
   getEpubMetadata,
   hazardListProblem,
@@ -124,7 +126,7 @@ describe('GET epub-metadata', () => {
     expect(s.publisher).toEqual({ value: 'Example Press', source: 'tenant', tenantDefault: 'Example Press' });
     expect(s.publicationConfirmed).toBeNull();
     expect(s.hazards).toMatchObject({ value: null, confirmed: null });
-    expect(s.summary).toEqual({ override: null });
+    expect(s.summary).toEqual({ override: null, generated: null });
     expect(s.cover).toMatchObject({ fileId: null, source: 'pdf-page', confirmed: null });
     expect(s.viewerCanConfirm).toBe(false);
     expect(s.releaseBlockers.map((b) => b.code)).toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED', 'COVER_NOT_CONFIRMED']);
@@ -232,10 +234,32 @@ describe('PUT epub-metadata', () => {
   it('summary: an override, or null (blank) for the generated text; no confirmation of its own', async () => {
     given();
     let s = await updateEpubMetadata('job-1', OWNER, { summary: '  An invented summary.  ' });
-    expect(s.summary).toEqual({ override: 'An invented summary.' });
+    expect(s.summary).toEqual({ override: 'An invented summary.', generated: null });
     s = await updateEpubMetadata('job-1', OWNER, { summary: '   ' });
-    expect(s.summary).toEqual({ override: null });
+    expect(s.summary).toEqual({ override: null, generated: null });
     expect(row.epubPublicationConfirmedAt).toBeNull();
+  });
+
+  it("summary: the generated text comes from the latest build's content facts, as release would write it", async () => {
+    const facts = {
+      headings: 5, tocEntries: 5, images: 2, imagesWithoutAlt: 0, tables: 0, pageBreakMarkers: 3, pageListEntries: 3,
+      indexLinks: 0, noteRefs: 0, longDescriptions: 0,
+    };
+    given();
+    findLatestBuild.mockResolvedValue({ id: 'build-1', stats: { epub: { contentFacts: facts } } } as never);
+    const before = (await getEpubMetadata('job-1', OWNER)).summary.generated!;
+    expect(before).toContain('Its 2 images have alternative text.');
+    expect(before).toContain('Hazards have not yet been assessed.');
+    // Once the hazards are confirmed, the sentence goes, as at release.
+    given({ jobOver: { epubAccessibilityHazards: ['none'], epubHazardsConfirmedAt: new Date(), epubHazardsConfirmedById: 'leader-1' } });
+    findLatestBuild.mockResolvedValue({ id: 'build-1', stats: { epub: { contentFacts: facts } } } as never);
+    const after = (await getEpubMetadata('job-1', OWNER)).summary.generated!;
+    expect(after).toBe(before.replace(' Hazards have not yet been assessed.', ''));
+    // Only successful builds count.
+    expect(findLatestBuild.mock.calls[0][0]).toMatchObject({ where: { pdfJobId: 'job-1', status: 'SUCCEEDED' } });
+    // A build from before the facts were recorded: not recorded.
+    expect(contentFactsOf({ epub: { bytes: 10 } })).toBeNull();
+    expect(contentFactsOf({ epub: { contentFacts: { ...facts, headings: 'five' } } })).toBeNull();
   });
 });
 
@@ -338,6 +362,23 @@ describe('GET epub-build', () => {
       index: { locators: 5, linked: 4 }, notes: { references: 3, linked: 2, footnotes: 1, endnotes: 1 },
     });
     expect(s.history.map((b) => [b.id, b.version, b.certificationId])).toEqual([['b2', 2, 'cert-1'], ['b1', 1, 'cert-0']]);
+    // Earlier versions link to their EPUB job and file.
+    expect(s.history.map((b) => [b.epubJobId, b.epubFileId])).toEqual([['epub-b2', 'file-b2'], ['epub-b1', 'file-b1']]);
+    expect(s.latest).toMatchObject({ epubJobId: 'epub-b3', epubFileId: 'file-b3' });
+  });
+
+  it("returns what the latest EPUB claims, or null for a build that didn't record it", async () => {
+    findJob.mockResolvedValue({ type: 'PDF_ACCESSIBILITY' } as never);
+    vi.mocked(prisma.epubBuild.count).mockResolvedValue(1 as never);
+    const accessibility = {
+      accessModes: ['textual', 'visual'], accessModeSufficient: ['textual', 'textual,visual'],
+      features: ['structuralNavigation', 'tableOfContents', 'readingOrder', 'alternativeText'],
+    };
+    findBuilds.mockResolvedValue([build('b1', { stats: { epub: { accessibility } } })] as never);
+    expect((await getEpubBuildState('job-1')).latest!.claims).toEqual(accessibility);
+    findBuilds.mockResolvedValue([build('b1', { stats: { epub: { bytes: 10 } } })] as never);
+    expect((await getEpubBuildState('job-1')).latest!.claims).toBeNull();
+    expect(claimedAccessibilityOf({ epub: { accessibility: { ...accessibility, features: 'all' } } })).toBeNull();
   });
 
   it('is empty before the first build, and has no features for a build that never modelled the book', async () => {

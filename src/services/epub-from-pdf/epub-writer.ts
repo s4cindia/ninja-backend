@@ -116,6 +116,8 @@ export interface EpubWriteResult {
   /** True when the identifier is the placeholder (no EPUB ISBN yet). */
   placeholderIdentifier: boolean;
   accessibility: EpubAccessibilityMetadata;
+  /** What the metadata was derived from; the build records it so the summary can be regenerated later. */
+  contentFacts: ContentFacts;
   /** Entries in the nav's table of contents. */
   navEntries: number;
   /** Entries in the nav's page-list (0: none written). */
@@ -623,7 +625,8 @@ export async function writeEpub(
     manifest.push({ id: `img-${path.basename(asset.href).replace(/\.[^.]+$/, '')}`, href: asset.href, mediaType: asset.mediaType });
   }
 
-  const a11y = accessibilityOf(factsOf(model, countEntries(toc), markers.size, pageList.length, !!cover));
+  const contentFacts = factsOf(model, countEntries(toc), markers.size, pageList.length, !!cover);
+  const a11y = accessibilityOf(contentFacts);
   add('OEBPS/package.opf', packageDocument({
     identifier, title, lang, creators: publication.creators ?? [], publisher: publication.publisher ?? null,
     modified: publication.modified ?? new Date(), pageBreakSource: markers.size > 0 ? pageBreakSource : null, a11y, manifest, spine,
@@ -653,6 +656,7 @@ export async function writeEpub(
     identifier,
     placeholderIdentifier,
     accessibility: a11y,
+    contentFacts,
     navEntries: countEntries(toc),
     pageListEntries: pageList.length,
     pageLinks: { resolved: linked.links - unresolvedLinks, unresolved: unresolvedLinks },
