@@ -215,6 +215,10 @@ const isElement = (n: TreeNode | undefined, ...roles: string[]): n is TreeElemen
 const isSilent = (n: TreeNode) =>
   n.kind === 'object' || (n.kind === 'content' && contentChars(n) === 0) || (n.kind === 'element' && n.role !== 'TOC' && DROPPED.has(n.role));
 
+/** What a reader hears: /ActualText when the element has one (it replaces the content), else its text. */
+const spokenChars = (n: TreeElement) => (n.actualText !== null ? visibleChars(n.actualText) : contentChars(n));
+const holdsBlocks = (n: TreeElement) => n.children.some((c) => isElement(c) && BLOCK.has(c.role));
+
 const emptiedGroups = new WeakMap<TreeElement, boolean>();
 
 /**
@@ -251,7 +255,7 @@ function printedListLeftovers(nodes: TreeNode[]): Set<TreeElement> {
   };
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    if (isElement(n, 'P') && contentChars(n) <= TOC_LABEL_MAX_CHARS && !n.children.some((c) => isElement(c) && BLOCK.has(c.role))) {
+    if (isElement(n, 'P') && spokenChars(n) <= TOC_LABEL_MAX_CHARS && !holdsBlocks(n)) {
       if (isElement(nextSpoken(i), 'TOC')) out.add(n);
     }
   }
@@ -858,13 +862,16 @@ class Converter {
    */
   private inferTableTitle(el: TreeElement, blocks: Block[]): void {
     const kids = el.children.filter((c) => !isSilent(c));
-    if (kids.length !== 2 || !isElement(kids[0], 'P') || !isElement(kids[1], 'Table')) return;
+    // A P holding blocks (a nested table, say) converts to more than one block: no title then.
+    if (kids.length !== 2 || !isElement(kids[0], 'P') || holdsBlocks(kids[0]) || !isElement(kids[1], 'Table')) return;
     const [title, table] = blocks;
     if (title?.kind !== 'para' || this.ctx.captions.has(title) || table?.kind !== 'table') return;
     if (table.caption && !this.ctx.noteCaptions.has(table)) return;
     if (visibleChars(inlineText(title.inlines)) > TABLE_TITLE_MAX_CHARS || !entirelyBold(title.inlines)) return;
     // The caption is styled bold already; the title's own strong would only repeat it.
-    const inlines = title.inlines.flatMap((x): Inline[] => (x.kind === 'strong' ? x.children : [x]));
+    let inlines = title.inlines.flatMap((x): Inline[] => (x.kind === 'strong' ? x.children : [x]));
+    // The title's own language (its P's /Lang) stays with its text.
+    if (title.lang !== null && !sameLang(title.lang, table.lang)) inlines = [{ kind: 'span', lang: title.lang, children: inlines }];
     table.caption = table.caption ? [...inlines, { kind: 'break', children: [] }, ...table.caption] : inlines;
     this.ctx.noteCaptions.delete(table);
     blocks.splice(0, 1);

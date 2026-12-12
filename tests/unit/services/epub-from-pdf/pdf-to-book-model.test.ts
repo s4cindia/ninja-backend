@@ -361,6 +361,24 @@ describe('buildBookModel: table titles tagged P', () => {
     expect(issue(m, 'TABLE_TITLE_INFERRED')).toBeUndefined();
   });
 
+  it('keeps the title paragraph\'s own language in the caption', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('P', [txt('Ein erfundener Titel', { font: BOLD })], { lang: 'de-DE' }),
+      el('Table', rows()),
+    ])]));
+    const table = allBlocks(m)[0] as TableBlock;
+    expect(table.caption).toEqual([{ kind: 'span', lang: 'de-DE', children: [{ kind: 'text', text: 'Ein erfundener Titel' }] }]);
+  });
+
+  it('infers no title from a bold P that holds a nested table', async () => {
+    const m = await buildBookModel(tree([el('Sect', [
+      el('P', [txt('A bold line', { font: BOLD }), el('Table', rows())]),
+      el('Table', rows()),
+    ])]));
+    expect(allBlocks(m).filter((b) => b.kind === 'table').every((b) => (b as TableBlock).caption === null)).toBe(true);
+    expect(issue(m, 'TABLE_TITLE_INFERRED')).toBeUndefined();
+  });
+
   it('infers nothing when the group holds more than the P and the table, or the P is long', async () => {
     const long = 'An invented bold sentence that goes on '.repeat(5);
     const m = await buildBookModel(tree([el('Document', [
@@ -405,6 +423,17 @@ describe('buildBookModel: printed lists dropped with their headings and labels',
       el('P', [txt('Body text.')]),
     ])]));
     expect(allBlocks(m).map(textOf)).toEqual(['A real section', 'Body text.']);
+  });
+
+  it('keeps a P before a printed list when its ActualText is long', async () => {
+    const spoken = 'An invented replacement text that is far longer than any label would be.';
+    const m = await buildBookModel(tree([el('Document', [
+      el('H1', [txt('Invented part')]),
+      el('P', [txt('X')], { actualText: spoken }),
+      el('TOC', [tocItem('One .... 1')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['Invented part', spoken]);
+    expect(issue(m, 'TOC_LEFTOVERS_DROPPED')).toBeUndefined();
   });
 
   it('keeps a heading with other content beside the printed list, and a long paragraph before it', async () => {
