@@ -35,7 +35,13 @@
  * a hidden page-list in page order, and the package a pageBreakSource
  * naming the paginated source (given by the caller: the print ISBN, or for
  * now the PDF's XMP document id). Internal links to a page land on its
- * marker. Cover and note references are later Phase 2 PRs.
+ * marker.
+ *
+ * Index (Phase 2, PR C): the converter links index locators to their pages
+ * (book-model-index.ts); they resolve to the page markers like any page
+ * link, and the "index" accessibility feature is claimed only when the
+ * index has at least one such link. Cover and note references are later
+ * Phase 2 PRs.
  */
 
 import JSZip from 'jszip';
@@ -44,6 +50,7 @@ import { createReadStream, createWriteStream, promises as fs } from 'fs';
 import path from 'path';
 import type { Block, BookDivision, BookModel, ConversionIssue, DivisionType, Inline, IssueSeverity } from './book-model';
 import { DIVISION_SEMANTICS } from './book-model-semantics';
+import { indexHasLinks } from './book-model-index';
 import type { ImageAsset } from './figure-images';
 import { inlineText } from './book-model-inlines';
 import { blocksToXhtml, EpubWriterError, langAttrs, xmlAttr, xmlText, type XhtmlContext } from './epub-xhtml';
@@ -244,10 +251,10 @@ ${tocToXhtml(toc, '')}
 
 // ─── Accessibility metadata ──────────────────────────────────────────────
 
-interface BookFacts { figures: number; tables: number; headings: number; lists: number; pages: number }
+interface BookFacts { figures: number; tables: number; headings: number; lists: number; pages: number; linkedIndex: boolean }
 
 function factsOf(model: BookModel, pages: number): BookFacts {
-  const facts: BookFacts = { figures: 0, tables: 0, headings: 0, lists: 0, pages };
+  const facts: BookFacts = { figures: 0, tables: 0, headings: 0, lists: 0, pages, linkedIndex: indexHasLinks(model.divisions) };
   const visit = (blocks: Block[]) => {
     for (const b of blocks) {
       if (b.kind === 'figure') facts.figures++;
@@ -269,6 +276,8 @@ function accessibilityOf(facts: BookFacts): EpubAccessibilityMetadata {
   if (facts.headings > 0) features.unshift('structuralNavigation');
   if (facts.figures > 0) features.push('alternativeText');
   if (facts.pages > 0) features.push('pageBreakMarkers', 'pageNavigation');
+  // An index is a navigation feature only when its entries link to the pages.
+  if (facts.linkedIndex) features.push('index');
   const parts = [
     'This EPUB was converted from a PDF certified as accessible (PDF/UA).',
     facts.headings > 0
@@ -278,6 +287,7 @@ function accessibilityOf(facts: BookFacts): EpubAccessibilityMetadata {
   if (facts.figures > 0) parts.push(`Its ${facts.figures} image${facts.figures === 1 ? ' has' : 's have'} alternative text.`);
   if (facts.tables > 0) parts.push(`Its ${facts.tables} table${facts.tables === 1 ? ' has' : 's have'} marked-up header cells.`);
   if (facts.pages > 0) parts.push('Page-break markers and a page list give the page numbers of the source.');
+  if (facts.linkedIndex) parts.push('Its index links to the pages it lists.');
   parts.push('Hazards have not yet been assessed.');
   return { accessModes, accessModeSufficient, features, hazards: ['unknown'], summary: parts.join(' ') };
 }

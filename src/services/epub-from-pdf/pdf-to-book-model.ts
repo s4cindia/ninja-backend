@@ -42,6 +42,7 @@ import { assembleInlines, type InlineToken, type Wrapper } from './book-model-in
 import { DEFAULT_MAX_DIVISION_CHARS, splitIntoDivisions } from './book-model-divisions';
 import { classifyDivisions } from './book-model-semantics';
 import { placePageBreaks } from './book-model-pagebreaks';
+import { linkIndexLocators } from './book-model-index';
 import type { TaggedPdfTree, TreeContent, TreeElement, TreeFont, TreeNode, TreeObjectRef } from './tagged-pdf-tree-reader';
 import { createYielder } from '../../utils/event-loop-lag';
 
@@ -793,6 +794,14 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
   const { divisions, splitLevel, sizeSplits } = splitIntoDivisions(blocks, options.maxDivisionChars ?? DEFAULT_MAX_DIVISION_CHARS);
   const divisionTypes = classifyDivisions(divisions);
   const pageBreaks = placePageBreaks(divisions, tree.pageLabels);
+  const index = linkIndexLocators(divisions, tree.pageLabels);
+  const unmatched = Object.values(index.unmatched).reduce((n, c) => n + c, 0);
+  if (unmatched > 0) {
+    ctx.issues.set('INDEX_LOCATORS_UNMATCHED', {
+      severity: 'info', count: unmatched, samples: Object.keys(index.unmatched),
+      message: 'Index page references that name no printed page (or name several) were kept as text, not linked.',
+    });
+  }
 
   const denominator = sourceChars - ctx.figureChars - ctx.dropped;
   const ratio = denominator <= 0 ? 1 : Math.min(1, ctx.converted / denominator);
@@ -842,6 +851,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
     unknownTags: ctx.unknownTags,
     divisionTypes,
     pageBreaks,
+    index,
     coverage: { sourceChars, convertedChars: ctx.converted, figureChars: ctx.figureChars, droppedChars: ctx.dropped, ratio },
   };
   countBlocks(blocks, stats);

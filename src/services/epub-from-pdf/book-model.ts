@@ -215,6 +215,19 @@ export interface PageBreakStats {
   atEnd: number;
 }
 
+export interface IndexLinkStats {
+  /** Index divisions (with their continuations). */
+  divisions: number;
+  /** Entry paragraphs read. */
+  entries: number;
+  /** Locators found after the terms. */
+  locators: number;
+  /** Locators linked to their page. */
+  linked: number;
+  /** Locators left as text, by shape (arabic, roman, range, suffix) or "already-linked". */
+  unmatched: Record<string, number>;
+}
+
 export interface ConversionStats {
   divisions: number;
   /** The heading level chapters were split at, or null (no level occurs more than once). */
@@ -232,6 +245,8 @@ export interface ConversionStats {
   divisionTypes: Record<string, number>;
   /** Page-break markers (none when the PDF has no page labels). */
   pageBreaks: PageBreakStats;
+  /** Index locators linked to pages (Phase 2, PR C). */
+  index: IndexLinkStats;
   coverage: TextCoverage;
 }
 

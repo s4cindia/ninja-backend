@@ -18,7 +18,8 @@ import { readTaggedPdfTree } from '../../../../src/services/epub-from-pdf/tagged
 import { buildBookModel } from '../../../../src/services/epub-from-pdf/pdf-to-book-model';
 import { collectImageRefs, extractFigureImages, type ImageAsset } from '../../../../src/services/epub-from-pdf/figure-images';
 import { writeEpub, EpubWriterError, type EpubPublication } from '../../../../src/services/epub-from-pdf/epub-writer';
-import type { BookModel } from '../../../../src/services/epub-from-pdf/book-model';
+import type { BookModel, ParaBlock } from '../../../../src/services/epub-from-pdf/book-model';
+import { linkIndexLocators } from '../../../../src/services/epub-from-pdf/book-model-index';
 
 const execFileAsync = promisify(execFile);
 
@@ -251,6 +252,29 @@ describe('writeEpub', () => {
     expect(plain.issues.map((i) => i.code)).not.toContain('PAGE_SOURCE_MISSING');
   });
 
+  it('writes linked index entries in one doc-index section, and claims the index feature only with links (Phase 2, PR C)', async () => {
+    const indexed = (link: boolean): BookModel => {
+      const m: BookModel = structuredClone(paged);
+      Object.assign(m.divisions[2], { type: 'index', matter: 'back' });
+      const entry = m.divisions[2].blocks.find((b): b is ParaBlock => b.kind === 'para')!;
+      entry.inlines = [{ kind: 'text', text: 'Synthetic term (1999), i, 1' }];
+      if (link) linkIndexLocators(m.divisions, m.source.pageLabels);
+      return m;
+    };
+    const out = path.join(tmp, 'indexed.epub');
+    await writeEpub(indexed(true), pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, out);
+    const epub = await open(out);
+    const d003 = await epub.text('OEBPS/text/d003.xhtml');
+    expect(d003).toContain('<p>Synthetic term (1999), <a href="d001.xhtml#page-i">i</a>, <a href="#page-1">1</a></p>');
+    expect(d003.match(/role="doc-index"/g)).toHaveLength(1);
+    expect(d003.match(/epub:type="index"/g)).toHaveLength(1);
+    expect(await epub.text('OEBPS/package.opf')).toContain('<meta property="schema:accessibilityFeature">index</meta>');
+
+    const plainOut = path.join(tmp, 'indexed-unlinked.epub');
+    await writeEpub(indexed(false), pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, plainOut);
+    expect(await (await open(plainOut)).text('OEBPS/package.opf')).not.toContain('accessibilityFeature">index<');
+  });
+
   it('uses the placeholder identifier without an ISBN, and leaves the caller\'s model unchanged', async () => {
     const before = JSON.stringify(model);
     const result = await writeEpub(model, assets, { ...PUB, isbn: null }, path.join(tmp, 'placeholder.epub'));
@@ -272,7 +296,7 @@ describe('writeEpub', () => {
       console.warn('EPUBCHECK_JAR not set: skipping the EPUBCheck run locally.');
       return;
     }
-    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub'), path.join(tmp, 'check-paged.epub')];
+    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub'), path.join(tmp, 'check-paged.epub'), path.join(tmp, 'check-index.epub')];
     await writeEpub(model, assets, PUB, outs[0]);
     await writeEpub(model, assets, { ...PUB, isbn: null, creators: [], publisher: null }, outs[1]);
     // Every section role, front/back matter and English fallback landmark text in a non-English book.
@@ -283,6 +307,12 @@ describe('writeEpub', () => {
     await writeEpub(typed, assets, PUB, outs[2]);
     // Page-break markers, page-list and pageBreakSource.
     await writeEpub(paged, pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, outs[3]);
+    // Index entries linked to page markers in this file and another.
+    const withIndex: BookModel = structuredClone(paged);
+    Object.assign(withIndex.divisions[2], { type: 'index', matter: 'back' });
+    withIndex.divisions[2].blocks.find((b): b is ParaBlock => b.kind === 'para')!.inlines = [{ kind: 'text', text: 'Synthetic term, i, ii, 1' }];
+    linkIndexLocators(withIndex.divisions, withIndex.source.pageLabels);
+    await writeEpub(withIndex, pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, outs[4]);
 
     for (const epub of outs) {
       const report = `${epub}.json`;

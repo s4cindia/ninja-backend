@@ -3,7 +3,7 @@
  * Synthetic text only.
  */
 import { describe, it, expect } from 'vitest';
-import { assembleInlines, inlineText, type InlineToken, type Wrapper } from '../../../../src/services/epub-from-pdf/book-model-inlines';
+import { assembleInlines, buildInlineTree, inlinesToTokens, inlineText, type InlineToken, type Wrapper } from '../../../../src/services/epub-from-pdf/book-model-inlines';
 
 const SHY = String.fromCharCode(0xad);
 const NBSP = String.fromCharCode(0xa0);
@@ -92,6 +92,21 @@ describe('assembleInlines', () => {
     expect(assembleInlines([t('  '), br, t('\n')]).plainText).toBe('');
     assembleInlines(tokens);
     expect((tokens[0] as { text: string }).text).toBe(`end${SHY}`);
+  });
+});
+
+describe('inlinesToTokens (Phase 2, PR C)', () => {
+  it('round-trips an assembled inline tree, wrappers, styles and page markers included', () => {
+    const link: Wrapper = { kind: 'link', key: 1, target: { kind: 'uri', uri: 'https://example.org/synthetic' } };
+    const span: Wrapper = { kind: 'span', key: 2, lang: 'de' };
+    const { inlines } = assembleInlines([
+      { t: 'page', pageIndex: 0 }, t('Plain '), t('bold', { bold: true }), t(' and '), t('both', { bold: true, italic: true }), t(' '),
+      t('linked', { wrappers: [link] }), t(' ', { wrappers: [link] }), t('Tag', { wrappers: [link, span], italic: true }), br, { t: 'page', pageIndex: 1 }, t('end'),
+    ]);
+    let key = 10;
+    const tokens = inlinesToTokens(inlines, () => key++);
+    expect(tokens.map((x) => x.text).join('')).toBe(inlineText(inlines));
+    expect(buildInlineTree(tokens)).toEqual(inlines);
   });
 });
 

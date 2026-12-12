@@ -219,8 +219,8 @@ function chainOf(tok: TextToken): ChainLink[] {
   return chain;
 }
 
-/** Step 4: the nested inline tree. */
-function buildTree(tokens: TextToken[]): Inline[] {
+/** Step 4: the nested inline tree. Also rebuilds a tree after inlinesToTokens (Phase 2, PR C). */
+export function buildInlineTree(tokens: TextToken[]): Inline[] {
   const root: Inline[] = [];
   const open: { key: number; children: Inline[] }[] = [];
   const current = () => (open.length > 0 ? open[open.length - 1].children : root);
@@ -254,7 +254,38 @@ export function assembleInlines(tokens: InlineToken[], options: { stripWholeBloc
     if (visible.length > 0 && visible.every((t) => t.bold)) for (const t of text) t.bold = false;
   }
   smoothWhitespaceStyles(text);
-  return { inlines: buildTree(text), plainText: text.map((t) => t.text).join(''), lineEndHyphens };
+  return { inlines: buildInlineTree(text), plainText: text.map((t) => t.text).join(''), lineEndHyphens };
+}
+
+/**
+ * An inline tree back to text tokens (the inverse of buildInlineTree), so a
+ * pass can split text and add wrappers, e.g. links (Phase 2, PR C). Each
+ * span/abbr/link node becomes one wrapper with a fresh key from `nextKey`
+ * (positive; never the bold/italic keys). Concatenated token text equals
+ * inlineText(inlines).
+ */
+export function inlinesToTokens(inlines: Inline[], nextKey: () => number): TextToken[] {
+  const out: TextToken[] = [];
+  let pages: number[] = [];
+  const walk = (xs: Inline[], bold: boolean, italic: boolean, wrappers: Wrapper[]) => {
+    for (const x of xs) {
+      switch (x.kind) {
+        case 'text':
+          out.push({ t: 'text', text: x.text, bold, italic, wrappers, ...(pages.length > 0 ? { pagesBefore: pages } : {}) });
+          pages = [];
+          break;
+        case 'pagebreak': pages.push(x.pageIndex); break;
+        case 'em': walk(x.children, bold, true, wrappers); break;
+        case 'strong': walk(x.children, true, italic, wrappers); break;
+        case 'span': walk(x.children, bold, italic, [...wrappers, { kind: 'span', key: nextKey(), lang: x.lang }]); break;
+        case 'abbr': walk(x.children, bold, italic, [...wrappers, { kind: 'abbr', key: nextKey(), title: x.title }]); break;
+        case 'link': walk(x.children, bold, italic, [...wrappers, { kind: 'link', key: nextKey(), target: x.target }]); break;
+      }
+    }
+  };
+  walk(inlines, false, false, []);
+  if (pages.length > 0) out.push({ t: 'text', text: '', bold: false, italic: false, wrappers: [], pagesBefore: pages });
+  return out;
 }
 
 /** Plain text of an inline tree. */
