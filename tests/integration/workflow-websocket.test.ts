@@ -9,59 +9,42 @@ import type { WorkflowState, HITLGate } from '../../src/types/workflow-contracts
  * Integration tests for WebSocket workflow emissions.
  * Tests the full flow from workflow state changes to WebSocket events.
  */
+
+// Only "State Transition Emissions" below needs a real Postgres connection
+// (it creates a User/File row via Prisma to back a genuine workflow
+// transition). Every other describe block here calls websocketService's
+// emit methods directly with a fabricated id and never touches the
+// database -- same conditional-skip convention as health.api.test.ts /
+// pdf-remediation-quickfix.api.test.ts's own REQUIRE_API.
+const REQUIRE_DB = !!process.env.DATABASE_URL;
+if (!REQUIRE_DB) {
+  console.warn('[workflow-websocket.test.ts] skipped: no DATABASE_URL (State Transition Emissions needs a real DB row)');
+}
+const dbTestRunner = REQUIRE_DB ? describe : describe.skip;
+
 describe('Workflow WebSocket Integration', () => {
   let httpServer: HTTPServer;
   let port: number;
   let clientSocket: ClientSocket;
-  let testWorkflowId: string;
-  let testFileId: string;
-  let testUserId: string;
 
-  beforeAll(async () => {
-    // Create test data
-    const user = await prisma.user.findFirst();
-    if (!user) {
-      throw new Error('No test user found');
-    }
-    testUserId = user.id;
-
-    const file = await prisma.file.create({
-      data: {
-        filename: 'test-websocket.epub',
-        originalFilename: 'test-websocket.epub',
-        mimeType: 'application/epub+zip',
-        size: 1024,
-        path: '/tmp/test-websocket.epub',
-        tenantId: user.tenantId,
-        uploadedBy: testUserId,
-      },
-    });
-    testFileId = file.id;
-  });
-
-  afterAll(async () => {
-    // Cleanup test data
-    if (testWorkflowId) {
-      await prisma.workflowEvent.deleteMany({ where: { workflowId: testWorkflowId } });
-      await prisma.workflowInstance.deleteMany({ where: { id: testWorkflowId } });
-    }
-    if (testFileId) {
-      await prisma.file.deleteMany({ where: { id: testFileId } });
-    }
-  });
-
-  beforeEach((done) => {
+  beforeEach(async () => {
     // Create HTTP server for WebSocket
-    httpServer = require('http').createServer();
-    httpServer.listen(() => {
-      port = (httpServer.address() as AddressInfo).port;
-
-      // Initialize WebSocket service
-      const { websocketService } = require('../../src/services/workflow/websocket.service');
-      websocketService.initialize(httpServer);
-
-      done();
+    httpServer = new HTTPServer();
+    await new Promise<void>((resolve) => {
+      httpServer.listen(() => {
+        port = (httpServer.address() as AddressInfo).port;
+        resolve();
+      });
     });
+
+    // Initialize WebSocket service. A dynamic import, not require() --
+    // vite-node's require() shim for a relative path doesn't resolve
+    // against this test file's own directory under this project's
+    // vitest/Vite setup, so it throws MODULE_NOT_FOUND (confirmed: only
+    // bare require('http') worked, since a Node builtin needs no
+    // directory-relative resolution at all).
+    const { websocketService } = await import('../../src/services/workflow/websocket.service');
+    websocketService.initialize(httpServer);
   });
 
   afterEach(() => {
@@ -73,7 +56,44 @@ describe('Workflow WebSocket Integration', () => {
     }
   });
 
-  describe('State Transition Emissions', () => {
+  dbTestRunner('State Transition Emissions', () => {
+    let testWorkflowId: string;
+    let testFileId: string;
+    let testUserId: string;
+
+    beforeAll(async () => {
+      // Create test data
+      const user = await prisma.user.findFirst();
+      if (!user) {
+        throw new Error('No test user found');
+      }
+      testUserId = user.id;
+
+      const file = await prisma.file.create({
+        data: {
+          filename: 'test-websocket.epub',
+          originalFilename: 'test-websocket.epub',
+          mimeType: 'application/epub+zip',
+          size: 1024,
+          path: '/tmp/test-websocket.epub',
+          tenantId: user.tenantId,
+          uploadedBy: testUserId,
+        },
+      });
+      testFileId = file.id;
+    });
+
+    afterAll(async () => {
+      // Cleanup test data
+      if (testWorkflowId) {
+        await prisma.workflowEvent.deleteMany({ where: { workflowId: testWorkflowId } });
+        await prisma.workflowInstance.deleteMany({ where: { id: testWorkflowId } });
+      }
+      if (testFileId) {
+        await prisma.file.deleteMany({ where: { id: testFileId } });
+      }
+    });
+
     it('should emit state change event when workflow transitions', async () => {
       const { workflowService } = await import('../../src/services/workflow/workflow.service');
 
@@ -161,6 +181,7 @@ describe('Workflow WebSocket Integration', () => {
       // This test would require creating a workflow that reaches a HITL gate
       // For now, we'll test the direct emission
       const workflowId = '12345678-1234-1234-1234-123456789012';
+      const { websocketService } = await import('../../src/services/workflow/websocket.service');
 
       return new Promise<void>((resolve, reject) => {
         clientSocket = ioClient(`http://localhost:${port}`);
@@ -181,7 +202,6 @@ describe('Workflow WebSocket Integration', () => {
           });
 
           setTimeout(() => {
-            const { websocketService } = require('../../src/services/workflow/websocket.service');
             websocketService.emitHITLRequired({
               workflowId,
               gate: 'AI_REVIEW' as HITLGate,
@@ -199,6 +219,7 @@ describe('Workflow WebSocket Integration', () => {
   describe('Error Emissions', () => {
     it('should emit error event when workflow fails', async () => {
       const workflowId = '12345678-1234-1234-1234-123456789012';
+      const { websocketService } = await import('../../src/services/workflow/websocket.service');
 
       return new Promise<void>((resolve, reject) => {
         clientSocket = ioClient(`http://localhost:${port}`);
@@ -219,7 +240,6 @@ describe('Workflow WebSocket Integration', () => {
           });
 
           setTimeout(() => {
-            const { websocketService } = require('../../src/services/workflow/websocket.service');
             websocketService.emitError({
               workflowId,
               error: 'Test error',
@@ -238,6 +258,7 @@ describe('Workflow WebSocket Integration', () => {
   describe('Remediation Progress Emissions', () => {
     it('should emit remediation progress updates', async () => {
       const workflowId = '12345678-1234-1234-1234-123456789012';
+      const { websocketService } = await import('../../src/services/workflow/websocket.service');
 
       return new Promise<void>((resolve, reject) => {
         clientSocket = ioClient(`http://localhost:${port}`);
@@ -259,7 +280,6 @@ describe('Workflow WebSocket Integration', () => {
           });
 
           setTimeout(() => {
-            const { websocketService } = require('../../src/services/workflow/websocket.service');
             websocketService.emitRemediationProgress({
               workflowId,
               autoFixed: 10,
@@ -278,6 +298,7 @@ describe('Workflow WebSocket Integration', () => {
   describe('Batch Progress Emissions', () => {
     it('should emit batch progress when workflows in batch complete', async () => {
       const batchId = '12345678-1234-1234-1234-123456789012';
+      const { websocketService } = await import('../../src/services/workflow/websocket.service');
 
       return new Promise<void>((resolve, reject) => {
         clientSocket = ioClient(`http://localhost:${port}`);
@@ -299,7 +320,6 @@ describe('Workflow WebSocket Integration', () => {
           });
 
           setTimeout(() => {
-            const { websocketService } = require('../../src/services/workflow/websocket.service');
             websocketService.emitBatchProgress({
               batchId,
               completed: 5,
@@ -318,6 +338,7 @@ describe('Workflow WebSocket Integration', () => {
   describe('Multiple Clients', () => {
     it('should send events to all subscribed clients', async () => {
       const workflowId = '12345678-1234-1234-1234-123456789012';
+      const { websocketService } = await import('../../src/services/workflow/websocket.service');
 
       return new Promise<void>((resolve, reject) => {
         const client1 = ioClient(`http://localhost:${port}`);
@@ -351,7 +372,6 @@ describe('Workflow WebSocket Integration', () => {
         });
 
         setTimeout(() => {
-          const { websocketService } = require('../../src/services/workflow/websocket.service');
           websocketService.emitStateChange({
             workflowId,
             from: 'PREPROCESSING' as WorkflowState,
