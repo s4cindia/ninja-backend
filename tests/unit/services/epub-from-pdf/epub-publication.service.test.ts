@@ -198,6 +198,10 @@ describe('PUT epub-metadata', () => {
     given();
     expect(await errorOf(updateEpubMetadata('job-1', LEADER, { confirmHazards: true }))).toMatchObject({ statusCode: 422, code: 'HAZARDS_MISSING' });
     expect(await errorOf(updateEpubMetadata('job-1', OWNER, { hazards: ['none', 'flashing'] }))).toMatchObject({ statusCode: 422, code: 'INVALID_HAZARDS' });
+    // PR F: confirming states the hazards, so "unknown" can be saved but not confirmed.
+    await updateEpubMetadata('job-1', OWNER, { hazards: ['unknown'] });
+    expect(await errorOf(updateEpubMetadata('job-1', LEADER, { confirmHazards: true }))).toMatchObject({ statusCode: 422, code: 'HAZARDS_UNKNOWN' });
+    expect(row.epubHazardsConfirmedAt).toBeNull();
     await updateEpubMetadata('job-1', LEADER, { hazards: ['noFlashingHazard', 'noMotionSimulationHazard', 'noSoundHazard'], confirmHazards: true });
     expect(row).toMatchObject({ epubAccessibilityHazards: ['noFlashingHazard', 'noMotionSimulationHazard', 'noSoundHazard'], epubHazardsConfirmedById: 'leader-1' });
     // Changing creators leaves the hazards' confirmation alone.
@@ -222,6 +226,9 @@ describe('release rules', () => {
     expect(publicationReleaseProblems({ epubPublicationConfirmedAt: null, epubHazardsConfirmedAt: null }).map((p) => p.code))
       .toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED']);
     expect(publicationReleaseProblems({ epubPublicationConfirmedAt: new Date(), epubHazardsConfirmedAt: new Date() })).toEqual([]);
+    // Confirmed as "unknown" before PR F refused it.
+    expect(publicationReleaseProblems({ epubPublicationConfirmedAt: new Date(), epubHazardsConfirmedAt: new Date(), epubAccessibilityHazards: ['unknown'] })
+      .map((p) => p.code)).toEqual(['HAZARDS_UNKNOWN']);
   });
 });
 

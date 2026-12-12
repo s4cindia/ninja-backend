@@ -167,6 +167,7 @@ async function isLeader(actor: EpubMetadataActor, ownerId: string): Promise<bool
 export function publicationReleaseProblems(job: {
   epubPublicationConfirmedAt: Date | null;
   epubHazardsConfirmedAt: Date | null;
+  epubAccessibilityHazards?: unknown;
 }): { code: string; message: string }[] {
   const problems: { code: string; message: string }[] = [];
   if (!job.epubPublicationConfirmedAt) {
@@ -174,6 +175,9 @@ export function publicationReleaseProblems(job: {
   }
   if (!job.epubHazardsConfirmedAt) {
     problems.push({ code: 'HAZARDS_NOT_CONFIRMED', message: "Confirm the EPUB's accessibility hazards before release." });
+  } else if (stringList(job.epubAccessibilityHazards)?.includes('unknown')) {
+    // Confirmed before PR F refused "unknown": a release must state the hazards (PR F).
+    problems.push({ code: 'HAZARDS_UNKNOWN', message: 'The confirmed hazards say "unknown"; state the hazards and confirm them again before release.' });
   }
   return problems;
 }
@@ -246,7 +250,8 @@ function unprocessable(code: string, message: string): AppError {
  * Applies edits, then any confirmations, in one write. Returns the new
  * state. Confirming needs the Team Leader or an ADMIN (403 NOT_TEAM_LEADER),
  * at least one creator and a publisher (422 PUBLICATION_INCOMPLETE), and a
- * coherent hazard list (422 HAZARDS_MISSING / INVALID_HAZARDS).
+ * coherent hazard list other than "unknown" (422 HAZARDS_MISSING /
+ * INVALID_HAZARDS / HAZARDS_UNKNOWN).
  */
 export async function updateEpubMetadata(jobId: string, actor: EpubMetadataActor, update: EpubMetadataUpdate): Promise<EpubMetadataState> {
   const job = await loadJob(jobId);
@@ -305,6 +310,10 @@ export async function updateEpubMetadata(jobId: string, actor: EpubMetadataActor
     if (!finalHazards) throw unprocessable('HAZARDS_MISSING', 'State the accessibility hazards before confirming them.');
     const problem = hazardListProblem(finalHazards);
     if (problem) throw unprocessable('INVALID_HAZARDS', problem);
+    // Confirming states the hazards; "unknown" would say they weren't assessed (PR F).
+    if (finalHazards.includes('unknown')) {
+      throw unprocessable('HAZARDS_UNKNOWN', 'Confirming states the hazards: give them ("none" when there are none) instead of "unknown".');
+    }
     data.epubHazardsConfirmedById = actor.id;
     data.epubHazardsConfirmedAt = now;
   } else if (clearHazards) {

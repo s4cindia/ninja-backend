@@ -19,8 +19,9 @@
  * the build's placeholder urn:uuid (delivery is blocked until an ISBN is
  * set, upstream). dc:title, dc:language, creators and publisher as given;
  * dcterms:modified. schema.org accessibility metadata is derived from what
- * the book holds and claims nothing it can't show; the hazard is "unknown"
- * until hazard confirmation exists. Never written here: dcterms:conformsTo
+ * the book holds and claims nothing it can't show (epub-accessibility-
+ * metadata.ts); the hazard is "unknown" here, and the release stamp writes
+ * the confirmed hazards, creators, publisher and summary. Never written here: dcterms:conformsTo
  * and a11y:certifiedBy (added at release, after the checks).
  *
  * Section semantics (Phase 2, PR A): each division's type becomes a DPUB-ARIA
@@ -48,6 +49,7 @@
  * Phase 2 PR.
  */
 
+import { accessModesFor, accessibilityFeaturesFor, generatedAccessibilitySummary, type ContentFacts } from './epub-accessibility-metadata';
 import JSZip from 'jszip';
 import { createHash } from 'crypto';
 import { createReadStream, createWriteStream, promises as fs } from 'fs';
@@ -255,16 +257,20 @@ ${tocToXhtml(toc, '')}
 
 // ─── Accessibility metadata ──────────────────────────────────────────────
 
-interface BookFacts { figures: number; tables: number; headings: number; lists: number; pages: number; linkedIndex: boolean }
-
-function factsOf(model: BookModel, pages: number): BookFacts {
-  const facts: BookFacts = { figures: 0, tables: 0, headings: 0, lists: 0, pages, linkedIndex: indexHasLinks(model.divisions) };
+/** The content facts the accessibility metadata rules need, from the model (epub-accessibility-metadata.ts). */
+function factsOf(model: BookModel, tocEntries: number, pageBreakMarkers: number, pageListEntries: number): ContentFacts {
+  const facts: ContentFacts = {
+    headings: 0, tocEntries, images: 0, imagesWithoutAlt: 0, tables: 0, pageBreakMarkers, pageListEntries,
+    indexLinks: indexHasLinks(model.divisions) ? 1 : 0, noteRefs: 0, longDescriptions: 0,
+  };
+  const matched = model.report.stats.notes?.matched;
+  facts.noteRefs = matched ? matched.ref + matched.link + matched.label : 0;
   const visit = (blocks: Block[]) => {
     for (const b of blocks) {
-      if (b.kind === 'figure') facts.figures++;
+      if (b.kind === 'figure') facts.images++;
       else if (b.kind === 'heading') facts.headings++;
       else if (b.kind === 'table') { facts.tables++; for (const r of [...b.head, ...b.body, ...b.foot]) for (const c of r.cells) visit(c.blocks); }
-      else if (b.kind === 'list') { facts.lists++; for (const i of b.items) visit(i.blocks); }
+      else if (b.kind === 'list') { for (const i of b.items) visit(i.blocks); }
       else if (b.kind === 'aside' || b.kind === 'blockquote') visit(b.blocks);
     }
   };
@@ -272,28 +278,14 @@ function factsOf(model: BookModel, pages: number): BookFacts {
   return facts;
 }
 
-function accessibilityOf(facts: BookFacts): EpubAccessibilityMetadata {
-  const accessModes = facts.figures > 0 ? ['textual', 'visual'] : ['textual'];
-  // Every figure carries its certified alt text (the build refuses one without), so text alone suffices.
-  const accessModeSufficient = facts.figures > 0 ? ['textual', 'textual,visual'] : ['textual'];
-  const features = ['tableOfContents', 'readingOrder'];
-  if (facts.headings > 0) features.unshift('structuralNavigation');
-  if (facts.figures > 0) features.push('alternativeText');
-  if (facts.pages > 0) features.push('pageBreakMarkers', 'pageNavigation');
-  // An index is a navigation feature only when its entries link to the pages.
-  if (facts.linkedIndex) features.push('index');
-  const parts = [
-    'This EPUB was converted from a PDF certified as accessible (PDF/UA).',
-    facts.headings > 0
-      ? 'It has a heading structure and a table of contents for navigation, and its reading order follows the certified PDF.'
-      : 'It has a table of contents, and its reading order follows the certified PDF.',
-  ];
-  if (facts.figures > 0) parts.push(`Its ${facts.figures} image${facts.figures === 1 ? ' has' : 's have'} alternative text.`);
-  if (facts.tables > 0) parts.push(`Its ${facts.tables} table${facts.tables === 1 ? ' has' : 's have'} marked-up header cells.`);
-  if (facts.pages > 0) parts.push('Page-break markers and a page list give the page numbers of the source.');
-  if (facts.linkedIndex) parts.push('Its index links to the pages it lists.');
-  parts.push('Hazards have not yet been assessed.');
-  return { accessModes, accessModeSufficient, features, hazards: ['unknown'], summary: parts.join(' ') };
+/** Build-time metadata: hazards are not confirmed yet ("unknown"); the release stamp writes the confirmed ones. */
+function accessibilityOf(facts: ContentFacts): EpubAccessibilityMetadata {
+  return {
+    ...accessModesFor(facts),
+    features: accessibilityFeaturesFor(facts),
+    hazards: ['unknown'],
+    summary: generatedAccessibilitySummary(facts, { hazardsConfirmed: false }),
+  };
 }
 
 // ─── Package document ────────────────────────────────────────────────────
@@ -600,7 +592,7 @@ export async function writeEpub(
     manifest.push({ id: `img-${path.basename(asset.href).replace(/\.[^.]+$/, '')}`, href: asset.href, mediaType: asset.mediaType });
   }
 
-  const a11y = accessibilityOf(factsOf(model, markers.size));
+  const a11y = accessibilityOf(factsOf(model, countEntries(toc), markers.size, pageList.length));
   add('OEBPS/package.opf', packageDocument({
     identifier, title, lang, creators: publication.creators ?? [], publisher: publication.publisher ?? null,
     modified: publication.modified ?? new Date(), pageBreakSource: markers.size > 0 ? pageBreakSource : null, a11y, manifest, spine,
