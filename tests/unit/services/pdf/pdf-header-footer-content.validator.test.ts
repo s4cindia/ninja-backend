@@ -21,7 +21,12 @@
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFFont, PDFPage, PDFName, PDFNumber, StandardFonts, rgb } from 'pdf-lib';
-import { pdfHeaderFooterContentValidator } from '../../../../src/services/pdf/validators/pdf-header-footer-content.validator';
+import {
+  pdfHeaderFooterContentValidator,
+  collectArtifactAwareTextItems,
+  findArtifactStateForItem,
+  reconstructHeaderFooterLines,
+} from '../../../../src/services/pdf/validators/pdf-header-footer-content.validator';
 import { pdfComprehensiveParserService, PdfParseResult } from '../../../../src/services/pdf/pdf-comprehensive-parser.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
@@ -60,6 +65,65 @@ function wrapRunInArtifact(doc: PDFDocument, pageNumber: number, x: number, y: n
   const start = raw.lastIndexOf('BT', markerPos);
   const end = raw.indexOf('ET', markerPos) + 'ET'.length;
   const wrapped = `${raw.slice(0, start)}/Artifact BMC\n${raw.slice(start, end)}\nEMC\n${raw.slice(end)}`;
+  writePageContent(doc, pageNumber, wrapped);
+}
+
+/** Same technique as wrapRunInArtifact, but wraps in a real (non-Artifact) MCID-tagged /Span instead -- proves the new exact marked-content mechanism distinguishes a genuinely tagged MCID span from /Artifact, not just "any marked content". No struct-tree entry needed: the main (non-varying) pass only reads content-stream-level tags. */
+function wrapRunInMcidSpan(doc: PDFDocument, pageNumber: number, x: number, y: number, mcid: number): void {
+  const raw = decodePageContent(doc, pageNumber);
+  if (raw === null) throw new Error(`Could not decode content for page ${pageNumber}`);
+  const marker = `1 0 0 1 ${x} ${y} Tm`;
+  const markerPos = raw.indexOf(marker);
+  if (markerPos === -1) throw new Error(`Tm marker "${marker}" not found on page ${pageNumber}`);
+  const start = raw.lastIndexOf('BT', markerPos);
+  const end = raw.indexOf('ET', markerPos) + 'ET'.length;
+  const wrapped = `${raw.slice(0, start)}/Span <</MCID ${mcid}>> BDC\n${raw.slice(start, end)}\nEMC\n${raw.slice(end)}`;
+  writePageContent(doc, pageNumber, wrapped);
+}
+
+/** Rewrites the Tf/Tm pair for the BT block at (x, y) to bake `scale` into Tm's a/d while pinning Tf's own size argument at 1 -- the real producer shape (confirmed on a real corpus title) that left a residual under this file's earlier, since-removed position/width-ESTIMATE based Artifact correlation. The new exact marked-content mechanism never reads Tf/Tm at all, so this is a regression guard, not a dependency. Must run BEFORE wrapRunInArtifact, since it still searches for the original `1 0 0 1 x y Tm` marker. */
+function rewriteToTf1WithTmScale(doc: PDFDocument, pageNumber: number, x: number, y: number, scale: number): void {
+  const raw = decodePageContent(doc, pageNumber);
+  if (raw === null) throw new Error(`Could not decode content for page ${pageNumber}`);
+  const tmMarker = `1 0 0 1 ${x} ${y} Tm`;
+  const tmPos = raw.indexOf(tmMarker);
+  if (tmPos === -1) throw new Error(`Tm marker "${tmMarker}" not found on page ${pageNumber}`);
+  const btStart = raw.lastIndexOf('BT', tmPos);
+  const preamble = raw.slice(btStart, tmPos);
+  const tfMatch = /\/\S+\s+[\d.]+\s+Tf/.exec(preamble);
+  if (!tfMatch) throw new Error(`Tf operator not found before Tm on page ${pageNumber}`);
+  const fontName = /\/\S+/.exec(tfMatch[0])![0];
+  const rewrittenPreamble = preamble.replace(tfMatch[0], `${fontName} 1 Tf`);
+  const rewrittenTm = `${scale} 0 0 ${scale} ${x} ${y} Tm`;
+  const wrapped = `${raw.slice(0, btStart)}${rewrittenPreamble}${rewrittenTm}${raw.slice(tmPos + tmMarker.length)}`;
+  writePageContent(doc, pageNumber, wrapped);
+}
+
+/** Wraps the whole BT...ET block at (x, y) in an outer /Artifact BMC...EMC, with an inner /Span <</ActualText (...)>> BDC...EMC around the FIRST Tj call only -- the real T1 shape (a ligature/character-substitution span nested inside a larger Artifact-tagged running head). */
+function wrapInNestedArtifactWithActualTextSpan(doc: PDFDocument, pageNumber: number, x: number, y: number, actualText: string): void {
+  const raw = decodePageContent(doc, pageNumber);
+  if (raw === null) throw new Error(`Could not decode content for page ${pageNumber}`);
+  const marker = `1 0 0 1 ${x} ${y} Tm`;
+  const markerPos = raw.indexOf(marker);
+  if (markerPos === -1) throw new Error(`Tm marker "${marker}" not found on page ${pageNumber}`);
+  const start = raw.lastIndexOf('BT', markerPos);
+  const end = raw.indexOf('ET', markerPos) + 'ET'.length;
+  const block = raw.slice(start, end);
+  // pdf-lib's own drawText with a StandardFonts font hex-encodes its Tj
+  // operand (confirmed via pdf-contrast-artifact-exclusion.test.ts's own
+  // comment, and this validator's own header comment, adaptation 2) --
+  // matches either the literal `(...)` or hex `<...>` operand form.
+  const tjMatch = /(\([^)]*\)|<[^>]*>)\s*Tj/.exec(block);
+  if (!tjMatch) throw new Error(`Tj operator not found on page ${pageNumber}`);
+  const tjStart = tjMatch.index;
+  const tjEnd = tjStart + tjMatch[0].length;
+  const nestedBlock =
+    block.slice(0, tjStart) +
+    `/Span <</ActualText (${actualText})>> BDC\n` +
+    block.slice(tjStart, tjEnd) +
+    `\nEMC\n` +
+    block.slice(tjEnd);
+  const wrapped = `${raw.slice(0, start)}/Artifact BMC\n${nestedBlock}\nEMC\n${raw.slice(end)}`;
   writePageContent(doc, pageNumber, wrapped);
 }
 
@@ -290,6 +354,255 @@ describe('PdfHeaderFooterContentValidator', () => {
 
       const varyingOnly = issues.find((i) => i.code === 'HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT' && i.element === 'only varying qualifies');
       expect(varyingOnly).toBeDefined();
+    });
+  });
+
+  // Fix 1 (exact marked-content-state Artifact correlation via pdfjs's own
+  // getTextContent({ includeMarkedContent: true }), replacing two
+  // successively-rejected earlier mechanisms -- see the validator's own
+  // header comment, adaptation 2) and Fix 2 (same-line fragment
+  // reconstruction, adaptation 3). The real incident this fixes: pdfjs
+  // extracted a single-character item ("o") from inside a larger
+  // /Artifact-wrapped running head, and the original exact-TRIMMED-STRING
+  // correlation never found an exact match for it (the content-stream
+  // text-show operator's own decoded text didn't equal pdfjs's own item
+  // text). A follow-up position/width-ESTIMATE based correlation fixed that
+  // but still left a residual on a producer that bakes its real font size
+  // into Tm's scale across many back-to-back text-shows -- any width
+  // ESTIMATE leaves SOME residual. Exact marked-content state needs no
+  // string match, no position tolerance, and no width estimate at all.
+  describe('exact marked-content Artifact correlation and line reconstruction (Fix 1 / Fix 2)', () => {
+    describe('collectArtifactAwareTextItems / findArtifactStateForItem (direct unit coverage)', () => {
+      it('determines Artifact status from the real marked-content tag, independent of what text the item shows', async () => {
+        const src = await PDFDocument.create();
+        const font = await src.embedFont(StandardFonts.Helvetica);
+        const page = addPage(src);
+        draw(page, 'whatever', 50, 700, font);
+        const doc = await PDFDocument.load(await src.save());
+        wrapRunInArtifact(doc, 1, 50, 700);
+
+        const parsed = await pdfComprehensiveParserService.parseBuffer(Buffer.from(await doc.save()), 'test.pdf');
+        try {
+          const items = await collectArtifactAwareTextItems(parsed.parsedPdf!.pdfjsDoc, 1);
+
+          expect(items).toHaveLength(1);
+          expect(items[0].isArtifact).toBe(true);
+          expect(findArtifactStateForItem(items, 'whatever', items[0].x, items[0].y)).toBe(true);
+        } finally {
+          if (parsed.parsedPdf) await pdfParserService.close(parsed.parsedPdf);
+        }
+      });
+
+      it('tracks independent Artifact state for text items inside vs. outside the tag, and defaults an unmatched item to not-excluded', async () => {
+        const src = await PDFDocument.create();
+        const font = await src.embedFont(StandardFonts.Helvetica);
+        const page = addPage(src);
+        draw(page, 'tagged', 50, 700, font);
+        draw(page, 'untagged', 50, 650, font);
+        const doc = await PDFDocument.load(await src.save());
+        wrapRunInArtifact(doc, 1, 50, 700);
+
+        const parsed = await pdfComprehensiveParserService.parseBuffer(Buffer.from(await doc.save()), 'test.pdf');
+        try {
+          const items = await collectArtifactAwareTextItems(parsed.parsedPdf!.pdfjsDoc, 1);
+
+          expect(items).toHaveLength(2);
+          // findArtifactStateForItem expects the same top-left-origin y
+          // ArtifactAwareTextItem itself uses (PdfTextContent's own
+          // convention) -- draw() above places text in pdf-lib's native
+          // bottom-left-origin space, so the query y is PAGE_HEIGHT minus
+          // that.
+          expect(findArtifactStateForItem(items, 'tagged', 50, PAGE_HEIGHT - 700)).toBe(true);
+          expect(findArtifactStateForItem(items, 'untagged', 50, PAGE_HEIGHT - 650)).toBe(false);
+          // No item anywhere near this text/position -- conservative
+          // default (not excluded), same as this file's earlier
+          // correlation mechanisms' own default when nothing matched.
+          expect(findArtifactStateForItem(items, 'nonexistent', 300, 300)).toBe(false);
+        } finally {
+          if (parsed.parsedPdf) await pdfParserService.close(parsed.parsedPdf);
+        }
+      });
+
+      it('keeps Artifact state true across multiple separate text items within one open BDC/EMC span', async () => {
+        const src = await PDFDocument.create();
+        const font = await src.embedFont(StandardFonts.Helvetica);
+        const page = addPage(src);
+        draw(page, 'first', 50, 700, font);
+        draw(page, 'second', 50, 650, font);
+        const doc = await PDFDocument.load(await src.save());
+        const raw = decodePageContent(doc, 1);
+        if (raw === null) throw new Error('Could not decode content for page 1');
+        // Wraps BOTH drawText-produced BT...ET blocks in one outer /Artifact span.
+        writePageContent(doc, 1, `/Artifact BMC\n${raw}\nEMC\n`);
+
+        const parsed = await pdfComprehensiveParserService.parseBuffer(Buffer.from(await doc.save()), 'test.pdf');
+        try {
+          const items = await collectArtifactAwareTextItems(parsed.parsedPdf!.pdfjsDoc, 1);
+
+          expect(items).toHaveLength(2);
+          expect(items.every((item) => item.isArtifact)).toBe(true);
+        } finally {
+          if (parsed.parsedPdf) await pdfParserService.close(parsed.parsedPdf);
+        }
+      });
+    });
+
+    describe('reconstructHeaderFooterLines (direct unit coverage)', () => {
+      it('merges horizontally-adjacent same-line fragments into one candidate, in left-to-right order', () => {
+        const merged = reconstructHeaderFooterLines([
+          { text: 'Run', x: 60, y: 770, width: 20, region: 'header' },
+          { text: 'ning Head', x: 81, y: 770, width: 50, region: 'header' },
+        ]);
+
+        expect(merged).toHaveLength(1);
+        expect(merged[0].text).toBe('Running Head');
+        expect(merged[0].x).toBe(60);
+      });
+
+      it('inserts a space between fragments separated by a genuine inter-word gap, while still concatenating a true sub-character split directly -- same page shape seen in a real corpus title (a running head with both an intra-word font-substitution split and ordinary inter-word spacing)', () => {
+        const merged = reconstructHeaderFooterLines([
+          { text: 'Q', x: 300.0, y: 400, width: 5.5, region: 'header' }, // end ~305.5
+          { text: 'Z', x: 307.8, y: 400, width: 6.8, region: 'header' }, // gap ~2.3pt -- word gap
+          { text: 'YXWORB', x: 314.6, y: 400, width: 38.0, region: 'header' }, // gap ~0pt -- sub-character split
+        ]);
+
+        expect(merged).toHaveLength(1);
+        expect(merged[0].text).toBe('Q ZYXWORB');
+      });
+
+      it('does not merge same-line fragments separated by a large gap (title vs. page number)', () => {
+        const merged = reconstructHeaderFooterLines([
+          { text: 'Title', x: 60, y: 30, width: 40, region: 'footer' },
+          { text: '12', x: 250, y: 30, width: 10, region: 'footer' },
+        ]);
+
+        expect(merged).toHaveLength(2);
+      });
+
+      it('does not merge fragments on different lines (y outside tolerance), even if horizontally adjacent', () => {
+        const merged = reconstructHeaderFooterLines([
+          { text: 'Line One', x: 60, y: 770, width: 40, region: 'header' },
+          { text: 'Line Two', x: 100, y: 755, width: 40, region: 'header' },
+        ]);
+
+        expect(merged).toHaveLength(2);
+      });
+    });
+
+    it('excludes a recurring header that is genuinely /Artifact-wrapped, even when a single-character fragment is drawn as its own separate text-show call -- the real false-positive this fix targets', async () => {
+      const src = await PDFDocument.create();
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      const splitX = 60 + font.widthOfTextAtSize('Running Head ', 10);
+      for (let i = 0; i < 8; i++) {
+        const page = addPage(src);
+        draw(page, 'Running Head ', 60, HEADER_Y, font);
+        draw(page, 'o', splitX, HEADER_Y, font);
+      }
+      const doc = await PDFDocument.load(await src.save());
+      for (let pageNumber = 1; pageNumber <= 8; pageNumber++) {
+        const raw = decodePageContent(doc, pageNumber);
+        if (raw === null) throw new Error(`Could not decode content for page ${pageNumber}`);
+        // Wraps the WHOLE page content (both separate drawText-produced
+        // BT...ET blocks) in one outer /Artifact span -- mirrors the real
+        // corpus shape: one outer Artifact-tagged running head containing
+        // more than one text-show call.
+        const start = raw.indexOf('BT');
+        const wrapped = `${raw.slice(0, start)}/Artifact BMC\n${raw.slice(start)}\nEMC\n`;
+        writePageContent(doc, pageNumber, wrapped);
+      }
+
+      const issues = await parseAndRun(doc);
+
+      expect(issues.find((i) => i.code === 'HEADER-FOOTER-TAGGED-AS-CONTENT')).toBeUndefined();
+    });
+
+    it("excludes an /Artifact-wrapped running head even when the producer bakes its real font size into Tm's scale instead of Tf (Tf 1 + Tm scale 8) -- the real T1 shape that left a residual under this file's earlier, since-removed position/width-ESTIMATE based correlation; the new exact marked-content mechanism never reads Tf/Tm at all", async () => {
+      const src = await PDFDocument.create();
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      for (let i = 0; i < 8; i++) {
+        const page = addPage(src);
+        draw(page, 'Scaled Running Head', 60, HEADER_Y, font);
+      }
+      const doc = await PDFDocument.load(await src.save());
+      for (let pageNumber = 1; pageNumber <= 8; pageNumber++) {
+        // Must wrap in /Artifact BEFORE rewriting Tf/Tm -- see
+        // rewriteToTf1WithTmScale's own comment.
+        wrapRunInArtifact(doc, pageNumber, 60, HEADER_Y);
+        rewriteToTf1WithTmScale(doc, pageNumber, 60, HEADER_Y, 8);
+      }
+
+      const issues = await parseAndRun(doc);
+
+      expect(issues.find((i) => i.code === 'HEADER-FOOTER-TAGGED-AS-CONTENT')).toBeUndefined();
+    });
+
+    it('excludes an /Artifact-wrapped running head even when a ligature/character-substitution span (/Span with /ActualText) is nested inside it -- the real T1 shape', async () => {
+      const src = await PDFDocument.create();
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      for (let i = 0; i < 8; i++) {
+        const page = addPage(src);
+        draw(page, 'Ligature Head', 60, HEADER_Y, font);
+      }
+      const doc = await PDFDocument.load(await src.save());
+      for (let pageNumber = 1; pageNumber <= 8; pageNumber++) {
+        wrapInNestedArtifactWithActualTextSpan(doc, pageNumber, 60, HEADER_Y, 'fi');
+      }
+
+      const issues = await parseAndRun(doc);
+
+      expect(issues.find((i) => i.code === 'HEADER-FOOTER-TAGGED-AS-CONTENT')).toBeUndefined();
+    });
+
+    it('flags a recurring running head wrapped in a real (non-Artifact) MCID-tagged /Span, distinguishing it from /Artifact rather than treating "any marked content" as excluded', async () => {
+      const src = await PDFDocument.create();
+      const font = await src.embedFont(StandardFonts.Helvetica);
+      for (let i = 0; i < 8; i++) {
+        const page = addPage(src);
+        draw(page, 'Mcid Tagged Head', 60, HEADER_Y, font);
+      }
+      const doc = await PDFDocument.load(await src.save());
+      for (let pageNumber = 1; pageNumber <= 8; pageNumber++) {
+        wrapRunInMcidSpan(doc, pageNumber, 60, HEADER_Y, 0);
+      }
+
+      const issues = await parseAndRun(doc);
+
+      const recurring = issues.find((i) => i.code === 'HEADER-FOOTER-TAGGED-AS-CONTENT' && i.element === 'mcid tagged head');
+      expect(recurring).toBeDefined();
+      expect(recurring?.context).toBe('Pages: 1, 2, 3, 4, 5, 6, 7, 8');
+    });
+
+    it('flags a genuinely tagged (non-Artifact) recurring running head present on both even and odd pages, with the complete page list', async () => {
+      const doc = await PDFDocument.create();
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      for (let i = 0; i < 10; i++) {
+        const page = addPage(doc);
+        draw(page, 'Steady Header', 60, HEADER_Y, font);
+      }
+
+      const issues = await parseAndRun(doc);
+
+      const recurring = issues.find((i) => i.code === 'HEADER-FOOTER-TAGGED-AS-CONTENT' && i.element === 'steady header');
+      expect(recurring).toBeDefined();
+      expect(recurring?.context).toBe('Pages: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10');
+    });
+
+    it('merges a header split mid-word across two adjacent text-show calls into exactly one issue, not one per fragment -- same shape as the real incident (a single character split out of a running head by a neighboring marked-content span)', async () => {
+      const doc = await PDFDocument.create();
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      const splitX = 60 + font.widthOfTextAtSize('Runn', 10);
+      for (let i = 0; i < 8; i++) {
+        const page = addPage(doc);
+        draw(page, 'Runn', 60, HEADER_Y, font);
+        draw(page, 'ing Head', splitX, HEADER_Y, font);
+      }
+
+      const issues = await parseAndRun(doc);
+      const headerIssues = issues.filter((i) => i.code === 'HEADER-FOOTER-TAGGED-AS-CONTENT');
+
+      expect(headerIssues).toHaveLength(1);
+      expect(headerIssues[0].element).toBe('running head');
+      expect(headerIssues[0].context).toBe('Pages: 1, 2, 3, 4, 5, 6, 7, 8');
     });
   });
 });
