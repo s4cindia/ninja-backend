@@ -389,8 +389,10 @@ describe('Workflow Configuration Integration Tests', () => {
         })
         .expect(400);
 
+      // error-handler.middleware.ts returns error as an object
+      // ({ message, code, ... }), not a bare string.
       expect(response.body.success).toBe(false);
-      expect(response.body.error).toContain('Invalid workflow configuration');
+      expect(response.body.error.message).toContain('Invalid workflow configuration');
     });
 
     it('should reject negative timeout values', async () => {
