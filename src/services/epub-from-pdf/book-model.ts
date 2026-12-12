@@ -303,6 +303,8 @@ export interface BookModel {
     outline: OutlineEntry[];
     /** XMP xmpMM:DocumentID (else InstanceID): identifies the source PDF when no print ISBN is known (pageBreakSource). */
     documentId: string | null;
+    /** XMP dc:creator entries: the prefill for the EPUB's creators (Phase 2, PR E). */
+    creators: string[];
   };
   report: ConversionReport;
 }

@@ -41,6 +41,15 @@ describe('AI remediation config: certifying organisation', () => {
     expect(vi.mocked(res.json).mock.calls[0][0]).toMatchObject({ data: { epubCertifyingOrganisation: 'Example Certifiers Ltd' } });
   });
 
+  it('stores the default EPUB publisher (PR E): no default, trimmed, blank clears it', async () => {
+    expect(DEFAULT_AI_REMEDIATION_CONFIG.epubDefaultPublisher).toBeNull();
+    await patch({ epubDefaultPublisher: '  Example Press ' });
+    expect(saved()).toEqual({ epubFromPdfDefault: true, epubDefaultPublisher: 'Example Press' });
+    db.update.mockClear();
+    await patch({ epubDefaultPublisher: ' ' });
+    expect(saved()).toMatchObject({ epubDefaultPublisher: null });
+  });
+
   it('clears them with a blank value or null', async () => {
     await patch({ epubCertifyingOrganisation: '   ', epubCertifierCredential: null });
     expect(saved()).toMatchObject({ epubCertifyingOrganisation: null, epubCertifierCredential: null });

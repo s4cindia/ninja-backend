@@ -51,7 +51,7 @@ const linkTo = (o: { uri?: string; page?: number; contents?: string }): TreeObje
 
 function tree(root: TreeNode[], o: Partial<TaggedPdfTree> = {}): TaggedPdfTree {
   return {
-    pageCount: 10, marked: true, lang: 'en-GB', infoTitle: 'Synthetic Title', xmpTitle: null, xmpDocumentId: null, pageLabels: null, outline: [],
+    pageCount: 10, marked: true, lang: 'en-GB', infoTitle: 'Synthetic Title', xmpTitle: null, xmpDocumentId: null, xmpCreators: [], pageLabels: null, outline: [],
     root,
     fonts: [
       { name: 'Synth-Regular', bold: false, italic: false, black: false },

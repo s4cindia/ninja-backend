@@ -246,6 +246,36 @@ model Job {
   // identifier meanwhile and cannot be delivered until this is set.
   epubIsbn String?
 
+  // EPUB publication settings (EPUB-from-certified-PDF Phase 2, PR E). All
+  // optional; null means "not set" (the defaults below apply).
+  //
+  // ISBN-13 of the print edition the PDF's page numbers come from (never
+  // the EPUB's own): written as pageBreakSource (urn:isbn:). Checksum
+  // verified on entry; when null, a linked Product's valid ISBN is used,
+  // else the PDF's XMP document id (with a build warning).
+  printIsbn                    String?
+  // dc:creator (JSON string[]) and dc:publisher. Null: prefilled from the
+  // PDF's XMP dc:creator and the tenant's aiRemediation.epubDefaultPublisher.
+  // Release is blocked until someone confirms them (confirming stores the
+  // values confirmed); any later change clears the confirmation.
+  epubCreators                 Json?
+  epubPublisher                String?
+  epubPublicationConfirmedById String?
+  epubPublicationConfirmedAt   DateTime?
+  // Cover image (fields only; the upload is PR G): the File, where it came
+  // from ('upload' | 'pdf-page'), and its confirmation.
+  epubCoverFileId              String?
+  epubCoverSource              String?
+  epubCoverConfirmedById       String?
+  epubCoverConfirmedAt         DateTime?
+  // schema:accessibilityHazard values (JSON string[]), confirmed before
+  // release; stamped at release (PR F). Null: not assessed.
+  epubAccessibilityHazards     Json?
+  epubHazardsConfirmedById     String?
+  epubHazardsConfirmedAt       DateTime?
+  // schema:accessibilitySummary override; null = the generated text.
+  epubAccessibilitySummary     String?   @db.Text
+
   // Team Leader release of the EPUB (EPUB-from-certified-PDF, B5; Q2):
   // sign-off before delivery, by the job owner's Team Leader or an ADMIN,
   // never the user who certified the PDF. Bound to what was released: the

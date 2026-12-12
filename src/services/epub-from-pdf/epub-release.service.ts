@@ -18,6 +18,8 @@
  *     (EpubBuildStatusProvider: Ace ran, EPUBCheck clean, no critical or
  *     serious Ace violations);
  *   - the tenant's certifying organisation is set (5b-3);
+ *   - the EPUB's creators/publisher and its accessibility hazards are
+ *     confirmed (Phase 2, PR E; epub-publication.service.ts);
  *   - the confirmed release checklist;
  *   - the EPUB job's stored file is still the one its audit checked.
  * Releasing then writes the conformance claim (dcterms:conformsTo,
@@ -55,6 +57,7 @@ import { createHash } from 'crypto';
 import { epubAuditService } from '../epub/epub-audit.service';
 import { EPUB_CONFORMANCE_CLAIM, EpubStampError, stampAccessibilityClaim } from './epub-accessibility-stamp';
 import { storeEpubFile } from './epub-build.service';
+import { publicationReleaseProblems } from './epub-publication.service';
 
 export interface EpubReleaseChecklist {
   /** The Ace report of the built EPUB was reviewed. */
@@ -111,6 +114,7 @@ const releaseSelect = {
   id: true, type: true, tenantId: true, userId: true, produceAccessibleEpub: true, epubIsbn: true,
   epubReleasedById: true, epubReleasedAt: true, epubReleaseCertificationId: true, epubReleasedIsbn: true,
   epubReleaseChecklist: true, epubReleasedFileId: true, epubReleasedSha256: true,
+  epubPublicationConfirmedAt: true, epubHazardsConfirmedAt: true,
 } as const;
 
 type ReleaseJob = Prisma.JobGetPayload<{ select: typeof releaseSelect }>;
@@ -166,6 +170,7 @@ async function releaseProblems(
       message: 'An admin must set the certifying organisation in the tenant settings before an EPUB can be released (it is written into the EPUB as a11y:certifiedBy).',
     });
   }
+  problems.push(...publicationReleaseProblems(job));
   if (active) {
     const build = await buildStatus.getBuildStatus(job.id, active.id);
     if (!build) {

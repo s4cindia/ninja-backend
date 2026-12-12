@@ -66,6 +66,8 @@ export interface SynthPdf {
   xmpTitle?: string;
   /** XMP xmpMM ids, written as attributes of rdf:Description (or as elements). */
   xmpIds?: { documentId?: string; instanceId?: string; asElements?: boolean };
+  /** XMP dc:creator entries (an rdf:Seq). */
+  xmpCreators?: string[];
   /** PageLabels ranges: start page index, style (D, r, R, a, A), optional prefix and start number. */
   pageLabels?: { start: number; style?: string; prefix?: string; st?: number }[];
   outline?: SynthOutline[];
@@ -157,12 +159,13 @@ export async function buildTaggedPdf(spec: SynthPdf): Promise<Uint8Array> {
   if (spec.lang) catalog.set(PDFName.of('Lang'), PDFString.of(spec.lang));
   if (spec.title) doc.setTitle(spec.title);
 
-  if (spec.xmpTitle || spec.xmpIds) {
+  if (spec.xmpTitle || spec.xmpIds || spec.xmpCreators) {
     const ids = spec.xmpIds ?? {};
     const idList: [string, string | undefined][] = [['DocumentID', ids.documentId], ['InstanceID', ids.instanceId]];
     const idAttrs = ids.asElements ? '' : idList.filter(([, v]) => v).map(([k, v]) => ` xmpMM:${k}="${v}"`).join('');
     const idElements = ids.asElements ? idList.filter(([, v]) => v).map(([k, v]) => `<xmpMM:${k}>${v}</xmpMM:${k}>`).join('') : '';
-    const title = spec.xmpTitle ? `<dc:title><rdf:Alt><rdf:li xml:lang="x-default">${spec.xmpTitle}</rdf:li></rdf:Alt></dc:title>` : '';
+    const title = (spec.xmpTitle ? `<dc:title><rdf:Alt><rdf:li xml:lang="x-default">${spec.xmpTitle}</rdf:li></rdf:Alt></dc:title>` : '')
+      + (spec.xmpCreators ? `<dc:creator><rdf:Seq>${spec.xmpCreators.map((c) => `<rdf:li>${c}</rdf:li>`).join('')}</rdf:Seq></dc:creator>` : '');
     const xmp = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"${idAttrs}>${title}${idElements}</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>`;
     const stream = doc.context.stream(xmp, { Type: 'Metadata', Subtype: 'XML' });
     catalog.set(PDFName.of('Metadata'), doc.context.register(stream));

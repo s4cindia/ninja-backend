@@ -106,6 +106,8 @@ const aiRemediationConfigUpdateSchema = z.object({
   // stamped into a released EPUB. Required for release; blank clears it.
   epubCertifyingOrganisation: z.string().trim().max(200).nullable().optional().transform((v) => (v === '' ? null : v)),
   epubCertifierCredential: z.string().trim().max(200).nullable().optional().transform((v) => (v === '' ? null : v)),
+  // Publisher prefilled (dc:publisher) on this tenant's EPUBs; per-job override. Blank clears it.
+  epubDefaultPublisher: z.string().trim().max(200).nullable().optional().transform((v) => (v === '' ? null : v)),
 }).strict();
 
 const workflowConfigUpdateSchema = z.object({

@@ -42,7 +42,9 @@ import { BookModelError, buildBookModel } from './pdf-to-book-model';
 import { collectImageRefs, extractFigureImages } from './figure-images';
 import { EpubWriterError, writeEpub } from './epub-writer';
 import { readTaggedPdfTreeInThread, TreeReaderThreadError } from './tree-reader-thread';
-import { isValidIsbn13 } from './epub-settings';
+import { effectivePrintIsbn, isValidIsbn13 } from './epub-settings';
+import { normaliseCreators } from './epub-publication.service';
+import { getEffectiveAiRemediationConfig } from '../pdf/ai-remediation-tenant-config.service';
 import { epubFromPdfConfig } from '../../config/epub-from-pdf.config';
 import type { EpubConverter, EpubGenerationRequest } from './epub-generation.service';
 
@@ -233,8 +235,9 @@ async function finish(
  * checklist shows; with neither, the writer warns PAGE_SOURCE_MISSING.
  * Release is not blocked either way.
  */
-export function pageBreakSourceFor(model: BookModel): { source: string | null; issue: ConversionIssue | null } {
+export function pageBreakSourceFor(model: BookModel, printIsbn: string | null = null): { source: string | null; issue: ConversionIssue | null } {
   if (model.report.stats.pageBreaks.markers === 0) return { source: null, issue: null };
+  if (printIsbn && isValidIsbn13(printIsbn)) return { source: `urn:isbn:${printIsbn}`, issue: null };
   const id = model.source.documentId?.trim();
   if (!id) return { source: null, issue: null };
   return {
@@ -244,6 +247,20 @@ export function pageBreakSourceFor(model: BookModel): { source: string | null; i
       message: 'The page list names the PDF\'s document id as the source of its page numbers; the print edition\'s ISBN is not set.',
     },
   };
+}
+
+/**
+ * dc:creator and dc:publisher for a build (Q3): the job's values, else the
+ * PDF's XMP dc:creator and the tenant's default publisher. Release, not the
+ * build, waits for them to be confirmed.
+ */
+export async function publicationFor(
+  job: { tenantId: string; epubCreators: unknown; epubPublisher: string | null },
+  model: BookModel,
+): Promise<{ creators: string[]; publisher: string | null }> {
+  const own = Array.isArray(job.epubCreators) && job.epubCreators.every((c) => typeof c === 'string') ? job.epubCreators as string[] : null;
+  const publisher = job.epubPublisher ?? ((await getEffectiveAiRemediationConfig(job.tenantId)).epubDefaultPublisher?.trim() || null);
+  return { creators: normaliseCreators(own ?? model.source.creators), publisher };
 }
 
 /** A UUID derived from the PDF job id, so every rebuild of one job keeps the same placeholder identifier. */
@@ -311,7 +328,10 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
   try {
     const pdfJob = await prisma.job.findUniqueOrThrow({
       where: { id: build.pdfJobId },
-      select: { id: true, tenantId: true, userId: true, productId: true, assignedById: true, assignedAt: true, input: true, output: true, epubIsbn: true },
+      select: {
+        id: true, tenantId: true, userId: true, productId: true, assignedById: true, assignedAt: true, input: true, output: true,
+        epubIsbn: true, printIsbn: true, product: { select: { isbn: true } }, epubCreators: true, epubPublisher: true,
+      },
     });
 
     // ── reading ──
@@ -334,6 +354,8 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
     // ── model ──
     const model = await runStage('model', () => buildBookModel(tree));
     extra.model = model.report.stats;
+    // The PDF's XMP creators: the prefill GET /epub-metadata offers (PR E).
+    extra.source = { xmpCreators: model.source.creators };
     addIssues(model.report.issues, 'CONVERSION_ERRORS');
 
     // ── images ──
@@ -343,13 +365,18 @@ export async function runEpubBuild(buildId: string): Promise<EpubBuildStatus> {
 
     // ── writing ──
     const epubPath = path.join(workDir, 'book.epub');
-    const pageSource = pageBreakSourceFor(model);
+    const printIsbn = effectivePrintIsbn(pdfJob.printIsbn, pdfJob.product?.isbn, pdfJob.epubIsbn);
+    const pageSource = pageBreakSourceFor(model, printIsbn.isbn);
     if (pageSource.issue) issues.push(pageSource.issue);
+    const publication = await publicationFor(pdfJob, model);
+    extra.publication = { creators: publication.creators.length, publisher: !!publication.publisher, printIsbnSource: printIsbn.source };
     const written = await runStage('writing', () =>
       writeEpub(model, images.assets, {
         isbn: epubIsbnDigits(pdfJob.epubIsbn),
         placeholderUuid: placeholderUuidFor(pdfJob.id),
         pageBreakSource: pageSource.source,
+        creators: publication.creators,
+        publisher: publication.publisher,
       }, epubPath),
     );
     extra.epub = {
