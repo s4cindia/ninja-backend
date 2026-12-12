@@ -96,6 +96,7 @@ export function inlinesToXhtml(inlines: Inline[], ctx: XhtmlContext): string {
     switch (i.kind) {
       case 'text': out += xmlText(i.text); break;
       case 'pagebreak': out += ctx.pageBreak(i.pageIndex, false); break;
+      case 'break': out += '<br />'; break;
       case 'noteref': {
         const inner = inlinesToXhtml(i.children, ctx);
         const target = i.note !== null ? ctx.noteRef(i.ref, i.note) : null;

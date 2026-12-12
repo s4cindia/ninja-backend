@@ -12,12 +12,17 @@
  *   L/LI/Lbl/LBody     list (ordered from /ListNumbering, else the labels; nesting kept)
  *   Table/THead/TBody/TFoot/TR/TH/TD  table (Scope, Headers, RowSpan, ColSpan, Summary)
  *   Figure, Formula    figure with the certified alt; its text is replaced by the alt
- *   Caption            the neighbouring figure's or table's caption
+ *   Caption            the neighbouring figure's or table's caption (a table's
+ *                      caption after its rows is its note, e.g. a source); a
+ *                      short, entirely bold P alone with a Table in its group
+ *                      is that table's title (inferTableTitle, reported)
  *   Link               a link to a URI or an internal page
  *   BlockQuote, Aside  blockquote, sidebar aside
  *   Note, FENote       note aside after its paragraph; linked to its Reference
  *                      (Phase 2, PR D: book-model-notes.ts)
- *   TOC/TOCI           dropped: the nav is generated from the headings
+ *   TOC/TOCI           dropped: the nav is generated from the headings; with
+ *                      them, the heading and short labels that only introduce
+ *                      them (printedListLeftovers), so no empty section is left
  *   Artifact, Form, Annot  dropped
  *   Span/Em/Strong/Quote/Code/Reference/...  inline; Em/Strong and bold or italic
  *                      fonts become em/strong
@@ -36,10 +41,10 @@
  */
 
 import type {
-  AsideBlock, Block, BookModel, ConversionIssue, ConversionStats, FigureBlock, HeadingBlock, HeadingLevel, ImageRef,
+  AsideBlock, Block, BookModel, ConversionIssue, ConversionStats, FigureBlock, HeadingBlock, HeadingLevel, ImageRef, Inline,
   IssueSeverity, LinkTarget, ListBlock, ListItem, ListNumbering, ParaBlock, TableBlock, TableCell, TableRow,
 } from './book-model';
-import { assembleInlines, type InlineToken, type Wrapper } from './book-model-inlines';
+import { assembleInlines, inlineText, type InlineToken, type Wrapper } from './book-model-inlines';
 import { DEFAULT_MAX_DIVISION_CHARS, splitIntoDivisions } from './book-model-divisions';
 import { classifyDivisions } from './book-model-semantics';
 import { placePageBreaks } from './book-model-pagebreaks';
@@ -123,6 +128,8 @@ interface Ctx {
   imageSeq: number;
   headingSeq: number;
   captions: WeakSet<Block>;
+  /** Tables whose caption came after their rows: a note (e.g. a source), not a title. */
+  noteCaptions: WeakSet<TableBlock>;
   yieldMaybe: () => Promise<void>;
   /** Reference elements and notes by their number (Phase 2, PR D). */
   references: Map<number, ReferenceSource>;
@@ -195,6 +202,92 @@ function contentChars(node: TreeNode): number {
   if (node.kind === 'content') return node.runs.reduce((n, r) => n + visibleChars(r.text), 0);
   if (node.kind === 'element') return node.children.reduce((n, c) => n + contentChars(c), 0);
   return 0;
+}
+
+// ─── Printed lists (TOC) and what only introduces them ───────────────────
+
+/** Longest text (visible characters) a paragraph right before a TOC can have and still be its label. */
+const TOC_LABEL_MAX_CHARS = 40;
+const HEADING_ROLES = new Set(['H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const isElement = (n: TreeNode | undefined, ...roles: string[]): n is TreeElement =>
+  n !== undefined && n.kind === 'element' && (roles.length === 0 || roles.includes(n.role));
+/** Siblings that read as nothing: dropped elements (artifacts...) and empty content. */
+const isSilent = (n: TreeNode) =>
+  n.kind === 'object' || (n.kind === 'content' && contentChars(n) === 0) || (n.kind === 'element' && n.role !== 'TOC' && DROPPED.has(n.role));
+
+const emptiedGroups = new WeakMap<TreeElement, boolean>();
+
+/**
+ * A grouping element left with nothing once its printed lists are dropped:
+ * it holds at least one TOC, and everything else in it is a leftover
+ * (printedListLeftovers) or reads as nothing.
+ */
+function emptiedByTocDrop(n: TreeNode): boolean {
+  if (!isElement(n)) return false;
+  if (n.role === 'TOC') return true;
+  if (!GROUPING.has(n.role) || n.role === 'Index') return false;
+  const known = emptiedGroups.get(n);
+  if (known !== undefined) return known;
+  const leftovers = printedListLeftovers(n.children);
+  const emptied = n.children.some(emptiedByTocDrop)
+    && n.children.every((c) => isSilent(c) || emptiedByTocDrop(c) || (isElement(c) && leftovers.has(c)));
+  emptiedGroups.set(n, emptied);
+  return emptied;
+}
+
+/**
+ * Among siblings, what only introduces a printed list that is dropped (TOC,
+ * e.g. a printed contents or list of figures): a short P label right before
+ * a TOC, and a heading whose section (up to the next heading) holds nothing
+ * but TOCs, their labels and groups emptied by them. Dropped with the TOC,
+ * so neither the body nor the generated nav keeps an empty section.
+ */
+function printedListLeftovers(nodes: TreeNode[]): Set<TreeElement> {
+  const out = new Set<TreeElement>();
+  if (!nodes.some(emptiedByTocDrop)) return out;
+  const nextSpoken = (i: number): TreeNode | undefined => {
+    for (let j = i + 1; j < nodes.length; j++) if (!isSilent(nodes[j])) return nodes[j];
+    return undefined;
+  };
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (isElement(n, 'P') && contentChars(n) <= TOC_LABEL_MAX_CHARS && !n.children.some((c) => isElement(c) && BLOCK.has(c.role))) {
+      if (isElement(nextSpoken(i), 'TOC')) out.add(n);
+    }
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (!isElement(n) || !HEADING_ROLES.has(n.role)) continue;
+    let lists = 0;
+    let onlyLists = true;
+    for (let j = i + 1; j < nodes.length; j++) {
+      const s = nodes[j];
+      if (isElement(s) && HEADING_ROLES.has(s.role)) break;
+      if (isSilent(s) || (isElement(s) && out.has(s))) continue;
+      if (emptiedByTocDrop(s)) { lists++; continue; }
+      onlyLists = false;
+      break;
+    }
+    if (onlyLists && lists > 0) out.add(n);
+  }
+  return out;
+}
+
+// ─── Table titles tagged P ───────────────────────────────────────────────
+
+/** Longest text (visible characters) a bold paragraph before a table can have and still be its title. */
+const TABLE_TITLE_MAX_CHARS = 150;
+
+/** Every visible character is bold (strong), and there is at least one. */
+function entirelyBold(inlines: Inline[]): boolean {
+  let visible = 0;
+  const plain = (xs: Inline[]): boolean => xs.every((x) => {
+    if (x.kind === 'strong') { visible += visibleChars(inlineText(x.children)); return true; }
+    if (x.kind === 'text') return visibleChars(x.text) === 0;
+    if (x.kind === 'pagebreak' || x.kind === 'break') return true;
+    return plain(x.children);
+  });
+  return plain(inlines) && visible > 0;
 }
 
 /** Collects every source ID (for forward /Headers references) and counts the tagged text. */
@@ -292,7 +385,13 @@ class Converter {
 
   /** Converts a list of nodes into `flow`, which owns any loose inline content. */
   async walkFlow(nodes: TreeNode[], env: Env, flow: Flow, state: InlineState = PLAIN): Promise<void> {
+    const leftovers = printedListLeftovers(nodes);
     for (const node of nodes) {
+      if (node.kind === 'element' && leftovers.has(node)) {
+        this.ctx.dropped += contentChars(node);
+        report(this.ctx, 'TOC_LEFTOVERS_DROPPED', 'info', 'Headings and labels that only introduced a dropped printed table of contents or list (of figures, tables...) were dropped with it, so the EPUB has no empty section for them.', where(node));
+        continue;
+      }
       if (node.kind === 'content') {
         this.pushContent(node, flow, state);
       } else if (node.kind === 'element') {
@@ -458,6 +557,7 @@ class Converter {
       const sectEnv = SECTIONING.has(role) ? { ...groupEnv, sectDepth: groupEnv.sectDepth + 1 } : groupEnv;
       await this.walkFlow(el.children, sectEnv, inner);
       const blocks = this.finish(inner);
+      this.inferTableTitle(el, blocks);
       // A grouping element's own language applies to every block in it.
       if (lang) for (const b of blocks) if (b.lang === null) b.lang = lang;
       return blocks;
@@ -644,8 +744,13 @@ class Converter {
       switch (child.role) {
         case 'Caption': {
           const [caption] = await this.paragraph(child, childEnv, 'para', undefined, true);
-          if (caption && caption.kind === 'para' && !table.caption) table.caption = caption.inlines;
-          else if (caption) after.push(caption);
+          if (caption && caption.kind === 'para' && !table.caption) {
+            table.caption = caption.inlines;
+            // After the rows, it is the table's note (a source, say), not its title.
+            if (table.head.length + table.body.length + table.foot.length > 0) this.ctx.noteCaptions.add(table);
+          } else if (caption) {
+            after.push(caption);
+          }
           break;
         }
         case 'THead': table.head.push(...(await rowsOf(child))); break;
@@ -746,9 +851,32 @@ class Converter {
   }
 
   /**
+   * A table title tagged P, not Caption: in a grouping element that holds
+   * just a P and then a Table, a short, entirely bold P is the table's
+   * title. It becomes the caption, with a note caption (one after the rows)
+   * kept after it on its own line. Not when the table already has a title.
+   */
+  private inferTableTitle(el: TreeElement, blocks: Block[]): void {
+    const kids = el.children.filter((c) => !isSilent(c));
+    if (kids.length !== 2 || !isElement(kids[0], 'P') || !isElement(kids[1], 'Table')) return;
+    const [title, table] = blocks;
+    if (title?.kind !== 'para' || this.ctx.captions.has(title) || table?.kind !== 'table') return;
+    if (table.caption && !this.ctx.noteCaptions.has(table)) return;
+    if (visibleChars(inlineText(title.inlines)) > TABLE_TITLE_MAX_CHARS || !entirelyBold(title.inlines)) return;
+    // The caption is styled bold already; the title's own strong would only repeat it.
+    const inlines = title.inlines.flatMap((x): Inline[] => (x.kind === 'strong' ? x.children : [x]));
+    table.caption = table.caption ? [...inlines, { kind: 'break', children: [] }, ...table.caption] : inlines;
+    this.ctx.noteCaptions.delete(table);
+    blocks.splice(0, 1);
+    report(this.ctx, 'TABLE_TITLE_INFERRED', 'info', 'Table titles inferred from bold paragraphs: a short, entirely bold paragraph alone with a table in its section (tagged P, not Caption) became the table\'s caption.', title.pageIndex !== null ? `page ${title.pageIndex + 1}` : undefined);
+  }
+
+  /**
    * A Caption beside (not inside) a figure or table belongs to it: the
    * figure before it, else the table or figure after it, else the table
-   * before it. Unattached captions stay paragraphs, reported.
+   * before it (as its note). A caption left over stays a paragraph; a
+   * grouping element further up may still attach it, so only the ones
+   * left at the end are reported (reportUnattachedCaptions).
    */
   private attachCaptions(blocks: Block[]): Block[] {
     const out: Block[] = [];
@@ -761,12 +889,27 @@ class Converter {
       const target = free(prev, 'figure') ?? free(next, 'table') ?? free(next, 'figure') ?? free(prev, 'table');
       if (target) {
         target.caption = b.inlines;
+        if (target.kind === 'table' && target === prev) this.ctx.noteCaptions.add(target);
       } else {
-        report(this.ctx, 'CAPTION_UNATTACHED', 'warning', 'Captions with no figure or table next to them were kept as paragraphs.', b.pageIndex !== null ? `page ${b.pageIndex + 1}` : undefined);
         out.push(b);
       }
     }
     return out;
+  }
+}
+
+/** Captions still paragraphs once the whole tree is converted: no figure or table took them. */
+function reportUnattachedCaptions(blocks: Block[], ctx: Ctx): void {
+  for (const b of blocks) {
+    if (b.kind === 'para' && ctx.captions.has(b)) {
+      report(ctx, 'CAPTION_UNATTACHED', 'warning', 'Captions with no figure or table next to them were kept as paragraphs.', b.pageIndex !== null ? `page ${b.pageIndex + 1}` : undefined);
+    }
+    switch (b.kind) {
+      case 'list': for (const it of b.items) reportUnattachedCaptions(it.blocks, ctx); break;
+      case 'table': for (const r of [...b.head, ...b.body, ...b.foot]) for (const c of r.cells) reportUnattachedCaptions(c.blocks, ctx); break;
+      case 'aside': case 'blockquote': reportUnattachedCaptions(b.blocks, ctx); break;
+      default: break;
+    }
   }
 }
 
@@ -820,6 +963,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
     imageSeq: 0,
     headingSeq: 0,
     captions: new WeakSet(),
+    noteCaptions: new WeakSet(),
     yieldMaybe: createYielder(YIELD_EVERY_ELEMENTS),
     references: new Map(),
     notes: new Map(),
@@ -838,6 +982,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
   });
   await converter.walkFlow(tree.root, env, flow);
   const blocks = converter.finish(flow);
+  reportUnattachedCaptions(blocks, ctx);
 
   if (blocks.length === 0) {
     throw new BookModelError('NO_CONTENT', 'The PDF\'s structure tree holds no convertible content (no text, figures or tables).');
