@@ -12,6 +12,7 @@ vi.mock('../../../src/controllers/acrobat-report.controller', () => ({ acrobatRe
 vi.mock('../../../src/controllers/certification.controller', () => ({ certificationController: {} }));
 vi.mock('../../../src/controllers/epub-generation.controller', () => ({ epubGenerationController: {} }));
 vi.mock('../../../src/controllers/epub-release.controller', () => ({ epubReleaseController: {} }));
+vi.mock('../../../src/controllers/epub-publication.controller', () => ({ epubPublicationController: {} }));
 vi.mock('../../../src/controllers/pdf-auto-mode.controller', () => ({
   pdfAutoModeController: new Proxy({}, { get: () => () => undefined }),
 }));
@@ -27,6 +28,7 @@ import pdfAutoModeRoutes from '../../../src/routes/pdf-auto-mode.routes';
 import certificationRoutes from '../../../src/routes/certification.routes';
 import epubGenerationRoutes from '../../../src/routes/epub-generation.routes';
 import epubReleaseRoutes from '../../../src/routes/epub-release.routes';
+import epubPublicationRoutes from '../../../src/routes/epub-publication.routes';
 
 interface Layer { route?: { path: string; methods: Record<string, boolean>; stack: { handle: unknown }[] } }
 
@@ -55,6 +57,7 @@ describe('EPUB-from-PDF route authorization', () => {
     [epubGenerationRoutes, 'post', '/:jobId/epub-generation'],
     [epubReleaseRoutes, 'post', '/:jobId/epub-release'],
     [epubReleaseRoutes, 'post', '/:jobId/epub-release/withdraw'],
+    [epubPublicationRoutes, 'put', '/:jobId/epub-metadata'],
   ] as const)('%#: %s %s accepts the owner\'s Team Leader', (router, method, path) => {
     expect(authFor(router as unknown as Router, method, path)).toBe(authorizeJobForTeamLeaderAction);
   });
@@ -73,6 +76,8 @@ describe('EPUB-from-PDF route authorization', () => {
     [certificationRoutes, 'get', '/:jobId/certification'],
     [epubGenerationRoutes, 'get', '/:jobId/epub-generation'],
     [epubReleaseRoutes, 'get', '/:jobId/epub-release'],
+    [epubPublicationRoutes, 'get', '/:jobId/epub-metadata'],
+    [epubPublicationRoutes, 'get', '/:jobId/epub-build'],
   ] as const)('%#: %s %s is a team-review read', (router, method, path) => {
     expect(authFor(router as unknown as Router, method, path)).toBe(authorizeJobForReview);
   });

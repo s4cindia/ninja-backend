@@ -7,6 +7,7 @@
  * test under "job-native (no trial) path" below).
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { SYNTHETIC_ISBN_A, SYNTHETIC_ISBN_A_HYPHENATED, SYNTHETIC_ISBN_B, SYNTHETIC_ISBN_B_HYPHENATED, withWrongCheckDigit } from '../fixtures/synthetic-isbn';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Request, Response } from 'express';
 
@@ -1056,17 +1057,53 @@ describe('PdfAutoModeController', () => {
       expect(prisma.job.update).toHaveBeenCalledWith({
         where: { id: 'job-1' },
         data: { produceAccessibleEpub: true, epubIsbn: '9780306406157' },
-        select: { produceAccessibleEpub: true, epubIsbn: true },
+        select: { produceAccessibleEpub: true, epubIsbn: true, printIsbn: true, product: { select: { isbn: true } } },
       });
       expect(res.json).toHaveBeenCalledWith({
         success: true,
         data: {
           produceAccessibleEpub: { override: true, tenantDefault: false, effective: true },
           epubIsbn: '9780306406157',
+          printIsbn: { override: undefined, effective: { isbn: null, source: null } },
         },
       });
       // Switched on: an already-certified job starts its EPUB build (Q3).
       expect(requestEpubGenerationSafely).toHaveBeenCalledWith('job-1', 'flag-enabled', 'user-1');
+    });
+
+    it('stores a normalised print ISBN and reports the effective one (PR E)', async () => {
+      vi.mocked(prisma.job.update).mockResolvedValue({ produceAccessibleEpub: null, epubIsbn: null, printIsbn: SYNTHETIC_ISBN_B, product: null } as any);
+      const res = makeRes();
+      await pdfAutoModeController.updateJobEpubSettings(
+        makeReq({ job: pdfJob as any, body: { printIsbn: `ISBN ${SYNTHETIC_ISBN_B_HYPHENATED}` } as any }),
+        res,
+        next,
+      );
+      expect(vi.mocked(prisma.job.update).mock.calls[0][0]).toMatchObject({ data: { printIsbn: SYNTHETIC_ISBN_B } });
+      expect(vi.mocked(res.json).mock.calls[0][0].data.printIsbn).toEqual({ override: SYNTHETIC_ISBN_B, effective: { isbn: SYNTHETIC_ISBN_B, source: 'job' } });
+      expect(requestEpubGenerationSafely).not.toHaveBeenCalled();
+    });
+
+    it('falls back to the linked Product\'s ISBN when no print ISBN is set', async () => {
+      vi.mocked(prisma.job.update).mockResolvedValue({ produceAccessibleEpub: null, epubIsbn: null, printIsbn: null, product: { isbn: SYNTHETIC_ISBN_A_HYPHENATED } } as any);
+      const res = makeRes();
+      await pdfAutoModeController.updateJobEpubSettings(makeReq({ job: pdfJob as any, body: { printIsbn: null } as any }), res, next);
+      expect(vi.mocked(prisma.job.update).mock.calls[0][0]).toMatchObject({ data: { printIsbn: null } });
+      expect(vi.mocked(res.json).mock.calls[0][0].data.printIsbn.effective).toEqual({ isbn: SYNTHETIC_ISBN_A, source: 'product' });
+    });
+
+    it('rejects an invalid print ISBN, and one equal to the EPUB ISBN', async () => {
+      await pdfAutoModeController.updateJobEpubSettings(makeReq({ job: pdfJob as any, body: { printIsbn: withWrongCheckDigit(SYNTHETIC_ISBN_B) } as any }), makeRes(), next);
+      expect(next).toHaveBeenLastCalledWith(expect.objectContaining({ statusCode: 400, code: 'INVALID_PRINT_ISBN' }));
+      await pdfAutoModeController.updateJobEpubSettings(
+        makeReq({ job: { ...pdfJob, epubIsbn: SYNTHETIC_ISBN_A } as any, body: { printIsbn: SYNTHETIC_ISBN_A_HYPHENATED } as any }), makeRes(), next,
+      );
+      expect(next).toHaveBeenLastCalledWith(expect.objectContaining({ statusCode: 400, code: 'PRINT_ISBN_IS_EPUB_ISBN' }));
+      await pdfAutoModeController.updateJobEpubSettings(
+        makeReq({ job: { ...pdfJob, printIsbn: SYNTHETIC_ISBN_B } as any, body: { epubIsbn: SYNTHETIC_ISBN_B } as any }), makeRes(), next,
+      );
+      expect(next).toHaveBeenLastCalledWith(expect.objectContaining({ code: 'PRINT_ISBN_IS_EPUB_ISBN' }));
+      expect(prisma.job.update).not.toHaveBeenCalled();
     });
 
     it('does not request a build when the flag ends up off, or when only the ISBN changes', async () => {

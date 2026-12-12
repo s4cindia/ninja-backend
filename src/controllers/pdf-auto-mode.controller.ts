@@ -47,7 +47,7 @@ import { getEffectiveAiRemediationConfig } from '../services/pdf/ai-remediation-
 import { estimateBudgetForJob } from '../services/pdf/auto-mode-budget-estimate.service';
 import { remediationCycleLockService, STALE_LOCK_MS } from '../services/pdf/remediation-cycle-lock.service';
 import type { StartAutoModeBody, UpdateJobSettingsBody, UpdateJobEpubSettingsBody } from '../schemas/pdf-auto-mode.schemas';
-import { resolveProduceAccessibleEpub, parseEpubIsbnField } from '../services/epub-from-pdf/epub-settings';
+import { resolveProduceAccessibleEpub, parseEpubIsbnField, parsePrintIsbnField, effectivePrintIsbn } from '../services/epub-from-pdf/epub-settings';
 import { requestEpubGenerationSafely } from '../services/epub-from-pdf/epub-generation.service';
 
 /**
@@ -644,6 +644,13 @@ export class PdfAutoModeController {
       }
       const body = (req.body ?? {}) as UpdateJobEpubSettingsBody;
       const epubIsbn = parseEpubIsbnField(body.epubIsbn);
+      const printIsbn = parsePrintIsbnField(body.printIsbn);
+      // The print and EPUB editions never share an ISBN.
+      const nextEpub = epubIsbn !== undefined ? epubIsbn : req.job!.epubIsbn;
+      const nextPrint = printIsbn !== undefined ? printIsbn : req.job!.printIsbn;
+      if ((epubIsbn !== undefined || printIsbn !== undefined) && nextEpub && nextEpub === nextPrint) {
+        throw AppError.badRequest("The print ISBN can't be the EPUB edition's ISBN", 'PRINT_ISBN_IS_EPUB_ISBN');
+      }
 
       const [job, aiRemediationConfig] = await Promise.all([
         prisma.job.update({
@@ -651,8 +658,9 @@ export class PdfAutoModeController {
           data: {
             ...(body.produceAccessibleEpub !== undefined && { produceAccessibleEpub: body.produceAccessibleEpub }),
             ...(epubIsbn !== undefined && { epubIsbn }),
+            ...(printIsbn !== undefined && { printIsbn }),
           },
-          select: { produceAccessibleEpub: true, epubIsbn: true },
+          select: { produceAccessibleEpub: true, epubIsbn: true, printIsbn: true, product: { select: { isbn: true } } },
         }),
         getEffectiveAiRemediationConfig(req.job!.tenantId),
       ]);
@@ -672,6 +680,7 @@ export class PdfAutoModeController {
             effective,
           },
           epubIsbn: job.epubIsbn,
+          printIsbn: { override: job.printIsbn, effective: effectivePrintIsbn(job.printIsbn, job.product?.isbn, job.epubIsbn) },
         },
       });
     } catch (error) {

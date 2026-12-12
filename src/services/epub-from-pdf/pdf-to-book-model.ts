@@ -929,7 +929,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
   return {
     metadata: { title, language },
     divisions,
-    source: { pageCount: tree.pageCount, pageLabels: tree.pageLabels, outline: tree.outline, documentId: tree.xmpDocumentId },
+    source: { pageCount: tree.pageCount, pageLabels: tree.pageLabels, outline: tree.outline, documentId: tree.xmpDocumentId, creators: tree.xmpCreators },
     report: { stats, issues },
   };
 }

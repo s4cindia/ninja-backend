@@ -155,6 +155,8 @@ export interface TaggedPdfTree {
   xmpTitle: string | null;
   /** XMP xmpMM:DocumentID (else InstanceID), or null. */
   xmpDocumentId: string | null;
+  /** XMP dc:creator entries, in order (empty when unset). Prefills the EPUB's creators. */
+  xmpCreators: string[];
   /** Printed page labels by page index, or null when the PDF defines none. */
   pageLabels: string[] | null;
   outline: OutlineEntry[];
@@ -238,6 +240,13 @@ function readXmp(catalog: PDFDict): string | null {
 function readXmpTitle(xml: string | null): string | null {
   const m = xml ? /<dc:title>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/i.exec(xml) : null;
   return m ? unescapeXml(m[1]) || null : null;
+}
+
+/** XMP dc:creator: every rdf:li of its Seq/Bag, non-empty and in order. */
+function readXmpCreators(xml: string | null): string[] {
+  const block = xml ? /<dc:creator>([\s\S]*?)<\/dc:creator>/i.exec(xml) : null;
+  if (!block) return [];
+  return [...block[1].matchAll(/<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/gi)].map((m) => unescapeXml(m[1])).filter((c) => c.length > 0);
 }
 
 /** xmpMM:DocumentID, else xmpMM:InstanceID; written as an attribute or as an element. */
@@ -666,6 +675,7 @@ export async function readTaggedPdfTree(bytes: Uint8Array): Promise<TaggedPdfTre
       infoTitle: doc.getTitle() ?? null,
       xmpTitle: readXmpTitle(xmp),
       xmpDocumentId: readXmpDocumentId(xmp),
+      xmpCreators: readXmpCreators(xmp),
       pageLabels: pdfParserService.extractPageLabels(doc, pages.length) ?? null,
       outline: await readOutline(text.outlineRaw, text.getDestination, text.getPageIndex),
       root,

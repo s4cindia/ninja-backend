@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { SYNTHETIC_ISBN_A, SYNTHETIC_ISBN_B, withWrongCheckDigit } from '../../fixtures/synthetic-isbn';
 import { createHash } from 'crypto';
 import JSZip from 'jszip';
 import { buildTaggedPdf, mc } from './fixtures/build-tagged-pdf';
@@ -86,6 +87,11 @@ vi.mock('../../../../src/queues', () => ({
   getEpubBuildQueue: () => ({ add: h.queueAdd, getJob: h.queueGetJob }),
 }));
 vi.mock('../../../../src/services/epub/epub-audit-job.service', () => ({ enqueueEpubAudit: h.enqueueEpubAudit }));
+// The tenant's default publisher (PR E).
+const tenantConfig = vi.hoisted(() => ({ epubDefaultPublisher: null as string | null }));
+vi.mock('../../../../src/services/pdf/ai-remediation-tenant-config.service', () => ({
+  getEffectiveAiRemediationConfig: vi.fn(async () => tenantConfig),
+}));
 
 import {
   startEpubBuild, runEpubBuild, epubBuildConverter, placeholderUuidFor, epubFileNameFor, epubIsbnDigits, pageBreakSourceFor,
@@ -98,9 +104,11 @@ const minutesAgo = (m: number) => new Date(Date.now() - m * 60 * 1000);
 
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-async function bookPdf(options: { lang?: string; emptyAlt?: boolean } = {}): Promise<Uint8Array> {
+async function bookPdf(options: { lang?: string; emptyAlt?: boolean; creators?: string[]; pageLabels?: boolean } = {}): Promise<Uint8Array> {
   return buildTaggedPdf({
     lang: options.lang,
+    ...(options.creators && { xmpCreators: options.creators }),
+    ...(options.pageLabels && { pageLabels: [{ start: 0, style: 'r' as const }], xmpIds: { documentId: 'xmp.did:synthetic-doc' } }),
     title: 'Synthetic Book',
     pages: [mc('H1', 0, 'Chapter One', '{F2}', 720) + mc('P', 1, 'First paragraph of invented text.', '{F1}', 700)],
     tree: [{
@@ -293,6 +301,41 @@ describe('runEpubBuild', () => {
     expect(opf).not.toContain('urn:uuid:');
   }, 60000);
 
+  it('writes creators and publisher (XMP and tenant prefills) and the print ISBN as pageBreakSource (PR E)', async () => {
+    tenantConfig.epubDefaultPublisher = 'Example Press';
+    seed(await bookPdf({ lang: 'en', creators: ['Ada Example', 'Ben Sample'], pageLabels: true }), { printIsbn: SYNTHETIC_ISBN_B });
+    const buildId = await queuedBuild();
+    await runEpubBuild(buildId);
+    const zip = await JSZip.loadAsync(h.uploads[0].buffer);
+    const opf = await zip.file(Object.keys(zip.files).find((f) => f.endsWith('.opf'))!)!.async('string');
+    expect(opf).toContain('<dc:creator id="creator-1">Ada Example</dc:creator>');
+    expect(opf).toContain('<dc:creator id="creator-2">Ben Sample</dc:creator>');
+    expect(opf).toContain('<dc:publisher>Example Press</dc:publisher>');
+    expect(opf).toContain(`<meta property="pageBreakSource">urn:isbn:${SYNTHETIC_ISBN_B}</meta>`);
+    const build = h.db.epubBuild.get(buildId)!;
+    expect((build.issues as { code: string }[]).map((i) => i.code)).not.toContain('PAGE_SOURCE_FROM_PDF_ID');
+    expect(build.stats).toMatchObject({
+      source: { xmpCreators: ['Ada Example', 'Ben Sample'] },
+      publication: { creators: 2, publisher: true, printIsbnSource: 'job' },
+    });
+    tenantConfig.epubDefaultPublisher = null;
+  }, 60000);
+
+  it('prefers the job\'s creators and publisher, and falls back to the PDF id with a warning without a print ISBN', async () => {
+    tenantConfig.epubDefaultPublisher = 'Example Press';
+    seed(await bookPdf({ lang: 'en', creators: ['Ada Example'], pageLabels: true }), { epubCreators: ['Cora Invented'], epubPublisher: 'Other Example House' });
+    const buildId = await queuedBuild();
+    await runEpubBuild(buildId);
+    const zip = await JSZip.loadAsync(h.uploads[0].buffer);
+    const opf = await zip.file(Object.keys(zip.files).find((f) => f.endsWith('.opf'))!)!.async('string');
+    expect(opf).toContain('<dc:creator id="creator-1">Cora Invented</dc:creator>');
+    expect(opf).not.toContain('Ada Example');
+    expect(opf).toContain('<dc:publisher>Other Example House</dc:publisher>');
+    expect(opf).toContain('<meta property="pageBreakSource">xmp.did:synthetic-doc</meta>');
+    expect((h.db.epubBuild.get(buildId)!.issues as { code: string }[]).map((i) => i.code)).toContain('PAGE_SOURCE_FROM_PDF_ID');
+    tenantConfig.epubDefaultPublisher = null;
+  }, 60000);
+
   it('stops before reading when the certification is no longer active', async () => {
     seed(await bookPdf({ lang: 'en' }));
     const buildId = await queuedBuild();
@@ -382,5 +425,9 @@ describe('helpers', () => {
     expect(withId.issue).toMatchObject({ code: 'PAGE_SOURCE_FROM_PDF_ID', severity: 'warning', count: 1 });
     expect(pageBreakSourceFor(modelWith(3, null))).toEqual({ source: null, issue: null });
     expect(pageBreakSourceFor(modelWith(0, 'xmp.did:synthetic-doc'))).toEqual({ source: null, issue: null });
+    // PR E: a print ISBN wins, with no warning; an invalid one is ignored.
+    expect(pageBreakSourceFor(modelWith(3, 'xmp.did:synthetic-doc'), SYNTHETIC_ISBN_A)).toEqual({ source: `urn:isbn:${SYNTHETIC_ISBN_A}`, issue: null });
+    expect(pageBreakSourceFor(modelWith(3, 'xmp.did:synthetic-doc'), withWrongCheckDigit(SYNTHETIC_ISBN_A)).source).toBe('xmp.did:synthetic-doc');
+    expect(pageBreakSourceFor(modelWith(0, null), SYNTHETIC_ISBN_A)).toEqual({ source: null, issue: null });
   });
 });

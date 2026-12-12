@@ -64,6 +64,9 @@ export const DEFAULT_AI_REMEDIATION_CONFIG = {
   // No default: release is blocked until an admin sets the organisation.
   epubCertifyingOrganisation: null as string | null,
   epubCertifierCredential: null as string | null,
+  // EPUB-from-certified-PDF Phase 2 (PR E): dc:publisher prefilled on every
+  // EPUB built for this tenant; a job can override it. No default.
+  epubDefaultPublisher: null as string | null,
 };
 
 /**

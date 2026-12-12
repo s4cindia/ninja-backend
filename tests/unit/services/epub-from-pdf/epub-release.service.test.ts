@@ -67,6 +67,7 @@ function job(over: Record<string, unknown> = {}) {
     produceAccessibleEpub: true, epubIsbn: ISBN,
     epubReleasedById: null, epubReleasedAt: null, epubReleaseCertificationId: null, epubReleasedIsbn: null,
     epubReleaseChecklist: null,
+    epubPublicationConfirmedAt: new Date(0), epubHazardsConfirmedAt: new Date(0),
     ...over,
   };
 }
@@ -224,6 +225,13 @@ describe('releaseEpub', () => {
     given({ jobOver: { produceAccessibleEpub: false, epubIsbn: null }, certifiedById: null });
     expect(await codes(releaseEpub('job-1', LEADER, { checklist: { ...CHECKLIST, epubSpotChecked: false } })))
       .toEqual(['NOT_REQUESTED', 'NOT_CERTIFIED', 'ISBN_MISSING', 'CHECKLIST_INCOMPLETE']);
+  });
+
+  it('needs the creators/publisher and the hazards confirmed (PR E)', async () => {
+    given({ jobOver: { epubPublicationConfirmedAt: null, epubHazardsConfirmedAt: null } });
+    expect(await codes(releaseEpub('job-1', LEADER, { checklist: CHECKLIST }))).toEqual(['PUBLICATION_NOT_CONFIRMED', 'HAZARDS_NOT_CONFIRMED']);
+    given({ jobOver: { epubHazardsConfirmedAt: null } });
+    expect((await getEpubReleaseState('job-1', LEADER)).blockers.map((b) => b.code)).toEqual(['HAZARDS_NOT_CONFIRMED']);
   });
 
   it('needs a built EPUB whose checks passed (none exists in Phase 0)', async () => {

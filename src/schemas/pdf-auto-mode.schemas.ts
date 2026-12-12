@@ -63,9 +63,11 @@ export const updateJobEpubSettingsSchema = {
   body: z.object({
     produceAccessibleEpub: z.boolean().nullable().optional(),
     epubIsbn: z.string().max(40).nullable().optional(),
+    // The print edition's ISBN (pageBreakSource); Phase 2, PR E.
+    printIsbn: z.string().max(40).nullable().optional(),
   }).strict().refine(
-    (b) => b.produceAccessibleEpub !== undefined || b.epubIsbn !== undefined,
-    { message: 'Provide produceAccessibleEpub and/or epubIsbn' },
+    (b) => b.produceAccessibleEpub !== undefined || b.epubIsbn !== undefined || b.printIsbn !== undefined,
+    { message: 'Provide produceAccessibleEpub, epubIsbn and/or printIsbn' },
   ),
 };
 

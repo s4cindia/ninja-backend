@@ -192,6 +192,13 @@ describe('readTaggedPdfTree', () => {
     expect(await read(undefined)).toBeNull();
   });
 
+  it('reads the XMP dc:creator entries in order, unescaped (Phase 2, PR E)', async () => {
+    const read = async (xmpCreators?: string[]) =>
+      (await readTaggedPdfTree(await buildTaggedPdf({ pages: [''], tree: [], ...(xmpCreators && { xmpCreators }), xmpIds: {} }))).xmpCreators;
+    expect(await read(['Ada Example', 'Ben &amp; Sample', ' '])).toEqual(['Ada Example', 'Ben & Sample']);
+    expect(await read()).toEqual([]);
+  });
+
   it('reads each element\'s object key and its /Ref targets (Phase 2, PR D)', async () => {
     const tree = await readTaggedPdfTree(await buildTaggedPdf({
       pages: [mc('Reference', 0, '1') + mc('P', 1, 'Note text')],
