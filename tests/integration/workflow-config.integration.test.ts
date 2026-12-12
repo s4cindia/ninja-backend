@@ -62,7 +62,8 @@ vi.mock('../../src/middleware/auth.middleware', async (importOriginal) => {
 describe('Workflow Configuration Integration Tests', () => {
   const tenantId = 'test-tenant-123';
   const userId = 'test-user-123';
-  const fileId = 'test-file-123';
+  // createJobSchema (src/schemas/job.schemas.ts) requires a UUID.
+  const fileId = 'a1b2c3d4-e5f6-4789-a123-456789abcdef';
   const workflowId = 'test-workflow-123';
 
   beforeEach(() => {
@@ -86,7 +87,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -96,9 +97,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
         })
         .expect(201);
 
@@ -122,7 +123,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -148,9 +149,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
         })
         .expect(201);
 
@@ -174,7 +175,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -200,9 +201,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
           options: {
             workflow: {
               workflowEnabled: true,
@@ -231,7 +232,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -241,9 +242,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
           options: {
             workflow: {
               workflowEnabled: false,
@@ -272,7 +273,7 @@ describe('Workflow Configuration Integration Tests', () => {
       vi.mocked(queueService.createJob).mockResolvedValue('job-123');
       vi.mocked(queueService.getJobStatus).mockResolvedValue({
         id: 'job-123',
-        type: 'EPUB_AUDIT',
+        type: 'EPUB_ACCESSIBILITY',
         status: 'PENDING',
         progress: 0,
         tenantId,
@@ -288,9 +289,9 @@ describe('Workflow Configuration Integration Tests', () => {
       const response = await request(app)
         .post('/api/v1/jobs')
         .send({
-          type: 'EPUB_AUDIT',
+          type: 'EPUB_ACCESSIBILITY',
           fileId,
-          priority: 'NORMAL',
+          priority: 5, // createJobSchema requires a number 0-10
         })
         .expect(201);
 
@@ -325,15 +326,32 @@ describe('Workflow Configuration Integration Tests', () => {
     });
 
     it('should PATCH workflow configuration', async () => {
-      // Mock current settings
-      vi.mocked(prisma.tenant.findUnique).mockResolvedValue({
-        id: tenantId,
-        settings: {
-          workflow: {
-            enabled: false,
+      // The controller fetches current settings once (disabled), persists
+      // the update via prisma.tenant.update, then re-fetches via
+      // getEffectiveConfig -- which calls findUnique again -- to build its
+      // response. A single mockResolvedValue would make that second fetch
+      // return the same (stale, disabled) settings, since this mock has no
+      // real DB behind it to reflect the update. Sequence it instead.
+      vi.mocked(prisma.tenant.findUnique)
+        .mockResolvedValueOnce({
+          id: tenantId,
+          settings: {
+            workflow: {
+              enabled: false,
+            },
           },
-        },
-      } as any);
+        } as any)
+        .mockResolvedValueOnce({
+          id: tenantId,
+          settings: {
+            workflow: {
+              enabled: true,
+              hitlGates: {
+                AWAITING_AI_REVIEW: 60000,
+              },
+            },
+          },
+        } as any);
 
       // Mock update
       vi.mocked(prisma.tenant.update).mockResolvedValue({
@@ -371,8 +389,10 @@ describe('Workflow Configuration Integration Tests', () => {
         })
         .expect(400);
 
+      // error-handler.middleware.ts returns error as an object
+      // ({ message, code, ... }), not a bare string.
       expect(response.body.success).toBe(false);
-      expect(response.body.error).toContain('Invalid workflow configuration');
+      expect(response.body.error.message).toContain('Invalid workflow configuration');
     });
 
     it('should reject negative timeout values', async () => {
