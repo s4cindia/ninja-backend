@@ -37,6 +37,9 @@ describe('findLocators', () => {
     expect(linked('Alpha, 12; see also Beta, 14')).toEqual(['12:arabic']);
     expect(linked('Alpha, 12 (see also Beta)')).toEqual(['12:arabic']);
     expect(linked('Alpha (see Beta)')).toEqual([]);
+    // "See-" in a term is not a cross-reference.
+    expect(linked('See-saw, 12')).toEqual(['12:arabic']);
+    expect(linked('Alpha, 12. See')).toEqual(['12:arabic']);
     expect(linked('Alpha, 12; Beta, 14; 15')).toEqual(['12:arabic', '14:arabic', '15:arabic']);
   });
 });

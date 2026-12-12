@@ -15,7 +15,8 @@
  *   Caption            the neighbouring figure's or table's caption
  *   Link               a link to a URI or an internal page
  *   BlockQuote, Aside  blockquote, sidebar aside
- *   Note, FENote       note aside after its paragraph (note references are Phase 2)
+ *   Note, FENote       note aside after its paragraph; linked to its Reference
+ *                      (Phase 2, PR D: book-model-notes.ts)
  *   TOC/TOCI           dropped: the nav is generated from the headings
  *   Artifact, Form, Annot  dropped
  *   Span/Em/Strong/Quote/Code/Reference/...  inline; Em/Strong and bold or italic
@@ -35,7 +36,7 @@
  */
 
 import type {
-  Block, BookModel, ConversionIssue, ConversionStats, FigureBlock, HeadingBlock, HeadingLevel, ImageRef,
+  AsideBlock, Block, BookModel, ConversionIssue, ConversionStats, FigureBlock, HeadingBlock, HeadingLevel, ImageRef,
   IssueSeverity, LinkTarget, ListBlock, ListItem, ListNumbering, ParaBlock, TableBlock, TableCell, TableRow,
 } from './book-model';
 import { assembleInlines, type InlineToken, type Wrapper } from './book-model-inlines';
@@ -43,6 +44,7 @@ import { DEFAULT_MAX_DIVISION_CHARS, splitIntoDivisions } from './book-model-div
 import { classifyDivisions } from './book-model-semantics';
 import { placePageBreaks } from './book-model-pagebreaks';
 import { linkIndexLocators } from './book-model-index';
+import { linkNotes, type NoteSource, type ReferenceSource } from './book-model-notes';
 import type { TaggedPdfTree, TreeContent, TreeElement, TreeFont, TreeNode, TreeObjectRef } from './tagged-pdf-tree-reader';
 import { createYielder } from '../../utils/event-loop-lag';
 
@@ -122,6 +124,38 @@ interface Ctx {
   headingSeq: number;
   captions: WeakSet<Block>;
   yieldMaybe: () => Promise<void>;
+  /** Reference elements and notes by their number (Phase 2, PR D). */
+  references: Map<number, ReferenceSource>;
+  notes: Map<number, NoteSource>;
+}
+
+/** The first link destination page among an element's descendants. */
+function firstDestPage(el: TreeElement): number | null {
+  for (const c of el.children) {
+    if (c.kind === 'object' && c.destPageIndex !== null) return c.destPageIndex;
+    if (c.kind === 'element') {
+      const p = firstDestPage(c);
+      if (p !== null) return p;
+    }
+  }
+  return null;
+}
+
+/** Plain text of an element (its /ActualText, else its content). */
+function elementText(el: TreeElement): string {
+  if (el.actualText !== null) return el.actualText;
+  return el.children.map((c) => (c.kind === 'element' ? elementText(c) : c.kind === 'content' ? c.runs.map((r) => r.text).join('') : '')).join('');
+}
+
+/** A note's label: its first Lbl, outside any note nested in it. */
+function noteLabel(el: TreeElement): string | null {
+  for (const c of el.children) {
+    if (c.kind !== 'element' || c.role === 'Note' || c.role === 'FENote') continue;
+    if (c.role === 'Lbl') return elementText(c);
+    const inner = noteLabel(c);
+    if (inner !== null) return inner;
+  }
+  return null;
 }
 
 /** What an element inherits from its ancestors. */
@@ -347,6 +381,14 @@ class Converter {
     }
     if (el.expansion) wrappers.push({ kind: 'abbr', key: this.ctx.wrapperKey++, title: el.expansion });
 
+    // A Reference becomes a note reference, unless it sits in a link or another reference.
+    const inLink = state.wrappers.some((w) => w.kind === 'link' || w.kind === 'noteref');
+    if (el.role === 'Reference' && !inLink) {
+      const ref = this.ctx.references.size + 1;
+      this.ctx.references.set(ref, { key: el.key, refs: el.refs, destPageIndex: firstDestPage(el) });
+      wrappers.push({ kind: 'noteref', key: this.ctx.wrapperKey++, ref, note: null });
+    }
+
     let linkObject: TreeObjectRef | undefined;
     if (el.role === 'Link') {
       linkObject = el.children.find((c): c is TreeObjectRef => c.kind === 'object' && (c.uri !== null || c.destPageIndex !== null));
@@ -354,8 +396,11 @@ class Converter {
       if (linkObject?.uri) target = { kind: 'uri', uri: linkObject.uri };
       else if (linkObject && linkObject.destPageIndex !== null) target = { kind: 'page', pageIndex: linkObject.destPageIndex };
       if (target) {
-        wrappers.push({ kind: 'link', key: this.ctx.wrapperKey++, target });
-        this.ctx.links++;
+        // Inside a note reference the link's destination only helps find the note (no link in a link).
+        if (!state.wrappers.some((w) => w.kind === 'noteref')) {
+          wrappers.push({ kind: 'link', key: this.ctx.wrapperKey++, target });
+          this.ctx.links++;
+        }
       } else {
         report(this.ctx, 'LINK_WITHOUT_TARGET', 'warning', 'Link elements with no readable web address or destination were kept as plain text.', where(el));
       }
@@ -493,7 +538,12 @@ class Converter {
     const { lang, env: childEnv } = this.blockLang(el, env);
     const inner = this.containerFlow();
     await this.walkFlow(el.children, childEnv, inner);
-    return { kind: 'aside', role, id: this.idOf(el), pageIndex: el.pageIndex, lang, blocks: this.finish(inner) };
+    const block: AsideBlock = { kind: 'aside', role, id: this.idOf(el), pageIndex: el.pageIndex, lang, blocks: this.finish(inner) };
+    if (role === 'note') {
+      block.note = this.ctx.notes.size + 1;
+      this.ctx.notes.set(block.note, { key: el.key, refs: el.refs, label: noteLabel(el), pageIndex: el.pageIndex });
+    }
+    return block;
   }
 
   private async list(el: TreeElement, env: Env): Promise<Block[]> {
@@ -771,6 +821,8 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
     headingSeq: 0,
     captions: new WeakSet(),
     yieldMaybe: createYielder(YIELD_EVERY_ELEMENTS),
+    references: new Map(),
+    notes: new Map(),
   };
 
   const sourceChars = await prepass(tree, ctx);
@@ -795,6 +847,19 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
   const divisionTypes = classifyDivisions(divisions);
   const pageBreaks = placePageBreaks(divisions, tree.pageLabels);
   const index = linkIndexLocators(divisions, tree.pageLabels);
+  const notes = linkNotes(divisions, ctx.references, ctx.notes);
+  if (notes.unmatchedNotes > 0) {
+    ctx.issues.set('NOTE_UNMATCHED', {
+      severity: 'warning', count: notes.unmatchedNotes, samples: [],
+      message: 'Notes no reference in the text could be matched to were kept as plain notes (role="note"), not linked.',
+    });
+  }
+  if (notes.unmatchedReferences > 0) {
+    ctx.issues.set('NOTE_REFERENCE_UNMATCHED', {
+      severity: 'warning', count: notes.unmatchedReferences, samples: [],
+      message: 'Note references (Reference elements) that matched no note were kept as plain text.',
+    });
+  }
   const unmatched = Object.values(index.unmatched).reduce((n, c) => n + c, 0);
   if (unmatched > 0) {
     ctx.issues.set('INDEX_LOCATORS_UNMATCHED', {
@@ -852,6 +917,7 @@ export async function buildBookModel(tree: TaggedPdfTree, options: BookModelOpti
     divisionTypes,
     pageBreaks,
     index,
+    notes,
     coverage: { sourceChars, convertedChars: ctx.converted, figureChars: ctx.figureChars, droppedChars: ctx.dropped, ratio },
   };
   countBlocks(blocks, stats);

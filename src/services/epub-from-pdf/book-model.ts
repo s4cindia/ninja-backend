@@ -36,6 +36,12 @@ export type Inline =
   /** An abbreviation with its expansion (/E). */
   | { kind: 'abbr'; title: string; children: Inline[] }
   | { kind: 'link'; target: LinkTarget; children: Inline[] }
+  /**
+   * A note reference (a Reference element; Phase 2, PR D). `ref` numbers it
+   * in the book; `note` is the matched note's number (AsideBlock.note), or
+   * null when no note matched (the converter then keeps only its text).
+   */
+  | { kind: 'noteref'; ref: number; note: number | null; children: Inline[] }
   /** Where a printed page starts, inside running text (Phase 2, PR B). The writer gives it its label and id. */
   | { kind: 'pagebreak'; pageIndex: number };
 
@@ -133,9 +139,19 @@ export interface FigureBlock extends BlockBase {
 
 export interface AsideBlock extends BlockBase {
   kind: 'aside';
-  /** sidebar: an Aside element; note: a Note/FENote (note references are Phase 2). */
+  /** sidebar: an Aside element; note: a Note/FENote. */
   role: 'sidebar' | 'note';
   blocks: Block[];
+  /** Notes: their number in the book (Phase 2, PR D). */
+  note?: number;
+  /**
+   * A note a reference links to: a footnote (after its paragraph) or an
+   * endnote (in a run of notes ending its division). Unset: an unmatched
+   * note, written as a plain role="note" aside.
+   */
+  placement?: 'footnote' | 'endnote';
+  /** The first reference to this note (its `ref`), for the backlink. */
+  backlinkRef?: number;
 }
 
 /**
@@ -228,6 +244,19 @@ export interface IndexLinkStats {
   unmatched: Record<string, number>;
 }
 
+export interface NoteStats {
+  /** Note/FENote elements. */
+  notes: number;
+  /** Reference elements. */
+  references: number;
+  /** References linked to a note, by the route that matched: /Ref, a link annotation + label, or the label in the division. */
+  matched: { ref: number; link: number; label: number };
+  unmatchedReferences: number;
+  unmatchedNotes: number;
+  footnotes: number;
+  endnotes: number;
+}
+
 export interface ConversionStats {
   divisions: number;
   /** The heading level chapters were split at, or null (no level occurs more than once). */
@@ -247,6 +276,8 @@ export interface ConversionStats {
   pageBreaks: PageBreakStats;
   /** Index locators linked to pages (Phase 2, PR C). */
   index: IndexLinkStats;
+  /** Note references linked to notes (Phase 2, PR D). */
+  notes: NoteStats;
   coverage: TextCoverage;
 }
 

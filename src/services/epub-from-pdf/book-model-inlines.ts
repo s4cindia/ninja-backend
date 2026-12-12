@@ -34,7 +34,9 @@ import type { Inline, LinkTarget } from './book-model';
 export type Wrapper =
   | { kind: 'span'; key: number; lang: string }
   | { kind: 'abbr'; key: number; title: string }
-  | { kind: 'link'; key: number; target: LinkTarget };
+  | { kind: 'link'; key: number; target: LinkTarget }
+  /** A note reference (Phase 2, PR D): `ref` numbers it; `note` is set when matched. */
+  | { kind: 'noteref'; key: number; ref: number; note: number | null };
 
 export interface TextToken {
   t: 'text';
@@ -212,7 +214,9 @@ function chainOf(tok: TextToken): ChainLink[] {
       ? { kind: 'span', lang: w.lang, children: [] }
       : w.kind === 'abbr'
         ? { kind: 'abbr', title: w.title, children: [] }
-        : { kind: 'link', target: w.target, children: [] }),
+        : w.kind === 'noteref'
+          ? { kind: 'noteref', ref: w.ref, note: w.note, children: [] }
+          : { kind: 'link', target: w.target, children: [] }),
   }));
   if (tok.bold) chain.push({ key: BOLD_KEY, make: () => ({ kind: 'strong', children: [] }) });
   if (tok.italic) chain.push({ key: ITALIC_KEY, make: () => ({ kind: 'em', children: [] }) });
@@ -280,6 +284,7 @@ export function inlinesToTokens(inlines: Inline[], nextKey: () => number): TextT
         case 'span': walk(x.children, bold, italic, [...wrappers, { kind: 'span', key: nextKey(), lang: x.lang }]); break;
         case 'abbr': walk(x.children, bold, italic, [...wrappers, { kind: 'abbr', key: nextKey(), title: x.title }]); break;
         case 'link': walk(x.children, bold, italic, [...wrappers, { kind: 'link', key: nextKey(), target: x.target }]); break;
+        case 'noteref': walk(x.children, bold, italic, [...wrappers, { kind: 'noteref', key: nextKey(), ref: x.ref, note: x.note }]); break;
       }
     }
   };

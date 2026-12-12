@@ -20,6 +20,7 @@ import { collectImageRefs, extractFigureImages, type ImageAsset } from '../../..
 import { writeEpub, EpubWriterError, type EpubPublication } from '../../../../src/services/epub-from-pdf/epub-writer';
 import type { BookModel, ParaBlock } from '../../../../src/services/epub-from-pdf/book-model';
 import { linkIndexLocators } from '../../../../src/services/epub-from-pdf/book-model-index';
+import { notesBook } from './fixtures/notes-book';
 
 const execFileAsync = promisify(execFile);
 
@@ -40,6 +41,8 @@ let assets: Record<string, ImageAsset>;
 let paged: BookModel;
 let pagedAssets: Record<string, ImageAsset>;
 const DOC_ID = 'xmp.did:synthetic-doc';
+/** Footnote, cross-file endnotes, an unmatched note and reference (Phase 2, PR D). */
+let notesModel: BookModel;
 
 beforeAll(async () => {
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'epub-writer-'));
@@ -86,6 +89,7 @@ beforeAll(async () => {
   const pagedPdf = await buildTaggedPdf({ ...spec, pageLabels: [{ start: 0, style: 'r' }, { start: 2, style: 'D' }], xmpIds: { documentId: DOC_ID } });
   paged = await buildBookModel(await readTaggedPdfTree(pagedPdf));
   pagedAssets = (await extractFigureImages(pagedPdf, collectImageRefs(paged), path.join(tmp, 'work-paged'))).assets;
+  notesModel = await buildBookModel(await readTaggedPdfTree(await buildTaggedPdf(notesBook())));
 }, 60_000);
 
 afterAll(async () => { await fs.rm(tmp, { recursive: true, force: true }); });
@@ -275,6 +279,37 @@ describe('writeEpub', () => {
     expect(await (await open(plainOut)).text('OEBPS/package.opf')).not.toContain('accessibilityFeature">index<');
   });
 
+  it('writes noterefs, a footnote and cross-file endnotes with backlinks; unmatched notes and references stay plain (Phase 2, PR D)', async () => {
+    const out = path.join(tmp, 'notes.epub');
+    await writeEpub(notesModel, {}, PUB, out);
+    const epub = await open(out);
+    const d001 = await epub.text('OEBPS/text/d001.xhtml');
+    const d003 = await epub.text('OEBPS/text/d003.xhtml');
+    const backlink = (href: string) => `<p class="backlink"><a role="doc-backlink" href="${href}"><span aria-hidden="true">\u21A9</span><span class="visually-hidden">Back to text</span></a></p>`;
+
+    expect(d001).toContain('<a href="#note-1" id="noteref-1" role="doc-noteref" epub:type="noteref">1</a>');
+    expect(d001).toContain('<a href="d003.xhtml#note-3" id="noteref-2" role="doc-noteref" epub:type="noteref">2</a>');
+    expect(d001).toContain('<a href="d003.xhtml#note-4" id="noteref-3" role="doc-noteref" epub:type="noteref">3</a>');
+    expect(d001).toContain(`<aside class="note" id="note-1" role="doc-footnote" epub:type="footnote">\n<p>1</p>\n<p>The first footnote.</p>\n${backlink('#noteref-1')}\n</aside>`);
+    // Unmatched: the note stays role="note" with no footnote semantics, the reference plain text.
+    expect(d001).toContain('<aside class="note" role="note">\n<p>7</p>');
+    expect(d001.match(/epub:type="footnote"/g)).toHaveLength(1);
+    expect(d001.match(/role="doc-noteref"/g)).toHaveLength(3);
+
+    expect(d003).toMatch(/<section role="doc-endnotes" epub:type="endnotes" aria-labelledby="h-\d+">\n<ol class="labelled notes" role="list">\n<li id="note-3" epub:type="endnote">/);
+    expect(d003).toContain(`<p>The second note.</p>\n${backlink('d001.xhtml#noteref-2')}\n</li>\n<li id="note-4" epub:type="endnote">`);
+    expect(d003).toContain(backlink('d001.xhtml#noteref-3'));
+    expect(d003).not.toContain('doc-endnote"'); // the deprecated per-note role
+  });
+
+  it('marks the writer\'s backlink text as English in a non-English book', async () => {
+    const sv: BookModel = structuredClone(notesModel);
+    sv.metadata.language = 'sv';
+    const out = path.join(tmp, 'notes-sv.epub');
+    await writeEpub(sv, {}, PUB, out);
+    expect(await (await open(out)).text('OEBPS/text/d001.xhtml')).toContain('<span class="visually-hidden" lang="en" xml:lang="en">Back to text</span>');
+  });
+
   it('uses the placeholder identifier without an ISBN, and leaves the caller\'s model unchanged', async () => {
     const before = JSON.stringify(model);
     const result = await writeEpub(model, assets, { ...PUB, isbn: null }, path.join(tmp, 'placeholder.epub'));
@@ -296,7 +331,7 @@ describe('writeEpub', () => {
       console.warn('EPUBCHECK_JAR not set: skipping the EPUBCheck run locally.');
       return;
     }
-    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub'), path.join(tmp, 'check-paged.epub'), path.join(tmp, 'check-index.epub')];
+    const outs = [path.join(tmp, 'check-isbn.epub'), path.join(tmp, 'check-placeholder.epub'), path.join(tmp, 'check-typed.epub'), path.join(tmp, 'check-paged.epub'), path.join(tmp, 'check-index.epub'), path.join(tmp, 'check-notes.epub')];
     await writeEpub(model, assets, PUB, outs[0]);
     await writeEpub(model, assets, { ...PUB, isbn: null, creators: [], publisher: null }, outs[1]);
     // Every section role, front/back matter and English fallback landmark text in a non-English book.
@@ -313,6 +348,8 @@ describe('writeEpub', () => {
     withIndex.divisions[2].blocks.find((b): b is ParaBlock => b.kind === 'para')!.inlines = [{ kind: 'text', text: 'Synthetic term, i, ii, 1' }];
     linkIndexLocators(withIndex.divisions, withIndex.source.pageLabels);
     await writeEpub(withIndex, pagedAssets, { ...PUB, pageBreakSource: DOC_ID }, outs[4]);
+    // Noterefs, a footnote, cross-file endnotes and backlinks.
+    await writeEpub(notesModel, {}, PUB, outs[5]);
 
     for (const epub of outs) {
       const report = `${epub}.json`;

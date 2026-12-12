@@ -35,7 +35,8 @@ const LOCATOR = new RegExp(String.raw`^${PAGE}(?:${DASH}${PAGE})?(${SUFFIX})?\.?
 /** The page or range part of a locator: what becomes the link. */
 const LINKED_PART = new RegExp(String.raw`^${PAGE}(?:${DASH}${PAGE})?`, 'i');
 const ROMAN = /^(?=[mdclxvi])m{0,4}(cm|cd|d?c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$/i;
-const SEE = /(^\s*|[.,;(]\s*)\(?see(\s+also)?\b/i;
+/** "see"/"see also" followed by whitespace or the end (so a term like "See-saw" is not a cross-reference). */
+const SEE = /(^\s*|[.,;(]\s*)\(?see(\s+also)?(?=\s|$)/i;
 
 export type LocatorShape = 'arabic' | 'roman' | 'range' | 'suffix';
 

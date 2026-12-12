@@ -13,9 +13,15 @@
  *               colspan, headers; /Summary as a visually hidden description
  *               (aria-describedby)
  *   figure      <figure><img alt> + <figcaption>
- *   aside       sidebar: <aside>; note: <aside role="note"> (note
- *               references and footnote semantics are Phase 2; epub:type
- *               footnote would hide the note in some reading systems)
+ *   aside       sidebar: <aside>; note: <aside role="note">. A note a
+ *               reference links to (Phase 2, PR D): a footnote is <aside
+ *               role="doc-footnote" epub:type="footnote">; a run of
+ *               endnotes is <section role="doc-endnotes"> with an <ol>,
+ *               each note an <li> carrying its id (doc-endnote is
+ *               deprecated). Both end with a doc-backlink to the first
+ *               reference. epub:type footnote/endnote (which some reading
+ *               systems hide for pop-ups) only ever on a linked note.
+ *   noteref     <a role="doc-noteref" epub:type="noteref"> to its note
  *   pagebreak   <div epub:type="pagebreak" role="doc-pagebreak" id
  *               aria-label="label"> between blocks, <span ...> in text
  *               (Phase 2, PR B); the writer gives each its id and label
@@ -25,7 +31,7 @@
  * (resolved by the writer to an anchor in the right file).
  */
 
-import type { Block, FigureBlock, Inline, ListBlock, ListItem, TableBlock, TableCell, IssueSeverity } from './book-model';
+import type { AsideBlock, Block, FigureBlock, Inline, ListBlock, ListItem, TableBlock, TableCell, IssueSeverity } from './book-model';
 import type { ImageAsset } from './figure-images';
 
 export class EpubWriterError extends Error {
@@ -36,6 +42,12 @@ export class EpubWriterError extends Error {
 }
 
 export interface XhtmlContext {
+  /** The link of a note reference to its note ('id' is the reference's own), or null when it has none. */
+  noteRef(ref: number, note: number): { href: string; id: string } | null;
+  /** The link back from a note to its first reference, or null. */
+  noteBacklink(note: number): string | null;
+  /** lang attributes for the writer's own English text ('' in an English book). */
+  englishAttrs: string;
   /** Markup for the page-break marker of `pageIndex` ('' when the page has none). */
   pageBreak(pageIndex: number, block: boolean): string;
   /** "d003.xhtml#id" for a page target, or null when no block starts on or after that page. */
@@ -83,6 +95,12 @@ export function inlinesToXhtml(inlines: Inline[], ctx: XhtmlContext): string {
     switch (i.kind) {
       case 'text': out += xmlText(i.text); break;
       case 'pagebreak': out += ctx.pageBreak(i.pageIndex, false); break;
+      case 'noteref': {
+        const inner = inlinesToXhtml(i.children, ctx);
+        const target = i.note !== null ? ctx.noteRef(i.ref, i.note) : null;
+        out += target ? `<a href="${xmlAttr(target.href)}" id="${xmlAttr(target.id)}" role="doc-noteref" epub:type="noteref">${inner}</a>` : inner;
+        break;
+      }
       case 'em': out += `<em>${inlinesToXhtml(i.children, ctx)}</em>`; break;
       case 'strong': out += `<strong>${inlinesToXhtml(i.children, ctx)}</strong>`; break;
       case 'span': out += `<span${langAttrs(i.lang)}>${inlinesToXhtml(i.children, ctx)}</span>`; break;
@@ -258,12 +276,65 @@ export function blockToXhtml(b: Block, ctx: XhtmlContext): string {
     case 'table': return tableToXhtml(b, ctx);
     case 'figure': return figureToXhtml(b, ctx);
     case 'pagebreak': return ctx.pageBreak(b.pageIndex, true);
-    case 'aside': return b.role === 'note'
+    case 'aside':
+      if (b.role === 'note' && b.placement === 'footnote') {
+        return `<aside class="note"${attrs} role="doc-footnote" epub:type="footnote">\n${blocksToXhtml(b.blocks, ctx)}${backlink(b, ctx)}\n</aside>`;
+      }
+      if (b.role === 'note' && b.placement === 'endnote') return blocksToXhtml([b], ctx);
+      return b.role === 'note'
       ? `<aside class="note" role="note"${attrs}>\n${blocksToXhtml(b.blocks, ctx)}\n</aside>`
       : `<aside${attrs}>\n${blocksToXhtml(b.blocks, ctx)}\n</aside>`;
   }
 }
 
+function backlink(note: AsideBlock, ctx: XhtmlContext): string {
+  const href = note.note !== undefined ? ctx.noteBacklink(note.note) : null;
+  if (!href) return '';
+  return `\n<p class="backlink"><a role="doc-backlink" href="${xmlAttr(href)}"><span aria-hidden="true">\u21A9</span><span class="visually-hidden"${ctx.englishAttrs}>Back to text</span></a></p>`;
+}
+
+const isEndnote = (b: Block | undefined): b is AsideBlock => !!b && b.kind === 'aside' && b.placement === 'endnote';
+
+/** A run of endnotes (and the page markers between them) as one doc-endnotes section; labelled by a heading just before it. */
+function endnotesToXhtml(blocks: Block[], start: number, ctx: XhtmlContext): { xhtml: string; next: number } {
+  const items: string[] = [];
+  let pending = '';
+  let j = start;
+  while (j < blocks.length) {
+    const b = blocks[j];
+    if (isEndnote(b)) {
+      items.push(`<li${idAttr(b.id)}${langAttrs(b.lang)} epub:type="endnote">${pending}\n${blocksToXhtml(b.blocks, ctx)}${backlink(b, ctx)}\n</li>`);
+      pending = '';
+    } else if (b.kind === 'pagebreak') {
+      let k = j;
+      while (k < blocks.length && blocks[k].kind === 'pagebreak') k++;
+      if (!isEndnote(blocks[k])) break; // markers after the last note stay outside the section
+      pending += ctx.pageBreak(b.pageIndex, true);
+    } else {
+      break;
+    }
+    j++;
+  }
+  let h = start - 1;
+  while (h >= 0 && blocks[h].kind === 'pagebreak') h--;
+  const heading = h >= 0 ? blocks[h] : undefined;
+  const labelledBy = heading && heading.kind === 'heading' && heading.id ? ` aria-labelledby="${xmlAttr(heading.id)}"` : '';
+  return {
+    xhtml: `<section role="doc-endnotes" epub:type="endnotes"${labelledBy}>\n<ol class="labelled notes" role="list">\n${items.join('\n')}\n</ol>\n</section>`,
+    next: j,
+  };
+}
+
 export function blocksToXhtml(blocks: Block[], ctx: XhtmlContext): string {
-  return blocks.map((b) => blockToXhtml(b, ctx)).join('\n');
+  const out: string[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    if (isEndnote(blocks[i])) {
+      const run = endnotesToXhtml(blocks, i, ctx);
+      out.push(run.xhtml);
+      i = run.next - 1;
+    } else {
+      out.push(blockToXhtml(blocks[i], ctx));
+    }
+  }
+  return out.join('\n');
 }
