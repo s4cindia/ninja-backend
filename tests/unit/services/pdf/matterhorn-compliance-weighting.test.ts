@@ -67,7 +67,10 @@ describe('calculateAffectedPageRatio', () => {
 describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () => {
   it('gives a page-scoped checkpoint (alt text) a partial ratio when only some pages are affected', () => {
     const validation = emptyValidation();
-    validation.altTextIssues = [makeIssue({ pageNumber: 1 }), makeIssue({ pageNumber: 2 })];
+    validation.altTextIssues = [
+      makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 1 }),
+      makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 2 }),
+    ];
     const results = service.generateMatterhornResults(validation, 4);
     const altText = results.find(r => r.checkpointId === '13')!;
     expect(altText.passed).toBe(false);
@@ -109,6 +112,97 @@ describe('generateMatterhornResults — per-checkpoint affectedPageRatio', () =>
   });
 });
 
+describe('generateMatterhornResults — checkpoint 06 heading-hierarchy bucket excludes non-hierarchy "headings"-categorized issues', () => {
+  // Real-corpus F-27 finding: HEADING-STYLE-MISMATCH (real identity Matterhorn
+  // 01-006 -- a /P styled like a heading, not a hierarchy defect) shares
+  // category:'headings' and a code containing "HEADING" with genuine
+  // heading-hierarchy issues, so a loose category/substring filter swept it
+  // into checkpoint 06's count even though it's correctly listed elsewhere
+  // under its own real checkpoint -- a summary count with no matching listed
+  // issue of that kind.
+  it('does not count a lone HEADING-STYLE-MISMATCH issue toward checkpoint 06', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 })];
+    const results = service.generateMatterhornResults(validation, 10);
+    const headings = results.find(r => r.checkpointId === '06')!;
+    expect(headings.passed).toBe(true);
+    expect(headings.failureCount).toBe(0);
+  });
+
+  it('counts only the real heading-hierarchy issue when a HEADING-STYLE-MISMATCH is also present -- summary count matches listed issues', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [
+      makeIssue({ category: 'headings', code: 'HEADING-SKIP', matterhornCheckpoint: '14-003', pageNumber: 5 }),
+      makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 }),
+    ];
+    const results = service.generateMatterhornResults(validation, 10);
+    const headings = results.find(r => r.checkpointId === '06')!;
+    expect(headings.passed).toBe(false);
+    expect(headings.failureCount).toBe(1);
+  });
+
+  it('still counts every real heading-hierarchy code', () => {
+    const realCodes = [
+      'HEADING-MISSING-H1', 'HEADING-SKIP', 'HEADING-MULTIPLE-H1', 'HEADING-NESTING',
+      'HEADING-FIRST-NOT-H1', 'HEADING-MULTIPLE-IN-NODE', 'HEADING-MIXED-TAG-TYPES', 'HEADING-ISSUE',
+      'HEADING-IN-PARAGRAPH', 'HEADING-IN-PARAGRAPH-MANUAL',
+    ];
+    for (const code of realCodes) {
+      const validation = emptyValidation();
+      validation.structureIssues = [makeIssue({ category: 'headings', code, pageNumber: 1 })];
+      const results = service.generateMatterhornResults(validation, 10);
+      const headings = results.find(r => r.checkpointId === '06')!;
+      expect(headings.failureCount).toBe(1);
+    }
+  });
+
+  // A heading nested inside a /P (pdf-heading-in-paragraph.validator.ts) is a
+  // genuine heading-structure defect, unlike HEADING-STYLE-MISMATCH -- both
+  // were swept in by the old loose filter, but only one belongs here.
+  it('counts a HEADING-IN-PARAGRAPH issue toward checkpoint 06 while still excluding a HEADING-STYLE-MISMATCH in the same fixture', () => {
+    const validation = emptyValidation();
+    validation.structureIssues = [
+      makeIssue({ category: 'headings', code: 'HEADING-IN-PARAGRAPH', matterhornCheckpoint: '14-003', pageNumber: 7 }),
+      makeIssue({ category: 'headings', code: 'HEADING-STYLE-MISMATCH', matterhornCheckpoint: '01-006', pageNumber: 3 }),
+    ];
+    const results = service.generateMatterhornResults(validation, 10);
+    const headings = results.find(r => r.checkpointId === '06')!;
+    expect(headings.passed).toBe(false);
+    expect(headings.failureCount).toBe(1);
+  });
+});
+
+describe('generateMatterhornResults — checkpoint 13 (alt text) counts only MATTERHORN-13-001', () => {
+  // Real-corpus F-27 finding: validation.altTextIssues mixes MATTERHORN-13-001
+  // (no alt text at all) with quality-only codes (MATTERHORN-13-004,
+  // ALT-TEXT-QUALITY, ALT-TEXT-REDUNDANT-PREFIX) that describe alt text that
+  // EXISTS but has a quality problem -- counting the whole array inflated
+  // "Images missing alternative text" with issues about images that aren't
+  // missing alt text at all.
+  it('counts only the real missing-alt-text issue when a quality issue is also present', () => {
+    const validation = emptyValidation();
+    validation.altTextIssues = [
+      makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 2 }),
+      makeIssue({ code: 'ALT-TEXT-QUALITY', pageNumber: 5 }),
+    ];
+    const results = service.generateMatterhornResults(validation, 10);
+    const altText = results.find(r => r.checkpointId === '13')!;
+    expect(altText.passed).toBe(false);
+    expect(altText.failureCount).toBe(1);
+  });
+
+  it('does not count a lone quality/generic/redundant-prefix alt-text issue toward checkpoint 13', () => {
+    for (const code of ['MATTERHORN-13-004', 'ALT-TEXT-QUALITY', 'ALT-TEXT-REDUNDANT-PREFIX']) {
+      const validation = emptyValidation();
+      validation.altTextIssues = [makeIssue({ code, pageNumber: 2 })];
+      const results = service.generateMatterhornResults(validation, 10);
+      const altText = results.find(r => r.checkpointId === '13')!;
+      expect(altText.passed).toBe(true);
+      expect(altText.failureCount).toBe(0);
+    }
+  });
+});
+
 describe('generateMatterhornSummary — weightedCompliance', () => {
   it('is 100 when every checkpoint passed', () => {
     const results = service.generateMatterhornResults(emptyValidation(), 20);
@@ -137,7 +231,7 @@ describe('generateMatterhornSummary — weightedCompliance', () => {
   it('moves above the old passed/total floor when a failed checkpoint is only partially affected', () => {
     const validation = emptyValidation();
     // Alt-text fails, but only 1 of 20 pages has a single issue — mostly clean, not "barely started".
-    validation.altTextIssues = [makeIssue({ pageNumber: 1 })];
+    validation.altTextIssues = [makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 1 })];
     const results = service.generateMatterhornResults(validation, 20);
     const summary = service.generateMatterhornSummary(results);
 
@@ -156,10 +250,12 @@ describe('generateMatterhornSummary — weightedCompliance', () => {
 
   it('gives visibly less credit for a lightly-affected page than a heavily-affected one, even with the same passed/failed counts', () => {
     const lightlyAffected = emptyValidation();
-    lightlyAffected.altTextIssues = [makeIssue({ pageNumber: 1 })];
+    lightlyAffected.altTextIssues = [makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 1 })];
 
     const heavilyAffected = emptyValidation();
-    heavilyAffected.altTextIssues = Array.from({ length: 15 }, (_, i) => makeIssue({ pageNumber: 1, id: `alt-${i}` }));
+    heavilyAffected.altTextIssues = Array.from({ length: 15 }, (_, i) =>
+      makeIssue({ code: 'MATTERHORN-13-001', pageNumber: 1, id: `alt-${i}` })
+    );
 
     const lightSummary = service.generateMatterhornSummary(service.generateMatterhornResults(lightlyAffected, 20));
     const heavySummary = service.generateMatterhornSummary(service.generateMatterhornResults(heavilyAffected, 20));

@@ -353,6 +353,18 @@ class PdfUaValidatorService {
     }
   }
 
+  /**
+   * These checkpoint ids are this service's own, used only by this file's
+   * callers (accessibility.routes.ts / compliance.controller.ts /
+   * accessibility.controller.ts) -- a separate pipeline from
+   * pdf-audit.service.ts's Matterhorn summary. They previously reused the
+   * literal strings '06-001'/'06-002', which collide with the REAL
+   * Matterhorn 06-001/06-002 (Metadata, per matterhorn-1.1.data.ts) and with
+   * at least two other independent "06" = Headings mappings elsewhere in
+   * this codebase (found via a real-corpus F-27 investigation). Deliberately
+   * non-numeric now so these can never again be mistaken for -- or someday
+   * actually collide with -- an official \d\d-\d\d\d Matterhorn id.
+   */
   private async checkTableStructure(parsedPdf: ParsedPDF, checkpoints: MatterhornCheckpoint[]): Promise<void> {
     try {
       const structureResult = await structureAnalyzerService.analyzeStructure(parsedPdf, {
@@ -368,14 +380,14 @@ class PdfUaValidatorService {
 
       if (tables.length === 0) {
         checkpoints.push({
-          id: '06-001',
+          id: 'TABLE-STRUCT-TH-SCOPE',
           category: 'Table Structure',
           description: 'TH elements have Scope attribute',
           status: 'pass',
           details: 'No tables found in document',
         });
         checkpoints.push({
-          id: '06-002',
+          id: 'TABLE-STRUCT-COMPLEX-HEADERS',
           category: 'Table Structure',
           description: 'Complex tables have proper id/headers association',
           status: 'pass',
@@ -389,7 +401,7 @@ class PdfUaValidatorService {
 
       if (tablesWithoutHeaders.length === 0) {
         checkpoints.push({
-          id: '06-001',
+          id: 'TABLE-STRUCT-TH-SCOPE',
           category: 'Table Structure',
           description: 'TH elements have Scope attribute',
           status: tablesWithHeaders.length > 0 ? 'manual' : 'pass',
@@ -399,7 +411,7 @@ class PdfUaValidatorService {
         });
       } else {
         checkpoints.push({
-          id: '06-001',
+          id: 'TABLE-STRUCT-TH-SCOPE',
           category: 'Table Structure',
           description: 'TH elements have Scope attribute',
           status: 'fail',
@@ -414,7 +426,7 @@ class PdfUaValidatorService {
 
       if (complexTables.length === 0) {
         checkpoints.push({
-          id: '06-002',
+          id: 'TABLE-STRUCT-COMPLEX-HEADERS',
           category: 'Table Structure',
           description: 'Complex tables have proper id/headers association',
           status: 'pass',
@@ -422,7 +434,7 @@ class PdfUaValidatorService {
         });
       } else {
         checkpoints.push({
-          id: '06-002',
+          id: 'TABLE-STRUCT-COMPLEX-HEADERS',
           category: 'Table Structure',
           description: 'Complex tables have proper id/headers association',
           status: 'manual',
@@ -431,7 +443,7 @@ class PdfUaValidatorService {
       }
     } catch (error) {
       checkpoints.push({
-        id: '06-001',
+        id: 'TABLE-STRUCT-TH-SCOPE',
         category: 'Table Structure',
         description: 'TH elements have Scope attribute',
         status: 'fail',
