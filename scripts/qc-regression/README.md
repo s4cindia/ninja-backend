@@ -357,10 +357,14 @@ the page-85 case.
 Two more real-capture differences were found on the same pair and are
 **not** folded into this change: `alt_median_chars` (243 -> 267) and
 `alt_over_250_chars` (5 -> 8, breaching this baseline's own zero
-tolerance). Neither #1024/#1026/#1027/#1029 touches alt-text generation --
-the two captures most likely reflect two independent AI alt-text draft
-passes rather than a code regression, but this is not confirmed. Left as
-an open, unexplained item rather than silently re-baselined or dismissed.
+tolerance). Neither #1024/#1026/#1027/#1029 touches alt-text generation.
+**Explained, not a regression** (recorded here for the next baseline
+update, not re-baselined now -- this baseline's own `alt_median_chars`/
+`alt_over_250_chars` values and tolerances are unchanged by this entry):
+three Figure alt-text edits landed on this capture's run (one Figure's
+alt text rewritten, a second Figure's alt text added, and Figure 10.1's
+974-character long description moved into `/Alt`), not a code change
+in this window.
 
 **T2-T6, 2026-12-12 -- confirmed unchanged by #1024/#1026/#1027/#1029:**
 T2-T5 have no trailing source-note tables at all (`findStructTables` +
