@@ -209,6 +209,8 @@ function contentChars(node: TreeNode): number {
 /** Longest text (visible characters) a paragraph right before a TOC can have and still be its label. */
 const TOC_LABEL_MAX_CHARS = 40;
 const HEADING_ROLES = new Set(['H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+/** H1-H6 as 1-6; a generic H has no level of its own (null). */
+const headingLevel = (n: TreeElement): number | null => (n.role === 'H' ? null : Number(n.role.slice(1)));
 const isElement = (n: TreeNode | undefined, ...roles: string[]): n is TreeElement =>
   n !== undefined && n.kind === 'element' && (roles.length === 0 || roles.includes(n.role));
 /** Siblings that read as nothing: dropped elements (artifacts...) and empty content. */
@@ -242,8 +244,10 @@ function emptiedByTocDrop(n: TreeNode): boolean {
 /**
  * Among siblings, what only introduces a printed list that is dropped (TOC,
  * e.g. a printed contents or list of figures): a short P label right before
- * a TOC, and a heading whose section (up to the next heading) holds nothing
- * but TOCs, their labels and groups emptied by them. Dropped with the TOC,
+ * a TOC, and a heading whose section holds nothing but TOCs, their labels
+ * and groups emptied by them. A section runs to the next heading of the same
+ * or a higher level (any heading for a generic H); a deeper heading is
+ * content of its own, so a part opener with a part contents is kept. Dropped with the TOC,
  * so neither the body nor the generated nav keeps an empty section.
  */
 function printedListLeftovers(nodes: TreeNode[]): Set<TreeElement> {
@@ -262,11 +266,17 @@ function printedListLeftovers(nodes: TreeNode[]): Set<TreeElement> {
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
     if (!isElement(n) || !HEADING_ROLES.has(n.role)) continue;
+    const level = headingLevel(n);
     let lists = 0;
     let onlyLists = true;
     for (let j = i + 1; j < nodes.length; j++) {
       const s = nodes[j];
-      if (isElement(s) && HEADING_ROLES.has(s.role)) break;
+      if (isElement(s) && HEADING_ROLES.has(s.role)) {
+        const next = headingLevel(s);
+        if (level === null || (next !== null && next <= level)) break;
+        onlyLists = false;
+        break;
+      }
       if (isSilent(s) || (isElement(s) && out.has(s))) continue;
       if (emptiedByTocDrop(s)) { lists++; continue; }
       onlyLists = false;

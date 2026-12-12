@@ -425,6 +425,28 @@ describe('buildBookModel: printed lists dropped with their headings and labels',
     expect(allBlocks(m).map(textOf)).toEqual(['A real section', 'Body text.']);
   });
 
+  it('keeps a part heading followed by its part contents and a deeper chapter heading', async () => {
+    const m = await buildBookModel(tree([el('Document', [
+      el('H1', [txt('Invented part')]),
+      el('TOC', [tocItem('Chapter one .... 1'), tocItem('Chapter two .... 9')]),
+      el('H2', [txt('Chapter one')]),
+      el('P', [txt('Body text.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['Invented part', 'Chapter one', 'Body text.']);
+    expect(issue(m, 'TOC_DROPPED')).toMatchObject({ count: 1 });
+    expect(issue(m, 'TOC_LEFTOVERS_DROPPED')).toBeUndefined();
+  });
+
+  it('ends a generic H heading\'s section at any heading', async () => {
+    const m = await buildBookModel(tree([el('Document', [
+      el('H', [txt('Invented contents')]),
+      el('TOC', [tocItem('One .... 1')]),
+      el('H2', [txt('A real section')]),
+      el('P', [txt('Body text.')]),
+    ])]));
+    expect(allBlocks(m).map(textOf)).toEqual(['A real section', 'Body text.']);
+  });
+
   it('keeps a P before a printed list when its ActualText is long', async () => {
     const spoken = 'An invented replacement text that is far longer than any label would be.';
     const m = await buildBookModel(tree([el('Document', [
