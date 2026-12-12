@@ -107,6 +107,10 @@ export interface TreeElement {
   /** Abbreviation expansion (/E). */
   expansion: string | null;
   title: string | null;
+  /** The element's object ("12R"), for /Ref links between elements; null for a direct dictionary. */
+  key: string | null;
+  /** /Ref (PDF 2.0): the objects of the elements this one refers to, e.g. a Reference's note. */
+  refs: string[];
   /** ClassMap attributes, then /A attributes over them (owner prefixes dropped). */
   attributes: Record<string, AttributeValue>;
   pageIndex: number | null;
@@ -515,6 +519,13 @@ interface Frame {
   depth: number;
 }
 
+/** /Ref: an array of (indirect) structure elements. */
+function readRefs(dict: PDFDict): string[] {
+  const ref = dict.get(PDFName.of('Ref'));
+  const items = ref instanceof PDFArray ? ref.asArray() : ref instanceof PDFRef ? [ref] : [];
+  return items.filter((r): r is PDFRef => r instanceof PDFRef).map(refKey);
+}
+
 /** Iterative, yielding walk; children are appended in /K order. */
 async function walk(ctx: WalkContext, rootKids: unknown, out: TreeNode[]): Promise<void> {
   const stack: Frame[] = [{ value: rootKids, parent: out, pageIndex: null, depth: 0 }];
@@ -522,9 +533,11 @@ async function walk(ctx: WalkContext, rootKids: unknown, out: TreeNode[]): Promi
     const frame = stack.pop()!;
     if (frame.depth > MAX_DEPTH) { ctx.stats.skipped++; continue; }
     let value = frame.value;
+    let objectKey: string | null = null;
 
     if (value instanceof PDFRef) {
       const key = refKey(value);
+      objectKey = key;
       if (ctx.visited.has(key)) { ctx.stats.skipped++; continue; }
       ctx.visited.add(key);
       value = ctx.doc.context.lookup(value);
@@ -585,6 +598,8 @@ async function walk(ctx: WalkContext, rootKids: unknown, out: TreeNode[]): Promi
       actualText: textOf(value.lookup(PDFName.of('ActualText'))),
       expansion: textOf(value.lookup(PDFName.of('E'))),
       title: textOf(value.lookup(PDFName.of('T'))),
+      key: objectKey,
+      refs: readRefs(value),
       attributes: readAttributes(ctx, value),
       pageIndex,
       children: [],

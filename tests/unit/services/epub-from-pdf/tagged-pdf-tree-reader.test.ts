@@ -192,6 +192,21 @@ describe('readTaggedPdfTree', () => {
     expect(await read(undefined)).toBeNull();
   });
 
+  it('reads each element\'s object key and its /Ref targets (Phase 2, PR D)', async () => {
+    const tree = await readTaggedPdfTree(await buildTaggedPdf({
+      pages: [mc('Reference', 0, '1') + mc('P', 1, 'Note text')],
+      tree: [{ tag: 'Document', kids: [
+        { tag: 'Reference', refs: ['n'], kids: [{ mcid: 0 }] },
+        { tag: 'Note', name: 'n', kids: [{ mcid: 1 }] },
+      ] }],
+    }));
+    const doc = tree.root[0] as TreeElement;
+    const [ref, note] = doc.children as TreeElement[];
+    expect(note.key).toMatch(/^\d+R$/);
+    expect(ref.refs).toEqual([note.key]);
+    expect(note.refs).toEqual([]);
+  });
+
   it('reports an untagged PDF as an empty tree with no language, labels or bookmarks', async () => {
     const tree = await readTaggedPdfTree(await buildTaggedPdf({ pages: ['BT {F1} 12 Tf 72 700 Td (Hello) Tj ET'], untagged: true }));
 

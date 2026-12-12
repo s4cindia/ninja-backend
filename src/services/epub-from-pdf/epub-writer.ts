@@ -40,8 +40,12 @@
  * Index (Phase 2, PR C): the converter links index locators to their pages
  * (book-model-index.ts); they resolve to the page markers like any page
  * link, and the "index" accessibility feature is claimed only when the
- * index has at least one such link. Cover and note references are later
- * Phase 2 PRs.
+ * index has at least one such link.
+ *
+ * Notes (Phase 2, PR D): references the converter matched to a note
+ * (book-model-notes.ts) get ids and link to the note, and the note back
+ * to its first reference, across files where needed. Cover is a later
+ * Phase 2 PR.
  */
 
 import JSZip from 'jszip';
@@ -422,6 +426,44 @@ function pageMarkers(model: BookModel, newId: (p: string) => string): Map<number
   return markers;
 }
 
+// ─── Notes ───────────────────────────────────────────────────────────────
+
+interface Anchor { id: string; file: string }
+
+/** Ids for linked notes (their own, else note-N) and for the references to them (noteref-N), with their files. */
+function noteAnchors(model: BookModel, newId: (p: string) => string): { notes: Map<number, Anchor & { backlinkRef: number | null }>; refs: Map<number, Anchor> } {
+  const notes = new Map<number, Anchor & { backlinkRef: number | null }>();
+  const refs = new Map<number, Anchor>();
+  let file = '';
+  const inl = (inlines: Inline[]) => {
+    for (const i of inlines) {
+      if (i.kind === 'noteref' && i.note !== null && !refs.has(i.ref)) refs.set(i.ref, { id: newId(`noteref-${i.ref}`), file });
+      if ('children' in i) inl(i.children);
+    }
+  };
+  const visit = (blocks: Block[]) => {
+    for (const b of blocks) {
+      if (b.kind === 'heading' || b.kind === 'para') inl(b.inlines);
+      else if (b.kind === 'table') { if (b.caption) inl(b.caption); for (const r of [...b.head, ...b.body, ...b.foot]) for (const c of r.cells) visit(c.blocks); }
+      else if (b.kind === 'figure' && b.caption) inl(b.caption);
+      else if (b.kind === 'list') for (const it of b.items) visit(it.blocks);
+      else if (b.kind === 'blockquote') visit(b.blocks);
+      else if (b.kind === 'aside') {
+        if (b.placement && b.note !== undefined) {
+          if (!b.id) b.id = newId(`note-${b.note}`);
+          notes.set(b.note, { id: b.id, file, backlinkRef: b.backlinkRef ?? null });
+        }
+        visit(b.blocks);
+      }
+    }
+  };
+  for (const d of model.divisions) {
+    file = fileOf(d.id);
+    visit(d.blocks);
+  }
+  return { notes, refs };
+}
+
 // ─── Public API ──────────────────────────────────────────────────────────
 
 /** Writes the EPUB to `outPath` (a new file) and returns what was written. */
@@ -478,6 +520,7 @@ export async function writeEpub(
   };
 
   const markers = pageMarkers(model, newId);
+  const noteIds = noteAnchors(model, newId);
   const linked = linkedPages(model);
   const anchors = anchorPages(model, linked.pages, newId, markers);
   const pageBreakSource = publication.pageBreakSource?.trim() || null;
@@ -501,7 +544,19 @@ export async function writeEpub(
   const spine: string[] = [];
 
   for (const d of model.divisions) {
+    const here = (a: Anchor) => (a.file === fileOf(d.id) ? `#${a.id}` : `${a.file}#${a.id}`);
     const ctx: XhtmlContext = {
+      englishAttrs: lang.split('-')[0].toLowerCase() === 'en' ? '' : ' lang="en" xml:lang="en"',
+      noteRef: (ref, note) => {
+        const target = noteIds.notes.get(note);
+        const own = noteIds.refs.get(ref);
+        return target && own ? { href: here(target), id: own.id } : null;
+      },
+      noteBacklink: (note) => {
+        const ref = noteIds.notes.get(note)?.backlinkRef;
+        const anchor = ref != null ? noteIds.refs.get(ref) : undefined;
+        return anchor ? here(anchor) : null;
+      },
       assets,
       newId,
       report,

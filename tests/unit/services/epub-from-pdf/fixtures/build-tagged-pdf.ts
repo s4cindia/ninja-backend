@@ -33,6 +33,10 @@ export interface SynthElement {
   /** /A: one attribute dict, or several (a number in the list is a revision number). */
   attrs?: Record<string, unknown> | (Record<string, unknown> | number)[];
   classes?: string[];
+  /** A name other elements' `refs` can use (/Ref, PDF 2.0). */
+  name?: string;
+  /** /Ref: the named elements this one refers to. */
+  refs?: string[];
 }
 
 export interface SynthOutline { title: string; page: number; children?: SynthOutline[] }
@@ -217,8 +221,11 @@ export async function buildTaggedPdf(spec: SynthPdf): Promise<Uint8Array> {
   catalog.set(PDFName.of('MarkInfo'), doc.context.obj({ Marked: true }));
   const rootRef = doc.context.nextRef();
 
+  const named = new Map<string, PDFRef>();
+  const withRefs: { dict: PDFDict; refs: string[] }[] = [];
   const buildElement = (el: SynthElement, parentRef: PDFRef, inheritedPage: number): PDFRef => {
     const ref = doc.context.nextRef();
+    if (el.name) named.set(el.name, ref);
     const page = el.page ?? inheritedPage;
     const d = doc.context.obj({ Type: 'StructElem', S: el.tag });
     d.set(PDFName.of('P'), parentRef);
@@ -260,12 +267,14 @@ export async function buildTaggedPdf(spec: SynthPdf): Promise<Uint8Array> {
       }
     }
     if (spec.cycle && el === spec.tree?.[0]) kids.unshift(ref);
+    if (el.refs) withRefs.push({ dict: d, refs: el.refs });
     d.set(PDFName.of('K'), kids.length === 1 ? kids[0] : doc.context.obj(kids));
     doc.context.assign(ref, d);
     return ref;
   };
 
   const top = (spec.tree ?? []).map((el) => buildElement(el, rootRef, 0));
+  for (const { dict, refs } of withRefs) dict.set(PDFName.of('Ref'), doc.context.obj(refs.map((n) => named.get(n)!)));
   const root = doc.context.obj({ Type: 'StructTreeRoot', K: doc.context.obj(top) });
   if (spec.roleMap) {
     const rm = doc.context.obj({});

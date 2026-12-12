@@ -15,6 +15,7 @@ import {
 } from '../../../../src/services/epub-from-pdf/tagged-pdf-tree-reader';
 import { buildTaggedPdf, mc, artifact } from './fixtures/build-tagged-pdf';
 import { measureEventLoopLag } from '../../../../src/utils/event-loop-lag';
+import { notesBook } from './fixtures/notes-book';
 
 // ─── Tree builders ───────────────────────────────────────────────────────
 
@@ -460,6 +461,30 @@ describe('buildBookModel: end to end from synthetic tagged PDFs', () => {
     expect(entries[2]).toEqual([{ kind: 'text', text: 'Beta. See Alpha' }]);
     expect(m.report.stats.index).toEqual({ divisions: 1, entries: 3, locators: 3, linked: 3, unmatched: {} });
     expect(issue(m, 'INDEX_LOCATORS_UNMATCHED')).toBeUndefined();
+  });
+
+  it('links note references to notes by /Ref, link + label and label, and places footnotes and endnotes (Phase 2, PR D)', async () => {
+    const m = await buildBookModel(await readTaggedPdfTree(await buildTaggedPdf(notesBook())));
+
+    expect(m.report.stats.notes).toEqual({
+      notes: 4, references: 4, matched: { ref: 1, link: 1, label: 1 }, unmatchedReferences: 1, unmatchedNotes: 1, footnotes: 1, endnotes: 2,
+    });
+    const refs: { ref: number; note: number | null; text: string }[] = [];
+    const walk = (xs: import('../../../../src/services/epub-from-pdf/book-model').Inline[]) => {
+      for (const x of xs) {
+        if (x.kind === 'noteref') refs.push({ ref: x.ref, note: x.note, text: inlineText(x.children) });
+        if ('children' in x) walk(x.children);
+      }
+    };
+    for (const b of m.divisions[0].blocks) if (b.kind === 'para') walk(b.inlines);
+    // The unmatched reference ("9") is plain text now.
+    expect(refs).toEqual([{ ref: 1, note: 1, text: '1' }, { ref: 2, note: 3, text: '2' }, { ref: 3, note: 4, text: '3' }]);
+    expect(m.divisions[0].blocks.map((b) => (b.kind === 'aside' ? `note${b.note}:${b.placement ?? 'unmatched'}` : b.kind)))
+      .toEqual(['heading', 'para', 'note1:footnote', 'para', 'note2:unmatched']);
+    expect(m.divisions[2].blocks.map((b) => (b.kind === 'aside' ? `note${b.note}:${b.placement}:${b.backlinkRef}` : b.kind)))
+      .toEqual(['heading', 'note3:endnote:2', 'note4:endnote:3']);
+    expect(issue(m, 'NOTE_UNMATCHED')).toMatchObject({ severity: 'warning', count: 1 });
+    expect(issue(m, 'NOTE_REFERENCE_UNMATCHED')).toMatchObject({ severity: 'warning', count: 1 });
   });
 
   it('refuses a synthetic PDF with no language', async () => {
