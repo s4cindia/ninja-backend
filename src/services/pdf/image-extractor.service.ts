@@ -411,16 +411,20 @@ export interface ImageInfo {
   /**
    * True when this image's altText/isDecorative above came ONLY from this
    * file's own corrected-tokenizer fallback (resolveFigureViaCorrectedMcidScan),
-   * because pdfModifierService.resolveFigureForImage -- and therefore
-   * setAltText's write path -- could not resolve a Figure for this image at
-   * all. A caller that needs to WRITE this image's alt text (e.g. an
-   * operator approving an AI-drafted suggestion, or a future remediation
-   * pass) must not assume setAltText can target it; see this field's
-   * producing code for the real, confirmed case this guards (a nested,
-   * name-referenced BDC marked-content span, PDF32000-1 14.6.2, that
-   * desyncs resolveFigureForImage's own BDC/EMC stack tracking by exactly
-   * one level). Undefined (not false) when resolveFigureForImage itself
-   * already succeeded -- the normal, unambiguous case.
+   * because pdfModifierService.resolveFigureForImage's own EXACT match could
+   * not resolve a Figure for this image. setAltText (the shared write path)
+   * hits the identical gap at apply time and then falls back to a
+   * POSITIONAL guess among the page's Figures -- correct only by
+   * coincidence when the page has exactly one Figure, otherwise a real risk
+   * of silently writing into the wrong one. A caller that needs to WRITE
+   * this image's alt text (an operator approving an AI-drafted suggestion,
+   * or a future remediation pass) must not assume setAltText can target it
+   * reliably; see this field's producing code for the real, confirmed case
+   * this guards (a nested, name-referenced BDC marked-content span,
+   * PDF32000-1 14.6.2, that desyncs resolveFigureForImage's own BDC/EMC
+   * stack tracking by exactly one level). Undefined (not false) when
+   * resolveFigureForImage itself already succeeded -- the normal,
+   * unambiguous case.
    */
   writeTargetUnresolved?: boolean;
 }
