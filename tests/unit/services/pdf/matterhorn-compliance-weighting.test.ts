@@ -23,7 +23,7 @@ const service = pdfAuditService as unknown as {
     failed: number;
     notApplicable: number;
     weightedCompliance: number;
-    categories: Array<{ checkpoints: Array<{ status: string; completionRatio: number }> }>;
+    categories: Array<{ checkpoints: Array<{ id: string; status: string; completionRatio: number }> }>;
   };
 };
 
@@ -260,6 +260,24 @@ describe('generateMatterhornResults — checkpoint 13 (alt text) counts only MAT
       expect(altText.passed).toBe(true);
       expect(altText.failureCount).toBe(0);
     }
+  });
+});
+
+describe('generateMatterhornSummary — checkpoint display id', () => {
+  // The display id used to be the checkpoint's position within its category
+  // ("${categoryId}-${position}", zero-padded to 3 digits), not its real
+  // checkpointId -- so a 2nd result under category '01' displayed as
+  // "01-002", which is itself a real, differently-meaning Matterhorn id
+  // ("real content is marked as artifact"), regardless of what that 2nd
+  // result actually was. The display id must be the real checkpointId.
+  it('shows the real checkpointId for each result, not its position in the category', () => {
+    const results: MatterhornCheckResult[] = [
+      { checkpointId: '01-001', passed: false, failureCount: 1, description: 'untagged content' },
+      { checkpointId: '01-006', passed: false, failureCount: 1, description: 'semantically inappropriate structure type' },
+    ];
+    const summary = service.generateMatterhornSummary(results);
+    const ids = summary.categories.flatMap(c => c.checkpoints.map(cp => cp.id));
+    expect(ids).toEqual(['01-001', '01-006']);
   });
 });
 
