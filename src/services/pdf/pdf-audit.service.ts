@@ -1620,8 +1620,10 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // Matterhorn 06: Heading hierarchy (structure issues)
     //
     // Explicit code allowlist, not category/substring matching: every code
-    // below is emitted exclusively by pdf-structure.validator.ts's
-    // validateHeadingHierarchy (real heading-outline-order defects).
+    // below is a genuine heading-structure defect (either heading-outline
+    // order, from pdf-structure.validator.ts's validateHeadingHierarchy, or
+    // a heading nested inside a /P, from pdf-heading-in-paragraph.validator.ts
+    // -- both are real structural problems with the heading itself).
     // HEADING-STYLE-MISMATCH (pdf-heading-style-mismatch.validator.ts, real
     // identity Matterhorn 01-006 -- a /P styled like a heading, not a
     // hierarchy defect) also carries category:'headings' and its code also
@@ -1642,6 +1644,8 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
       'HEADING-MULTIPLE-IN-NODE',
       'HEADING-MIXED-TAG-TYPES',
       'HEADING-ISSUE',
+      'HEADING-IN-PARAGRAPH',
+      'HEADING-IN-PARAGRAPH-MANUAL',
     ]);
     const headingIssues = validation.structureIssues.filter(
       i => HEADING_HIERARCHY_CODES.has(i.code)
@@ -1670,15 +1674,26 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
       affectedPageRatio: this.calculateAffectedPageRatio(readingOrderIssues, pageCount),
     });
 
-    // Matterhorn 13: Alternative text
-    const hasAltText = validation.altTextIssues.length === 0;
+    // Matterhorn 13: Alternative text ("image missing alt text" --
+    // presence, not quality). validation.altTextIssues mixes several real
+    // but distinct codes from pdf-alttext.validator.ts and
+    // pdf-figure-structtree.validator.ts: MATTERHORN-13-001 (no alt text
+    // at all -- the only thing this checkpoint is actually about),
+    // MATTERHORN-13-004 (generic alt text), ALT-TEXT-QUALITY, and
+    // ALT-TEXT-REDUNDANT-PREFIX (quality concerns about alt text that
+    // exists). Counting the whole array inflated this bucket with quality
+    // issues that have nothing to do with "missing" -- found via the same
+    // real-corpus F-27 investigation as the heading-bucket fix above (T1:
+    // reported 5, only 4 were genuinely 13-001).
+    const missingAltTextIssues = validation.altTextIssues.filter(i => i.code === 'MATTERHORN-13-001');
+    const hasAltText = missingAltTextIssues.length === 0;
     results.push({
       checkpointId: '13',
       passed: hasAltText,
-      failureCount: validation.altTextIssues.length,
+      failureCount: missingAltTextIssues.length,
       description: hasAltText ? 'All images have alternative text' : 'Images missing alternative text',
       wcagMapping: ['1.1.1'],
-      affectedPageRatio: this.calculateAffectedPageRatio(validation.altTextIssues, pageCount),
+      affectedPageRatio: this.calculateAffectedPageRatio(missingAltTextIssues, pageCount),
     });
 
     // Matterhorn 04: Lists (structure issues)
