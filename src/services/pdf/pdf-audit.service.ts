@@ -49,6 +49,7 @@ import { pdfTableStructValidator } from './validators/pdf-table-struct.validator
 import { pdfStructureValidator } from './validators/pdf-structure.validator';
 import { pdfLinkValidator } from './validators/pdf-link.validator';
 import { pdfLinkCompletenessValidator } from './validators/pdf-link-completeness.validator';
+import { pdfLinkTaggingValidator } from './validators/pdf-link-tagging.validator';
 import { pdfTocValidator } from './validators/pdf-toc.validator';
 import { pdfLinkDestinationValidator } from './validators/pdf-link-destination.validator';
 import { pdfFormValidator } from './validators/pdf-form.validator';
@@ -974,6 +975,24 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
               const errorMessage = error instanceof Error ? error.message : 'Unknown error';
               logger.error(`[PdfAudit] PdfLinkCompletenessValidator failed (${Date.now() - linkCompletenessStart}ms):`, error);
               result.validatorErrors.push({ validator: 'PdfLinkCompletenessValidator', error: errorMessage });
+            }
+          }
+
+          // 5b-ii. Link tagging -- the real 28-011 (an existing Link
+          // annotation not nested in a Link element) and 28-001 (a Link
+          // element holding only the annotation, not its text) checks.
+          {
+            const linkTaggingStart = Date.now();
+            try {
+              logger.info(`[PdfAudit] Running PdfLinkTaggingValidator...`);
+              const linkTaggingIssues = await pdfLinkTaggingValidator.validate(parsed);
+              result.linkIssues.push(...linkTaggingIssues);
+              result.issues.push(...linkTaggingIssues);
+              logger.info(`[PdfAudit] PdfLinkTaggingValidator found ${linkTaggingIssues.length} issues (${Date.now() - linkTaggingStart}ms)`);
+            } catch (error) {
+              const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+              logger.error(`[PdfAudit] PdfLinkTaggingValidator failed (${Date.now() - linkTaggingStart}ms):`, error);
+              result.validatorErrors.push({ validator: 'PdfLinkTaggingValidator', error: errorMessage });
             }
           }
 

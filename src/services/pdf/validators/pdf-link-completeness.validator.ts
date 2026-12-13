@@ -17,16 +17,20 @@
  * citation URLs rendered as plain, unstyled prose text (near-black,
  * non-underlined, same italic body style as the rest of each citation) --
  * PAC's "Link in text does not have a 'Link' element" / "Completeness of
- * 'Link' elements" finding. Matterhorn checkpoint 28-011 ("A link
- * annotation is not nested within a Link tag") requires a real annotation
- * to nest in the first place; the matching fixer (a separate, later piece)
- * creates both the annotation and its structure element together.
+ * 'Link' elements" finding.
  *
- * WCAG has no single criterion purpose-built for "this text should be a
- * real hyperlink" -- mapped to 1.3.1/4.1.2 (Name/Role/Value), the same
- * mapping pdf-audit.service.ts's generateMatterhornResults uses for
- * checkpoint 01 (untagged content): assistive tech can't recognize
- * something as an interactive control it isn't structurally tagged as.
+ * Mapping: these text-only codes (LINK-MISSING-ANNOTATION, CROSS-REFERENCE-
+ * MISSING-LINK, CITATION-MISSING-LINK, INDEX-ENTRY-MISSING-PAGE-LINK) carry
+ * NO Matterhorn checkpoint and NO WCAG criterion, at severity minor with
+ * advisory: true (left out of the score). Matterhorn 28-011 ("A link
+ * annotation is not nested within a Link tag") fails on an EXISTING
+ * annotation; text that never became an annotation has nothing to fail,
+ * and no Matterhorn checkpoint or WCAG success criterion requires printed
+ * addresses, cross-references or citations to be links. Tagging them 28-011
+ * also hid real 28-011 findings: pdf-audit.service.ts skips a veraPDF/
+ * pdfa11y condition already reported by a Ninja issue. The real 28-011
+ * check (an existing annotation not nested in a Link element) lives in
+ * pdf-link-tagging.validator.ts.
  */
 
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
@@ -479,12 +483,10 @@ class PdfLinkCompletenessValidator {
     return {
       id: `link-completeness-${++this.issueCounter}`,
       source: 'link-completeness-validator',
-      severity: 'serious',
+      severity: 'minor',
       code: 'LINK-MISSING-ANNOTATION',
       message: `Text reads as a hyperlink ("${span.url.substring(0, 80)}") but has no underlying Link annotation`,
-      wcagCriteria: ['1.3.1', '4.1.2'],
-      matterhornCheckpoint: '28-011',
-      matterhornHow: 'M',
+      advisory: true,
       location: `Page ${pageNumber} at (${Math.round(span.box.x)}, ${Math.round(span.box.y)})`,
       category: 'links',
       suggestion:
@@ -577,12 +579,10 @@ class PdfLinkCompletenessValidator {
     return {
       id: `link-completeness-${++this.issueCounter}`,
       source: 'link-completeness-validator',
-      severity: 'moderate',
+      severity: 'minor',
       code: 'CROSS-REFERENCE-MISSING-LINK',
       message: `Text reads as a cross-reference ("${span.text}") but has no underlying Link annotation to its target`,
-      wcagCriteria: ['1.3.1', '4.1.2'],
-      matterhornCheckpoint: '28-011',
-      matterhornHow: 'M',
+      advisory: true,
       location: `Page ${pageNumber} at (${Math.round(span.box.x)}, ${Math.round(span.box.y)})`,
       category: 'links',
       suggestion:
@@ -605,12 +605,10 @@ class PdfLinkCompletenessValidator {
     return {
       id: `link-completeness-${++this.issueCounter}`,
       source: 'link-completeness-validator',
-      severity: 'moderate',
+      severity: 'minor',
       code: 'CITATION-MISSING-LINK',
       message: `Text reads as an in-text citation ("${span.text}") but has no underlying Link annotation to its reference-list entry`,
-      wcagCriteria: ['1.3.1', '4.1.2'],
-      matterhornCheckpoint: '28-011',
-      matterhornHow: 'M',
+      advisory: true,
       location: `Page ${pageNumber} at (${Math.round(span.box.x)}, ${Math.round(span.box.y)})`,
       category: 'links',
       suggestion:
@@ -649,12 +647,10 @@ class PdfLinkCompletenessValidator {
     return {
       id: `link-completeness-${++this.issueCounter}`,
       source: 'link-completeness-validator',
-      severity: 'moderate',
+      severity: 'minor',
       code: 'INDEX-ENTRY-MISSING-PAGE-LINK',
       message: `${entryCount} index entr${entryCount === 1 ? 'y' : 'ies'} across ${pageCount} page(s) list page-number references with no underlying Link annotation to the pages they refer to`,
-      wcagCriteria: ['1.3.1', '4.1.2'],
-      matterhornCheckpoint: '28-011',
-      matterhornHow: 'M',
+      advisory: true,
       location: 'Document-wide (Index section)',
       category: 'links',
       suggestion:

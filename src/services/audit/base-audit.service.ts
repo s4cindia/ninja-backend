@@ -61,6 +61,13 @@ export interface AuditIssue {
   matterhornCheckpoint?: string;
   /** Testability designation from Matterhorn Protocol 1.1 */
   matterhornHow?: 'M' | 'H' | '--';
+  /**
+   * Best-practice finding, not a conformance failure: shown in the report and
+   * still remediable, but left out of the score (calculateScore). Used for
+   * text that could be a link but has no annotation -- no Matterhorn
+   * checkpoint or WCAG success criterion requires such text to be a link.
+   */
+  advisory?: boolean;
   triage?: IssueTriage;
   /**
    * Bounding box of the flagged element, in unscaled PDF points with a
@@ -169,6 +176,16 @@ export interface AuditIssue {
     // page-level fallback, which collapsed every undescribed link on one
     // page onto the same fingerprint. Absent only when the array entry is
     // an inline dict rather than a PDFRef.
+    objNum?: number;
+    gen?: number;
+  };
+  /**
+   * Populated only by PdfLinkTaggingValidator (LINK-ANNOT-NOT-IN-LINK-TAG,
+   * LINK-ANNOT-READING-ORDER): the existing Link annotation the issue is
+   * about -- same shape and stability notes as linkMissingContentsRef.
+   */
+  linkAnnotRef?: {
+    annotIndex: number;
     objNum?: number;
     gen?: number;
   };
@@ -387,7 +404,10 @@ export abstract class BaseAuditService<TParseResult, TValidationResult> {
    *   deducts 15 points either way.
    * @returns Score breakdown with deductions
    */
-  protected calculateScore(issues: AuditIssue[], sizeHint?: { pageCount?: number }): ScoreBreakdown {
+  protected calculateScore(allIssues: AuditIssue[], sizeHint?: { pageCount?: number }): ScoreBreakdown {
+    // Advisory (best-practice) findings never lower the score -- see
+    // AuditIssue.advisory.
+    const issues = allIssues.filter(i => !i.advisory);
     const weights = {
       critical: 15,
       serious: 8,

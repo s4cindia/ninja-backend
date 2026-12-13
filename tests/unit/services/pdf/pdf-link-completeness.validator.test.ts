@@ -32,7 +32,11 @@ describe('PdfLinkCompletenessValidator', () => {
 
     expect(issues.length).toBe(1);
     expect(issues[0].context).toContain('https://cwrp.ca/policy-legislation');
-    expect(issues[0].matterhornCheckpoint).toBe('28-011');
+    // Advisory: text without an annotation is not a Matterhorn failure.
+    expect(issues[0].matterhornCheckpoint).toBeUndefined();
+    expect(issues[0].wcagCriteria).toBeUndefined();
+    expect(issues[0].severity).toBe('minor');
+    expect(issues[0].advisory).toBe(true);
     expect(issues[0].category).toBe('links');
     // The full, untruncated URL -- context/message both truncate for display
     // (80/120 chars); a fixer relocating this text in the content stream
@@ -164,7 +168,9 @@ describe('PdfLinkCompletenessValidator -- cross-reference detection', () => {
     expect(issues.length).toBe(1);
     expect(issues[0].context).toContain('see Chapter 3');
     expect(issues[0].category).toBe('links');
-    expect(issues[0].severity).toBe('moderate');
+    expect(issues[0].severity).toBe('minor');
+    expect(issues[0].advisory).toBe(true);
+    expect(issues[0].matterhornCheckpoint).toBeUndefined();
     expect(issues[0].crossReferenceData).toEqual({ keyword: 'chapter', number: '3', fullText: 'see Chapter 3' });
   });
 
@@ -261,7 +267,9 @@ describe('PdfLinkCompletenessValidator -- citation detection', () => {
     expect(issues.length).toBe(1);
     expect(issues[0].context).toContain('(Johne 1999)');
     expect(issues[0].category).toBe('links');
-    expect(issues[0].severity).toBe('moderate');
+    expect(issues[0].severity).toBe('minor');
+    expect(issues[0].advisory).toBe(true);
+    expect(issues[0].matterhornCheckpoint).toBeUndefined();
     expect(issues[0].citationData).toEqual({ authorText: 'Johne', year: '1999', fullText: '(Johne 1999)' });
   });
 

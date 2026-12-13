@@ -357,8 +357,9 @@ class PdfTocValidator {
       code: 'TOC-LINK-MISSING',
       message: `Page ${pageNumber}: TOC entry "${title.slice(0, 80)}" (page ${row.label}) has no Link annotation to its target section`,
       wcagCriteria: ['1.3.1', '4.1.2'],
-      matterhornCheckpoint: '28-011',
-      matterhornHow: 'M',
+      // No Matterhorn checkpoint: 28-011 fails on an existing annotation
+      // that is not in a Link element (pdf-link-tagging.validator.ts), and
+      // here there is no annotation yet.
       location: `Page ${pageNumber} at (${Math.round(bbox.x)}, ${Math.round(bbox.y)})`,
       category: 'links',
       suggestion:
