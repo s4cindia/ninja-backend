@@ -52,7 +52,7 @@ import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
 import { findTablesInParagraphs, type TableInParagraph } from './table-in-paragraph';
 import { findHeadingsInParagraphs, type HeadingInParagraph } from './heading-in-paragraph';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
-import { extractTocRowCandidates, type TocRowCandidate } from './toc-entry-extractor';
+import { extractTocRowCandidates, extractTocSpans, type TocRowCandidate } from './toc-entry-extractor';
 import { buildContentIdBBoxMap, type ContentIdMaps } from '../zone-extractor/tagged-pdf-extractor';
 import { parseIssueElement as parseHeadingStyleMismatchIssueElement } from './heading-style-classifier';
 import { buildFormXObjectResolver } from './validators/pdf-figure-structtree.validator';
@@ -12819,16 +12819,81 @@ export class PdfStructureWriterService {
    * small margin tolerates the label glyph's own baseline sitting a few
    * points inside the annotation's own (typically slightly larger)
    * clickable Rect.
+   *
+   * Three layered strategies, tried in order, each strictly narrower in
+   * scope than the last -- never a relaxation of what counts as a match,
+   * only more places to look for one:
+   *
+   * 1. Exact: the row's OWN label sits inside this rect (original
+   *    behavior, unchanged).
+   * 2. Continuation line: a per-chapter print-production file routinely
+   *    gives EACH physical line of a wrapped multi-line title its own
+   *    separate Link annotation, even though toc-entry-extractor.ts's row
+   *    model (correctly) merges all of those lines' MCIDs into the ONE
+   *    row that owns them (see TocRowCandidate.mcids' own doc comment).
+   *    So: find any real span whose origin sits inside this rect, then
+   *    find the row whose own `mcids` already includes that span's MCID.
+   *    Confirmed real: on a real corpus document, a wrapped title's
+   *    continuation line sits several lines above the row's own label (the
+   *    label only appears once, on the title's LAST line), so step 1's
+   *    point-match on the label's own origin alone could never have found
+   *    it. Only resolves when every span inside the rect traces back to
+   *    the SAME single row -- a rect spanning spans from two different
+   *    rows, or spans that belong to no closed row at all (a real but
+   *    non-TOC-shaped text block -- confirmed real: some pages near this
+   *    one hold ordinary paragraph text, not a Contents listing, and a
+   *    handful of its own leftover GoToR annotations land there too),
+   *    declines rather than guessing.
+   * 3. Same-line proximity: nothing extractable sits under the rect at all
+   *    (no span's origin falls inside it) -- confirmed real causes: an
+   *    untagged dot-leader run (routinely emitted with no enclosing marked
+   *    content at all, so extractTocSpans never sees it), or the rect
+   *    simply not reaching any tagged content on its own line. Finds the
+   *    row(s) whose own label sits on the SAME real line as this rect,
+   *    using THIS page's own observed row-to-row spacing (never a guessed
+   *    constant) as the tolerance: half the median gap between adjacent
+   *    rows' label origins, so a rect can only match the row sharing its
+   *    own line, never spill onto an adjacent one. Only resolves when
+   *    exactly one row falls in that band.
    */
   private findTocRowForAnnotation(doc: PDFDocument, pageNumber: number, llx: number, lly: number, urx: number, ury: number): TocRowCandidate | null {
     const content = decodePageContent(doc, pageNumber);
     if (!content) return null;
     const MARGIN = 6;
+    const inRect = (x: number, y: number): boolean =>
+      x >= llx - MARGIN && x <= urx + MARGIN && y >= lly - MARGIN && y <= ury + MARGIN;
+
     const rows = extractTocRowCandidates(content);
-    return rows.find((r) =>
-      r.labelOriginX >= llx - MARGIN && r.labelOriginX <= urx + MARGIN &&
-      r.labelOriginY >= lly - MARGIN && r.labelOriginY <= ury + MARGIN
-    ) ?? null;
+
+    const exact = rows.find((r) => inRect(r.labelOriginX, r.labelOriginY));
+    if (exact) return exact;
+
+    const spans = extractTocSpans(content);
+    const spansInRect = spans.filter((s) => inRect(s.originX, s.originY));
+    if (spansInRect.length > 0) {
+      const owningRows = new Set<TocRowCandidate>();
+      for (const s of spansInRect) {
+        const owner = rows.find((r) => r.mcids.includes(s.mcid));
+        if (owner) owningRows.add(owner);
+      }
+      return owningRows.size === 1 ? [...owningRows][0] : null;
+    }
+
+    if (rows.length >= 2) {
+      const sortedY = rows.map((r) => r.labelOriginY).sort((a, b) => b - a);
+      const gaps: number[] = [];
+      for (let i = 1; i < sortedY.length; i++) gaps.push(sortedY[i - 1] - sortedY[i]);
+      gaps.sort((a, b) => a - b);
+      const medianGap = gaps[Math.floor(gaps.length / 2)];
+      if (medianGap > 0) {
+        const tolerance = medianGap / 2;
+        const rectCenterY = (lly + ury) / 2;
+        const nearby = rows.filter((r) => Math.abs(r.labelOriginY - rectCenterY) <= tolerance);
+        if (nearby.length === 1) return nearby[0];
+      }
+    }
+
+    return null;
   }
 
   /**
