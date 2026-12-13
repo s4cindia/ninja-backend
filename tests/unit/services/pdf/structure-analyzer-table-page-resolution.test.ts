@@ -215,12 +215,21 @@ describe('structureAnalyzerService table page resolution', () => {
    * fix) left TableInfo.pageNumber untouched -- so table.id ends up
    * combining a page number and an index from two different pages, a
    * combination no real struct element ever occupies.
+   *
+   * Fixture uses pages adjacent to each struct element (2 is adjacent to
+   * struct A's page 1; 4 is adjacent to struct B's page 3) rather than both
+   * candidates sharing one distant page -- consumeNextTable's fallback is
+   * now adjacency-gated (see its own doc comment), so this exercises the
+   * SAME re-homing/field-correction behavior this test was written for
+   * without relying on a cross-page distance the fix deliberately no longer
+   * allows.
    */
   it('re-homes a globally-fallback-matched TableInfo to the struct element\'s real page, not its own stale one', async () => {
     const doc = await PDFDocument.create();
     doc.addPage([400, 600]); // page 1 -- gets a real /Table, no layout-detected table of its own
-    doc.addPage([400, 600]); // page 2 -- gets a real /Table, no layout-detected table of its own
-    doc.addPage([400, 600]); // page 3 -- no real /Table at all
+    doc.addPage([400, 600]); // page 2 -- no real /Table; holds struct A's overflow candidate
+    doc.addPage([400, 600]); // page 3 -- gets a real /Table, no layout-detected table of its own
+    doc.addPage([400, 600]); // page 4 -- no real /Table; holds struct B's overflow candidate
 
     const pageRefs = doc.getPages().map(p => p.ref);
     // Registered as real indirect objects (not left inline) -- pdf-structure-
@@ -233,36 +242,35 @@ describe('structureAnalyzerService table page resolution', () => {
       return doc.context.register(doc.context.obj({ S: PDFName.of('Table'), K: [trDict] }));
     };
     const tableARef = buildTable(pageRefs[0]); // resolves to page 1
-    const tableBRef = buildTable(pageRefs[1]); // resolves to page 2
+    const tableBRef = buildTable(pageRefs[2]); // resolves to page 3
     const documentDict = doc.context.obj({ S: PDFName.of('Document'), K: [tableARef, tableBRef] });
     const structTreeRootDict = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [documentDict] });
     doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(structTreeRootDict));
 
-    // Two layout-detected TableInfo entries, BOTH claiming page 3 -- the page
-    // with no real struct element at all, mirroring how a page-spanning
-    // table's later chunks each get independently detected on pages that
-    // have no /Table of their own. Neither can ever page-queue-match a real
-    // struct element (no /Table resolves to page 3), so both can only be
-    // consumed via the global-queue fallback.
-    const makeTableInfo = (id: string): TableInfo => ({
-      id, pageNumber: 3,
+    // Two layout-detected TableInfo entries, each claiming the page
+    // immediately after its intended struct element's own page -- no real
+    // struct element resolves to page 2 or page 4, so neither can ever
+    // page-queue-match directly; both can only be consumed via the
+    // adjacency-eligible global-queue fallback.
+    const makeTableInfo = (id: string, pageNumber: number): TableInfo => ({
+      id, pageNumber,
       position: { x: 0, y: 0, width: 100, height: 100 },
       rowCount: 2, columnCount: 2,
       hasHeaderRow: false, hasHeaderColumn: false, hasSummary: false,
       cells: [], issues: [], isAccessible: false,
     });
-    const tableInfos: TableInfo[] = [makeTableInfo('table_p3_0'), makeTableInfo('table_p3_1')];
+    const tableInfos: TableInfo[] = [makeTableInfo('table_p2_0', 2), makeTableInfo('table_p4_0', 4)];
 
     await structureAnalyzerAny.enhanceTablesFromTags({ pdfLibDoc: doc }, tableInfos);
 
     expect(tableInfos[0].structureMatched).toBe(true);
     expect(tableInfos[1].structureMatched).toBe(true);
 
-    // Both were re-homed off the stale page 3 onto the real struct element's
-    // own resolved page (1 and 2 respectively, in document order).
+    // Both were re-homed off their stale overflow page onto the real struct
+    // element's own resolved page (1 and 3 respectively, in document order).
     expect(tableInfos[0].pageNumber).toBe(1);
     expect(tableInfos[0].structureElementIndex).toBe(0);
-    expect(tableInfos[1].pageNumber).toBe(2);
+    expect(tableInfos[1].pageNumber).toBe(3);
     expect(tableInfos[1].structureElementIndex).toBe(0);
 
     // End-to-end: the id these corrected fields would produce must actually
@@ -374,5 +382,125 @@ describe('structureAnalyzerService table page resolution', () => {
     expect(tableInfos[0].tablesOnRealPage).toBe(1);
     expect(tableInfos[1].tablesOnRealPage).toBe(2);
     expect(tableInfos[2].tablesOnRealPage).toBe(2);
+  });
+
+  /**
+   * Root-cause regression for the real bug this adjacency gate exists to
+   * close: on an 805-page real document, 39 real data tables whose own page
+   * simply had no same-page LAYOUT candidate (an unrelated detection
+   * shortfall, not a page-straddle) were being paired by the old
+   * unconditional `globalQueue.shift()` with whatever candidate happened to
+   * be earliest in the queue -- here, a candidate dozens of pages away, with
+   * no adjacency and no subtree evidence connecting it to the struct
+   * element at all. It must now stay unmatched rather than borrow that
+   * unrelated page's content.
+   */
+  it('leaves a /Table unmatched when the only remaining candidate is a non-adjacent, uncorroborated page', async () => {
+    const doc = await PDFDocument.create();
+    for (let i = 0; i < 50; i++) doc.addPage([400, 600]);
+
+    const pageRefs = doc.getPages().map(p => p.ref);
+    const thDict = doc.context.register(doc.context.obj({ S: PDFName.of('TH'), Pg: pageRefs[9] })); // page 10
+    const trDict = doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: [thDict] }));
+    const tableRef = doc.context.register(doc.context.obj({ S: PDFName.of('Table'), K: [trDict] }));
+    const documentDict = doc.context.obj({ S: PDFName.of('Document'), K: [tableRef] });
+    const structTreeRootDict = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [documentDict] });
+    doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(structTreeRootDict));
+
+    // The only layout-detected candidate in the whole document claims page
+    // 50 -- 40 pages away from the struct element's own page 10, and never
+    // referenced anywhere in its subtree.
+    const tableInfo: TableInfo = {
+      id: 'table_p50_0', pageNumber: 50,
+      position: { x: 0, y: 0, width: 100, height: 100 },
+      rowCount: 2, columnCount: 2,
+      hasHeaderRow: false, hasHeaderColumn: false, hasSummary: false,
+      cells: [], issues: [], isAccessible: false,
+    };
+
+    await structureAnalyzerAny.enhanceTablesFromTags({ pdfLibDoc: doc }, [tableInfo]);
+
+    expect(tableInfo.structureMatched).toBeUndefined();
+    expect(tableInfo.pageReassigned).toBeUndefined();
+    expect(tableInfo.pageNumber).toBe(50); // untouched -- never borrowed
+  });
+
+  /**
+   * The other half of the same gate: a candidate on the page immediately
+   * adjacent to the struct element's own resolved page IS still eligible,
+   * even with no explicit subtree straddle evidence -- this is the
+   * legitimate "long table's next-page overflow chunk" case the fallback
+   * exists for (see consumeNextTable's and findDistinctPageNumbersInSubtree's
+   * own doc comments for why adjacency alone, not subtree evidence alone, is
+   * the signal that actually covers this real-world case in this codebase).
+   */
+  it('still reassigns to an adjacent page with no explicit multi-page subtree evidence', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]); // page 1 -- the struct element's own page
+    doc.addPage([400, 600]); // page 2 -- adjacent; holds the only candidate
+
+    const pageRefs = doc.getPages().map(p => p.ref);
+    const thDict = doc.context.register(doc.context.obj({ S: PDFName.of('TH'), Pg: pageRefs[0] }));
+    const trDict = doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: [thDict] }));
+    const tableRef = doc.context.register(doc.context.obj({ S: PDFName.of('Table'), K: [trDict] }));
+    const documentDict = doc.context.obj({ S: PDFName.of('Document'), K: [tableRef] });
+    const structTreeRootDict = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [documentDict] });
+    doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(structTreeRootDict));
+
+    const tableInfo: TableInfo = {
+      id: 'table_p2_0', pageNumber: 2,
+      position: { x: 0, y: 0, width: 100, height: 100 },
+      rowCount: 2, columnCount: 2,
+      hasHeaderRow: false, hasHeaderColumn: false, hasSummary: false,
+      cells: [], issues: [], isAccessible: false,
+    };
+
+    await structureAnalyzerAny.enhanceTablesFromTags({ pdfLibDoc: doc }, [tableInfo]);
+
+    expect(tableInfo.structureMatched).toBe(true);
+    expect(tableInfo.pageReassigned).toBe(true);
+    expect(tableInfo.pageNumber).toBe(1);
+  });
+
+  /**
+   * Explicit subtree straddle evidence (two distinct /Pg values found in
+   * the struct element's own subtree) authorizes a reassignment even to a
+   * NON-adjacent page, when that specific page is one of the ones the
+   * subtree evidence actually names -- the other half of
+   * isEligibleCrossPageCandidate's OR, exercised independently of adjacency.
+   */
+  it('reassigns to a non-adjacent page when the struct element\'s own subtree corroborates it', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]); // page 1
+    doc.addPage([400, 600]); // page 2 -- deliberately NOT referenced anywhere
+    doc.addPage([400, 600]); // page 3 -- named directly in the struct element's own subtree
+
+    const pageRefs = doc.getPages().map(p => p.ref);
+    // Row 1 on page 1, row 2 explicitly on page 3 -- a genuine (if unusual)
+    // straddle signal distinct from simple page-1-to-page-2 adjacency.
+    const th1 = doc.context.register(doc.context.obj({ S: PDFName.of('TH'), Pg: pageRefs[0] }));
+    const tr1 = doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: [th1] }));
+    const th2 = doc.context.register(doc.context.obj({ S: PDFName.of('TD'), Pg: pageRefs[2] }));
+    const tr2 = doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: [th2] }));
+    const tableRef = doc.context.register(doc.context.obj({ S: PDFName.of('Table'), K: [tr1, tr2] }));
+    const documentDict = doc.context.obj({ S: PDFName.of('Document'), K: [tableRef] });
+    const structTreeRootDict = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [documentDict] });
+    doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(structTreeRootDict));
+
+    // The only layout candidate claims page 3 -- not adjacent to the
+    // element's resolved page 1, but explicitly named in its own subtree.
+    const tableInfo: TableInfo = {
+      id: 'table_p3_0', pageNumber: 3,
+      position: { x: 0, y: 0, width: 100, height: 100 },
+      rowCount: 2, columnCount: 2,
+      hasHeaderRow: false, hasHeaderColumn: false, hasSummary: false,
+      cells: [], issues: [], isAccessible: false,
+    };
+
+    await structureAnalyzerAny.enhanceTablesFromTags({ pdfLibDoc: doc }, [tableInfo]);
+
+    expect(tableInfo.structureMatched).toBe(true);
+    expect(tableInfo.pageReassigned).toBe(true);
+    expect(tableInfo.pageNumber).toBe(1);
   });
 });
