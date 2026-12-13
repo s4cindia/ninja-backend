@@ -1303,68 +1303,69 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     /**
      * Replay of a real production run's per-round counts (numbers only --
      * no codes, filenames, or document identity; see this repo's
-     * leak-check tooling for why). Round 1 resolved 369 and regressed 527
-     * against ~3,697 remaining; those 527 were a previously-masked layer
-     * the fixes exposed, not genuine regressions (trueRegressionCount 0).
-     * Round 2 resolved exactly those 527 with 0 regressions of its own.
-     * Rounds 3-4 then applied/resolved only 4 and 2 against thousands
-     * remaining -- real, clean progress, but far too small to justify
-     * continuing. Expected: rounds 1-2 are NOT stalled (large net
-     * progress); rounds 3-4 both fall under the magnitude floor --
-     * STALL_ROUND_LIMIT (2) consecutive stalled rounds stops the run right
-     * after round 4, matching what the real run's own numbers call for,
-     * not at the round cap (10).
+     * leak-check tooling for why). Starting remaining: 3,758. Round 1:
+     * applied 422, resolved 388, regressions 527 (all newlyRevealed --
+     * that layer was previously masked, not broken by the fixes;
+     * trueRegressionCount 0), remaining 3,697. Round 2: applied 541,
+     * resolved 540, 0 regressions (exactly that revealed layer, cleanly),
+     * remaining 3,684. Round 3: 4/4/0, remaining 3,680. Round 4: 2/2/0,
+     * remaining 3,678. Expected: rounds 1-2 are NOT stalled (large net
+     * progress against thousands remaining); rounds 3-4 both resolve only
+     * a handful against thousands remaining -- real, clean progress, but
+     * far under the magnitude floor -- so STALL_ROUND_LIMIT (2)
+     * consecutive stalled rounds stops the run right after round 4,
+     * matching the real run, not at the round cap (10).
      */
     it('stops after 2 consecutive rounds whose net progress falls under the magnitude floor, not merely net <= 0', async () => {
       vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoMaxRounds: 10 }) as any);
       mockLockAcquired();
       vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValue({ analyzed: 1, skipped: 0 } as any);
       vi.mocked(prisma.aiAnalysis.count)
-        .mockResolvedValueOnce(896) // round 1 (369 + 527)
-        .mockResolvedValueOnce(527) // round 2
+        .mockResolvedValueOnce(422) // round 1
+        .mockResolvedValueOnce(541) // round 2
         .mockResolvedValueOnce(4) // round 3 -- trickle
         .mockResolvedValueOnce(2); // round 4 -- trickle
       vi.mocked(prisma.aiAnalysis.updateMany)
-        .mockResolvedValueOnce({ count: 896 } as any)
-        .mockResolvedValueOnce({ count: 527 } as any)
+        .mockResolvedValueOnce({ count: 422 } as any)
+        .mockResolvedValueOnce({ count: 541 } as any)
         .mockResolvedValueOnce({ count: 4 } as any)
         .mockResolvedValueOnce({ count: 2 } as any);
       vi.mocked(aiAnalysisService.applyApprovedSuggestions)
-        .mockResolvedValueOnce({ applied: 896, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
-        .mockResolvedValueOnce({ applied: 527, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
+        .mockResolvedValueOnce({ applied: 422, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
+        .mockResolvedValueOnce({ applied: 541, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
         .mockResolvedValueOnce({ applied: 4, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
         .mockResolvedValueOnce({ applied: 2, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' });
       vi.mocked(pdfReauditService.reauditAndCompare)
         .mockResolvedValueOnce({
           success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
           comparison: { resolved: [{ code: 'SYNTH-OUTER' }], remaining: [], regressions: [{ code: 'SYNTH-DEEPER' }] },
-          metrics: { totalOriginal: 3697, totalNew: 3855, resolvedCount: 369, remainingCount: 3328, regressionCount: 527, trueRegressionCount: 0, newlyRevealedCount: 527, resolutionRate: 10 },
+          metrics: { totalOriginal: 3758, totalNew: 4224, resolvedCount: 388, remainingCount: 3697, regressionCount: 527, trueRegressionCount: 0, newlyRevealedCount: 527, resolutionRate: 10 },
           reauditReport: { issues: [] } as any,
         } as any)
         .mockResolvedValueOnce({
           success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
           comparison: { resolved: [{ code: 'SYNTH-DEEPER' }], remaining: [], regressions: [] },
-          metrics: { totalOriginal: 3855, totalNew: 3328, resolvedCount: 527, remainingCount: 3328, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 14 },
+          metrics: { totalOriginal: 3697, totalNew: 3684, resolvedCount: 540, remainingCount: 3684, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 15 },
           reauditReport: { issues: [] } as any,
         } as any)
         .mockResolvedValueOnce({
           success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
           comparison: { resolved: [{ code: 'SYNTH-TRICKLE' }], remaining: [], regressions: [] },
-          metrics: { totalOriginal: 3328, totalNew: 3324, resolvedCount: 4, remainingCount: 3324, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 0.1 },
+          metrics: { totalOriginal: 3684, totalNew: 3680, resolvedCount: 4, remainingCount: 3680, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 0.1 },
           reauditReport: { issues: [] } as any,
         } as any)
         .mockResolvedValueOnce({
           success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
           comparison: { resolved: [{ code: 'SYNTH-TRICKLE' }], remaining: [], regressions: [] },
-          metrics: { totalOriginal: 3324, totalNew: 3322, resolvedCount: 2, remainingCount: 3322, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 0.1 },
+          metrics: { totalOriginal: 3680, totalNew: 3678, resolvedCount: 2, remainingCount: 3678, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 0.1 },
           reauditReport: { issues: [] } as any,
         } as any);
       vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', tenantId: 'tenant-1', output: {} } as any);
 
       await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
 
-      // Stops right after round 4 -- matching the real run's own numbers --
-      // not at the round cap (10).
+      // Stops right after round 4 -- matching the real run -- not at the
+      // round cap (10).
       expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(4);
       expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
         where: { id: 'trial-1' },
