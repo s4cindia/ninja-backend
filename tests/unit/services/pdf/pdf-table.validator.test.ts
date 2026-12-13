@@ -624,6 +624,57 @@ describe('PDFTableValidator', () => {
       expect(result.issues.some(i => i.code === TABLE_LIKELY_FORMULA_CODE)).toBe(false);
       expect(result.issues.find(i => i.code === 'MATTERHORN-15-001')).toBeDefined();
     });
+
+    it('does not route a pageReassigned trivial match to MATTERHORN-15-005 (real corpus repro: Seam C\'s coarse Table>TR>TD for a table zone that had no LAYOUT candidate on its own page)', async () => {
+      // consumeNextTable's cross-page fallback means rowCount/columnCount/
+      // cells/position all describe a DIFFERENT page's LAYOUT content —
+      // isGenuinelyTabularDespiteTrivialMatch is deliberately never computed
+      // for this case (stays undefined), so this table reaches
+      // detectLayoutTable. hasHeaderRow/hasHeaderColumn still come from this
+      // element's own (trustworthy) struct walk, so it correctly lands on
+      // MATTERHORN-15-002, not the wrong "mark as artifact" 15-005.
+      const mockParsedPdf = createMockParsedPdf(true);
+      const table: TableInfo = {
+        ...createMockTable(33, 0, 3, 2, false, false, false),
+        structureRowCount: 1,
+        structureCellCount: 1,
+        pageReassigned: true,
+      };
+      const mockStructure = createMockStructure([table]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      const result = await pdfTableValidator.validate(mockParsedPdf);
+
+      expect(result.metadata.trivialMatchNotTagged).toBe(0);
+      expect(result.metadata.layoutTables).toBe(0);
+      expect(result.metadata.dataTables).toBe(1);
+      expect(result.issues.some(i => i.code === 'MATTERHORN-15-005')).toBe(false);
+      const issue = result.issues.find(i => i.code === 'MATTERHORN-15-002');
+      expect(issue).toBeDefined();
+      expect(issue?.severity).toBe('serious');
+    });
+
+    it('still routes a NON-reassigned trivial match to MATTERHORN-15-005 (pageReassigned alone does not blind the decorative-box check)', async () => {
+      const mockParsedPdf = createMockParsedPdf(true);
+      const table: TableInfo = {
+        ...createMockTable(1, 0, 4, 3, false, false, false),
+        structureRowCount: 1,
+        structureCellCount: 1,
+        pageReassigned: false,
+      };
+      const mockStructure = createMockStructure([table]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      const result = await pdfTableValidator.validate(mockParsedPdf);
+
+      expect(result.metadata.layoutTables).toBe(1);
+      const issue = result.issues.find(i => i.code === 'MATTERHORN-15-005');
+      expect(issue).toBeDefined();
+    });
   });
 
   describe('span-adjusted struct-tree shape overrides layout-detected rowCount/columnCount', () => {
