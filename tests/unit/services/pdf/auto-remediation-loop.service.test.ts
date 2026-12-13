@@ -1303,8 +1303,9 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     /**
      * Replay of a real production run's per-round counts (numbers only --
      * no codes, filenames, or document identity; see this repo's
-     * leak-check tooling for why). Starting remaining: 3,758. Round 1:
-     * applied 422, resolved 388, regressions 527 (all newlyRevealed --
+     * leak-check tooling for why). Starting remaining: 3,558 (derived from
+     * round 1: 3,697 - 527 + 388). Round 1: applied 422, resolved 388,
+     * regressions 527 (all newlyRevealed --
      * that layer was previously masked, not broken by the fixes;
      * trueRegressionCount 0), remaining 3,697. Round 2: applied 541,
      * resolved 540, 0 regressions (exactly that revealed layer, cleanly),
@@ -1339,7 +1340,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
         .mockResolvedValueOnce({
           success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
           comparison: { resolved: [{ code: 'SYNTH-OUTER' }], remaining: [], regressions: [{ code: 'SYNTH-DEEPER' }] },
-          metrics: { totalOriginal: 3758, totalNew: 4224, resolvedCount: 388, remainingCount: 3697, regressionCount: 527, trueRegressionCount: 0, newlyRevealedCount: 527, resolutionRate: 10 },
+          metrics: { totalOriginal: 3558, totalNew: 4224, resolvedCount: 388, remainingCount: 3697, regressionCount: 527, trueRegressionCount: 0, newlyRevealedCount: 527, resolutionRate: 10 },
           reauditReport: { issues: [] } as any,
         } as any)
         .mockResolvedValueOnce({
