@@ -1,14 +1,19 @@
 name: "TEMP: Verify buildx mirror without Docker Hub"
 
-# Throwaway verification workflow for the mirror.gcr.io buildx fix
-# (see deploy-backend-staging.yml / deploy-backend-worker-staging.yml).
+# Throwaway verification workflow for the mirror.gcr.io buildx fix in
+# deploy-backend-staging.yml and deploy-backend-worker-staging.yml.
 # Manual-only, build-only: no push, no ECR login, no deploy -- never
 # touches staging. Blackholes Docker Hub's own hostnames via /etc/hosts
 # first, so a green run here proves the build no longer needs Docker Hub
 # reachable at all, not just that it currently works.
 #
-# Removed from the branch before the real PR goes up for review; the run
-# itself (and its log) stays visible under Actions by its run ID.
+# Two jobs, one per real staging workflow, even though both build the
+# identical Dockerfile/context today -- kept separate so each real
+# workflow's own build step has its own linked, green verification run
+# rather than one run standing in for both.
+#
+# Removed from the branch before the real PR goes up for review; the
+# runs themselves (and their logs) stay visible under Actions by run ID.
 
 on:
   # workflow_dispatch only works once a workflow file exists on the
@@ -20,8 +25,40 @@ on:
       - fix/staging-buildkit-dockerhub-mirror
 
 jobs:
-  verify:
-    name: Build backend image with Docker Hub blackholed
+  verify-web:
+    name: "Verify: deploy-backend-staging.yml's build, Docker Hub blackholed"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Blackhole Docker Hub (simulate outage)
+        run: |
+          echo "0.0.0.0 docker.io" | sudo tee -a /etc/hosts
+          echo "0.0.0.0 registry-1.docker.io" | sudo tee -a /etc/hosts
+          echo "0.0.0.0 auth.docker.io" | sudo tee -a /etc/hosts
+          echo "0.0.0.0 index.docker.io" | sudo tee -a /etc/hosts
+          echo "0.0.0.0 hub.docker.com" | sudo tee -a /etc/hosts
+          echo "0.0.0.0 production.cloudflare.docker.com" | sudo tee -a /etc/hosts
+          echo "--- /etc/hosts ---"
+          cat /etc/hosts
+          echo "--- confirming docker.io is actually unreachable ---"
+          curl -m 5 -sS https://registry-1.docker.io/v2/ && echo "UNEXPECTED: docker.io reachable" && exit 1 || echo "confirmed: docker.io unreachable"
+
+      - name: Set up Docker Buildx (mirror.gcr.io builder image, no Docker Hub)
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Build backend image (no push, no ECR, no deploy)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          provenance: false
+
+  verify-worker:
+    name: "Verify: deploy-backend-worker-staging.yml's build, Docker Hub blackholed"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
