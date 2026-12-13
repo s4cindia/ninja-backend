@@ -23,6 +23,11 @@ export interface LogCycleEventInput {
   resolvedCount?: number;
   remainingCount?: number;
   regressionCount?: number;
+  /** Split of regressionCount -- see trueRegressionsByCode/
+   *  newlyRevealedByCode's own doc comment below. Only ever populated on
+   *  the 'reaudit' action. */
+  trueRegressionCount?: number;
+  newlyRevealedCount?: number;
   resolutionRate?: number;
   errorMessage?: string;
   triggeredBy?: string;
@@ -47,6 +52,14 @@ export interface LogCycleEventInput {
    * comment. */
   resolvedByCode?: Record<string, number>;
   regressionsByCode?: Record<string, number>;
+  /** Same breakdown, split into "this regression matches something
+   *  already resolved earlier this run" (trueRegressionsByCode) vs "a
+   *  different problem these fixes exposed" (newlyRevealedByCode) --
+   *  together they add up to regressionsByCode. Only ever populated on
+   *  the 'reaudit' action. See IssueComparison.trueRegressions/
+   *  newlyRevealed's own doc comments. */
+  trueRegressionsByCode?: Record<string, number>;
+  newlyRevealedByCode?: Record<string, number>;
   /** Per-suggestion-type { count, totalMs } apply timing, and milliseconds
    * spent in pdfModifierService.savePDF(doc) -- only ever populated on the
    * 'apply_fixes' action. See the Prisma fields' own doc comments for the
@@ -129,8 +142,10 @@ export const STUCK_SUGGESTION_TYPE_ROUND_LIMIT = 3;
  * round 4 onward through the end of both an 8-round and a 10-round run,
  * never once resolving, while an unrelated type (color-contrast-fix) kept
  * making just enough real net progress each round to keep the EXISTING
- * round-level stall check (auto-remediation-loop.service.ts's
- * `resolvedCount - regressionCount <= 0`) from ever tripping.
+ * round-level stall check (auto-remediation-loop.service.ts's net-progress
+ * formula, `resolvedCount - regressionCount` at the time -- since refined
+ * to be magnitude- and true-regression-aware, see STALL_MIN_NET_PROGRESS_
+ * FLOOR's own doc comment there) from ever tripping.
  *
  * Deliberately NOT the same signal as `appliedButUnresolved`
  * (ai-analysis.service.ts's resolveSuggestionStatus): that flag is scoped

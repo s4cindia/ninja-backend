@@ -3219,6 +3219,12 @@ model RemediationCycleEvent {
   resolvedCount           Int?
   remainingCount          Int?
   regressionCount         Int?
+  /// Split of regressionCount -- see trueRegressionsByCode/
+  /// newlyRevealedByCode below for the per-code breakdown and
+  /// IssueComparison.trueRegressions/newlyRevealed's own doc comments for
+  /// what the split means. Only ever populated on 'reaudit'.
+  trueRegressionCount     Int?
+  newlyRevealedCount      Int?
   resolutionRate          Float?
   errorMessage            String?
   triggeredBy             String?
@@ -3254,6 +3260,14 @@ model RemediationCycleEvent {
   /// needs one. Only ever populated on 'reaudit'.
   resolvedByCode          Json?
   regressionsByCode       Json?
+  /// Same breakdown as regressionsByCode, split into "matches something
+  /// already resolved earlier this run" (trueRegressionsByCode) vs "a
+  /// different problem these fixes exposed" (newlyRevealedByCode) --
+  /// together they add up to regressionsByCode. Only ever populated on
+  /// 'reaudit'. See IssueComparison.trueRegressions/newlyRevealed's own
+  /// doc comments (pdf-reaudit.types.ts).
+  trueRegressionsByCode   Json?
+  newlyRevealedByCode     Json?
   /// Per-suggestion-type { count, totalMs } timing for this apply_fixes
   /// event -- real production incident, 2026-11-28: T2 (T2.pdf,
   /// 377 pages) was killed by the ECS health check mid cycle1_apply_fixes

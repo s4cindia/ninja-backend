@@ -33,7 +33,7 @@ import { drainSignal, drainTimeLeftMs, isDraining } from '../../workers/drain'; 
 import { promotePendingRemediatedSave } from './remediated-save'; // [atomic-save]
 import type { AuditIssue } from '../audit/base-audit.service';
 import { areQueuesAvailable, getAutoRemediationQueue } from '../../queues';
-import { getEffectiveAiRemediationConfig } from './ai-remediation-tenant-config.service';
+import { getEffectiveAiRemediationConfig, DEFAULT_AI_REMEDIATION_CONFIG } from './ai-remediation-tenant-config.service';
 import type { NotificationType } from '@prisma/client';
 
 /** Suggestion type that always requires manual approval, even in auto mode --
@@ -211,6 +211,22 @@ export function resolveFullQC(jobOverride: boolean | null, tenantDefault: boolea
  * the round/cost ceiling silently absorbs the blame. Stopping distinctly
  * after this many consecutive no-progress rounds surfaces the real cause. */
 const STALL_ROUND_LIMIT = 2;
+
+/**
+ * Absolute floor for "a round made real progress" -- see the stall check's
+ * own doc comment at its call site for the magnitude-aware formula this is
+ * half of (`max(STALL_MIN_NET_PROGRESS_FLOOR, remainingAtRoundStart *
+ * autoStallMinProgressPercentDefault / 100)`). Real incident (2026-12):
+ * the old sign-only check (`resolvedCount - regressionCount <=
+ * 0`) treated any positive net progress, however tiny relative to the
+ * document, as "not stalled" -- a run that nets +1 or +2 issues a round
+ * against ~3,700 remaining kept going for 9 rounds (and most of a Gemini
+ * budget) before two rounds finally landed at net <= 0 back to back. Not
+ * tenant-configurable, unlike the percentage half -- a document-size-
+ * relative floor wouldn't make sense as a flat percentage on its own for a
+ * small document, and no incident has yet called for tuning it.
+ */
+const STALL_MIN_NET_PROGRESS_FLOOR = 5;
 
 /**
  * Per-issue-code counts for a reaudit round's resolved/regressions arrays --
@@ -1418,9 +1434,17 @@ class AutoRemediationLoopService {
           resolvedCount,
           remainingCount,
           regressionCount,
+          // No resolvedHistory available for this one-shot watchdog
+          // recovery (it isn't part of the round loop's own accumulator),
+          // so compareAuditResults reports every regression as newly
+          // revealed by default -- see its own doc comment.
+          trueRegressionCount: comparison.metrics.trueRegressionCount ?? 0,
+          newlyRevealedCount: comparison.metrics.newlyRevealedCount ?? regressionCount,
           resolutionRate,
           resolvedByCode: tallyByCode(comparison.comparison.resolved),
           regressionsByCode: tallyByCode(comparison.comparison.regressions),
+          trueRegressionsByCode: tallyByCode(comparison.comparison.trueRegressions ?? []),
+          newlyRevealedByCode: tallyByCode(comparison.comparison.newlyRevealed ?? comparison.comparison.regressions),
           errorMessage: comparison.success ? undefined : comparison.error,
           triggeredBy: 'watchdog',
           startedAt,
@@ -1553,6 +1577,13 @@ class AutoRemediationLoopService {
     // No per-job override today (unlike autoEscalateOnStall) -- tenant-wide
     // only, until there's a real need for a per-job exception.
     const skipStuckSuggestionTypesEnabled = aiRemediationConfig.autoSkipStuckSuggestionTypesDefault;
+    // Defensive fallback for the numeric default -- unlike the booleans
+    // above, undefined here would poison the arithmetic below (NaN), not
+    // just read as falsy. getEffectiveAiRemediationConfig's real merge
+    // always supplies this, so the fallback only matters for a caller (or
+    // test) that mocks it with a partial object.
+    const stallMinProgressPercent = aiRemediationConfig.autoStallMinProgressPercentDefault
+      ?? DEFAULT_AI_REMEDIATION_CONFIG.autoStallMinProgressPercentDefault;
 
     let lock;
     try {
@@ -1625,6 +1656,18 @@ class AutoRemediationLoopService {
     // rounds later, purely because escalatedThisRun was still true from 3
     // rounds earlier.
     let justEscalated = false;
+    // Every issue this run has resolved so far, across all its rounds --
+    // used only to tell a true regression (a fix broke something this run
+    // already fixed) apart from an issue the fixes merely revealed (see
+    // runRound's own resolvedHistory param doc comment). In-memory, reset
+    // on every call to startAutoLoop -- a [resume] after a process restart
+    // starts this empty again, so a round right after a resume may
+    // misclassify a genuine regression against pre-interruption work as
+    // newly revealed instead; RemediationCycleEvent's persisted
+    // resolvedByCode has no location/boundingBox to rebuild this from
+    // exactly, and this run-scoped (not job-lifetime) semantics was the
+    // ask, so this is accepted rather than engineered around.
+    const resolvedHistoryThisRun: AuditIssue[] = [];
 
     try {
       // [atomic-save] Finish a previous run's committed-but-unpromoted save
@@ -1643,7 +1686,11 @@ class AutoRemediationLoopService {
           await driver.recordRoundProgress(roundsCompleted, costSpentUsd);
           loopEntry.roundsCompleted = roundsCompleted;
           loopEntry.costSpentUsd = costSpentUsd;
-          if (finished.resolvedCount - finished.regressionCount <= 0) consecutiveStalls = 1;
+          // AutoResumeCompletedRound carries no remainingAtRoundStart (the
+          // interruption/resume path never threaded that through), so only
+          // the floor half of the magnitude-aware check applies here --
+          // still strictly more conservative than the old `<= 0`, never less.
+          if (finished.resolvedCount - finished.regressionCount < STALL_MIN_NET_PROGRESS_FLOOR) consecutiveStalls = 1;
         }
         await resume.clearInterruptFields();
       }
@@ -1706,7 +1753,7 @@ class AutoRemediationLoopService {
         }
 
         stageRef.current = `round_${roundsCompleted + 1}_starting`;
-        const { actionableFound, resolvedCount, regressionCount } = await this.runRound(
+        const { actionableFound, resolvedCount, trueRegressionCount, remainingAtRoundStart, resolvedIssues } = await this.runRound(
           jobId,
           cycleNumber,
           tenantId,
@@ -1717,7 +1764,12 @@ class AutoRemediationLoopService {
           stageRef,
           roundsCompleted === 0,
           skipStuckSuggestionTypesEnabled,
+          resolvedHistoryThisRun,
         );
+        // Accumulated regardless of this round's own stall outcome -- a
+        // LATER round's regression is checked against everything resolved
+        // so far this run, not just the immediately preceding round.
+        resolvedHistoryThisRun.push(...resolvedIssues);
 
         // A fresh analysis pass (against whatever the *previous* round's
         // re-audit just produced, or the original audit on round 1) found
@@ -1775,7 +1827,29 @@ class AutoRemediationLoopService {
         // kept resetting via the `else` branch below and never reached
         // STALL_ROUND_LIMIT -- auto-escalate-on-stall never got a chance to
         // fire before the run eventually hit its cost ceiling instead.
-        if (resolvedCount - regressionCount <= 0) {
+        //
+        // Uses trueRegressionCount (this round's regressions that match
+        // something this run already resolved earlier), not the raw
+        // regressionCount -- a round whose "regressions" are actually a
+        // deeper, previously-masked problem the fixes exposed on the same
+        // elements isn't a fix that broke something, and charging it
+        // against net progress the same way made a textbook-clean round
+        // (e.g. resolved 369, regressionCount 527, net -158) look like a
+        // catastrophic regression when the very next round resolved
+        // exactly those 527 with zero regressions of its own.
+        //
+        // Below a magnitude floor, not just a sign check -- any positive
+        // net, however small relative to the document, used to reset
+        // consecutiveStalls outright. A run netting +1 or +2 a round
+        // against thousands remaining kept going for many rounds (and
+        // most of a budget) on trickle progress the old check couldn't
+        // tell apart from real convergence. See STALL_MIN_NET_PROGRESS_FLOOR's
+        // own doc comment for the incident this fixes.
+        const minNetProgress = Math.max(
+          STALL_MIN_NET_PROGRESS_FLOOR,
+          remainingAtRoundStart * (stallMinProgressPercent / 100)
+        );
+        if (resolvedCount - trueRegressionCount < minNetProgress) {
           consecutiveStalls++;
           if (consecutiveStalls >= STALL_ROUND_LIMIT) {
             // One escalation attempt per run: if enabled and not already
@@ -2031,7 +2105,30 @@ class AutoRemediationLoopService {
     stageRef: AutoLoopStageRef,
     isFirstRound: boolean,
     skipStuckSuggestionTypesEnabled: boolean,
-  ): Promise<{ actionableFound: number; applied: number; resolvedCount: number; regressionCount: number }> {
+    /** Issues this run has resolved in earlier rounds -- forwarded to
+     *  pdfReauditService.reauditAndCompare to split this round's own
+     *  regressions into trueRegressions/newlyRevealed. See
+     *  resolvedHistoryThisRun's doc comment at the call site. */
+    resolvedHistory: AuditIssue[],
+  ): Promise<{
+    actionableFound: number;
+    applied: number;
+    resolvedCount: number;
+    regressionCount: number;
+    /** This round's regressionCount that matches resolvedHistory -- falls
+     *  back to the full regressionCount when a caller's mock predates this
+     *  field, reproducing the old stall formula exactly for it. */
+    trueRegressionCount: number;
+    /** comparison.metrics.totalOriginal -- "remaining" as of the start of
+     *  this round, before its own fixes were applied. 0 on every early
+     *  return below (no re-audit ran), which is fine: those returns are
+     *  net <= 0 regardless of the magnitude floor. */
+    remainingAtRoundStart: number;
+    /** This round's own resolved AuditIssue[] -- for the caller to append
+     *  onto its cross-round resolvedHistory accumulator. Empty on every
+     *  early return below (no re-audit ran, nothing resolved). */
+    resolvedIssues: AuditIssue[];
+  }> {
     const roundStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_ai_analysis`;
     stageRef.drainStage = 'ai_analysis'; // [drain]
@@ -2264,7 +2361,7 @@ class AutoRemediationLoopService {
       },
     });
     if (actionableFound === 0) {
-      return { actionableFound: 0, applied: 0, resolvedCount: 0, regressionCount: 0 };
+      return { actionableFound: 0, applied: 0, resolvedCount: 0, regressionCount: 0, trueRegressionCount: 0, remainingAtRoundStart: 0, resolvedIssues: [] };
     }
 
     // Only flips 'pending' -> 'approved'; any leftover 'approved' row from a
@@ -2306,7 +2403,7 @@ class AutoRemediationLoopService {
     // OOM investigation: that buffer has no reason to outlive this point.
     const appliedCount = result.applied;
     if (appliedCount === 0 || !result.modifiedBuffer || !result.fileName) {
-      return { actionableFound, applied: appliedCount, resolvedCount: 0, regressionCount: 0 };
+      return { actionableFound, applied: appliedCount, resolvedCount: 0, regressionCount: 0, trueRegressionCount: 0, remainingAtRoundStart: 0, resolvedIssues: [] };
     }
     const { modifiedBuffer, fileName } = result;
 
@@ -2328,7 +2425,7 @@ class AutoRemediationLoopService {
     try {
       // [drain] Safe point: the re-audit is abandoned if the drain starts;
       // the save stays committed with postRemediationStatus 'pending'.
-      comparison = await untilDrain(pdfReauditService.reauditAndCompare(jobId, modifiedBuffer, fileName), 'reaudit');
+      comparison = await untilDrain(pdfReauditService.reauditAndCompare(jobId, modifiedBuffer, fileName, resolvedHistory), 'reaudit');
     } catch (err) {
       reauditEventLoopDelay.disable();
       if (err instanceof AutoLoopDrainInterrupt) throw err; // [drain] not a re-audit failure: leave 'pending'
@@ -2365,7 +2462,13 @@ class AutoRemediationLoopService {
     const reauditMaxEventLoopLagMs = Math.round(reauditEventLoopDelay.max / 1e6);
     const latestJob = await prisma.job.findUnique({ where: { id: jobId } });
     const latestOutput = (latestJob?.output ?? {}) as Record<string, unknown>;
-    const { resolvedCount, remainingCount, regressionCount, resolutionRate } = comparison.metrics;
+    const { resolvedCount, remainingCount, regressionCount, resolutionRate, totalOriginal } = comparison.metrics;
+    // Falls back to the full regressionCount when comparison.metrics predates
+    // this field (an older test mock's literal) -- reproduces the pre-
+    // existing sign-only stall formula exactly for any such caller. See
+    // runRound's own return-type doc comment.
+    const trueRegressionCount = comparison.metrics.trueRegressionCount ?? regressionCount;
+    const newlyRevealedCount = comparison.metrics.newlyRevealedCount ?? (regressionCount - trueRegressionCount);
 
     await prisma.job.update({
       where: { id: jobId },
@@ -2394,9 +2497,13 @@ class AutoRemediationLoopService {
       resolvedCount,
       remainingCount,
       regressionCount,
+      trueRegressionCount,
+      newlyRevealedCount,
       resolutionRate,
       resolvedByCode: tallyByCode(comparison.comparison.resolved),
       regressionsByCode: tallyByCode(comparison.comparison.regressions),
+      trueRegressionsByCode: tallyByCode(comparison.comparison.trueRegressions ?? comparison.comparison.regressions),
+      newlyRevealedByCode: tallyByCode(comparison.comparison.newlyRevealed ?? []),
       errorMessage: comparison.success ? undefined : comparison.error,
       triggeredBy: AUTO_MODE_ACTOR,
       startedAt: reauditStartedAt,
@@ -2419,7 +2526,15 @@ class AutoRemediationLoopService {
       throw new Error(comparison.error ?? 'Re-audit failed during auto-remediation round');
     }
 
-    return { actionableFound, applied: appliedCount, resolvedCount, regressionCount };
+    return {
+      actionableFound,
+      applied: appliedCount,
+      resolvedCount,
+      regressionCount,
+      trueRegressionCount,
+      remainingAtRoundStart: totalOriginal,
+      resolvedIssues: comparison.comparison.resolved,
+    };
   }
 }
 

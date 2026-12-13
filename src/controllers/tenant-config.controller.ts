@@ -94,6 +94,10 @@ const aiRemediationConfigUpdateSchema = z.object({
   // Tenant-wide default for "skip retrying stuck suggestion types" -- see
   // computeStuckSuggestionTypes in remediation-cycle-history.service.ts.
   autoSkipStuckSuggestionTypesDefault: z.boolean().optional(),
+  // Tenant-wide default for the magnitude-aware stall threshold's
+  // percentage half -- see STALL_MIN_NET_PROGRESS_FLOOR's doc comment in
+  // auto-remediation-loop.service.ts.
+  autoStallMinProgressPercentDefault: z.number().min(0).max(100).optional(),
   // Tenant-wide default for "Full QC" (page-by-page structure-tag review) --
   // see resolveFullQC in auto-remediation-loop.service.ts.
   fullQCDefault: z.boolean().optional(),

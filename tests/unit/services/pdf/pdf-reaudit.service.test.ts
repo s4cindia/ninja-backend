@@ -1045,6 +1045,106 @@ describe('PdfReauditService', () => {
       expect(result.comparison.resolved).toHaveLength(0);
       expect(result.comparison.regressions).toHaveLength(0);
     });
+
+    it('reports a regression on the same code+location as an earlier-resolved issue as a true regression', async () => {
+      // resolvedHistory simulates "this run already resolved this exact
+      // finding in an earlier round" -- a fix breaking something that used
+      // to work, not a different problem the fixes exposed.
+      const newIssues: AuditIssue[] = [
+        {
+          id: 'new-1', source: 'test', severity: 'serious', code: 'SYNTH-LINK-NO-TEXT',
+          message: 'Link has no accessible text', wcagCriteria: ['2.4.4'], pageNumber: 3,
+          location: 'Page 3, Link A',
+        },
+      ];
+      const resolvedHistory: AuditIssue[] = [
+        {
+          id: 'hist-1', source: 'test', severity: 'serious', code: 'SYNTH-LINK-NO-TEXT',
+          message: 'Link has no accessible text', wcagCriteria: ['2.4.4'], pageNumber: 3,
+          location: 'Page 3, Link A',
+        },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: [] } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName, resolvedHistory);
+
+      expect(result.comparison.regressions).toHaveLength(1);
+      expect(result.comparison.trueRegressions).toHaveLength(1);
+      expect(result.comparison.trueRegressions?.[0].id).toBe('new-1');
+      expect(result.comparison.newlyRevealed).toHaveLength(0);
+    });
+
+    it('reports a regression on a different code than any earlier-resolved issue at the same location as newly revealed', async () => {
+      // Real pattern this exists to catch: an earlier round's fix resolved
+      // the outer-layer issue on this element, and the current round's
+      // re-audit surfaces a DIFFERENT, previously-masked problem on the
+      // same element -- not something the fixes broke.
+      const newIssues: AuditIssue[] = [
+        {
+          id: 'new-1', source: 'test', severity: 'serious', code: 'SYNTH-TABLE-MISSING-SUMMARY',
+          message: 'Table missing summary', wcagCriteria: ['1.3.1'], pageNumber: 3,
+          location: 'Page 3, Table A',
+        },
+      ];
+      const resolvedHistory: AuditIssue[] = [
+        {
+          id: 'hist-1', source: 'test', severity: 'serious', code: 'SYNTH-TABLE-STRUCT-ERROR',
+          message: 'Table structure error', wcagCriteria: ['1.3.1'], pageNumber: 3,
+          location: 'Page 3, Table A',
+        },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: [] } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName, resolvedHistory);
+
+      expect(result.comparison.regressions).toHaveLength(1);
+      expect(result.comparison.newlyRevealed).toHaveLength(1);
+      expect(result.comparison.newlyRevealed?.[0].id).toBe('new-1');
+      expect(result.comparison.trueRegressions).toHaveLength(0);
+    });
+
+    it('reports every regression as newly revealed when no resolvedHistory is given (default)', async () => {
+      const newIssues: AuditIssue[] = [
+        {
+          id: 'new-1', source: 'test', severity: 'serious', code: 'SYNTH-TABLE-MISSING-SUMMARY',
+          message: 'Table missing summary', wcagCriteria: ['1.3.1'], pageNumber: 3,
+          location: 'Page 3, Table A',
+        },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: [] } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      // No 4th argument -- matches every production call site except the
+      // auto-remediation loop's own per-round accumulator.
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.comparison.regressions).toHaveLength(1);
+      expect(result.comparison.newlyRevealed).toHaveLength(1);
+      expect(result.comparison.trueRegressions).toHaveLength(0);
+    });
   });
 
   describe('Severity breakdown', () => {
