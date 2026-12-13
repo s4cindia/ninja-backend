@@ -90,8 +90,16 @@ jobs:
         with:
           registry-type: public
 
+      # driver-opts pins the buildx builder's own BuildKit image to
+      # mirror.gcr.io instead of docker.io/moby/buildkit -- see
+      # deploy-backend-staging.yml's own copy of this step for the full
+      # rationale (real incident 2026-12-11, PR #1029) and digest
+      # verification method. Same digest, since this builds the same
+      # Dockerfile/context as that workflow.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Build and push image with caching
         id: build-image
