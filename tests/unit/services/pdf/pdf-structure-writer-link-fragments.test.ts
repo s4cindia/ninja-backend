@@ -295,3 +295,43 @@ describe('fixLinkAnnotPlacement: contents entries and shared text', () => {
     expect(kids(f.doc, other).map(refStr)).toEqual(['2']); // the minority text stays where it was
   });
 });
+
+describe('fixLinkAnnotPlacement: review cases', () => {
+  it('moving a Link element within its own parent leaves exactly one entry, at its text', async () => {
+    const content = `/P <</MCID 0>> BDC BT\n[(Intro)]TJ\nET EMC\n/P <</MCID 1>> BDC BT\n[(Middle)]TJ\nET EMC\n/P <</MCID 2>> BDC BT\n[(See ${URL} now)]TJ\nET EMC`;
+    const f = await buildDoc(content, [0, 1, 2]);
+    const { linkRef, annotRef } = addObjrOnlyLink(f);
+    // The OBJR-only Link sits in the same /P, after MCID 0: /K [0 Link 1 2].
+    f.doc.context.lookup(f.docElRef, PDFDict).set(PDFName.of('K'), f.doc.context.obj([f.pRef]));
+    f.doc.context.lookup(f.pRef, PDFDict).set(PDFName.of('K'), f.doc.context.obj([0, linkRef, 1, 2]));
+    f.doc.context.lookup(linkRef, PDFDict).set(PDFName.of('P'), f.pRef);
+
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, {
+      mode: 'splice', fragments: [{ text: URL, mcid: 2, ordinal: 0, occurrences: 1 }], mcidsConfinedToLinkLines: true,
+    }));
+    expect(r.success).toBe(true);
+    const pK = kids(f.doc, f.pRef).map(refStr);
+    expect(pK.filter((k) => k === refStr(linkRef))).toHaveLength(1);
+    expect(pK.slice(0, 4)).toEqual(['0', '1', '2', refStr(linkRef)]);
+  });
+
+  it('joining a Link element that holds several annotations re-points every one of their ParentTree entries', async () => {
+    const f = await buildDoc(THREE, [0, 1, 2]);
+    const a = addObjrOnlyLink(f, 1);
+    const b = addObjrOnlyLink(f, 2);
+    const c = addObjrOnlyLink(f, 3);
+    // b's Link element also holds c's annotation (a link printed over two lines).
+    const cObjr = kids(f.doc, c.linkRef)[0];
+    f.doc.context.lookup(b.linkRef, PDFDict).set(PDFName.of('K'), f.doc.context.obj([...kids(f.doc, b.linkRef) as PDFRef[], cObjr as PDFRef]));
+    const docEl = f.doc.context.lookup(f.docElRef, PDFDict);
+    docEl.set(PDFName.of('K'), f.doc.context.obj(kids(f.doc, f.docElRef).filter((k) => refStr(k) !== refStr(c.linkRef)) as PDFRef[]));
+
+    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1] })).success).toBe(true);
+    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, { mode: 'whole-mcid', mcids: [1] })).success).toBe(true);
+    const pt = f.doc.context.lookup(f.rootRef, PDFDict).get(PDFName.of('ParentTree')) as PDFDict;
+    const nums = (pt.get(PDFName.of('Nums')) as PDFArray).asArray().map(refStr);
+    expect(nums[nums.indexOf('2') + 1]).toBe(refStr(a.linkRef));
+    expect(nums[nums.indexOf('3') + 1]).toBe(refStr(a.linkRef));
+    expect(kids(f.doc, a.linkRef).filter((k) => k instanceof PDFRef)).toHaveLength(3);
+  });
+});

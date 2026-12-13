@@ -12530,7 +12530,10 @@ export class PdfStructureWriterService {
         }
         saveK(encRef, encDict);
 
-        const kids = kidsOf(encDict);
+        // Moving an existing Link element within its own parent: drop its old
+        // entry before inserting it at the text, so the one left is the new one.
+        const mine = (x: PDFObject): boolean => x instanceof PDFRef && x.toString() === linkRef.toString();
+        const kids = link.kind === 'existing' && linkMcids.length === 0 ? kidsOf(encDict).filter((x) => !mine(x)) : kidsOf(encDict);
         const at = kids.flatMap((kid, i) => (this.kidMcid(doc, kid) === splice.enclosingMcid ? [i] : []));
         if (at.length !== 1) return rollback(`MCID ${splice.enclosingMcid} appears ${at.length} time(s) in its element's /K -- declining`);
 
@@ -12557,17 +12560,11 @@ export class PdfStructureWriterService {
       if (link.kind === 'existing') {
         if (linkOriginalP instanceof PDFRef) {
           const oldParent = doc.context.lookup(linkOriginalP);
-          if (oldParent instanceof PDFDict) {
+          // Same parent: the old entry was already dropped when the new one
+          // was inserted (above).
+          if (oldParent instanceof PDFDict && linkOriginalP.toString() !== newParent.toString()) {
             saveK(linkOriginalP, oldParent);
-            const okids = kidsOf(oldParent);
-            const mine = (x: PDFObject): boolean => x instanceof PDFRef && x.toString() === linkRef.toString();
-            // Remove the element's old entry. When the old and new parent are
-            // the same element, keep the entry just inserted (the one right
-            // after an MCID) and drop the other.
-            const keep = linkOriginalP.toString() === newParent.toString()
-              ? okids.findIndex((x, i) => mine(x) && i > 0 && this.kidMcid(doc, okids[i - 1]) !== null)
-              : -1;
-            oldParent.set(PDFName.of('K'), doc.context.obj(okids.filter((x, i) => !mine(x) || i === keep)));
+            oldParent.set(PDFName.of('K'), doc.context.obj(kidsOf(oldParent).filter((x) => !(x instanceof PDFRef && x.toString() === linkRef.toString()))));
           }
         }
       } else {
@@ -12816,8 +12813,18 @@ export class PdfStructureWriterService {
     if (objrs.some((k) => !this.isObjrKid(doc, k))) return fail('Link element already holds content other than OBJRs');
     const oldParentRaw = linkDict.get(PDFName.of('P'));
     const oldParent = oldParentRaw instanceof PDFRef ? doc.context.lookup(oldParentRaw) : undefined;
-    const sp = annot.get(PDFName.of('StructParent'));
-    const spn = sp instanceof PDFRef ? doc.context.lookup(sp) : sp;
+    // Every annotation the moved OBJRs point to (one per printed line for a
+    // wrapped link): each /StructParent entry re-points to `holder`.
+    const keys: number[] = [];
+    for (const k of objrs) {
+      const objr = (k instanceof PDFRef ? doc.context.lookup(k) : k) as PDFDict;
+      const o = objr.get(PDFName.of('Obj'));
+      const od = o instanceof PDFRef ? doc.context.lookup(o) : undefined;
+      const sp = od instanceof PDFDict ? od.get(PDFName.of('StructParent')) : undefined;
+      const spn = sp instanceof PDFRef ? doc.context.lookup(sp) : sp;
+      if (spn instanceof PDFNumber) keys.push(spn.asNumber());
+    }
+    const savedSlots = keys.map((key) => this.lookupParentTreeValue(doc, key));
     const saved = { hk: holderDict.get(PDFName.of('K')), ok: oldParent instanceof PDFDict ? oldParent.get(PDFName.of('K')) : undefined, lk: linkDict.get(PDFName.of('K')) };
     try {
       holderDict.set(PDFName.of('K'), doc.context.obj([...kidsOf(holderDict), ...objrs]));
@@ -12826,13 +12833,16 @@ export class PdfStructureWriterService {
       }
       linkDict.delete(PDFName.of('K'));
       linkDict.delete(PDFName.of('P'));
-      if (spn instanceof PDFNumber && !this.setParentTreeValue(doc, spn.asNumber(), holder)) throw new Error('Annotation /StructParent entry not found in the ParentTree');
+      for (const key of keys) {
+        if (!this.setParentTreeValue(doc, key, holder)) throw new Error(`Annotation /StructParent ${key} not found in the ParentTree`);
+      }
       this.objrOwnerIndex.delete(doc);
     } catch (err) {
       if (saved.hk !== undefined) holderDict.set(PDFName.of('K'), saved.hk);
       if (oldParent instanceof PDFDict && saved.ok !== undefined) oldParent.set(PDFName.of('K'), saved.ok);
       if (saved.lk !== undefined) linkDict.set(PDFName.of('K'), saved.lk);
       if (oldParentRaw !== undefined) linkDict.set(PDFName.of('P'), oldParentRaw);
+      keys.forEach((key, i) => { const v = savedSlots[i]; if (v !== undefined) this.setParentTreeValue(doc, key, v); });
       return fail(err instanceof Error ? err.message : String(err), true);
     }
     return { issueId: issue.id, success: true, before: 'Link element with no link text', after: 'Joined the Link element already holding this text (same target)' };
