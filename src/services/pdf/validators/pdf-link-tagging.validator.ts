@@ -29,6 +29,8 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-
 import { AuditIssue } from '../../audit/base-audit.service';
 import { PdfParseResult } from '../pdf-comprehensive-parser.service';
 import { logger } from '../../../lib/logger';
+import { buildPageText, type PdfjsContentItem } from '../links/page-lines';
+import { planLinkPlacement } from '../links/link-placement';
 
 const MAX_DEPTH = 200;
 const MAX_ROLEMAP_HOPS = 10;
@@ -62,8 +64,43 @@ class PdfLinkTaggingValidator {
       return { ran: false, issues: [] };
     }
     const issues = this.check(doc, parsed);
+    await this.attachPlacementPlans(issues, parsed);
     logger.info(`[PdfLinkTaggingValidator] Found ${issues.length} link tagging issue(s)`);
     return { ran: true, issues };
+  }
+
+  /**
+   * For each LINK-ANNOT-READING-ORDER issue, where the annotation's text
+   * sits in the page's marked content (links/link-placement.ts), so the
+   * fixer can move the Link element there. One pdfjs text pass per page
+   * that has such an issue. A page that fails leaves its issues without a
+   * plan (guidance only); it never fails the audit.
+   */
+  private async attachPlacementPlans(issues: AuditIssue[], parsed: PdfParseResult): Promise<void> {
+    const pdfjsDoc = parsed.parsedPdf?.pdfjsDoc;
+    if (!pdfjsDoc) return;
+    const byPage = new Map<number, AuditIssue[]>();
+    for (const i of issues) {
+      if (i.code !== 'LINK-ANNOT-READING-ORDER' || !i.pageNumber || !i.boundingBox) continue;
+      byPage.set(i.pageNumber, [...(byPage.get(i.pageNumber) ?? []), i]);
+    }
+    for (const [pageNumber, pageIssues] of byPage) {
+      let page: Awaited<ReturnType<typeof pdfjsDoc.getPage>> | undefined;
+      try {
+        page = await pdfjsDoc.getPage(pageNumber);
+        const viewport = page.getViewport({ scale: 1 });
+        const content = await page.getTextContent({ includeMarkedContent: true });
+        const text = buildPageText(content.items as PdfjsContentItem[], viewport.width);
+        for (const issue of pageIssues) {
+          const b = issue.boundingBox!;
+          issue.linkPlacementData = planLinkPlacement(text, [b.x, b.pageHeight - b.y - b.height, b.x + b.width, b.pageHeight - b.y]);
+        }
+      } catch (err) {
+        logger.warn(`[PdfLinkTaggingValidator] Placement plan failed on page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        page?.cleanup();
+      }
+    }
   }
 
   /** Exposed for unit tests (the parse result only feeds page sizes). */

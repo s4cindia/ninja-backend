@@ -98,6 +98,7 @@ import {
   buildLinkCompletenessSplice,
   findUrlSubstringRun,
   buildUrlSubstringSplice,
+  findAllTextRuns,
   findEnclosingTagSpan,
   extractDecodedTextInRange,
   type GlyphTextResolver,
@@ -131,6 +132,17 @@ export interface FixResult {
   after: string;
   error?: string;
 }
+
+/**
+ * Prefix on every deliberate decline from the link fixers (fixUriLinkFromFragments,
+ * fixLinkAnnotPlacement): the text moved, sits in more than one element, is in
+ * Artifact content, or cannot be cut safely. A decline is a correct outcome, not
+ * a failure -- the issue stays as guidance -- so the apply loop must not count it
+ * toward the circuit breaker or the retry cap. Thrown errors never carry it.
+ */
+export const LINK_FIX_DECLINED_MARKER = 'Link fix declined, left as guidance';
+export const isLinkFixDeclined = (reason: string | undefined): boolean =>
+  reason?.startsWith(LINK_FIX_DECLINED_MARKER) ?? false;
 
 // Shared return contract for reattachFigureCaption's two per-neighbor
 // attempt helpers (tryAttachCaptionAsGrandparentSibling /
@@ -12371,6 +12383,640 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * Splices each fragment's text out into its own Link-tagged MCID and
+   * puts all of them in ONE Link structure element, placed in the
+   * fragments' common parent element right after the first fragment's
+   * original MCID entry (Matterhorn 28-001: the Link element holds the
+   * link's text, in reading order).
+   *
+   * Fragments are found by text, in content-stream order: the page must
+   * hold exactly `occurrences` matches of the fragment text (see
+   * findAllTextRuns) and the one at `ordinal` must have safe cut points.
+   * Otherwise the fix declines as stale -- the page changed since the
+   * audit, or the stream splits the text differently from pdfjs.
+   *
+   * `link.kind === 'create'`: a new Link element plus one annotation per
+   * fragment rect, all with the same action (multiple OBJRs per Link
+   * element are allowed, and one /Rect per line never covers the other
+   * column's text the way a union rect would).
+   * `link.kind === 'existing'`: an existing Link element (holding only its
+   * OBJR(s)) is detached from wherever it was and moved here; its
+   * annotations and their /StructParent entries are untouched.
+   *
+   * All or nothing: any failure restores the page content, /Annots, /Tabs,
+   * every /K this touched and the moved element's /P, and clears created
+   * objects, and trims the page's ParentTree array back to its length.
+   */
+  private spliceLinkFragments(
+    doc: PDFDocument,
+    pageNumber: number,
+    fragments: Array<{ text: string; ordinal: number; occurrences: number }>,
+    link:
+      | { kind: 'create'; action: { S: PDFName; URI?: PDFString; D?: PDFArray }; rects: Array<[number, number, number, number]> }
+      | { kind: 'existing'; linkRef: PDFRef },
+  ): { ok: true; linkRef: PDFRef } | { ok: false; error: string; thrown?: boolean } {
+    if (fragments.length === 0) return { ok: false, error: 'No fragments' };
+    let originalContent: string | null;
+    try {
+      originalContent = decodePageContent(doc, pageNumber);
+    } catch (err) {
+      return { ok: false, error: `Could not decode page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (!originalContent) return { ok: false, error: `Page ${pageNumber} has no content stream` };
+    const original: string = originalContent;
+
+    const page = doc.getPage(pageNumber - 1);
+    const originalAnnots = page.node.get(PDFName.of('Annots'));
+    const originalTabs = page.node.get(PDFName.of('Tabs'));
+    const resolveGlyphText = this.buildGlyphTextResolver(doc, pageNumber);
+    const isSimpleFont = this.buildSimpleFontChecker(doc, pageNumber);
+    const savedK = new Map<string, { dict: PDFDict; k: PDFObject | undefined }>();
+    const saveK = (ref: PDFRef, dict: PDFDict): void => {
+      if (!savedK.has(ref.toString())) savedK.set(ref.toString(), { dict, k: dict.get(PDFName.of('K')) });
+    };
+    const created: PDFRef[] = [];
+    const kidsOf = (d: PDFDict): PDFObject[] => {
+      const k = d.get(PDFName.of('K'));
+      const r = k instanceof PDFRef ? doc.context.lookup(k) : k;
+      return r instanceof PDFArray ? r.asArray() : k !== undefined ? [k] : [];
+    };
+    // The page's ParentTree array, and its length now: rollback trims it
+    // back, so a declined fix leaves no trailing slots that would make the
+    // next fix on this page fail extendParentTree's contiguity check.
+    const pageArrAtStart = this.resolveParentTreePageArray(doc, pageNumber);
+    const pageArrSizeAtStart = pageArrAtStart?.size() ?? 0;
+
+    let linkRef: PDFRef;
+    let linkDict: PDFDict;
+    let linkOriginalP: PDFObject | undefined;
+    const existingObjrs: PDFObject[] = [];
+    if (link.kind === 'existing') {
+      const d = doc.context.lookup(link.linkRef);
+      if (!(d instanceof PDFDict)) return { ok: false, error: 'Link element does not resolve to a dictionary' };
+      linkRef = link.linkRef;
+      linkDict = d;
+      linkOriginalP = d.get(PDFName.of('P'));
+      saveK(linkRef, linkDict);
+      for (const kid of kidsOf(d)) {
+        if (!this.isObjrKid(doc, kid)) {
+          return { ok: false, error: 'Link element already holds content other than OBJRs -- nothing to move' };
+        }
+        existingObjrs.push(kid);
+      }
+    } else {
+      linkDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Link') }) as PDFDict;
+      linkRef = doc.context.register(linkDict);
+      created.push(linkRef);
+    }
+
+    const rollback = (error: string): { ok: false; error: string } => {
+      writePageContent(doc, pageNumber, original);
+      if (pageArrAtStart) while (pageArrAtStart.size() > pageArrSizeAtStart) pageArrAtStart.remove(pageArrAtStart.size() - 1);
+      if (originalAnnots !== undefined) page.node.set(PDFName.of('Annots'), originalAnnots);
+      else page.node.delete(PDFName.of('Annots'));
+      if (originalTabs !== undefined) page.node.set(PDFName.of('Tabs'), originalTabs);
+      else page.node.delete(PDFName.of('Tabs'));
+      for (const { dict, k } of savedK.values()) {
+        if (k !== undefined) dict.set(PDFName.of('K'), k);
+        else dict.delete(PDFName.of('K'));
+      }
+      if (link.kind === 'existing' && linkOriginalP !== undefined) linkDict.set(PDFName.of('P'), linkOriginalP);
+      for (const ref of created) {
+        const d = doc.context.lookup(ref);
+        if (d instanceof PDFDict) { d.delete(PDFName.of('K')); d.delete(PDFName.of('P')); }
+      }
+      return { ok: false, error };
+    };
+
+    try {
+      let content = original;
+      let parentRef: PDFRef | null = null;
+      const linkMcids: number[] = [];
+
+      for (const frag of fragments) {
+        const runs = findAllTextRuns(content, frag.text, resolveGlyphText, isSimpleFont, { ignoreWhitespace: /\s/.test(frag.text), excludeArtifact: true });
+        if (runs.length !== frag.occurrences) {
+          return rollback(`Text found ${runs.length} time(s) on page ${pageNumber}, the audit saw ${frag.occurrences} -- stale or split differently; declining`);
+        }
+        const run = runs[frag.ordinal];
+        if (!run) return rollback('This occurrence cannot be cut safely (CID font or ligature at an edge) -- declining');
+
+        const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+        if (!pageArr) return rollback(`No /ParentTree entry for page ${pageNumber}`);
+        // New MCIDs go after both the highest one in the content and the end
+        // of the ParentTree array (which may carry trailing slots from other
+        // fixers), and the array is padded up to them with nulls.
+        const mcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
+        const nextMcid = Math.max(mcids.size > 0 ? Math.max(...mcids) + 1 : 0, pageArr.size());
+        while (pageArr.size() < nextMcid) pageArr.push(PDFNull);
+        const splice = buildUrlSubstringSplice(content, run, nextMcid);
+        if (!splice) return rollback('Text is not inside one marked-content span -- declining');
+        if (splice.enclosingMcid === null) return rollback('Text is in untagged (Artifact) content -- declining');
+        if (splice.enclosingTag === 'Link') return rollback('Text is already inside a Link span -- declining');
+
+        const encRef = pageArr.asArray()[splice.enclosingMcid];
+        if (!(encRef instanceof PDFRef)) return rollback(`No structure element for MCID ${splice.enclosingMcid}`);
+        const encDict = doc.context.lookup(encRef);
+        if (!(encDict instanceof PDFDict)) return rollback('Enclosing structure element is not a dictionary');
+        const encS = encDict.get(PDFName.of('S'));
+        if (encS instanceof PDFName && encS.decodeText() === 'Link') return rollback('Text is already in a Link element -- declining (a Link never nests in a Link)');
+        if (!parentRef) parentRef = encRef;
+        else if (encRef.toString() !== parentRef.toString()) {
+          return rollback('Link text is in more than one structure element -- declining rather than merge them');
+        }
+        saveK(encRef, encDict);
+
+        const kids = kidsOf(encDict);
+        const at = kids.flatMap((kid, i) => (this.kidMcid(doc, kid) === splice.enclosingMcid ? [i] : []));
+        if (at.length !== 1) return rollback(`MCID ${splice.enclosingMcid} appears ${at.length} time(s) in its element's /K -- declining`);
+
+        for (const edit of [...splice.edits].sort((a, b) => b.offset - a.offset)) {
+          content = content.slice(0, edit.offset) + edit.text + content.slice(edit.offset);
+        }
+        writePageContent(doc, pageNumber, content);
+
+        const insert: PDFObject[] = [];
+        if (linkMcids.length === 0) insert.push(linkRef);
+        if (splice.remainderMcid !== null) insert.push(PDFNumber.of(splice.remainderMcid));
+        encDict.set(PDFName.of('K'), doc.context.obj([...kids.slice(0, at[0] + 1), ...insert, ...kids.slice(at[0] + 1)]));
+        linkMcids.push(splice.linkMcid);
+
+        const entries = [{ mcid: splice.linkMcid, structElementRef: linkRef }];
+        if (splice.remainderMcid !== null) entries.push({ mcid: splice.remainderMcid, structElementRef: encRef });
+        this.extendParentTree(doc, pageNumber, entries);
+      }
+
+      if (!parentRef) return rollback('No fragment placed');
+      const newParent: PDFRef = parentRef;
+
+      let objrs: PDFObject[] = existingObjrs;
+      if (link.kind === 'existing') {
+        if (linkOriginalP instanceof PDFRef) {
+          const oldParent = doc.context.lookup(linkOriginalP);
+          if (oldParent instanceof PDFDict) {
+            saveK(linkOriginalP, oldParent);
+            const okids = kidsOf(oldParent);
+            const mine = (x: PDFObject): boolean => x instanceof PDFRef && x.toString() === linkRef.toString();
+            // Remove the element's old entry. When the old and new parent are
+            // the same element, keep the entry just inserted (the one right
+            // after an MCID) and drop the other.
+            const keep = linkOriginalP.toString() === newParent.toString()
+              ? okids.findIndex((x, i) => mine(x) && i > 0 && this.kidMcid(doc, okids[i - 1]) !== null)
+              : -1;
+            oldParent.set(PDFName.of('K'), doc.context.obj(okids.filter((x, i) => !mine(x) || i === keep)));
+          }
+        }
+      } else {
+        objrs = [];
+        const annotRefs: PDFRef[] = [];
+        const contents = PDFHexString.fromText(this.describeLinkDestination(doc, link.action));
+        for (const rect of link.rects) {
+          const annotDict = doc.context.obj({
+            Type: PDFName.of('Annot'), Subtype: PDFName.of('Link'), Rect: rect, Border: [0, 0, 0], A: link.action, Contents: contents,
+          }) as PDFDict;
+          const annotRef = doc.context.register(annotDict);
+          created.push(annotRef);
+          const objrRef = doc.context.register(doc.context.obj({ Type: PDFName.of('OBJR'), Obj: annotRef, Pg: page.ref }) as PDFDict);
+          created.push(objrRef);
+          objrs.push(objrRef);
+          annotRefs.push(annotRef);
+        }
+        const annotsNow = originalAnnots instanceof PDFRef ? doc.context.lookup(originalAnnots) : originalAnnots;
+        const existing = annotsNow instanceof PDFArray ? annotsNow.asArray() : [];
+        page.node.set(PDFName.of('Annots'), doc.context.obj([...existing, ...annotRefs]));
+        for (const annotRef of annotRefs) {
+          const key = this.appendAnnotationParentTreeEntry(doc, pageNumber, linkRef);
+          (doc.context.lookup(annotRef) as PDFDict).set(PDFName.of('StructParent'), PDFNumber.of(key));
+        }
+      }
+      linkDict.set(PDFName.of('K'), doc.context.obj([...linkMcids.map((m) => PDFNumber.of(m)), ...objrs]));
+      linkDict.set(PDFName.of('P'), newParent);
+      linkDict.set(PDFName.of('Pg'), page.ref);
+      page.node.set(PDFName.of('Tabs'), PDFName.of('S'));
+
+      if (!this.isReachableFromRoot(doc, linkRef)) return rollback('Link element is not reachable from the structure tree root after the splice');
+      return { ok: true, linkRef };
+    } catch (err) {
+      return { ...rollback(err instanceof Error ? err.message : String(err)), thrown: true };
+    }
+  }
+
+  /** The MCID a /K entry marks (a bare number or an MCR dict), else null. */
+  private kidMcid(doc: PDFDocument, kid: PDFObject): number | null {
+    const r = kid instanceof PDFRef ? doc.context.lookup(kid) : kid;
+    if (r instanceof PDFNumber) return r.asNumber();
+    if (r instanceof PDFDict) {
+      const t = r.get(PDFName.of('Type'));
+      if (t instanceof PDFName && t.decodeText() === 'MCR') {
+        const m = r.get(PDFName.of('MCID'));
+        const mr = m instanceof PDFRef ? doc.context.lookup(m) : m;
+        return mr instanceof PDFNumber ? mr.asNumber() : null;
+      }
+    }
+    return null;
+  }
+
+  private isObjrKid(doc: PDFDocument, kid: PDFObject): boolean {
+    const r = kid instanceof PDFRef ? doc.context.lookup(kid) : kid;
+    const t = r instanceof PDFDict ? r.get(PDFName.of('Type')) : undefined;
+    return t instanceof PDFName && t.decodeText() === 'OBJR';
+  }
+
+  /**
+   * LINK-MISSING-ANNOTATION with matcher fragments (links/uri-candidates.ts):
+   * one annotation per printed line of the address, all in one Link
+   * element holding the address text. See spliceLinkFragments.
+   */
+  private fixUriLinkFromFragments(doc: PDFDocument, issue: AuditIssue): FixResult {
+    const data = issue.linkCompletenessData;
+    const fail = (error: string, thrown = false): FixResult => (thrown
+      ? { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error }
+      : { issueId: issue.id, success: false, declined: true, before: 'unknown', after: 'unknown', error: `${LINK_FIX_DECLINED_MARKER}: ${error}` });
+    if (!data?.fragments?.length || !issue.pageNumber) return fail('Issue has no link fragments');
+    const url = data.url;
+    const result = this.spliceLinkFragments(
+      doc, issue.pageNumber, data.fragments,
+      { kind: 'create', action: { S: PDFName.of('URI'), URI: PDFString.of(this.escapeLinkPdfString(url)) }, rects: data.fragments.map((f) => f.rect) },
+    );
+    if (!result.ok) return fail(result.error, result.thrown);
+    return {
+      issueId: issue.id,
+      success: true,
+      before: 'Printed web address with no Link annotation',
+      after: `Created ${data.fragments.length > 1 ? `${data.fragments.length} Link annotations (one per line)` : 'a Link annotation'} and a Link element for "${url.slice(0, 80)}"`,
+    };
+  }
+
+  /**
+   * LINK-ANNOT-READING-ORDER (Matterhorn 28-001): a Link element holding
+   * only its OBJR(s), so the link's text is elsewhere in the reading order
+   * (the shape an auto-tagger leaves when it appends Link elements at the
+   * end of the document). Moves the Link element to the link's text, using
+   * the plan the audit computed (links/link-placement.ts):
+   *
+   *   whole-mcid  the MCIDs move into the Link element, which takes their
+   *               place in their parent; ParentTree entries re-point to it.
+   *   splice      spliceLinkFragments with the existing Link element.
+   *
+   * Declines when the plan is a decline, the annotation is not owned by an
+   * OBJR-only Link element any more, or the plan no longer matches the page.
+   */
+  fixLinkAnnotPlacement(doc: PDFDocument, issue: AuditIssue): FixResult {
+    const fail = (error: string, thrown = false): FixResult => (thrown
+      ? { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error }
+      : { issueId: issue.id, success: false, declined: true, before: 'unknown', after: 'unknown', error: `${LINK_FIX_DECLINED_MARKER}: ${error}` });
+    let plan = issue.linkPlacementData;
+    const ref = issue.linkAnnotRef;
+    if (!plan || !issue.pageNumber || ref?.objNum === undefined) return fail('Issue has no placement plan or annotation reference');
+    if (plan.mode === 'decline') return fail(`No placement: ${plan.reason}`);
+    const pageNumber = issue.pageNumber;
+
+    const annotRef = PDFRef.of(ref.objNum, ref.gen ?? 0);
+    const linkRef = this.findAnnotOwner(doc, annotRef);
+    if (!linkRef) return fail('Annotation has no owning structure element any more');
+    const linkDict = doc.context.lookup(linkRef);
+    if (!(linkDict instanceof PDFDict)) return fail('Owning element is not a dictionary');
+    const s = linkDict.get(PDFName.of('S'));
+    if (!(s instanceof PDFName && s.decodeText() === 'Link')) return fail('Owning element is not a Link element');
+
+    // Link text in more than one structure element (a contents entry whose
+    // wrapped line was tagged elsewhere, an entry split in two): the Link
+    // element takes only the part in the element holding most of the text
+    // (>= 60%); the rest stays where it is. Nothing moves between elements
+    // and the target never changes; no clear majority = decline.
+    const majority = this.majorityOwnerPlan(doc, pageNumber, plan);
+    if (!majority) return fail('Link text is split across structure elements with no clear majority -- declining');
+    plan = majority;
+
+    // The text is already in another Link element (a second annotation over
+    // the same words, e.g. a contents entry linked twice): join it when both
+    // annotations go to the same place, else decline.
+    const planMcids = plan.mode === 'whole-mcid' ? plan.mcids : plan.fragments.map((f) => f.mcid);
+    const holder = this.existingLinkHolding(doc, pageNumber, planMcids, linkRef);
+    if (holder) return this.mergeIntoLink(doc, issue, annotRef, linkRef, linkDict, holder);
+
+    if (plan.mode === 'splice') {
+      const r = this.spliceLinkFragments(doc, pageNumber, plan.fragments, { kind: 'existing', linkRef });
+      if (r.ok) return { issueId: issue.id, success: true, before: 'Link element with no link text', after: `Moved the Link element to its text (${plan.fragments.length} fragment(s))` };
+      if (r.thrown) return fail(r.error, true);
+      // A contents entry: the link stands for the whole entry, and its
+      // spans (title, leader, page number) rarely cut cleanly by text. When
+      // every fragment's MCID belongs to one TOCI and has no text on lines
+      // outside the annotation (so it holds no other entry), the Link
+      // element takes those whole MCIDs instead (TOCI > Link > entry content).
+      const tociMcids = plan.mcidsConfinedToLinkLines ? this.mcidsOfOneToci(doc, pageNumber, plan.fragments.map((f) => f.mcid)) : null;
+      if (!tociMcids) return fail(r.error);
+      const moved = this.moveMcidsIntoLink(doc, issue, pageNumber, linkRef, linkDict, tociMcids);
+      return moved.success ? moved : fail(`${r.error}; whole-entry fallback: ${moved.error ?? 'declined'}`);
+    }
+    return this.moveMcidsIntoLink(doc, issue, pageNumber, linkRef, linkDict, plan.mcids);
+  }
+
+  /**
+   * The plan restricted to the MCIDs of the structure element holding most
+   * of the link text (by covered characters; by MCID count for an older plan without them),
+   * when that is at least 60% of it. Unchanged when one element owns all;
+   * null when there is no clear majority or an MCID has no owner.
+   */
+  private majorityOwnerPlan(
+    doc: PDFDocument,
+    pageNumber: number,
+    plan: Exclude<NonNullable<AuditIssue['linkPlacementData']>, { mode: 'decline' }>,
+  ): Exclude<NonNullable<AuditIssue['linkPlacementData']>, { mode: 'decline' }> | null {
+    const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+    if (!pageArr) return plan;
+    const ownerOf = (m: number): string | null => { const o = pageArr.get(m); return o instanceof PDFRef ? o.toString() : null; };
+    const weights = new Map<string, number>();
+    const items = plan.mode === 'whole-mcid'
+      ? plan.mcids.map((m, i) => ({ m, w: plan.chars?.[i] ?? 1 }))
+      : plan.fragments.map((f) => ({ m: f.mcid, w: f.text.replace(/\s/g, '').length }));
+    for (const { m, w } of items) {
+      const o = ownerOf(m);
+      if (o === null) return null;
+      weights.set(o, (weights.get(o) ?? 0) + w);
+    }
+    if (weights.size <= 1) return plan;
+    const total = [...weights.values()].reduce((a, b) => a + b, 0);
+    const [best, bestW] = [...weights.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (bestW < 0.6 * total) return null;
+    if (plan.mode === 'whole-mcid') {
+      const keep = plan.mcids.map((m, i) => ({ m, c: plan.chars?.[i] })).filter(({ m }) => ownerOf(m) === best);
+      return { mode: 'whole-mcid', mcids: keep.map((k) => k.m), chars: plan.chars ? keep.map((k) => k.c ?? 0) : undefined };
+    }
+    // The other lines are no longer part of this link's text, so the
+    // whole-entry fallback's line-confinement no longer holds.
+    return { mode: 'splice', fragments: plan.fragments.filter((f) => ownerOf(f.mcid) === best), mcidsConfinedToLinkLines: false };
+  }
+
+  /** The Link element (not `self`) owning every one of `mcids`, else null. */
+  private existingLinkHolding(doc: PDFDocument, pageNumber: number, mcids: number[], self: PDFRef): PDFRef | null {
+    const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+    if (!pageArr || mcids.length === 0) return null;
+    const owners = [...new Set(mcids)].map((m) => pageArr.get(m));
+    if (owners.some((o) => !(o instanceof PDFRef)) || new Set(owners.map(String)).size !== 1) return null;
+    const ref = owners[0] as PDFRef;
+    if (ref.toString() === self.toString()) return null;
+    const d = doc.context.lookup(ref);
+    const s = d instanceof PDFDict ? d.get(PDFName.of('S')) : undefined;
+    return s instanceof PDFName && s.decodeText() === 'Link' ? ref : null;
+  }
+
+  /** An annotation's target as a comparable string: the URI, or the destination. */
+  private linkTargetKey(doc: PDFDocument, annot: PDFDict): string | null {
+    const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+    const a = look(annot.get(PDFName.of('A')));
+    if (a instanceof PDFDict) {
+      const sName = look(a.get(PDFName.of('S')));
+      const kind = sName instanceof PDFName ? sName.decodeText() : '';
+      if (kind === 'URI') {
+        const u = look(a.get(PDFName.of('URI')));
+        return u instanceof PDFString || u instanceof PDFHexString ? `uri:${u.decodeText()}` : null;
+      }
+      if (kind === 'GoTo') { const dd = look(a.get(PDFName.of('D'))); return dd ? `dest:${dd.toString()}` : null; }
+      return null;
+    }
+    const dest = look(annot.get(PDFName.of('Dest')));
+    return dest ? `dest:${dest.toString()}` : null;
+  }
+
+  /**
+   * Moves this annotation's OBJR(s) into `holder` (a Link element already
+   * holding the text) when every annotation there has the same target, and
+   * removes the now-empty Link element; the annotation's /StructParent
+   * entry re-points to `holder`.
+   */
+  private mergeIntoLink(doc: PDFDocument, issue: AuditIssue, annotRef: PDFRef, linkRef: PDFRef, linkDict: PDFDict, holder: PDFRef): FixResult {
+    const fail = (error: string, thrown = false): FixResult => (thrown
+      ? { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error }
+      : { issueId: issue.id, success: false, declined: true, before: 'unknown', after: 'unknown', error: `${LINK_FIX_DECLINED_MARKER}: ${error}` });
+    const kidsOf = (d: PDFDict): PDFObject[] => {
+      const k = d.get(PDFName.of('K'));
+      const r = k instanceof PDFRef ? doc.context.lookup(k) : k;
+      return r instanceof PDFArray ? r.asArray() : k !== undefined ? [k] : [];
+    };
+    const holderDict = doc.context.lookup(holder);
+    const annot = doc.context.lookup(annotRef);
+    if (!(holderDict instanceof PDFDict) || !(annot instanceof PDFDict)) return fail('Link element or annotation is not a dictionary');
+    const mine = this.linkTargetKey(doc, annot);
+    if (!mine) return fail('Annotation target cannot be compared');
+    const theirs = kidsOf(holderDict).filter((k) => this.isObjrKid(doc, k)).map((k) => {
+      const objr = (k instanceof PDFRef ? doc.context.lookup(k) : k) as PDFDict;
+      const o = objr.get(PDFName.of('Obj'));
+      const od = o instanceof PDFRef ? doc.context.lookup(o) : undefined;
+      return od instanceof PDFDict ? this.linkTargetKey(doc, od) : null;
+    });
+    if (theirs.length === 0 || theirs.some((t) => t !== mine)) {
+      return fail('The text is already in a Link element going somewhere else -- declining');
+    }
+    const objrs = kidsOf(linkDict);
+    if (objrs.some((k) => !this.isObjrKid(doc, k))) return fail('Link element already holds content other than OBJRs');
+    const oldParentRaw = linkDict.get(PDFName.of('P'));
+    const oldParent = oldParentRaw instanceof PDFRef ? doc.context.lookup(oldParentRaw) : undefined;
+    const sp = annot.get(PDFName.of('StructParent'));
+    const spn = sp instanceof PDFRef ? doc.context.lookup(sp) : sp;
+    const saved = { hk: holderDict.get(PDFName.of('K')), ok: oldParent instanceof PDFDict ? oldParent.get(PDFName.of('K')) : undefined, lk: linkDict.get(PDFName.of('K')) };
+    try {
+      holderDict.set(PDFName.of('K'), doc.context.obj([...kidsOf(holderDict), ...objrs]));
+      if (oldParent instanceof PDFDict) {
+        oldParent.set(PDFName.of('K'), doc.context.obj(kidsOf(oldParent).filter((x) => !(x instanceof PDFRef && x.toString() === linkRef.toString()))));
+      }
+      linkDict.delete(PDFName.of('K'));
+      linkDict.delete(PDFName.of('P'));
+      if (spn instanceof PDFNumber && !this.setParentTreeValue(doc, spn.asNumber(), holder)) throw new Error('Annotation /StructParent entry not found in the ParentTree');
+      this.objrOwnerIndex.delete(doc);
+    } catch (err) {
+      if (saved.hk !== undefined) holderDict.set(PDFName.of('K'), saved.hk);
+      if (oldParent instanceof PDFDict && saved.ok !== undefined) oldParent.set(PDFName.of('K'), saved.ok);
+      if (saved.lk !== undefined) linkDict.set(PDFName.of('K'), saved.lk);
+      if (oldParentRaw !== undefined) linkDict.set(PDFName.of('P'), oldParentRaw);
+      return fail(err instanceof Error ? err.message : String(err), true);
+    }
+    return { issueId: issue.id, success: true, before: 'Link element with no link text', after: 'Joined the Link element already holding this text (same target)' };
+  }
+
+  /** Sets a ParentTree value by key; false when the key is absent. */
+  private setParentTreeValue(doc: PDFDocument, key: number, value: PDFObject): boolean {
+    const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+    const visit = (n: PDFObject | undefined, depth: number): boolean => {
+      const d = look(n);
+      if (!(d instanceof PDFDict) || depth > 30) return false;
+      const na = look(d.get(PDFName.of('Nums')));
+      if (na instanceof PDFArray) {
+        for (let i = 0; i + 1 < na.size(); i += 2) {
+          const kk = look(na.get(i));
+          if (kk instanceof PDFNumber && kk.asNumber() === key) { na.set(i + 1, value); return true; }
+        }
+        return false;
+      }
+      const ka = look(d.get(PDFName.of('Kids')));
+      return ka instanceof PDFArray && ka.asArray().some((kid) => visit(kid, depth + 1));
+    };
+    return visit(this.getStructTreeRoot(doc)?.get(PDFName.of('ParentTree')), 0);
+  }
+
+  /** The distinct MCIDs, in order, when all belong to one TOCI element (by /S or RoleMap); else null. */
+  private mcidsOfOneToci(doc: PDFDocument, pageNumber: number, mcids: number[]): number[] | null {
+    const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+    if (!pageArr || mcids.length === 0) return null;
+    const uniq = [...new Set(mcids)];
+    const owners = uniq.map((m) => pageArr.get(m));
+    if (owners.some((o) => !(o instanceof PDFRef)) || new Set(owners.map(String)).size !== 1) return null;
+    const d = doc.context.lookup(owners[0] as PDFRef);
+    const s = d instanceof PDFDict ? d.get(PDFName.of('S')) : undefined;
+    if (!(s instanceof PDFName)) return null;
+    const tag = s.decodeText();
+    const roleMap = this.getStructTreeRoot(doc)?.get(PDFName.of('RoleMap'));
+    const rm = roleMap instanceof PDFRef ? doc.context.lookup(roleMap) : roleMap;
+    const mapped = rm instanceof PDFDict ? rm.get(PDFName.of(tag)) : undefined;
+    const std = mapped instanceof PDFName ? mapped.decodeText() : tag;
+    return tag === 'TOCI' || std === 'TOCI' ? uniq : null;
+  }
+
+  /** whole-mcid placement: see fixLinkAnnotPlacement. */
+  private moveMcidsIntoLink(doc: PDFDocument, issue: AuditIssue, pageNumber: number, linkRef: PDFRef, linkDict: PDFDict, mcids: number[]): FixResult {
+    const fail = (error: string, thrown = false): FixResult => (thrown
+      ? { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error }
+      : { issueId: issue.id, success: false, declined: true, before: 'unknown', after: 'unknown', error: `${LINK_FIX_DECLINED_MARKER}: ${error}` });
+    const kidsOf = (d: PDFDict): PDFObject[] => {
+      const k = d.get(PDFName.of('K'));
+      const r = k instanceof PDFRef ? doc.context.lookup(k) : k;
+      return r instanceof PDFArray ? r.asArray() : k !== undefined ? [k] : [];
+    };
+    const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+    if (!pageArr) return fail(`No /ParentTree entry for page ${pageNumber}`);
+    const owners = mcids.map((m) => pageArr.asArray()[m]);
+    if (owners.some((o) => !(o instanceof PDFRef)) || new Set(owners.map((o) => String(o))).size !== 1) {
+      return fail('The link text MCIDs do not belong to one structure element -- declining');
+    }
+    const parentRef = owners[0] as PDFRef;
+    if (parentRef.toString() === linkRef.toString()) return fail('Already in place');
+    const parentDict = doc.context.lookup(parentRef);
+    if (!(parentDict instanceof PDFDict)) return fail('Parent element is not a dictionary');
+    const pkids = kidsOf(parentDict);
+    const idx = mcids.map((m) => pkids.findIndex((kid) => this.kidMcid(doc, kid) === m));
+    if (idx.some((i) => i < 0)) return fail('A link text MCID is no longer in its element -- stale');
+    const sorted = [...idx].sort((a, b) => a - b);
+    if (sorted.some((v, i) => i > 0 && v !== sorted[i - 1] + 1)) return fail('Link text MCIDs are not adjacent in their element -- declining');
+    const lkids = kidsOf(linkDict);
+    if (lkids.some((kid) => !this.isObjrKid(doc, kid))) return fail('Link element already holds content other than OBJRs');
+
+    const oldParentRaw = linkDict.get(PDFName.of('P'));
+    const oldParent = oldParentRaw instanceof PDFRef ? doc.context.lookup(oldParentRaw) : undefined;
+    const saved = {
+      pk: parentDict.get(PDFName.of('K')),
+      lk: linkDict.get(PDFName.of('K')),
+      lp: oldParentRaw,
+      ok: oldParent instanceof PDFDict ? oldParent.get(PDFName.of('K')) : undefined,
+      slots: mcids.map((m) => pageArr.get(m)),
+    };
+    try {
+      if (oldParent instanceof PDFDict) {
+        oldParent.set(PDFName.of('K'), doc.context.obj(kidsOf(oldParent).filter((x) => !(x instanceof PDFRef && x.toString() === linkRef.toString()))));
+      }
+      const fresh = kidsOf(parentDict);
+      const moved = sorted.map((i) => pkids[i]);
+      const first = fresh.indexOf(moved[0]);
+      if (first < 0) throw new Error('Parent /K changed while moving');
+      parentDict.set(PDFName.of('K'), doc.context.obj([...fresh.slice(0, first), linkRef, ...fresh.slice(first + moved.length)]));
+      linkDict.set(PDFName.of('K'), doc.context.obj([...moved, ...lkids]));
+      linkDict.set(PDFName.of('P'), parentRef);
+      for (const m of mcids) pageArr.set(m, linkRef);
+      if (!this.isReachableFromRoot(doc, linkRef)) throw new Error('Link element is not reachable from the structure tree root after the move');
+    } catch (err) {
+      if (saved.pk !== undefined) parentDict.set(PDFName.of('K'), saved.pk);
+      if (saved.lk !== undefined) linkDict.set(PDFName.of('K'), saved.lk);
+      if (saved.lp !== undefined) linkDict.set(PDFName.of('P'), saved.lp);
+      if (oldParent instanceof PDFDict && saved.ok !== undefined) oldParent.set(PDFName.of('K'), saved.ok);
+      mcids.forEach((m, i) => pageArr.set(m, saved.slots[i]));
+      return fail(err instanceof Error ? err.message : String(err), true);
+    }
+    return { issueId: issue.id, success: true, before: 'Link element with no link text', after: `Moved ${mcids.length} marked-content span(s) into the Link element` };
+  }
+
+  /**
+   * The structure element owning an annotation: via its /StructParent
+   * ParentTree entry when present, else by finding its OBJR in the tree
+   * (indexed once per document; an element keeps its identity when moved,
+   * so the index stays valid across placement fixes).
+   */
+  private findAnnotOwner(doc: PDFDocument, annotRef: PDFRef): PDFRef | null {
+    const annot = doc.context.lookup(annotRef);
+    if (!(annot instanceof PDFDict)) return null;
+    const sp = annot.get(PDFName.of('StructParent'));
+    const spn = sp instanceof PDFRef ? doc.context.lookup(sp) : sp;
+    if (spn instanceof PDFNumber) {
+      const v = this.lookupParentTreeValue(doc, spn.asNumber());
+      if (v instanceof PDFRef) return v;
+    }
+    let index = this.objrOwnerIndex.get(doc);
+    if (!index) {
+      const built = new Map<string, PDFRef>();
+      const seen = new Set<string>();
+      const walk = (elemRef: PDFRef, depth: number): void => {
+        if (depth > 200 || seen.has(elemRef.toString())) return;
+        seen.add(elemRef.toString());
+        const d = doc.context.lookup(elemRef);
+        if (!(d instanceof PDFDict)) return;
+        const k = d.get(PDFName.of('K'));
+        const kr = k instanceof PDFRef ? doc.context.lookup(k) : k;
+        const kids = kr instanceof PDFArray ? kr.asArray() : k !== undefined ? [k] : [];
+        for (const kid of kids) {
+          const r = kid instanceof PDFRef ? doc.context.lookup(kid) : kid;
+          if (!(r instanceof PDFDict)) continue;
+          if (this.isObjrKid(doc, kid)) {
+            const o = r.get(PDFName.of('Obj'));
+            if (o instanceof PDFRef) built.set(o.toString(), elemRef);
+          } else if (kid instanceof PDFRef) {
+            walk(kid, depth + 1);
+          }
+        }
+      };
+      const root = this.getStructTreeRoot(doc);
+      const rk = root?.get(PDFName.of('K'));
+      const rkr = rk instanceof PDFRef ? doc.context.lookup(rk) : rk;
+      const top = rkr instanceof PDFArray ? rkr.asArray() : rk !== undefined ? [rk] : [];
+      for (const t of top) if (t instanceof PDFRef) walk(t, 0);
+      index = built;
+      this.objrOwnerIndex.set(doc, index);
+    }
+    return index.get(annotRef.toString()) ?? null;
+  }
+
+  private readonly objrOwnerIndex = new WeakMap<PDFDocument, Map<string, PDFRef>>();
+
+  /** A ParentTree value by key (number tree with /Nums and /Kids). */
+  private lookupParentTreeValue(doc: PDFDocument, key: number): PDFObject | undefined {
+    const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+    const visit = (n: PDFObject | undefined, depth: number): PDFObject | undefined => {
+      const d = look(n);
+      if (!(d instanceof PDFDict) || depth > 30) return undefined;
+      const na = look(d.get(PDFName.of('Nums')));
+      if (na instanceof PDFArray) {
+        const a = na.asArray();
+        for (let i = 0; i + 1 < a.length; i += 2) {
+          const kk = look(a[i]);
+          if (kk instanceof PDFNumber && kk.asNumber() === key) return a[i + 1];
+        }
+        return undefined;
+      }
+      const ka = look(d.get(PDFName.of('Kids')));
+      if (!(ka instanceof PDFArray)) return undefined;
+      for (const kid of ka.asArray()) {
+        const la = look(look(kid) instanceof PDFDict ? (look(kid) as PDFDict).get(PDFName.of('Limits')) : undefined);
+        if (la instanceof PDFArray && la.size() === 2) {
+          const lo = look(la.get(0));
+          const hi = look(la.get(1));
+          if (lo instanceof PDFNumber && hi instanceof PDFNumber && (key < lo.asNumber() || key > hi.asNumber())) continue;
+        }
+        const v = visit(kid, depth + 1);
+        if (v !== undefined) return v;
+      }
+      return undefined;
+    };
+    return visit(this.getStructTreeRoot(doc)?.get(PDFName.of('ParentTree')), 0);
+  }
+
+  /**
    * LINK-MISSING-ANNOTATION fix (Matterhorn 28-011), Slice 3 -- wires
    * slices 1-2's pure content-stream splice (pdf-link-completeness-
    * writer.ts's findUrlOperatorRun/buildLinkCompletenessSplice), AND the
@@ -12416,6 +13062,7 @@ export class PdfStructureWriterService {
    * statement in its own try block.
    */
   fixLinkMissingAnnotation(doc: PDFDocument, issue: AuditIssue): FixResult {
+    if (issue.linkCompletenessData?.fragments?.length) return this.fixUriLinkFromFragments(doc, issue);
     if (!issue.linkCompletenessData?.url) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Issue has no linkCompletenessData.url' };
     }

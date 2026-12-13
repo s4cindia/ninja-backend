@@ -96,7 +96,23 @@ export interface AuditIssue {
    */
   linkCompletenessData?: {
     url: string;
+    /** From links/uri-candidates.ts: stable per page (target + ordinal). */
+    key?: string;
+    /** 'auto' = complete or a checked DOI join; 'guidance' = needs a person (see reason). */
+    confidence?: 'auto' | 'guidance';
+    reason?: string;
+    /** One per printed line of the address, in reading order; rect in PDF user space. */
+    fragments?: Array<{ text: string; rect: [number, number, number, number]; ordinal: number; occurrences: number }>;
   };
+  /**
+   * Populated by PdfLinkTaggingValidator for LINK-ANNOT-READING-ORDER: where
+   * the annotation's text sits in the page's marked content, so the fixer
+   * can move the Link element there (see links/link-placement.ts).
+   */
+  linkPlacementData?:
+    | { mode: 'whole-mcid'; mcids: number[]; chars?: number[] }
+    | { mode: 'splice'; fragments: Array<{ text: string; mcid: number; ordinal: number; occurrences: number }>; mcidsConfinedToLinkLines?: boolean }
+    | { mode: 'decline'; reason: string };
   /**
    * Populated only by PdfLinkCompletenessValidator for CROSS-REFERENCE-
    * MISSING-LINK issues. `keyword` is the matched reference word

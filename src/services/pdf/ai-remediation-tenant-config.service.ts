@@ -21,6 +21,10 @@ export const DEFAULT_AI_REMEDIATION_CONFIG = {
   linkTextMode: 'guidance-only' as const,
   formFieldMode: 'guidance-only' as const,
   bookmarkMode: 'guidance-only' as const,
+  // Per-type link switches (decision D1), off until each type passes on the
+  // measured corpus title -- see AiRemediationConfig in ai-analysis.service.ts.
+  linkAutoUri: false,
+  linkAutoPlacement: false,
   confidenceThreshold: 0.75,
   autoApplyHighConfidence: false,
   // Tenant-wide default for "Full Auto Mode" -- when true, a newly uploaded

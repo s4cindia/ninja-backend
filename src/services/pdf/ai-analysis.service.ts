@@ -31,7 +31,7 @@ import { getHeadingPlan } from './heading-plan-store';
 import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
-import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText } from './pdf-structure-writer.service';
+import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
@@ -92,6 +92,16 @@ export interface AiRemediationConfig {
   bookmarkMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
   confidenceThreshold: number;
   autoApplyHighConfidence: boolean;
+  /**
+   * Per-type link switches (decision D1, 2026-12-14), off by default; one is
+   * turned on only after its type passes on the measured corpus title.
+   * linkAutoUri: a printed web address the matcher rates 'auto'
+   * (links/uri-candidates.ts) becomes a real link. linkAutoPlacement: an
+   * existing Link element holding only its annotation is moved to the
+   * link's text (Matterhorn 28-001). Off = guidance only, as before.
+   */
+  linkAutoUri?: boolean;
+  linkAutoPlacement?: boolean;
 }
 
 // ─── AI Pricing Constants ─────────────────────────────────────────────────────
@@ -111,6 +121,8 @@ const DEFAULT_CONFIG: AiRemediationConfig = {
   bookmarkMode: 'guidance-only',
   confidenceThreshold: 0.75,
   autoApplyHighConfidence: false,
+  linkAutoUri: false,
+  linkAutoPlacement: false,
 };
 
 // ─── Internal Return Type ─────────────────────────────────────────────────────
@@ -2913,6 +2925,8 @@ class AiAnalysisService {
       linkTextMode: AiRemediationConfig['linkTextMode'];
       bookmarkMode: AiRemediationConfig['bookmarkMode'];
       tableFixMode: AiRemediationConfig['tableFixMode'];
+      linkAutoUri: boolean;
+      linkAutoPlacement: boolean;
     }> | undefined;
     if (
       !storedModes ||
@@ -2920,7 +2934,12 @@ class AiAnalysisService {
       storedModes.altTextMode !== config.altTextMode ||
       storedModes.linkTextMode !== config.linkTextMode ||
       storedModes.bookmarkMode !== config.bookmarkMode ||
-      storedModes.tableFixMode !== config.tableFixMode
+      storedModes.tableFixMode !== config.tableFixMode ||
+      // The link switches decide guidance vs apply for whole code families;
+      // a stored row from before a switch flipped (or before the switches
+      // existed -- undefined counts as off) must not be reused.
+      (storedModes.linkAutoUri ?? false) !== (config.linkAutoUri ?? false) ||
+      (storedModes.linkAutoPlacement ?? false) !== (config.linkAutoPlacement ?? false)
     ) {
       // modes differ (or predate this field entirely) -- fall back to a real analyzeJob call
       logger.info(
@@ -3571,6 +3590,8 @@ class AiAnalysisService {
           linkTextMode: config.linkTextMode,
           bookmarkMode: config.bookmarkMode,
           tableFixMode: config.tableFixMode,
+          linkAutoUri: config.linkAutoUri ?? false,
+          linkAutoPlacement: config.linkAutoPlacement ?? false,
         };
 
         await prisma.job.update({
@@ -4627,9 +4648,28 @@ class AiAnalysisService {
       // file: the operator acts on the guidance text themselves in their
       // authoring tool (Acrobat Pro), Ninja never creates this annotation.
       if (!issue.linkCompletenessData?.url) return null;
+      const lc = issue.linkCompletenessData;
+      // Matcher-rated 'auto' addresses (complete as printed, or a DOI join
+      // that passed every check -- links/uri-candidates.ts) are applied when
+      // the tenant's linkAutoUri switch is on. A new link's /Contents reads
+      // "Link to <address>", so LINK-URL-AS-TEXT (which reads /Contents)
+      // does not fire on it -- the 2026-11-27 regression below came from the
+      // old per-item matcher's links, not from this path.
+      if (config.linkAutoUri && lc.confidence === 'auto' && lc.fragments?.length) {
+        return {
+          suggestionType: 'link-missing-annotation-fix',
+          guidance: `This printed web address will be made a real link to "${lc.url.slice(0, 80)}"${lc.fragments.length > 1 ? `, joined over its ${lc.fragments.length} printed lines` : ''}.`,
+          confidence: 1.0,
+          rationale: `Deterministic: the address is ${lc.reason === 'doi-joined' ? 'a DOI joined over its line wrap that passed every DOI join check' : 'complete as printed'} (${lc.reason}); the fixer re-finds the exact text on the page and declines if it moved.`,
+          model: 'rule-based',
+          applyMode: 'apply-to-pdf',
+        };
+      }
       return {
         suggestionType: 'link-missing-annotation-fix',
-        guidance: `This text reads as a hyperlink ("${issue.linkCompletenessData.url.slice(0, 80)}") but has no underlying Link annotation. Creating new links is outside the scope of making existing content accessible -- add a real Link annotation to this text yourself in Acrobat Pro or your authoring tool, targeting this URL.`,
+        guidance: lc.confidence === 'guidance'
+          ? `This text reads as a hyperlink but the address may continue past what is printed here (${lc.reason}); the proposed target is "${lc.url.slice(0, 80)}". Confirm the full address, then add a Link annotation for it in Acrobat Pro or your authoring tool.`
+          : `This text reads as a hyperlink ("${lc.url.slice(0, 80)}") but has no underlying Link annotation. Add a real Link annotation to this text in Acrobat Pro or your authoring tool, targeting this URL.`,
         confidence: 1.0,
         rationale: 'Deterministic -- the validator already extracted and validated the URL text, so locating it in the content stream is no longer the issue. Defaults to guidance-only: creating a new annotation out of this text as its own visible link label can itself trip a link-text-quality check (LINK-URL-AS-TEXT/LINK-GENERIC-TEXT) on re-audit -- confirmed real on a 377-page title.',
         model: 'rule-based',
@@ -4728,13 +4768,26 @@ class AiAnalysisService {
     }
 
     if (LINK_ANNOT_TAGGING_CODES.has(code)) {
+      const plan = issue.linkPlacementData;
+      if (code === 'LINK-ANNOT-READING-ORDER' && config.linkAutoPlacement && plan && plan.mode !== 'decline' && issue.linkAnnotRef?.objNum !== undefined) {
+        return {
+          suggestionType: 'link-annot-placement-fix',
+          guidance: 'This Link element holds only its annotation; it will be moved to the link\'s visible text so screen readers reach the link in reading order.',
+          confidence: 1.0,
+          rationale: 'Deterministic: the audit located the text under the annotation in the page\'s marked content; the fixer re-finds it and declines if it moved or sits in more than one structure element.',
+          model: 'rule-based',
+          applyMode: 'apply-to-pdf',
+        };
+      }
       return {
         suggestionType: 'link-annot-tagging-review',
         guidance: code === 'LINK-ANNOT-NOT-IN-LINK-TAG'
           ? 'This link annotation is not inside a Link structure element. In Acrobat Pro or your authoring tool, tag the link so a Link element holds both the annotation and the link\'s visible text.'
           : 'This Link structure element holds only the annotation, not the link\'s visible text. Move it to where that text is in the reading order and put the text inside it.',
         confidence: 1.0,
-        rationale: 'Deterministic detection from the structure tree (the /OBJR owning each Link annotation); no automatic fix yet.',
+        rationale: plan?.mode === 'decline'
+          ? `Deterministic detection from the structure tree; the text under the annotation could not be placed automatically (${plan.reason}).`
+          : 'Deterministic detection from the structure tree (the /OBJR owning each Link annotation).',
         model: 'rule-based',
         applyMode: 'guidance-only',
         requiresManualReview: true,
@@ -8219,7 +8272,7 @@ class AiAnalysisService {
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -8695,6 +8748,14 @@ class AiAnalysisService {
           if (r.success && originalIssue.pageNumber !== undefined) {
             pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
           }
+        } else if (suggestionType === 'link-annot-placement-fix') {
+          const r = pdfStructureWriterService.fixLinkAnnotPlacement(doc, originalIssue);
+          modification = { success: r.success, description: r.after, error: r.error };
+          // A splice placement rewrites the page content stream, the same
+          // as link-missing-annotation-fix below.
+          if (r.success && originalIssue.pageNumber !== undefined) {
+            pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
+          }
         } else if (suggestionType === 'link-missing-annotation-fix') {
           const r = pdfStructureWriterService.fixLinkMissingAnnotation(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
@@ -8881,7 +8942,7 @@ class AiAnalysisService {
             // human reject does.
             data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
           });
-        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error)) {
+        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error)) {
           // setAltText/setLinkAltText correctly declined (a real, non-generic
           // alt/link-description already exists and the guard refused to
           // silently replace it), OR font-tounicode-extend-fix genuinely had
@@ -8891,7 +8952,8 @@ class AiAnalysisService {
           // circuit breaker or the retry cap, and NOT left 'approved' (which
           // Auto Mode's convergence check would otherwise count as
           // outstanding work, stalling the job on something it will never
-          // auto-resolve).
+          // auto-resolve). Link fixers' deliberate declines (LINK_FIX_DECLINED_MARKER)
+          // take the same path: the issue stays as guidance.
           declinedExistingContentByType[suggestionType] = (declinedExistingContentByType[suggestionType] ?? 0) + 1;
           declinedExistingContentIssueIds.add(issueId);
           await prisma.aiAnalysis.update({

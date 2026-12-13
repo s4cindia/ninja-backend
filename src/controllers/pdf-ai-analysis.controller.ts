@@ -723,6 +723,9 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'link-missing-annotation-fix') {
         const r = pdfStructureWriterService.fixLinkMissingAnnotation(doc, originalIssue);
         modification = { success: r.success, description: r.after, error: r.error };
+      } else if (suggestionType === 'link-annot-placement-fix') {
+        const r = pdfStructureWriterService.fixLinkAnnotPlacement(doc, originalIssue);
+        modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'cross-reference-link-fix') {
         // Needs real pdfjs-decoded heading text to resolve a "chapter"/
         // "section" reference's destination -- same on-demand parse pattern
