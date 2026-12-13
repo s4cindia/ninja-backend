@@ -243,6 +243,99 @@ describe('extractTocRowCandidates', () => {
   });
 });
 
+// Real, confirmed shape on a second real corpus document: several of a
+// Contents section's own pages position every row via one `Tm` at the very
+// start of a SINGLE BT block, then a plain relative `Td` before each
+// subsequent row -- never a fresh `Tm` per row. A reader that only tracked
+// `Tm` reported every row on such a page at the exact same (first) Y,
+// silently collapsing dozens of distinct rows onto one position and making
+// every downstream annotation-to-row geometry match on that page fail.
+describe('extractTocSpans / extractTocRowCandidates -- Td/TD/T* line positioning', () => {
+  it('advances Y for each row positioned by a plain Td, not just by Tm -- the real bug shape (one BT, many rows, Td between)', () => {
+    const content = `
+BT
+10.5 0 0 10.5 84 700 Tm
+/P <</MCID 0 >>BDC
+(Row One Title)Tj
+EMC
+/P <</MCID 1 >>BDC
+(..........)Tj
+EMC
+/P <</MCID 2 >>BDC
+(5)Tj
+EMC
+0 -20 Td
+/P <</MCID 3 >>BDC
+(Row Two Title)Tj
+EMC
+/P <</MCID 4 >>BDC
+(..........)Tj
+EMC
+/P <</MCID 5 >>BDC
+(6)Tj
+EMC
+ET
+`;
+    const rows = extractTocRowCandidates(content);
+    expect(rows.map(r => r.label)).toEqual(['5', '6']);
+    expect(rows[0].labelOriginY).toBeCloseTo(700, 2);
+    // Td's own operands are in TEXT space, scaled by the current Tm's scale
+    // (10.5) before being added to the running position -- 700 + 10.5*(-20).
+    expect(rows[1].labelOriginY).toBeCloseTo(700 - 10.5 * 20, 2);
+    expect(rows[1].labelOriginY).not.toBeCloseTo(rows[0].labelOriginY, 2);
+  });
+
+  it('treats TD the same as Td for position, and uses it to set the leading T* relies on', () => {
+    const content = `
+BT
+12 0 0 12 50 500 Tm
+/P <</MCID 0 >>BDC
+(First)Tj
+EMC
+0 -15 TD
+/P <</MCID 1 >>BDC
+(1)Tj
+EMC
+T*
+/P <</MCID 2 >>BDC
+(2)Tj
+EMC
+ET
+`;
+    const rows = extractTocRowCandidates(content);
+    // "First" (not a label shape) accumulates as the FIRST row's own title,
+    // closed by the "1" label that follows it.
+    expect(rows.map(r => r.label)).toEqual(['1', '2']);
+    expect(rows[0].titleText).toBe('First');
+    expect(rows[0].labelOriginY).toBeCloseTo(500 - 12 * 15, 2);
+    // T* repeats the SAME leading TD just set (12 * -15), one more line down.
+    expect(rows[1].labelOriginY).toBeCloseTo(500 - 2 * 12 * 15, 2);
+  });
+
+  it('resets the line matrix at each new BT, not carrying position across unrelated text objects', () => {
+    const content = `
+BT
+10 0 0 10 100 600 Tm
+/P <</MCID 0 >>BDC
+(9)Tj
+EMC
+ET
+BT
+10 0 0 10 200 300 Tm
+/P <</MCID 1 >>BDC
+(9)Tj
+EMC
+ET
+`;
+    const rows = extractTocRowCandidates(content);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].labelOriginX).toBeCloseTo(100, 2);
+    expect(rows[0].labelOriginY).toBeCloseTo(600, 2);
+    expect(rows[1].labelOriginX).toBeCloseTo(200, 2);
+    expect(rows[1].labelOriginY).toBeCloseTo(300, 2);
+  });
+});
+
 // QC T5: a Contents page with no marked content (untagged source), read from
 // text-layer runs. Synthetic geometry: a 400pt-wide page, page numbers
 // right-aligned at x=360, 11pt entries, rows 14pt apart.

@@ -289,6 +289,25 @@ interface TocStructIndex {
 
 export class PdfStructureWriterService {
 
+  /**
+   * Per-document cache of findHeadingPageMatches' own document-wide heading
+   * walk (struct-tree traversal + resolveRealHeadingInfo's pdfjs text
+   * resolution for every H1-H9). fixDeadLinkRetarget calls
+   * resolveTocRowDestination once per LINK-ANNOTATION-EXTERNAL-FILE-TARGET/
+   * LINK-ANNOTATION-NO-TARGET issue -- hundreds of times in one apply batch
+   * on a real corpus document -- so recomputing this document-wide walk on
+   * every single call (the first version of this cache-free code did) means
+   * a 805-page document with a few hundred real headings gets that same
+   * pdfjs-backed resolution repeated hundreds of times over, by far the
+   * slowest part of this fix. Keyed by the PDFDocument instance itself
+   * (WeakMap, so it's naturally released once that document is): safe
+   * because resolveTocRowDestination/findHeadingPageMatches never run
+   * concurrently with a structural edit that would change this document's
+   * OWN headings mid-batch (dead-link retargeting never touches heading
+   * text or structure).
+   */
+  private headingMatchCache = new WeakMap<PDFDocument, Array<{ pageIndex: number; full: string; stripped: string }>>();
+
   // ══════════════════════════════════════════════════════════════════════════
   // SECTION 1 — Foundation: Structure Tree Access
   // ══════════════════════════════════════════════════════════════════════════
@@ -12813,24 +12832,173 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * Resolves a matched Contents-page row to a real /Dest array, reusing
-   * resolveCrossReferenceDestination's own two proven resolution
-   * strategies rather than re-implementing either: the row's own trailing
-   * page-label via this document's real /PageLabels (exact match
-   * required), or, failing that, a "chapter N"/"section N" prefix on the
-   * row's own title text via that method's existing heading-match branch.
-   * Returns null (declines) when neither resolves -- same gate
-   * fixCrossReferenceLink already applies to its own callers.
+   * Resolves a matched Contents-page row to a real /Dest array via TWO
+   * independent signals, retargeting only when they agree or one is
+   * unambiguous and the other doesn't actively contradict it (same "decline
+   * rather than guess" posture as every other fixer in this file -- an
+   * inconclusive/unavailable signal is fine, a signal that points somewhere
+   * ELSE is not):
+   *
+   * - the row's own trailing page-label, via this document's real
+   *   /PageLabels (resolveCrossReferenceDestination's own "page" branch,
+   *   reused directly) -- EXACT match required, may resolve to zero, one,
+   *   or (rare) several physical pages sharing that label.
+   * - the row's own title text, matched against this document's real
+   *   headings (findHeadingPageMatches below) -- normalized for case,
+   *   punctuation, dot-leader remnants, and a leading numbering/"Chapter N"
+   *   prefix, so a Contents entry whose formatting differs cosmetically
+   *   from the heading it names (e.g. "3.2 Overview" vs a heading literally
+   *   reading "Overview") still matches. Falls back to the narrower literal
+   *   "chapter N"/"section N" prefix match (resolveCrossReferenceDestination's
+   *   existing branch) when the broader normalized match finds nothing --
+   *   that branch requires only a PREFIX, not whole-title equality, so it
+   *   still catches a bare "Chapter 3" entry pointing at a longer real
+   *   heading like "Chapter 3: Financial Risk Assessment".
    */
   private async resolveTocRowDestination(doc: PDFDocument, row: TocRowCandidate, parsedPdf: ParsedPDF | null): Promise<PDFArray | null> {
-    const byLabel = await this.resolveCrossReferenceDestination(doc, { keyword: 'page', number: row.label, fullText: row.label }, parsedPdf);
-    if (byLabel) return byLabel;
+    const pages = doc.getPages();
+    const pageLabels = pdfParserService.extractPageLabels(doc, pages.length);
+    const byLabelIndices = pageLabels
+      ? pageLabels.reduce<number[]>((acc, label, i) => { if (label === row.label) acc.push(i); return acc; }, [])
+      : [];
 
-    const headingMatch = row.titleText.trim().match(/^(chapter|section)\s+(\d+(?:\.\d+)?)\b/i);
-    if (!headingMatch) return null;
-    const keyword = headingMatch[1].toLowerCase();
-    const number = headingMatch[2];
-    return this.resolveCrossReferenceDestination(doc, { keyword, number, fullText: row.titleText }, parsedPdf);
+    let headingIndices = await this.findHeadingPageMatches(doc, parsedPdf, row.titleText);
+    if (headingIndices.length === 0) {
+      const literalMatch = row.titleText.trim().match(/^(chapter|section)\s+(\d+(?:\.\d+)?)\b/i);
+      if (literalMatch) {
+        const dest = await this.resolveCrossReferenceDestination(
+          doc, { keyword: literalMatch[1].toLowerCase(), number: literalMatch[2], fullText: row.titleText }, parsedPdf,
+        );
+        const pageRef = dest?.get(0);
+        if (pageRef instanceof PDFRef) {
+          const idx = pages.findIndex((p) => p.ref.objectNumber === pageRef.objectNumber);
+          if (idx >= 0) headingIndices = [idx];
+        }
+      }
+    }
+
+    const toDest = (pageIndex: number): PDFArray =>
+      doc.context.obj([pages[pageIndex].ref, PDFName.of('XYZ'), null, null, null]) as PDFArray;
+
+    // A heading match that's itself ambiguous (a short, generic title like
+    // "Overview" or "Summary" repeated across several unrelated sections)
+    // is noise, not a signal -- confirmed real: without this, a document-
+    // wide generic-title collision silently BLOCKED an otherwise-clean
+    // unique /PageLabels match purely because the heading side happened to
+    // match a dozen+ unrelated pages, none of them the real target. Only a
+    // SINGLE confident heading match counts as "pointing somewhere else" for
+    // the contradiction check below; more than one is treated the same as
+    // zero (inconclusive, doesn't block the other signal).
+    const headingPage = headingIndices.length === 1 ? headingIndices[0] : null;
+
+    if (byLabelIndices.length === 1 && (headingPage === null || headingPage === byLabelIndices[0])) {
+      return toDest(byLabelIndices[0]);
+    }
+    if (headingPage !== null && (byLabelIndices.length === 0 || byLabelIndices.includes(headingPage))) {
+      return toDest(headingPage);
+    }
+    return null;
+  }
+
+  /**
+   * Normalizes a title for comparing a Contents-row entry against a real
+   * heading's own text: case, punctuation, and dot-leader remnants left
+   * over from a row whose title/label split didn't fully isolate them,
+   * ALWAYS; a leading numbering prefix ("1.2", "Chapter 3:", "Part II --")
+   * only when `stripNumberingPrefix` is true. Two separate tiers, not one
+   * unconditional strip, because a numbered heading's own number is a real
+   * disambiguating signal, not just formatting noise: two DIFFERENT
+   * subsections genuinely can share one generic title ("Overview", "Summary")
+   * across different chapters, and stripping their number unconditionally
+   * would make them collide. findHeadingPageMatches below tries the
+   * number-preserving comparison FIRST, falling back to the number-stripped
+   * one only when that finds nothing -- so the two sides' numbering is only
+   * ever ignored when it's genuinely necessary (the two sides format it
+   * differently), never when keeping it would have disambiguated correctly.
+   */
+  private normalizeTitleForMatch(text: string, stripNumberingPrefix: boolean): string {
+    let t = text.toLowerCase().replace(/^[.\s·•…]+|[.\s·•…]+$/g, '');
+    if (stripNumberingPrefix) {
+      t = t
+        .replace(/^(chapter|section|part)\s+[ivxlcdm\d]+(?:\.\d+)*\s*[:.\-–—]?\s*/i, '')
+        .replace(/^\d+(?:\.\d+)*\s*[:.\-–—]?\s*/, '');
+    }
+    return t.replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Every real page whose own H1-H9 heading, once normalized, equals the
+   * given Contents-row title text (also normalized) -- whole-title equality,
+   * not a substring/prefix match, to avoid a short title spuriously matching
+   * an unrelated longer heading. Tries the number-preserving comparison
+   * first and only falls back to the number-stripped one when that finds
+   * nothing -- see normalizeTitleForMatch's own doc comment for why. Same
+   * document-wide struct-tree walk and resolveRealHeadingInfo text
+   * resolution as resolveCrossReferenceDestination's own "chapter"/"section"
+   * branch (not duplicated: this just broadens WHICH headings are
+   * considered and HOW they're compared). Returns every matching page
+   * (deduped) rather than failing closed on >1 match -- the caller's own
+   * decision rule, not this method, decides what counts as unambiguous.
+   * Returns [] without walking anything when there's no parsedPdf
+   * (resolveRealHeadingInfo needs it for real glyph text on an ordinary
+   * heading with no /ActualText or /Alt) or the title normalizes to nothing
+   * under BOTH tiers (an empty needle must never "match" every heading).
+   */
+  private async findHeadingPageMatches(doc: PDFDocument, parsedPdf: ParsedPDF | null, titleText: string): Promise<number[]> {
+    if (!parsedPdf) return [];
+    const needleFull = this.normalizeTitleForMatch(titleText, false);
+    const needleStripped = this.normalizeTitleForMatch(titleText, true);
+    if (!needleFull && !needleStripped) return [];
+
+    let headings = this.headingMatchCache.get(doc);
+    if (!headings) {
+      headings = await this.buildNormalizedHeadingIndex(doc, parsedPdf);
+      this.headingMatchCache.set(doc, headings);
+    }
+
+    if (needleFull) {
+      const exact = headings.filter((h) => h.full === needleFull).map((h) => h.pageIndex);
+      if (exact.length > 0) return [...new Set(exact)];
+    }
+    if (!needleStripped) return [];
+    return [...new Set(headings.filter((h) => h.stripped === needleStripped).map((h) => h.pageIndex))];
+  }
+
+  /** The document-wide heading walk findHeadingPageMatches caches -- see
+   *  headingMatchCache's own doc comment for why this must run at most
+   *  once per document, not once per dead-link issue. */
+  private async buildNormalizedHeadingIndex(doc: PDFDocument, parsedPdf: ParsedPDF): Promise<Array<{ pageIndex: number; full: string; stripped: string }>> {
+    const structRoot = this.getStructTreeRoot(doc);
+    if (!structRoot) return [];
+    const pages = doc.getPages();
+    const pageRefToIndex = new Map<number, number>();
+    pages.forEach((p, idx) => pageRefToIndex.set(p.ref.objectNumber, idx));
+    const roleMap = this.buildRoleMap(doc, structRoot);
+
+    const candidates: Array<{ node: PDFDict; pageIndex: number }> = [];
+    this.traverseStructTree(doc, structRoot, (node, ref) => {
+      if (!ref) return;
+      const rawTag = node.get(PDFName.of('S'))?.toString().replace(/^\//, '');
+      if (!rawTag) return;
+      const sTag = this.resolveRoleMapChain(roleMap, rawTag);
+      if (!/^H[1-9]$/.test(sTag)) return;
+      const pgRaw = node.get(PDFName.of('Pg'));
+      if (!(pgRaw instanceof PDFRef)) return;
+      const pageIndex = pageRefToIndex.get(pgRaw.objectNumber);
+      if (pageIndex === undefined) return;
+      candidates.push({ node, pageIndex });
+    });
+
+    const pageMapsCache = new Map<number, ContentIdMaps>();
+    const index: Array<{ pageIndex: number; full: string; stripped: string }> = [];
+    for (const { node, pageIndex } of candidates) {
+      const { text } = await this.resolveRealHeadingInfo(doc, parsedPdf, node, pageIndex, pageMapsCache);
+      if (!text) continue;
+      const full = this.normalizeTitleForMatch(text, false);
+      const stripped = this.normalizeTitleForMatch(text, true);
+      if (full || stripped) index.push({ pageIndex, full, stripped });
+    }
+    return index;
   }
 
   /**
