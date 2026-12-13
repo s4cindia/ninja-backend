@@ -43,8 +43,30 @@ export interface IssueComparison {
   /** Issues that appear in both original and re-audit (not fixed) */
   remaining: AuditIssue[];
 
-  /** Issues that were NOT in original but appear in re-audit (new problems) */
+  /** Issues that were NOT in original but appear in re-audit (new problems).
+   *  @deprecated kept for backward compatibility -- equals
+   *  `trueRegressions` concatenated with `newlyRevealed`. New code should
+   *  read those two instead: this combined field conflates "the fixes
+   *  broke something that used to work" with "the fixes revealed a
+   *  different, previously-hidden problem," which auto-mode's stall
+   *  detection needs to tell apart (see AutoRemediationLoopService's own
+   *  `resolvedCount - trueRegressionCount` stall check). */
   regressions: AuditIssue[];
+
+  /** The `regressions` subset that matches (by the same code+location/
+   *  bounding-box rules used for resolved/remaining above) an issue this
+   *  run already resolved in an earlier round -- i.e. a fix likely broke
+   *  something that used to work. Optional: only populated when the
+   *  caller passes `resolvedHistory` into compareAuditResults/
+   *  reauditAndCompare; absent (not just empty) when it wasn't. */
+  trueRegressions?: AuditIssue[];
+
+  /** The `regressions` subset with no match in this run's own resolved
+   *  history -- a different problem this round's fixes exposed (e.g. a
+   *  validator that only sees a deeper structural issue once an outer one
+   *  is fixed), not something the fixes broke. Optional, same caveat as
+   *  trueRegressions. */
+  newlyRevealed?: AuditIssue[];
 }
 
 /**
@@ -63,8 +85,17 @@ export interface SuccessMetrics {
   /** Number of remaining issues */
   remainingCount: number;
 
-  /** Number of regression issues */
+  /** Number of regression issues.
+   *  @deprecated kept for backward compatibility -- equals
+   *  trueRegressionCount + newlyRevealedCount. See IssueComparison.
+   *  regressions' own doc comment. */
   regressionCount: number;
+
+  /** Count of IssueComparison.trueRegressions. Optional, same caveat. */
+  trueRegressionCount?: number;
+
+  /** Count of IssueComparison.newlyRevealed. Optional, same caveat. */
+  newlyRevealedCount?: number;
 
   /** Percentage of issues resolved (0-100) */
   resolutionRate: number;

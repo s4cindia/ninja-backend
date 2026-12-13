@@ -57,6 +57,11 @@ vi.mock('../../../../src/services/pdf/ai-analysis.service');
 // own prisma mock doesn't even define a `tenant` property for.
 vi.mock('../../../../src/services/pdf/ai-remediation-tenant-config.service', () => ({
   getEffectiveAiRemediationConfig: vi.fn(),
+  // Real module's own default -- read directly (not via the mocked
+  // getEffectiveAiRemediationConfig) as the stallMinProgressPercent
+  // fallback when a test mocks getEffectiveAiRemediationConfig with a
+  // partial object that omits it.
+  DEFAULT_AI_REMEDIATION_CONFIG: { autoStallMinProgressPercentDefault: 0.5 },
 }));
 vi.mock('../../../../src/services/pdf/pdf-reaudit.service');
 vi.mock('../../../../src/services/pdf/remediation-cycle-lock.service');
@@ -131,7 +136,13 @@ function mockReauditSuccess() {
     reauditId: 'job-1-reaudit',
     fileName: 'doc.pdf',
     comparison: { resolved: [], remaining: [], regressions: [] },
-    metrics: { totalOriginal: 0, totalNew: 0, resolvedCount: 1, remainingCount: 0, regressionCount: 0, resolutionRate: 100 },
+    // resolvedCount is comfortably above STALL_MIN_NET_PROGRESS_FLOOR (5)
+    // on purpose -- every test using this helper (directly, or via
+    // mockProductiveRound) relies on it representing unambiguous,
+    // counter-resetting progress, not a stall. 1 used to be enough under
+    // the old sign-only check; it no longer is under the magnitude-aware
+    // one (see auto-remediation-loop.service.ts's own stall-check comment).
+    metrics: { totalOriginal: 0, totalNew: 0, resolvedCount: 10, remainingCount: 0, regressionCount: 0, resolutionRate: 100 },
     reauditReport: { issues: [] } as any,
   } as any);
 }
@@ -1285,6 +1296,118 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
       where: { id: 'trial-1' },
       data: { autoStatus: 'stopped', autoStopReason: 'converged', autoStopRequested: false, autoStoppedAt: expect.any(Date) },
+    });
+  });
+
+  describe('magnitude-aware stall threshold', () => {
+    /**
+     * Replay of a real production run's per-round counts (numbers only --
+     * no codes, filenames, or document identity; see this repo's
+     * leak-check tooling for why). Starting remaining: 3,558 (derived from
+     * round 1: 3,697 - 527 + 388). Round 1: applied 422, resolved 388,
+     * regressions 527 (all newlyRevealed --
+     * that layer was previously masked, not broken by the fixes;
+     * trueRegressionCount 0), remaining 3,697. Round 2: applied 541,
+     * resolved 540, 0 regressions (exactly that revealed layer, cleanly),
+     * remaining 3,684. Round 3: 4/4/0, remaining 3,680. Round 4: 2/2/0,
+     * remaining 3,678. Expected: rounds 1-2 are NOT stalled (large net
+     * progress against thousands remaining); rounds 3-4 both resolve only
+     * a handful against thousands remaining -- real, clean progress, but
+     * far under the magnitude floor -- so STALL_ROUND_LIMIT (2)
+     * consecutive stalled rounds stops the run right after round 4,
+     * matching the real run, not at the round cap (10).
+     */
+    it('stops after 2 consecutive rounds whose net progress falls under the magnitude floor, not merely net <= 0', async () => {
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoMaxRounds: 10 }) as any);
+      mockLockAcquired();
+      vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValue({ analyzed: 1, skipped: 0 } as any);
+      vi.mocked(prisma.aiAnalysis.count)
+        .mockResolvedValueOnce(422) // round 1
+        .mockResolvedValueOnce(541) // round 2
+        .mockResolvedValueOnce(4) // round 3 -- trickle
+        .mockResolvedValueOnce(2); // round 4 -- trickle
+      vi.mocked(prisma.aiAnalysis.updateMany)
+        .mockResolvedValueOnce({ count: 422 } as any)
+        .mockResolvedValueOnce({ count: 541 } as any)
+        .mockResolvedValueOnce({ count: 4 } as any)
+        .mockResolvedValueOnce({ count: 2 } as any);
+      vi.mocked(aiAnalysisService.applyApprovedSuggestions)
+        .mockResolvedValueOnce({ applied: 422, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
+        .mockResolvedValueOnce({ applied: 541, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
+        .mockResolvedValueOnce({ applied: 4, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' })
+        .mockResolvedValueOnce({ applied: 2, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf' });
+      vi.mocked(pdfReauditService.reauditAndCompare)
+        .mockResolvedValueOnce({
+          success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
+          comparison: { resolved: [{ code: 'SYNTH-OUTER' }], remaining: [], regressions: [{ code: 'SYNTH-DEEPER' }] },
+          metrics: { totalOriginal: 3558, totalNew: 4224, resolvedCount: 388, remainingCount: 3697, regressionCount: 527, trueRegressionCount: 0, newlyRevealedCount: 527, resolutionRate: 10 },
+          reauditReport: { issues: [] } as any,
+        } as any)
+        .mockResolvedValueOnce({
+          success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
+          comparison: { resolved: [{ code: 'SYNTH-DEEPER' }], remaining: [], regressions: [] },
+          metrics: { totalOriginal: 3697, totalNew: 3684, resolvedCount: 540, remainingCount: 3684, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 15 },
+          reauditReport: { issues: [] } as any,
+        } as any)
+        .mockResolvedValueOnce({
+          success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
+          comparison: { resolved: [{ code: 'SYNTH-TRICKLE' }], remaining: [], regressions: [] },
+          metrics: { totalOriginal: 3684, totalNew: 3680, resolvedCount: 4, remainingCount: 3680, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 0.1 },
+          reauditReport: { issues: [] } as any,
+        } as any)
+        .mockResolvedValueOnce({
+          success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
+          comparison: { resolved: [{ code: 'SYNTH-TRICKLE' }], remaining: [], regressions: [] },
+          metrics: { totalOriginal: 3680, totalNew: 3678, resolvedCount: 2, remainingCount: 3678, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 0.1 },
+          reauditReport: { issues: [] } as any,
+        } as any);
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', tenantId: 'tenant-1', output: {} } as any);
+
+      await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+      // Stops right after round 4 -- matching the real run -- not at the
+      // round cap (10).
+      expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(4);
+      expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
+        where: { id: 'trial-1' },
+        data: { autoStatus: 'stopped', autoStopReason: 'stalled', autoStopRequested: false, autoStoppedAt: expect.any(Date) },
+      });
+    });
+
+    it('uses the tenant-configured percentage instead of the 0.5% default', async () => {
+      // A round netting 8 against 1000 remaining clears the 0.5% default
+      // floor (max(5, 5) = 5, 8 >= 5 -> not stalled) but falls under a
+      // tenant that's raised it to 2% (max(5, 20) = 20, 8 < 20 -> stalled).
+      vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({
+        autoEscalateOnStallDefault: false,
+        autoStallMinProgressPercentDefault: 2,
+      } as any);
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoMaxRounds: 10 }) as any);
+      mockLockAcquired();
+      vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValue({ analyzed: 1, skipped: 0 } as any);
+      vi.mocked(prisma.aiAnalysis.count).mockResolvedValue(8);
+      vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 8 } as any);
+      vi.mocked(aiAnalysisService.applyApprovedSuggestions).mockResolvedValue({
+        applied: 8, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf',
+      });
+      vi.mocked(pdfReauditService.reauditAndCompare).mockResolvedValue({
+        success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
+        comparison: { resolved: [{ code: 'SYNTH-A' }], remaining: [], regressions: [] },
+        metrics: { totalOriginal: 1000, totalNew: 992, resolvedCount: 8, remainingCount: 992, regressionCount: 0, trueRegressionCount: 0, newlyRevealedCount: 0, resolutionRate: 0.8 },
+        reauditReport: { issues: [] } as any,
+      } as any);
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', tenantId: 'tenant-1', output: {} } as any);
+
+      await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+      // Stalls after 2 rounds under the tenant's 2% threshold -- a net of 8
+      // a round would otherwise run until the round cap (10) under the 0.5%
+      // default, confirming the configured value is what's actually read.
+      expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(2);
+      expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
+        where: { id: 'trial-1' },
+        data: { autoStatus: 'stopped', autoStopReason: 'stalled', autoStopRequested: false, autoStoppedAt: expect.any(Date) },
+      });
     });
   });
 
