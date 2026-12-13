@@ -50,6 +50,23 @@ const ClassifyImageResult = z.object({
   confidence: z.number(),
 });
 
+// QC finding (2026-12-13): a multi-panel figure's group alt is never
+// decorative by definition (it only exists because multi-panel-figure-grouping.ts
+// already required a real shared /Caption naming it), so no isDecorative
+// field here, unlike CLASSIFY_IMAGE_SCHEMA above.
+const GROUP_ALT_TEXT_SCHEMA: Schema = {
+  type: SchemaType.OBJECT,
+  properties: {
+    altText: { type: SchemaType.STRING },
+    confidence: { type: SchemaType.NUMBER },
+  },
+  required: ['altText', 'confidence'],
+};
+const GroupAltTextResult = z.object({
+  altText: z.string(),
+  confidence: z.number(),
+});
+
 /**
  * Alt text quality assessment result
  */
@@ -238,7 +255,7 @@ class PDFAltTextValidator {
     // anatomy diagram, producing an AI "quality improvement" suggestion
     // that accurately described the stock photo while being presented as a
     // fix for the whole shared Figure's alt text.
-    const allImages: Array<{ image: ImageInfo; pageSize: { width: number; height: number }; groupImageIds: string[]; pageImageOrdinal: number }> = [];
+    const allImages: Array<{ image: ImageInfo; pageSize: { width: number; height: number }; groupImageIds: string[]; groupImages: ImageInfo[]; pageImageOrdinal: number }> = [];
     const groupEntryIndexByKey = new Map<string, number>();
     for (const pageImages of documentImages.pages) {
       // 1-based position of this image among every image reported on THIS
@@ -260,11 +277,12 @@ class PDFAltTextValidator {
           const existingIndex = groupEntryIndexByKey.get(groupKey);
           if (existingIndex !== undefined) {
             allImages[existingIndex].groupImageIds.push(image.id);
+            allImages[existingIndex].groupImages.push(image);
             continue;
           }
           groupEntryIndexByKey.set(groupKey, allImages.length);
         }
-        allImages.push({ image, pageSize, groupImageIds: [image.id], pageImageOrdinal });
+        allImages.push({ image, pageSize, groupImageIds: [image.id], groupImages: [image], pageImageOrdinal });
       }
     }
 
@@ -315,8 +333,8 @@ class PDFAltTextValidator {
       while (true) {
         const i = nextIndex++;
         if (i >= allImages.length) return;
-        const { image, pageSize, groupImageIds, pageImageOrdinal } = allImages[i];
-        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds, draftSuggestionsForMissingAltText, pageImageOrdinal);
+        const { image, pageSize, groupImageIds, groupImages, pageImageOrdinal } = allImages[i];
+        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds, draftSuggestionsForMissingAltText, pageImageOrdinal, groupImages);
         // +groupImageIds.length, not +1 -- a merged shared-Figure entry is
         // one work unit but covers several real images, and totalImages
         // above is the real per-image count (documentImages.totalImages),
@@ -377,6 +395,11 @@ class PDFAltTextValidator {
    * location. Deliberately NOT image.index + 1 (see allImages' own doc
    * comment on pageImageOrdinal for the real, confirmed "every image says
    * Image 1" bug this replaces).
+   * @param groupImages - Every ImageInfo in the group (including `image`
+   * itself), same membership as groupImageIds but the full objects -- a
+   * multi-panel group (ImageInfo.multiPanelGroup set) needs every member's
+   * own base64 to draft one alt text that actually sees every panel, not
+   * just the representative's own crop.
    * @returns Array of issues for this image (and implicitly, its whole group)
    */
   private async validateImage(
@@ -385,7 +408,8 @@ class PDFAltTextValidator {
     pageSize: { width: number; height: number },
     groupImageIds: string[] = [image.id],
     draftSuggestionsForMissingAltText: boolean = true,
-    pageImageOrdinal: number = image.index + 1
+    pageImageOrdinal: number = image.index + 1,
+    groupImages: ImageInfo[] = [image]
   ): Promise<AuditIssue[]> {
     const issues: AuditIssue[] = [];
 
@@ -463,6 +487,36 @@ class PDFAltTextValidator {
           suggestion = classified.isDecorative
             ? 'Image appears decorative — set alt="" in the authoring tool'
             : `AI-generated alt text: "${classified.altText}"`;
+        }
+      } else if (useAI && draftSuggestionsForMissingAltText && isShared && image.multiPanelGroup) {
+        // A real detected multi-panel group (multi-panel-figure-grouping.ts
+        // already required a shared /Caption as its own safety gate --
+        // see that module's doc comment) -- unlike the generic isShared
+        // branch below, there IS something to draft here: one call that
+        // sees every panel at once, naming each by its own printed label
+        // where multi-panel-figure-grouping.ts found one.
+        const classified = await this.classifyAndGenerateGroupAltText(groupImages);
+        if (classified.blocked) {
+          triage = {
+            disposition: 'manual',
+            method: 'vision',
+            confidence: 0,
+          };
+          suggestion = `AI could not generate alt text for this multi-panel figure${sharedNote} — content was flagged by an automated safety filter. Manual review required.`;
+        } else if (!classified.altText) {
+          suggestion = `Add descriptive alternative text to the image. Alt text should convey the same information as the image.${sharedNote} AI could not draft this automatically.`;
+        } else {
+          triage = {
+            disposition: 'ai-drafted',
+            method: 'vision',
+            confidence: classified.confidence,
+            autoFix: {
+              description: 'AI-generated alt text covering every panel of this multi-panel figure by its own printed label — review and approve before applying',
+              value: classified.altText,
+              requiresApproval: true,
+            },
+          };
+          suggestion = `AI-generated alt text for this whole figure, covering all ${groupImageIds.length} panels${sharedNote}: "${classified.altText}"`;
         }
       } else if (isShared) {
         suggestion = `Add descriptive alternative text to the image. Alt text should convey the same information as the image.${sharedNote} AI could not draft this automatically -- no single image placement can represent the whole group.`;
@@ -813,6 +867,71 @@ markdown code fences. Your response must start with "{" and contain nothing else
       }
       logger.warn(`[PDFAltTextValidator] AI classification failed for image ${image.id}: ${err instanceof Error ? err.message : String(err)}`);
       return { isDecorative: false, altText: '', confidence: 0.5 };
+    }
+  }
+
+  /**
+   * Multi-panel analog of classifyAndGenerateAltText -- QC finding
+   * (2026-12-13): drafts ONE alt text covering every panel of a detected
+   * multi-panel figure group (ImageInfo.multiPanelGroup), naming each
+   * panel by its own printed label when multi-panel-figure-grouping.ts
+   * found one, in one Gemini call that sees every panel at once rather
+   * than N independent single-image calls that could never describe how
+   * the panels relate to each other.
+   */
+  private async classifyAndGenerateGroupAltText(groupImages: ImageInfo[]): Promise<{
+    altText: string;
+    confidence: number;
+    /** Same meaning as classifyAndGenerateAltText's own blocked flag. */
+    blocked?: boolean;
+  }> {
+    const withImages = groupImages.filter((img): img is ImageInfo & { base64: string } => !!img.base64);
+    if (withImages.length === 0) {
+      return { altText: '', confidence: 0 };
+    }
+
+    const groupCaptionText = withImages.find((img) => img.multiPanelGroup?.groupCaptionText)?.multiPanelGroup?.groupCaptionText;
+    const panelDescriptions = withImages
+      .map((img, i) => {
+        const label = img.multiPanelGroup?.panelLabel;
+        return label ? `panel ${i + 1} (printed label: "${label}")` : `panel ${i + 1} (no printed label found)`;
+      })
+      .join('; ');
+
+    const prompt = `These ${withImages.length} images are the individual panels of one numbered figure in a PDF document${groupCaptionText ? ` (captioned "${groupCaptionText}")` : ''}. They are given to you in their real on-page order: ${panelDescriptions}.
+
+Write ONE combined alt text describing the whole figure as a group (max 250 characters). Refer to each panel by its own printed label when one is given above (e.g. "A shows...", not "the first image shows..."); for a panel with no printed label found, refer to it by its position among the panels instead (e.g. "the second panel shows...").
+
+Respond with ONLY the raw JSON object below — no preamble, no explanation, no
+markdown code fences. Your response must start with "{" and contain nothing else:
+{
+  "altText": "description here",
+  "confidence": 0.0-1.0
+}`;
+
+    try {
+      const { data } = await geminiService.analyzeImagesWithSchema(
+        withImages.map((img) => ({ imageBase64: img.base64, mimeType: img.mimeType })),
+        prompt,
+        GroupAltTextResult,
+        { model: 'flash', temperature: 0.2, maxOutputTokens: 2048, responseSchema: GROUP_ALT_TEXT_SCHEMA },
+        { maxRetries: 2 }
+      );
+
+      return {
+        // 250, not classifyAndGenerateAltText's 125 -- one description
+        // covering several panels by name genuinely needs more room than a
+        // single image's alt text.
+        altText: data.altText.trim().substring(0, 250),
+        confidence: Math.min(1, Math.max(0, data.confidence)),
+      };
+    } catch (err) {
+      if (err instanceof GeminiBlockedResponseError) {
+        logger.warn(`[PDFAltTextValidator] Group AI classification blocked by safety filter for a ${withImages.length}-panel figure (finishReason: ${err.finishReason})`);
+        return { altText: '', confidence: 0, blocked: true };
+      }
+      logger.warn(`[PDFAltTextValidator] Group AI classification failed for a ${withImages.length}-panel figure: ${err instanceof Error ? err.message : String(err)}`);
+      return { altText: '', confidence: 0.5 };
     }
   }
 

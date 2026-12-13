@@ -1024,6 +1024,11 @@ export class PdfController {
             // own doc comment. Same "measure the false-reject rate per
             // title" reasoning as altTextGuardRejections above.
             altTextLanguageRejections: (output?.aiAnalysisStats as { altTextLanguageRejections?: number } | undefined)?.altTextLanguageRejections ?? null,
+            // A Gemini safety-filter block surviving one retry with the
+            // document's own /Title and /Subject added as context -- see
+            // AiSuggestionResult.altTextSafetyBlockedAfterRetry's own doc
+            // comment. Same "measure per title" reasoning as the two above.
+            altTextSafetyBlockedAfterRetry: (output?.aiAnalysisStats as { altTextSafetyBlockedAfterRetry?: number } | undefined)?.altTextSafetyBlockedAfterRetry ?? null,
             // Last-known stage + RSS before a hard container kill (the
             // documented OOM class on 377-544 page documents) -- a crash
             // can't log at the moment of death, so this heartbeat's own

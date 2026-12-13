@@ -58,7 +58,7 @@ export interface DuplicateFigureTileGroup {
   altText: string;
 }
 
-function readAltText(dict: PDFDict): string | null {
+export function readAltText(dict: PDFDict): string | null {
   const raw = dict.get(PDFName.of('Alt'));
   if (raw instanceof PDFString || raw instanceof PDFHexString) {
     const text = raw.decodeText().trim();
@@ -80,14 +80,14 @@ function boxesAdjacentOrOverlapping(a: StructureTagBoundingBox, b: StructureTagB
   return aMinX < bMaxX && aMaxX > bMinX && aMinY < bMaxY && aMaxY > bMinY;
 }
 
-function getStructTreeRoot(doc: PDFDocument): { ref: PDFRef; dict: PDFDict } | undefined {
+export function getStructTreeRoot(doc: PDFDocument): { ref: PDFRef; dict: PDFDict } | undefined {
   const raw = doc.catalog.get(PDFName.of('StructTreeRoot'));
   if (!(raw instanceof PDFRef)) return undefined;
   const resolved = doc.context.lookup(raw);
   return resolved instanceof PDFDict ? { ref: raw, dict: resolved } : undefined;
 }
 
-function childRefsOf(doc: PDFDocument, dict: PDFDict): PDFRef[] {
+export function childRefsOf(doc: PDFDocument, dict: PDFDict): PDFRef[] {
   const kRaw = dict.get(PDFName.of('K'));
   const kResolved = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
   const refs: PDFRef[] = [];
@@ -101,7 +101,7 @@ function childRefsOf(doc: PDFDocument, dict: PDFDict): PDFRef[] {
 
 /** Maps every /Figure struct element's own ref -> its real, current parent
  *  (walked from the tree, not trusted via /P), for the whole document. */
-function findFigureParents(doc: PDFDocument): Map<string, { parentRef: PDFRef; parentDict: PDFDict }> {
+export function findFigureParents(doc: PDFDocument): Map<string, { parentRef: PDFRef; parentDict: PDFDict }> {
   const root = getStructTreeRoot(doc);
   const result = new Map<string, { parentRef: PDFRef; parentDict: PDFDict }>();
   if (!root) return result;

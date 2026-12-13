@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { pdfParserService, ParsedPDF } from './pdf-parser.service';
 import { pdfModifierService } from './pdf-modifier.service';
 import { decodePageContent } from './pdf-content-stream-io';
+import { findMultiPanelFigureClusters } from './multi-panel-figure-grouping';
 
 /**
  * A resolved PDF /ColorSpace, reduced to exactly the shapes confirmed
@@ -409,6 +410,16 @@ export interface ImageInfo {
    */
   figureGroupKey?: number | null;
   /**
+   * Set only when figureGroupKey above came from multi-panel-figure-grouping.ts
+   * (a numbered figure's several distinct /Figure panels, not the
+   * identical-dict sharing case the main figureGroupKey doc comment
+   * describes) -- this panel's own nearby/overlaid label text (e.g. "A",
+   * "Top left"), and the whole group's own shared caption (e.g.
+   * "FIGURE N-M"). Lets a group alt-text drafting call name each panel by
+   * its real printed label instead of guessing from crop order alone.
+   */
+  multiPanelGroup?: { panelLabel: string; groupCaptionText: string };
+  /**
    * True when this image's altText/isDecorative above came ONLY from this
    * file's own corrected-tokenizer fallback (resolveFigureViaCorrectedMcidScan),
    * because pdfModifierService.resolveFigureForImage's own EXACT match could
@@ -498,6 +509,31 @@ class ImageExtractorService {
     // and this map is discarded when extractImages returns.
     const figureGroupKeysByDict = new Map<PDFDict, number>();
     let nextFigureGroupKey = 1;
+    // QC finding (2026-12-13): a numbered figure made of several
+    // panels, each its own distinct /Figure struct element with its own
+    // dict, never shares a key through the identity-based assignment
+    // below on its own (each panel resolves to a genuinely different
+    // dict). Pre-seeding every detected cluster's member dicts with the
+    // SAME key here -- before assignFigureGroupKey ever runs -- means the
+    // rest of this file, and every existing groupImageIds/isShared
+    // consumer downstream (pdf-alttext.validator.ts, ai-analysis.service.ts),
+    // treats a multi-panel group exactly like the pre-existing
+    // one-Figure-several-placements sharing case, with no further changes
+    // needed to assignFigureGroupKey's own body.
+    const multiPanelGroupByDict = new Map<PDFDict, { panelLabel: string; groupCaptionText: string }>();
+    for (const cluster of await findMultiPanelFigureClusters(parsedPdf.pdfLibDoc, { start: startPage, end: endPage })) {
+      const key = nextFigureGroupKey++;
+      cluster.figureRefs.forEach((ref, i) => {
+        const dict = parsedPdf.pdfLibDoc.context.lookup(ref);
+        if (dict instanceof PDFDict) {
+          figureGroupKeysByDict.set(dict, key);
+          multiPanelGroupByDict.set(dict, {
+            panelLabel: cluster.panelLabels[i] ?? '',
+            groupCaptionText: cluster.groupCaptionText,
+          });
+        }
+      });
+    }
     const assignFigureGroupKey = (figureDict: PDFDict | undefined): number | null => {
       if (!figureDict) return null;
       let key = figureGroupKeysByDict.get(figureDict);
@@ -506,6 +542,10 @@ class ImageExtractorService {
         figureGroupKeysByDict.set(figureDict, key);
       }
       return key;
+    };
+    const getMultiPanelGroup = (figureDict: PDFDict | undefined): { panelLabel: string; groupCaptionText: string } | null => {
+      if (!figureDict) return null;
+      return multiPanelGroupByDict.get(figureDict) ?? null;
     };
 
     // Process pages in parallel batches (smaller batch — images are memory-intensive)
@@ -523,6 +563,7 @@ class ImageExtractorService {
             minHeight,
             precomputedFigures,
             assignFigureGroupKey,
+            getMultiPanelGroup,
           })
         )
       );
@@ -568,6 +609,7 @@ class ImageExtractorService {
       minHeight: number;
       precomputedFigures?: PDFDict[];
       assignFigureGroupKey?: (figureDict: PDFDict | undefined) => number | null;
+      getMultiPanelGroup?: (figureDict: PDFDict | undefined) => { panelLabel: string; groupCaptionText: string } | null;
     }
   ): Promise<PageImages> {
     const images: ImageInfo[] = [];
@@ -719,6 +761,7 @@ class ImageExtractorService {
                       ? this.extractFigureInfo(figureDict)
                       : undefined;
                     const figureGroupKey = options.assignFigureGroupKey?.(figureDict ?? undefined) ?? null;
+                    const multiPanelGroup = options.getMultiPanelGroup?.(figureDict ?? undefined) ?? null;
 
                     const imageInfo = await this.processImage(
                       xObject,
@@ -731,7 +774,8 @@ class ImageExtractorService {
                       structInfo?.altText,
                       structInfo?.isDecorative,
                       figureGroupKey,
-                      writeTargetUnresolved
+                      writeTargetUnresolved,
+                      multiPanelGroup
                     );
 
                     // Real incident (2026-09-26): processImage -> decodeStreamBytes
@@ -1048,7 +1092,8 @@ class ImageExtractorService {
     altText?: string,
     isDecorative?: boolean,
     figureGroupKey?: number | null,
-    writeTargetUnresolved?: boolean
+    writeTargetUnresolved?: boolean,
+    multiPanelGroup?: { panelLabel: string; groupCaptionText: string } | null
   ): Promise<ImageInfo | null> {
     try {
       const dict = xObject.dict;
@@ -1138,6 +1183,7 @@ class ImageExtractorService {
         altText,
         isDecorative,
         figureGroupKey,
+        multiPanelGroup: multiPanelGroup ?? undefined,
         writeTargetUnresolved: writeTargetUnresolved || undefined,
       };
 
