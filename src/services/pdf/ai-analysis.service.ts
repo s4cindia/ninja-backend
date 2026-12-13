@@ -747,6 +747,10 @@ const TOC_STRUCTURE_MISSING_CODES = new Set(['TOC-STRUCTURE-MISSING']);
 // auto-fix), so it falls through to this file's existing generic
 // guidance-only default, same as every other un-special-cased code.
 const CITATION_MISSING_LINK_CODES = new Set(['CITATION-MISSING-LINK']);
+// pdf-link-tagging.validator.ts: an EXISTING Link annotation not nested in a
+// Link element (28-011), or a Link element holding only the annotation and
+// none of the link's text (28-001). Guidance-only until a fixer exists.
+const LINK_ANNOT_TAGGING_CODES = new Set(['LINK-ANNOT-NOT-IN-LINK-TAG', 'LINK-ANNOT-READING-ORDER']);
 // HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT: pdf-header-footer-content.validator.ts's
 // own second, struct-tree-native detection pass (see header-footer-varying-
 // content.ts's own header comment). pdfStructureWriterService.
@@ -808,8 +812,12 @@ export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'elemen
     CROSS_REFERENCE_MISSING_LINK_CODES.has(issue.code) ||
     CITATION_MISSING_LINK_CODES.has(issue.code) ||
     LINK_MISSING_DESCRIPTION_CODES.has(issue.code) ||
-    TOC_LINK_MISSING_CODES.has(issue.code)
+    TOC_LINK_MISSING_CODES.has(issue.code) ||
+    LINK_ANNOT_TAGGING_CODES.has(issue.code)
   ) {
+    // LINK_ANNOT_TAGGING_CODES: one issue per existing Link annotation, so
+    // a page with several links carries several -- keyed per issue for the
+    // same reason as LINK_MISSING_DESCRIPTION_CODES below.
     // LINK_MISSING_ANNOTATION_CODES: same collision shape as contrast/
     // link/form-field above -- real data confirms a single page can carry
     // several independent LINK-MISSING-ANNOTATION issues (page 85 has 3,
@@ -856,9 +864,15 @@ export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'elemen
  * preservation; exported for direct unit testing alongside it.
  */
 export function buildIssueFingerprint(
-  issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef'>
+  issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>
 ): string {
   if (DOC_LEVEL_CODES.has(issue.code)) return issue.code;
+  // LINK_ANNOT_TAGGING_CODES: keyed on the annotation's own object identity,
+  // same shape and reasoning as MATTERHORN-28-004 just below.
+  if (LINK_ANNOT_TAGGING_CODES.has(issue.code) && issue.linkAnnotRef?.objNum !== undefined) {
+    const { objNum, gen } = issue.linkAnnotRef;
+    return `${issue.code}:${issue.pageNumber ?? ''}:${objNum}:${gen ?? 0}`;
+  }
   // MATTERHORN-28-004: the annotation's own indirect-object identity is a
   // strictly more stable fingerprint than boundingBox position (it
   // survives even if the /Rect were ever adjusted), and is already
@@ -881,7 +895,8 @@ export function buildIssueFingerprint(
       FORM_CODES.has(issue.code) ||
       LINK_MISSING_ANNOTATION_CODES.has(issue.code) ||
       LINK_MISSING_DESCRIPTION_CODES.has(issue.code) ||
-      TOC_LINK_MISSING_CODES.has(issue.code)) &&
+      TOC_LINK_MISSING_CODES.has(issue.code) ||
+      LINK_ANNOT_TAGGING_CODES.has(issue.code)) &&
     issue.boundingBox
   ) {
     // CROSS_REFERENCE_MISSING_LINK_CODES/CITATION_MISSING_LINK_CODES: same
@@ -4706,6 +4721,20 @@ class AiAnalysisService {
         guidance: 'This text reads as an in-text citation with no underlying link. Creating new links is outside the scope of making existing content accessible -- add a real internal Link annotation to this citation yourself in Acrobat Pro or your authoring tool, targeting its reference-list entry.',
         confidence: 1.0,
         rationale: 'Resolvable deterministically when wanted -- the destination is found via this document\'s own real tagged /REF reference-list entries, matched on author surname + year (with any disambiguating suffix letter). Defaults to guidance-only, same reasoning as link-missing-annotation-fix above.',
+        model: 'rule-based',
+        applyMode: 'guidance-only',
+        requiresManualReview: true,
+      };
+    }
+
+    if (LINK_ANNOT_TAGGING_CODES.has(code)) {
+      return {
+        suggestionType: 'link-annot-tagging-review',
+        guidance: code === 'LINK-ANNOT-NOT-IN-LINK-TAG'
+          ? 'This link annotation is not inside a Link structure element. In Acrobat Pro or your authoring tool, tag the link so a Link element holds both the annotation and the link\'s visible text.'
+          : 'This Link structure element holds only the annotation, not the link\'s visible text. Move it to where that text is in the reading order and put the text inside it.',
+        confidence: 1.0,
+        rationale: 'Deterministic detection from the structure tree (the /OBJR owning each Link annotation); no automatic fix yet.',
         model: 'rule-based',
         applyMode: 'guidance-only',
         requiresManualReview: true,

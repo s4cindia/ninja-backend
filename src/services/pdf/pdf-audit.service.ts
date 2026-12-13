@@ -49,6 +49,7 @@ import { pdfTableStructValidator } from './validators/pdf-table-struct.validator
 import { pdfStructureValidator } from './validators/pdf-structure.validator';
 import { pdfLinkValidator } from './validators/pdf-link.validator';
 import { pdfLinkCompletenessValidator } from './validators/pdf-link-completeness.validator';
+import { pdfLinkTaggingValidator } from './validators/pdf-link-tagging.validator';
 import { pdfTocValidator } from './validators/pdf-toc.validator';
 import { pdfLinkDestinationValidator } from './validators/pdf-link-destination.validator';
 import { pdfFormValidator } from './validators/pdf-form.validator';
@@ -110,6 +111,10 @@ export interface PdfValidationResult {
    */
   veraPdfRan: boolean;
   pdfa11yRan: boolean;
+  /** Whether PdfLinkTaggingValidator ran to completion (it only runs in the
+   *  links lane, and needs the pdf-lib document) -- 28-011 is only
+   *  Ninja-testable for an audit where this is true. */
+  linkTaggingRan: boolean;
 }
 
 /**
@@ -340,6 +345,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
       validatorErrors: [],
       veraPdfRan: false,
       pdfa11yRan: false,
+      linkTaggingRan: false,
     };
 
     // Determine which validators to run based on scan level
@@ -977,6 +983,25 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             }
           }
 
+          // 5b-ii. Link tagging -- the real 28-011 (an existing Link
+          // annotation not nested in a Link element) and 28-001 (a Link
+          // element holding only the annotation, not its text) checks.
+          {
+            const linkTaggingStart = Date.now();
+            try {
+              logger.info(`[PdfAudit] Running PdfLinkTaggingValidator...`);
+              const { ran: linkTaggingRan, issues: linkTaggingIssues } = await pdfLinkTaggingValidator.validate(parsed);
+              result.linkTaggingRan = linkTaggingRan;
+              result.linkIssues.push(...linkTaggingIssues);
+              result.issues.push(...linkTaggingIssues);
+              logger.info(`[PdfAudit] PdfLinkTaggingValidator found ${linkTaggingIssues.length} issues (${Date.now() - linkTaggingStart}ms)`);
+            } catch (error) {
+              const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+              logger.error(`[PdfAudit] PdfLinkTaggingValidator failed (${Date.now() - linkTaggingStart}ms):`, error);
+              result.validatorErrors.push({ validator: 'PdfLinkTaggingValidator', error: errorMessage });
+            }
+          }
+
           // 5c. TOC Validator -- a TOC page's own entries tagged as plain
           // paragraphs instead of /TOC/TOCI (detect-only), and each entry's
           // own trailing page-number label missing a Link to its target
@@ -1511,6 +1536,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // needs this rather than inferring it from "found zero failures".
         veraPdfRan: validation.veraPdfRan,
         pdfa11yRan: validation.pdfa11yRan,
+        linkTaggingRan: validation.linkTaggingRan,
       },
       auditedAt: new Date(),
     };

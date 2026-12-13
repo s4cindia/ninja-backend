@@ -31,6 +31,7 @@ function mockJob(overrides: {
   issues?: AuditIssue[];
   veraPdfRan?: boolean;
   pdfa11yRan?: boolean;
+  linkTaggingRan?: boolean;
 }) {
   return {
     id: 'job-1',
@@ -44,6 +45,7 @@ function mockJob(overrides: {
           isTagged: true,
           veraPdfRan: overrides.veraPdfRan ?? false,
           pdfa11yRan: overrides.pdfa11yRan ?? false,
+          linkTaggingRan: overrides.linkTaggingRan ?? false,
         },
       },
     },
@@ -122,15 +124,19 @@ describe('PacReportService.generateReport — veraPDF/pdfa11y ran-flag gating', 
     expect(condition?.status).toBe('PASS');
   });
 
-  it('marks 28-011 UNTESTED (not PASS) with no pdfa11y run -- pdf-link-completeness.validator.ts only covers HALF this condition', async () => {
-    // CodeRabbit finding on PR #637, confirmed real: the validator only
-    // catches URL-shaped text with NO annotation at all; it never checks
-    // whether an EXISTING Link annotation is itself properly nested in a
-    // Link structure element (the literal condition text). 28-011 stays
-    // pdfa11y-only so a document with that OTHER failure mode doesn't get a
-    // false PASS just because this validator never looks for it.
+  it('marks 28-011 PASS with no failing issue when the link tagging check ran -- it checks every Link annotation', async () => {
     vi.mocked(prisma.job.findFirst).mockResolvedValue(
-      mockJob({ veraPdfRan: false, pdfa11yRan: false }) as never,
+      mockJob({ veraPdfRan: false, pdfa11yRan: false, linkTaggingRan: true }) as never,
+    );
+
+    const report = await pacReportService.generateReport('job-1', 'tenant-1');
+
+    expect(findCondition(report, '28-011')?.status).toBe('PASS');
+  });
+
+  it('keeps 28-011 UNTESTED when the link tagging check did not run (basic scan, validator error, older audit)', async () => {
+    vi.mocked(prisma.job.findFirst).mockResolvedValue(
+      mockJob({ veraPdfRan: false, pdfa11yRan: false, linkTaggingRan: false }) as never,
     );
 
     const report = await pacReportService.generateReport('job-1', 'tenant-1');
@@ -138,13 +144,31 @@ describe('PacReportService.generateReport — veraPDF/pdfa11y ran-flag gating', 
     expect(findCondition(report, '28-011')?.status).toBe('UNTESTED');
   });
 
-  it('still reports FAIL for a real LINK-MISSING-ANNOTATION issue against 28-011, even though the condition itself is pdfa11y-only', async () => {
+  it('keeps 28-011 PASS when only advisory text-without-annotation issues exist (they carry no checkpoint)', async () => {
     const issue: AuditIssue = {
       id: 'link-completeness-1',
       source: 'link-completeness-validator',
-      severity: 'serious',
+      severity: 'minor',
       code: 'LINK-MISSING-ANNOTATION',
       message: 'Text reads as a hyperlink but has no underlying Link annotation',
+      advisory: true,
+    };
+    vi.mocked(prisma.job.findFirst).mockResolvedValue(
+      mockJob({ issues: [issue], veraPdfRan: false, pdfa11yRan: false, linkTaggingRan: true }) as never,
+    );
+
+    const report = await pacReportService.generateReport('job-1', 'tenant-1');
+
+    expect(findCondition(report, '28-011')?.status).toBe('PASS');
+  });
+
+  it('reports FAIL for a LINK-ANNOT-NOT-IN-LINK-TAG issue against 28-011', async () => {
+    const issue: AuditIssue = {
+      id: 'link-tagging-1',
+      source: 'link-tagging-validator',
+      severity: 'serious',
+      code: 'LINK-ANNOT-NOT-IN-LINK-TAG',
+      message: 'Link annotation is not referenced from the structure tree',
       matterhornCheckpoint: '28-011',
       matterhornHow: 'M',
     };

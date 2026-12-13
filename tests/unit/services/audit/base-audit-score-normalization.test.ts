@@ -148,3 +148,26 @@ describe('BaseAuditService.calculateScore', () => {
     expect(result.score).toBe(0);
   });
 });
+
+describe('BaseAuditService.calculateScore: advisory issues', () => {
+  const service = new TestAuditService();
+  const advisory = (severity: AuditIssue['severity'], id: string, pageNumber?: number): AuditIssue =>
+    ({ ...makeIssue(severity, id, pageNumber), advisory: true });
+
+  it('leaves advisory issues out of the flat score', () => {
+    const result = service.testCalculateScore([
+      advisory('minor', 'a-1'),
+      advisory('serious', 'a-2'),
+      makeIssue('moderate', 'r-1'),
+    ]);
+    expect(result.score).toBe(96); // only the moderate issue counts
+    expect(result.deductions.minor.count).toBe(0);
+    expect(result.deductions.serious.count).toBe(0);
+    expect(result.deductions.moderate.count).toBe(1);
+  });
+
+  it('leaves advisory issues out of the page-density score', () => {
+    const onlyAdvisory = Array.from({ length: 40 }, (_, i) => advisory('minor', `a-${i}`, i + 1));
+    expect(service.testCalculateScore(onlyAdvisory, { pageCount: 40 }).score).toBe(100);
+  });
+});
