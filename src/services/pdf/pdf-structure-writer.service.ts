@@ -8789,8 +8789,12 @@ export class PdfStructureWriterService {
       return text;
     };
 
+    // A Link span is never part of a pair: a link's text wrapped after a
+    // hyphen (a web address or DOI split over two lines, each line its own
+    // Link span) keeps the hyphen -- it is part of the address, and merging
+    // the halves would drop it from what a screen reader announces.
     const isCandidate = (s: TopLevelMarkedContentSpan): boolean =>
-      s.hasMcid && !s.hasActualText && !s.sawOwnET && s.dictOpenEnd !== null && s.rawBytes.length > 0;
+      s.hasMcid && !s.hasActualText && !s.sawOwnET && s.dictOpenEnd !== null && s.rawBytes.length > 0 && s.tagName.replace(/^\//, '') !== 'Link';
 
     const pairs: Array<{ first: TopLevelMarkedContentSpan; second: TopLevelMarkedContentSpan; mergedWord: string }> = [];
     for (let i = 0; i < spans.length - 1; i++) {
