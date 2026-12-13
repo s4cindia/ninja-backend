@@ -960,6 +960,55 @@ class StructureAnalyzerService {
   }
 
   /**
+   * Like findPageNumberInSubtree, but collects EVERY distinct page found
+   * (including the node's own direct /Pg) instead of stopping at the first
+   * one -- used by consumeNextTable's cross-page fallback to tell a struct
+   * element whose content genuinely straddles a page break (more than one
+   * distinct page turns up somewhere in its own subtree) from one that
+   * simply has no same-page LAYOUT candidate available for an unrelated
+   * reason. A size-1 (or empty) result is NOT by itself proof the element
+   * is single-page -- a sparse tagger (Seam C: /Pg only on one leaf, see
+   * resolveTablePageNumber's own doc comment) would under-report a real
+   * straddle the same way it would a real single-page table -- so callers
+   * must not treat this as the only signal; see consumeNextTable's adjacency
+   * check for the other half.
+   */
+  private findDistinctPageNumbersInSubtree(
+    node: PDFDict,
+    pdfDoc: PDFDocument,
+    pageMap: Map<string, number>,
+    maxDepth: number
+  ): Set<number> {
+    const pages = new Set<number>();
+    const visit = (current: PDFDict, depth: number): void => {
+      const own = this.resolveDirectPageNumber(current, pdfDoc, pageMap);
+      if (own !== null) pages.add(own);
+      if (depth <= 0) return;
+      try {
+        const kids = current.get(PDFName.of('K'));
+        const children: PDFDict[] = [];
+        if (kids instanceof PDFArray) {
+          for (let i = 0; i < kids.size(); i++) {
+            const kid = kids.get(i);
+            const resolved = kid instanceof PDFDict ? kid : pdfDoc.context.lookup(kid);
+            if (resolved instanceof PDFDict) children.push(resolved);
+          }
+        } else if (kids instanceof PDFDict) {
+          children.push(kids);
+        } else if (kids) {
+          const resolved = pdfDoc.context.lookup(kids);
+          if (resolved instanceof PDFDict) children.push(resolved);
+        }
+        for (const child of children) visit(child, depth - 1);
+      } catch (err) {
+        console.warn('Failed to collect distinct page numbers from subtree:', err instanceof Error ? err.message : 'Unknown error');
+      }
+    };
+    visit(node, maxDepth);
+    return pages;
+  }
+
+  /**
    * Recognizes a resolved (RoleMap-followed) type string as a heading tag:
    * the bare generic /H, or a numbered /H1-/H9. PDF/UA permits heading
    * levels up to H9 (Matterhorn 14-005 explicitly tests "7th level or
@@ -1456,7 +1505,13 @@ class StructureAnalyzerService {
           const elementIndex = perPageTableIndex.get(pageNumber) ?? 0;
           perPageTableIndex.set(pageNumber, elementIndex + 1);
 
-          const matchingTable = this.consumeNextTable(pageNumber, unmatchedTableQueues, globalQueue);
+          // Collected regardless of whether a same-page candidate exists --
+          // consumeNextTable only consults this when it actually needs the
+          // cross-page fallback, but it's cheap and keeps the call site
+          // simple (one straddle-evidence set per /Table, not computed
+          // conditionally in two different places).
+          const straddlePages = this.findDistinctPageNumbersInSubtree(node, pdfDoc, pageMap, 6);
+          const matchingTable = this.consumeNextTable(pageNumber, unmatchedTableQueues, globalQueue, straddlePages);
 
           if (matchingTable) {
             matchingTable.structureElementIndex = elementIndex;
@@ -1543,10 +1598,47 @@ class StructureAnalyzerService {
     }
   }
 
+  /**
+   * Cross-page fallback eligibility: a candidate's own (stale) page must
+   * either be immediately adjacent to the struct element's resolved page, or
+   * explicitly corroborated by real /Pg evidence found somewhere in the
+   * struct element's own subtree (straddlePages). Neither signal alone is
+   * reliable enough on its own to be the ONLY gate:
+   *  - adjacency alone would still let a struct element on a page with a
+   *    genuinely unrelated neighbor (different content, coincidentally one
+   *    page apart) borrow it -- rare, but not impossible on a dense
+   *    multi-table page.
+   *  - subtree evidence alone would miss the dominant real-world case in
+   *    this codebase: Seam C (and likely other taggers) puts /Pg on only a
+   *    single leaf, so a genuinely page-spanning table's own subtree often
+   *    resolves to exactly ONE distinct page regardless of how many pages
+   *    its content really spans (see findDistinctPageNumbersInSubtree's own
+   *    doc comment) -- requiring explicit multi-page evidence would reject
+   *    the legitimate "long table's next-page overflow chunk" case this
+   *    fallback exists for in the first place.
+   * Combined with OR, either signal alone is enough to authorize a specific
+   * candidate page -- but a page that is NEITHER adjacent NOR corroborated
+   * is never eligible, which is what closes the real bug: on an 805-page
+   * real document, 39 real data tables whose own page simply never got a
+   * same-page LAYOUT candidate (a separate, unrelated detection shortfall)
+   * were being paired via the unconditional old fallback with whatever
+   * candidate happened to be earliest in the global queue -- often a page
+   * dozens or hundreds of pages away, with completely unrelated content.
+   */
+  private isEligibleCrossPageCandidate(
+    candidatePage: number,
+    structPage: number,
+    straddlePages: ReadonlySet<number>
+  ): boolean {
+    if (Math.abs(candidatePage - structPage) === 1) return true;
+    return straddlePages.size > 1 && straddlePages.has(candidatePage);
+  }
+
   private consumeNextTable(
     pageNumber: number,
     unmatchedTableQueues: Map<number, TableInfo[]>,
-    globalQueue: TableInfo[]
+    globalQueue: TableInfo[],
+    straddlePages: ReadonlySet<number>
   ): TableInfo | null {
     const pageQueue = unmatchedTableQueues.get(pageNumber);
     if (pageQueue && pageQueue.length > 0) {
@@ -1559,39 +1651,59 @@ class StructureAnalyzerService {
       return table;
     }
 
-    if (globalQueue.length > 0) {
-      const table = globalQueue.shift()!;
-      // Remove it from its own (stale) per-page queue BEFORE reassigning
-      // pageNumber below -- this lookup must use the table's original page.
-      const tablePageQueue = unmatchedTableQueues.get(table.pageNumber);
-      if (tablePageQueue) {
-        const pageIndex = tablePageQueue.indexOf(table);
-        if (pageIndex !== -1) {
-          tablePageQueue.splice(pageIndex, 1);
-        }
-      }
-      // This table's own layout-detected page had no more unmatched
-      // candidates, so it's being paired with a /Table element that actually
-      // lives on `pageNumber` -- a different page (the well-known "row(s)
-      // straddle a page boundary" case). Re-home it to the element's real
-      // page: `structureElementIndex` (stamped by the caller right after this
-      // returns) is computed relative to `pageNumber`, not table.pageNumber,
-      // so leaving the stale value here would make `table.id` encode a
-      // (page, index) pair that no real struct element ever occupies --
-      // permanently unfindable by findTargetTable, and wrong in every
-      // page-referencing message pdf-table.validator.ts emits for this table
-      // (location strings, issue.pageNumber, pageDims lookups). Cell content
-      // (rowCount/columnCount/cells) still reflects the original page's
-      // text-layout, not pageNumber's -- fine for table-header-fix's
-      // mechanical TD->TH promotion, but a known residual gap for anything
-      // that reads cell text (e.g. table-summary's AI-drafted guidance).
-      table.pageNumber = pageNumber;
-      table.pageReassigned = true;
-      table.structureMatched = true;
-      return table;
+    if (globalQueue.length === 0) return null;
+
+    // Unlike the old unconditional `globalQueue.shift()`, this only takes
+    // the earliest queue entry that's actually eligible (see
+    // isEligibleCrossPageCandidate) -- an ineligible entry is left in the
+    // queue for whatever element it's actually meant for, rather than being
+    // consumed by the first unrelated element that happens to ask first.
+    const candidateIndex = globalQueue.findIndex(t =>
+      this.isEligibleCrossPageCandidate(t.pageNumber, pageNumber, straddlePages)
+    );
+    if (candidateIndex === -1) {
+      // No safe candidate exists for this /Table element. It stays
+      // unmatched: structureMatched is never set, so it never becomes an
+      // entry in pdf-table.validator.ts's structure.tables (no LAYOUT-level
+      // classification is attempted for it at all, correctly -- there is no
+      // trustworthy LAYOUT content to classify). It remains fully covered by
+      // the independent, LAYOUT-agnostic struct-tree-native path
+      // (table-struct-check.ts's findStructTables / pdf-table-struct.
+      // validator.ts), which walks the real struct tree directly and does
+      // not depend on this pairing at all.
+      return null;
     }
-    
-    return null;
+
+    const table = globalQueue[candidateIndex];
+    globalQueue.splice(candidateIndex, 1);
+    // Remove it from its own (stale) per-page queue BEFORE reassigning
+    // pageNumber below -- this lookup must use the table's original page.
+    const tablePageQueue = unmatchedTableQueues.get(table.pageNumber);
+    if (tablePageQueue) {
+      const pageIndex = tablePageQueue.indexOf(table);
+      if (pageIndex !== -1) {
+        tablePageQueue.splice(pageIndex, 1);
+      }
+    }
+    // This table's own layout-detected page had no more unmatched
+    // candidates, so it's being paired with a /Table element that actually
+    // lives on `pageNumber` -- a different page (the well-known "row(s)
+    // straddle a page boundary" case). Re-home it to the element's real
+    // page: `structureElementIndex` (stamped by the caller right after this
+    // returns) is computed relative to `pageNumber`, not table.pageNumber,
+    // so leaving the stale value here would make `table.id` encode a
+    // (page, index) pair that no real struct element ever occupies --
+    // permanently unfindable by findTargetTable, and wrong in every
+    // page-referencing message pdf-table.validator.ts emits for this table
+    // (location strings, issue.pageNumber, pageDims lookups). Cell content
+    // (rowCount/columnCount/cells) still reflects the original page's
+    // text-layout, not pageNumber's -- fine for table-header-fix's
+    // mechanical TD->TH promotion, but a known residual gap for anything
+    // that reads cell text (e.g. table-summary's AI-drafted guidance).
+    table.pageNumber = pageNumber;
+    table.pageReassigned = true;
+    table.structureMatched = true;
+    return table;
   }
 
   private async checkTableHeaders(
