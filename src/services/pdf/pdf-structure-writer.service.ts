@@ -12683,6 +12683,157 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * LINK-ANNOTATION-NO-TARGET / LINK-ANNOTATION-EXTERNAL-FILE-TARGET fix --
+   * retargets an EXISTING Link annotation's own /A in place. Unlike every
+   * other link fixer in this file, the clickable control already exists
+   * (no content-stream splice, no new structure element): only its
+   * destination is missing (no /A, no /Dest) or wrong (/GoToR to a
+   * different file). AuditIssue.deadLinkRetargetData is a direct
+   * /Annots-index handle (pdfModifierService.resolveLinkAnnotationByIndex,
+   * same re-resolution convention as linkMissingContentsRef).
+   *
+   * Single resolution path (findTocRowForAnnotation +
+   * resolveTocRowDestination below): the annotation's own /Rect is matched
+   * against this page's real Contents-style rows (toc-entry-extractor.ts's
+   * extractTocRowCandidates). A matched row's own trailing page-label is
+   * resolved via this document's real /PageLabels (same mechanism
+   * resolveCrossReferenceDestination's own "page" branch already uses),
+   * or, failing that, via a "chapter N"/"section N" prefix match on the
+   * row's own title text -- resolveCrossReferenceDestination's existing
+   * heading-match branch, reused directly rather than re-implemented.
+   * Confirmed on a real corpus document (800+ pages, merged from
+   * per-chapter print-production files): every row this matches resolves
+   * to exactly one real page via /PageLabels, zero ambiguous, zero
+   * unmatched -- a narrow but zero-false-positive path. Real yield is
+   * modest (about a tenth of that document's GoToR links): most of this
+   * document's Contents-page rows don't isolate into
+   * a clean bare-MCID trailing label the way toc-entry-extractor.ts's row
+   * model expects -- a pre-existing limitation of that shared extractor,
+   * not something this fixer works around by guessing.
+   *
+   * deadLinkRetargetData.externalDestPageIndex (the GoToR action's own /D
+   * page-number component) is deliberately NEVER trusted as a direct index
+   * into THIS document, even when in bounds -- tried and measured, not
+   * assumed unsafe: on a real corpus document it is a page index into the
+   * ORIGINAL, SEPARATE per-chapter file each GoToR was authored against,
+   * confirmed via two independent checks. First, most of that document's
+   * GoToR links land in range purely by chance (small per-chapter-file
+   * page counts happen to fit inside an 800+-page document) --
+   * spot-checking those against this method's own
+   * TOC-row-resolved pages for the SAME chapter showed them off by dozens
+   * to hundreds of pages. Second, a more forgiving per-chapter-file
+   * calibration was tried (computing a real (resolvedPage - rawDestIndex)
+   * offset from the trusted TOC-row anchors sharing an external filename,
+   * then applying that SAME offset to every other link targeting that
+   * file): all 9 chapter files with >=2 anchors produced internally
+   * INCONSISTENT offsets, so even a same-file corroborated guess isn't
+   * safe here. Kept on the issue (surfaced in the validator's own
+   * `context`) purely as diagnostic information for manual review, never
+   * as a fix input.
+   *
+   * Declines (stays flagged, same "bail rather than guess" discipline as
+   * every other fixer in this file) when the TOC-row match doesn't
+   * resolve.
+   */
+  async fixDeadLinkRetarget(doc: PDFDocument, issue: AuditIssue, parsedPdf: ParsedPDF | null = null): Promise<FixResult> {
+    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
+
+    const ref = issue.deadLinkRetargetData;
+    if (!ref) return fail('Issue has no deadLinkRetargetData');
+    if (!issue.pageNumber) return fail('Issue has no pageNumber');
+    const pageNumber = issue.pageNumber;
+
+    const annot = pdfModifierService.resolveLinkAnnotationByIndex(doc, pageNumber, ref.annotIndex);
+    if (!annot) {
+      return fail(`deadLinkRetargetData.annotIndex=${ref.annotIndex} no longer resolves to a /Link annotation on page ${pageNumber} -- already changed, or this annotation no longer exists`);
+    }
+
+    let dest: PDFArray | null = null;
+    let resolvedVia = '';
+
+    const rectRaw = annot.get(PDFName.of('Rect'));
+    if (rectRaw instanceof PDFArray && rectRaw.size() === 4) {
+      const coords = [0, 1, 2, 3].map((i) => {
+        const n = rectRaw.get(i);
+        return n instanceof PDFNumber ? n.asNumber() : null;
+      });
+      if (coords.every((n) => n !== null)) {
+        const [x0, y0, x1, y1] = coords as number[];
+        const row = this.findTocRowForAnnotation(doc, pageNumber, Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1));
+        if (row) {
+          dest = await this.resolveTocRowDestination(doc, row, parsedPdf);
+          if (dest) resolvedVia = `this document's own Contents-page entry ("${row.label}")`;
+        }
+      }
+    }
+
+    if (!dest) {
+      return fail(
+        'Could not unambiguously resolve a real internal destination for this link -- declining rather than guessing ' +
+        '(no matching Contents-page entry resolved via /PageLabels or a chapter/section heading; the GoToR action\'s own ' +
+        'destination page, if any, is never trusted directly -- see this method\'s own doc comment for why)'
+      );
+    }
+
+    const hadAction = annot.get(PDFName.of('A')) !== undefined;
+    const before = hadAction ? 'GoToR action targeting a different file' : 'no /A action and no /Dest';
+    annot.set(PDFName.of('A'), doc.context.obj({ S: PDFName.of('GoTo'), D: dest }));
+    annot.delete(PDFName.of('Dest'));
+
+    return {
+      issueId: issue.id,
+      success: true,
+      before,
+      after: `Retargeted to an internal /GoTo destination via ${resolvedVia}`,
+    };
+  }
+
+  /**
+   * Matches a Link annotation's own /Rect (already normalized to
+   * llx<=urx, lly<=ury by this method's only caller -- confirmed on a
+   * real corpus document: at least one raw /Rect there stores its corners
+   * as [llx, URY, urx, LLY], not sorted low-to-high, so the caller must
+   * not skip that step) against this page's own real Contents-style rows.
+   * Native PDF device space throughout (bottom-left origin) -- the SAME
+   * space TocSpan.originX/Y is already in (see its own doc comment), no
+   * flip needed, unlike this file's boundingBox (top-left) fields. A
+   * small margin tolerates the label glyph's own baseline sitting a few
+   * points inside the annotation's own (typically slightly larger)
+   * clickable Rect.
+   */
+  private findTocRowForAnnotation(doc: PDFDocument, pageNumber: number, llx: number, lly: number, urx: number, ury: number): TocRowCandidate | null {
+    const content = decodePageContent(doc, pageNumber);
+    if (!content) return null;
+    const MARGIN = 6;
+    const rows = extractTocRowCandidates(content);
+    return rows.find((r) =>
+      r.labelOriginX >= llx - MARGIN && r.labelOriginX <= urx + MARGIN &&
+      r.labelOriginY >= lly - MARGIN && r.labelOriginY <= ury + MARGIN
+    ) ?? null;
+  }
+
+  /**
+   * Resolves a matched Contents-page row to a real /Dest array, reusing
+   * resolveCrossReferenceDestination's own two proven resolution
+   * strategies rather than re-implementing either: the row's own trailing
+   * page-label via this document's real /PageLabels (exact match
+   * required), or, failing that, a "chapter N"/"section N" prefix on the
+   * row's own title text via that method's existing heading-match branch.
+   * Returns null (declines) when neither resolves -- same gate
+   * fixCrossReferenceLink already applies to its own callers.
+   */
+  private async resolveTocRowDestination(doc: PDFDocument, row: TocRowCandidate, parsedPdf: ParsedPDF | null): Promise<PDFArray | null> {
+    const byLabel = await this.resolveCrossReferenceDestination(doc, { keyword: 'page', number: row.label, fullText: row.label }, parsedPdf);
+    if (byLabel) return byLabel;
+
+    const headingMatch = row.titleText.trim().match(/^(chapter|section)\s+(\d+(?:\.\d+)?)\b/i);
+    if (!headingMatch) return null;
+    const keyword = headingMatch[1].toLowerCase();
+    const number = headingMatch[2];
+    return this.resolveCrossReferenceDestination(doc, { keyword, number, fullText: row.titleText }, parsedPdf);
+  }
+
+  /**
    * Same content-stream decode shape as decodeMcidText (locate the MCID's
    * own BDC via findBdcTagSpanForMcid, bound the scan with
    * findMatchingEmcEnd, per-page content cached once) but through

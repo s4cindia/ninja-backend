@@ -2133,6 +2133,35 @@ export class PdfModifierService {
   }
 
   /**
+   * Extracts a Link annotation's own /A /GoToR destination's page-number
+   * component -- the remote file's own /D array, first element, when it's
+   * a plain PDFNumber (PDF32000 §7.11.3's legacy 0-indexed page-number
+   * form, same shape resolveDestToPageNumber already follows for an
+   * internal /GoTo). A /D whose first element is a PDFRef targets an
+   * object in the REMOTE file's own context, which this document's
+   * doc.context can never resolve -- returns null rather than guessing.
+   * Returns the RAW 0-indexed value exactly as authored, against the
+   * REMOTE file's own page count/ordering -- never this document's.
+   * Confirmed on a real corpus document: reusing it directly as a
+   * same-document page index is unsafe even when numerically in bounds, so
+   * pdf-structure-writer.service.ts's fixDeadLinkRetarget never does;
+   * this is exposed for diagnostic context only (e.g. AuditIssue.
+   * deadLinkRetargetData.externalDestPageIndex, surfaced to the operator
+   * for manual review).
+   */
+  getGoToRDestPageIndex(doc: PDFDocument, annot: PDFDict): number | null {
+    const actionRaw = annot.get(PDFName.of('A'));
+    const action = actionRaw instanceof PDFRef ? doc.context.lookup(actionRaw) : actionRaw;
+    if (!(action instanceof PDFDict) || action.get(PDFName.of('S'))?.toString() !== '/GoToR') return null;
+
+    const destRaw = action.get(PDFName.of('D'));
+    const dest = destRaw instanceof PDFRef ? doc.context.lookup(destRaw) : destRaw;
+    if (!(dest instanceof PDFArray) || dest.size() === 0) return null;
+    const target = dest.get(0);
+    return target instanceof PDFNumber ? target.asNumber() : null;
+  }
+
+  /**
    * Set a form field's tooltip (/TU) by matching its fully qualified /T
    * (name) against the field name pdf-form.validator.ts records verbatim in
    * the issue's context — an exact, unambiguous key, unlike the positional
