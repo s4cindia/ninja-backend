@@ -372,6 +372,151 @@ export function locateMcidBoundingBoxes(
 }
 
 /**
+ * Collects every text-show op's own device-space baseline Y for each target
+ * MCID, instead of folding it into one aggregate box -- retag-text-only-
+ * figures.ts needs this to tell "this label sits ON one of a paragraph's own
+ * rendered lines" apart from "this label's overall box merely falls within a
+ * multi-line paragraph's bounding rectangle, somewhere in the gap between two
+ * lines or past its last line" -- a rectangle-overlap check alone can't make
+ * that distinction, and conflating the two mis-merges a figure's own label
+ * into an unrelated paragraph that just happens to sit nearby on the page.
+ *
+ * Same CTM/Tm tracking and BDC/EMC nesting discipline as
+ * locateMcidBoundingBoxes above (continuous across the whole page, never
+ * reset at a marked-content boundary) -- this is deliberately a parallel,
+ * narrower walk rather than a shared refactor, same reasoning as
+ * locateByteRangeBoundingBox's own doc comment: mirror any future CTM/BDC
+ * fix into both, don't risk a new bug consolidating a core this sensitive
+ * for two callers with different accumulation needs.
+ *
+ * Records one entry per text-show op (Tj/TJ/'/"), in source order -- a
+ * multi-line MCID (uncommon, but not assumed impossible) yields more than
+ * one baseline. Path/Do/BI geometry is deliberately NOT tracked here --
+ * only an actual text-show op establishes a baseline.
+ */
+export function locateMcidTextBaselines(
+  content: string,
+  targetMcids: ReadonlySet<number>,
+  options?: {
+    /** tokenizeContent(content), when the caller already has it -- must be for this same `content`. */
+    tokens?: ContentTokens;
+  },
+): Map<number, number[]> {
+  const results = new Map<number, number[]>();
+  if (targetMcids.size === 0) return results;
+  const tokens = options?.tokens ?? tokenize(content);
+
+  type Ctm = { a: number; b: number; c: number; d: number; e: number; f: number };
+  let ctm: Ctm = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const ctmStack: Ctm[] = [];
+
+  let mcDepth = 0;
+  let activeMcid: number | null = null;
+  let activeDepth = -1;
+
+  let lastClosedDict: { closeTokenIndex: number; mcid: number | null } | null = null;
+  let dictDepth = 0;
+  let dictTokens: Token[] = [];
+
+  let tmE = 0;
+  let tmF = 0;
+
+  const recordBaseline = (): void => {
+    if (activeMcid === null) return;
+    const Y = ctm.b * tmE + ctm.d * tmF + ctm.f;
+    const arr = results.get(activeMcid);
+    if (arr) arr.push(Y); else results.set(activeMcid, [Y]);
+  };
+
+  const operands: Token[] = [];
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+
+    if (dictDepth > 0) {
+      if (tk.t === '<<') dictDepth++;
+      else if (tk.t === '>>') {
+        dictDepth--;
+        if (dictDepth === 0) {
+          let mcid: number | null = null;
+          for (let i = 0; i < dictTokens.length - 1; i++) {
+            if (dictTokens[i].t === 'name' && dictTokens[i].v === '/MCID' && dictTokens[i + 1].t === 'n') {
+              mcid = parseInt(dictTokens[i + 1].v, 10);
+              break;
+            }
+          }
+          lastClosedDict = { closeTokenIndex: k, mcid };
+          dictTokens = [];
+        }
+      } else {
+        dictTokens.push(tk);
+      }
+      continue;
+    }
+
+    if (tk.t === '<<') { dictDepth = 1; dictTokens = []; continue; }
+
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    const op = tk.v;
+
+    switch (op) {
+      case 'q': ctmStack.push({ ...ctm }); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'cm': {
+        const a = num(operands[operands.length - 6]);
+        const b = num(operands[operands.length - 5]);
+        const c = num(operands[operands.length - 4]);
+        const d = num(operands[operands.length - 3]);
+        const e = num(operands[operands.length - 2]);
+        const f = num(operands[operands.length - 1]);
+        ctm = {
+          a: a * ctm.a + b * ctm.c,
+          b: a * ctm.b + b * ctm.d,
+          c: c * ctm.a + d * ctm.c,
+          d: c * ctm.b + d * ctm.d,
+          e: e * ctm.a + f * ctm.c + ctm.e,
+          f: e * ctm.b + f * ctm.d + ctm.f,
+        };
+        break;
+      }
+      case 'BDC': case 'BMC': {
+        let mcid: number | null = null;
+        if (op === 'BDC' && lastClosedDict && lastClosedDict.closeTokenIndex === k - 1) {
+          mcid = lastClosedDict.mcid;
+        }
+        mcDepth++;
+        if (activeMcid === null && mcid !== null && targetMcids.has(mcid)) {
+          activeMcid = mcid;
+          activeDepth = mcDepth;
+        }
+        break;
+      }
+      case 'EMC': {
+        if (activeMcid !== null && mcDepth === activeDepth) { activeMcid = null; activeDepth = -1; }
+        mcDepth = Math.max(0, mcDepth - 1);
+        break;
+      }
+
+      case 'Td': case 'TD':
+        tmE += num(operands[operands.length - 2]);
+        tmF += num(operands[operands.length - 1]);
+        break;
+      case 'Tm':
+        tmE = num(operands[operands.length - 2]);
+        tmF = num(operands[operands.length - 1]);
+        break;
+      case 'BT': tmE = 0; tmF = 0; break;
+      case 'Tj': case "'": case '"': case 'TJ': recordBaseline(); break;
+
+      default: break;
+    }
+    operands.length = 0;
+  }
+
+  return results;
+}
+
+/**
  * Computes a device-space bounding box for whatever content a given BYTE
  * RANGE of the page's content stream actually draws -- same CTM/Tm
  * tracking and geometry sources as locateMcidBoundingBoxes above (see that
