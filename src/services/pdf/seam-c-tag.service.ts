@@ -211,7 +211,9 @@ export class SeamCTagService {
     if (textOnlyFiguresRetagged.retaggedCount > 0) {
       logger.info(
         `[SeamC] job ${jobId}: retagged ${textOnlyFiguresRetagged.retaggedCount} text-only Figure(s) ` +
-        `(${textOnlyFiguresRetagged.mergedCount} merged, ${textOnlyFiguresRetagged.standaloneCount} standalone) ` +
+        `(${textOnlyFiguresRetagged.mergedIntoFigureCount} merged into a Figure, ` +
+        `${textOnlyFiguresRetagged.mergedIntoTextCount} merged into text, ` +
+        `${textOnlyFiguresRetagged.standaloneCount} standalone) ` +
         `on page(s) ${textOnlyFiguresRetagged.pagesAffected.join(', ')}`,
       );
     }

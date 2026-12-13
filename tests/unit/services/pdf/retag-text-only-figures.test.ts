@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFDict, PDFName, PDFRef, PDFNumber, PDFObject } from 'pdf-lib';
+import { PDFDocument, PDFDict, PDFName, PDFRef, PDFNumber, PDFArray, PDFObject } from 'pdf-lib';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { extractStructureTagsForPage, resolveElementRef } from '../../../../src/services/pdf/structure-tag-inventory.service';
 import { retagTextOnlyFigures } from '../../../../src/services/pdf/retag-text-only-figures';
@@ -12,6 +12,14 @@ import { retagTextOnlyFigures } from '../../../../src/services/pdf/retag-text-on
 // needs a real, correctly-sized /ParentTree leaf array per page, which
 // multi-panel-figure-grouping.test.ts's own simpler fixture builder doesn't
 // need since it never mutates the tree).
+//
+// Every text span gets an explicit `Tm` placing its own baseline at its own
+// bbox's lower-left corner (same origin the `re` below it uses) -- not just
+// a bare `BT (text) Tj ET` left at whatever the text matrix happened to be.
+// retagTextOnlyFigures's baseline-overlap check is specifically about real
+// per-span line position, so the fixture has to actually position each
+// span's text independently, not rely on every span coincidentally reading
+// as "anchored at the origin."
 
 interface FixtureSpan {
   mcid: number;
@@ -79,7 +87,7 @@ async function buildSeamCStyleDocument(pages: FixturePage[]): Promise<PDFDocumen
         content += `${span.bbox.x} ${pdfY} ${span.bbox.width} ${span.bbox.height} re\n`;
         if (span.paint) content += 'f\n';
         if (span.image) content += '/Im0 Do\n';
-        if (span.text !== undefined) content += `BT (${span.text}) Tj ET\n`;
+        if (span.text !== undefined) content += `BT 1 0 0 1 ${span.bbox.x} ${pdfY} Tm (${span.text}) Tj ET\n`;
         content += 'EMC\n';
       }
     }
@@ -109,15 +117,30 @@ function tagOf(doc: PDFDocument, elementId: string): string | undefined {
   return s instanceof PDFName ? s.decodeText() : undefined;
 }
 
+/** The bare-MCID values of `elementId`'s own /K, in array order -- only
+ *  meaningful for an element whose kids are all bare MCIDs (true of every
+ *  P/Caption fixture below), used to assert real reading-order position. */
+function kidMcids(doc: PDFDocument, elementId: string): number[] {
+  const ref = resolveElementRef(doc, elementId);
+  const dict = ref ? doc.context.lookup(ref) : null;
+  if (!(dict instanceof PDFDict)) return [];
+  const k = dict.get(PDFName.of('K'));
+  if (k instanceof PDFNumber) return [k.asNumber()];
+  if (k instanceof PDFArray) {
+    return k.asArray().map((item) => (item instanceof PDFNumber ? item.asNumber() : -1));
+  }
+  return [];
+}
+
 describe('retagTextOnlyFigures', () => {
-  it('merges a short text-only Figure into an overlapping P', async () => {
+  it('merges a short text-only Figure into an overlapping P on the same text line', async () => {
     const doc = await buildSeamCStyleDocument([
       {
         width: 200,
         height: 300,
         elements: [
-          { tag: 'P', spans: [{ mcid: 0, bbox: { x: 10, y: 50, width: 120, height: 20 }, text: 'Main paragraph text.' }] },
-          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 100, y: 55, width: 20, height: 10 }, text: '12' }] },
+          { tag: 'P', spans: [{ mcid: 0, bbox: { x: 10, y: 50, width: 70, height: 20 }, text: 'Main paragraph text.' }] },
+          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 75, y: 50, width: 20, height: 20 }, text: '12' }] },
         ],
       },
     ]);
@@ -126,7 +149,7 @@ describe('retagTextOnlyFigures', () => {
     const result = retagTextOnlyFigures(doc);
 
     expect(beforeFigureCount).toBe(1);
-    expect(result).toEqual({ retaggedCount: 1, mergedCount: 1, standaloneCount: 0, pagesAffected: [1] });
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 0, mergedIntoTextCount: 1, standaloneCount: 0, pagesAffected: [1] });
 
     const after = extractStructureTagsForPage(doc, 1);
     expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(0);
@@ -134,21 +157,21 @@ describe('retagTextOnlyFigures', () => {
     expect(p).toBeTruthy();
   });
 
-  it('merges a short text-only Figure sitting beside (not overlapping) a Caption', async () => {
+  it('merges a short text-only Figure that overlaps a Caption on its own text line', async () => {
     const doc = await buildSeamCStyleDocument([
       {
         width: 200,
         height: 300,
         elements: [
           { tag: 'Caption', spans: [{ mcid: 0, bbox: { x: 10, y: 100, width: 90, height: 15 }, text: 'FIGURE 1' }] },
-          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 10, y: 125, width: 20, height: 10 }, text: 'A' }] },
+          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 70, y: 100, width: 20, height: 15 }, text: 'A' }] },
         ],
       },
     ]);
 
     const result = retagTextOnlyFigures(doc);
 
-    expect(result).toEqual({ retaggedCount: 1, mergedCount: 1, standaloneCount: 0, pagesAffected: [1] });
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 0, mergedIntoTextCount: 1, standaloneCount: 0, pagesAffected: [1] });
     const after = extractStructureTagsForPage(doc, 1);
     expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(0);
     expect(after.filter((e) => e.tag === 'Caption')).toHaveLength(1);
@@ -167,13 +190,13 @@ describe('retagTextOnlyFigures', () => {
 
     const result = retagTextOnlyFigures(doc);
 
-    expect(result).toEqual({ retaggedCount: 1, mergedCount: 0, standaloneCount: 1, pagesAffected: [1] });
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 0, mergedIntoTextCount: 0, standaloneCount: 1, pagesAffected: [1] });
     const after = extractStructureTagsForPage(doc, 1);
     expect(after).toHaveLength(1);
     expect(after[0].tag).toBe('P');
   });
 
-  it('never merges a long text-only Figure, even when adjacent to a mergeable Caption', async () => {
+  it('never merges a long text-only Figure, even when it perfectly overlaps a Caption on its own text line', async () => {
     const longText = 'This paragraph-length run of text is long enough that it reads like a real mis-tagged paragraph, not a stray label.';
     expect(longText.length).toBeGreaterThanOrEqual(60);
 
@@ -183,14 +206,14 @@ describe('retagTextOnlyFigures', () => {
         height: 300,
         elements: [
           { tag: 'Caption', spans: [{ mcid: 0, bbox: { x: 10, y: 100, width: 90, height: 15 }, text: 'FIGURE 1' }] },
-          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 10, y: 120, width: 250, height: 40 }, text: longText }] },
+          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 10, y: 100, width: 250, height: 15 }, text: longText }] },
         ],
       },
     ]);
 
     const result = retagTextOnlyFigures(doc);
 
-    expect(result).toEqual({ retaggedCount: 1, mergedCount: 0, standaloneCount: 1, pagesAffected: [1] });
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 0, mergedIntoTextCount: 0, standaloneCount: 1, pagesAffected: [1] });
     const after = extractStructureTagsForPage(doc, 1);
     const caption = after.find((e) => e.tag === 'Caption');
     expect(caption).toBeTruthy();
@@ -199,13 +222,87 @@ describe('retagTextOnlyFigures', () => {
     expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(0);
   });
 
-  it('stands a short text-only Figure alone as a Span when it overlaps another element but nothing is mergeable', async () => {
+  it('merges a short text-only Figure into a nearby real (image) Figure, not into an also-overlapping P', async () => {
     const doc = await buildSeamCStyleDocument([
       {
         width: 200,
         height: 300,
         elements: [
           { tag: 'Figure', spans: [{ mcid: 0, bbox: { x: 10, y: 50, width: 100, height: 100 }, image: true }] },
+          { tag: 'P', spans: [{ mcid: 2, bbox: { x: 90, y: 55, width: 100, height: 10 }, text: 'Body text continues here.' }] },
+          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 95, y: 58, width: 20, height: 8 }, text: 'Fig A' }] },
+        ],
+      },
+    ]);
+
+    const result = retagTextOnlyFigures(doc);
+
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 1, mergedIntoTextCount: 0, standaloneCount: 0, pagesAffected: [1] });
+    const after = extractStructureTagsForPage(doc, 1);
+    expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(1);
+    expect(after.filter((e) => e.tag === 'P')).toHaveLength(1);
+  });
+
+  it('does not merge a fragment that overlaps a multi-line P\'s overall box but sits in the gap between its lines', async () => {
+    const doc = await buildSeamCStyleDocument([
+      {
+        width: 200,
+        height: 300,
+        elements: [
+          {
+            tag: 'P',
+            spans: [
+              { mcid: 0, bbox: { x: 10, y: 50, width: 150, height: 15 }, text: 'First wrapped line of the paragraph.' },
+              { mcid: 2, bbox: { x: 10, y: 80, width: 150, height: 15 }, text: 'Second wrapped line continues it.' },
+            ],
+          },
+          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 10, y: 65, width: 20, height: 8 }, text: 'Fig A' }] },
+        ],
+      },
+    ]);
+
+    const result = retagTextOnlyFigures(doc);
+
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 0, mergedIntoTextCount: 0, standaloneCount: 1, pagesAffected: [1] });
+    const after = extractStructureTagsForPage(doc, 1);
+    expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(0);
+    expect(after.filter((e) => e.tag === 'P')).toHaveLength(1);
+    const span = after.find((e) => e.tag === 'Span');
+    expect(span).toBeTruthy(); // overlaps the P's own aggregate box, just not on a real line of it
+  });
+
+  it('inserts a merged fragment in real reading-order position, not prepended to the front', async () => {
+    const doc = await buildSeamCStyleDocument([
+      {
+        width: 200,
+        height: 300,
+        elements: [
+          {
+            tag: 'P',
+            spans: [
+              { mcid: 0, bbox: { x: 10, y: 50, width: 40, height: 15 }, text: 'Line one' },
+              { mcid: 2, bbox: { x: 10, y: 70, width: 40, height: 15 }, text: 'Line two' },
+            ],
+          },
+          { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 45, y: 50, width: 20, height: 15 }, text: 'X' }] },
+        ],
+      },
+    ]);
+
+    const pElementId = extractStructureTagsForPage(doc, 1).find((e) => e.tag === 'P')!.elementId;
+    const result = retagTextOnlyFigures(doc);
+
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 0, mergedIntoTextCount: 1, standaloneCount: 0, pagesAffected: [1] });
+    expect(kidMcids(doc, pElementId)).toEqual([0, 1, 2]);
+  });
+
+  it('stands a short text-only Figure alone as a Span when it overlaps a non-mergeable element with no Figure or P/Caption/Lbl nearby', async () => {
+    const doc = await buildSeamCStyleDocument([
+      {
+        width: 200,
+        height: 300,
+        elements: [
+          { tag: 'TD', spans: [{ mcid: 0, bbox: { x: 10, y: 50, width: 100, height: 100 }, text: 'Cell content' }] },
           { tag: 'Figure', spans: [{ mcid: 1, bbox: { x: 20, y: 60, width: 30, height: 10 }, text: 'Fig A' }] },
         ],
       },
@@ -213,9 +310,9 @@ describe('retagTextOnlyFigures', () => {
 
     const result = retagTextOnlyFigures(doc);
 
-    expect(result).toEqual({ retaggedCount: 1, mergedCount: 0, standaloneCount: 1, pagesAffected: [1] });
+    expect(result).toEqual({ retaggedCount: 1, mergedIntoFigureCount: 0, mergedIntoTextCount: 0, standaloneCount: 1, pagesAffected: [1] });
     const after = extractStructureTagsForPage(doc, 1);
-    expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(1);
+    expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(0);
     const span = after.find((e) => e.tag === 'Span');
     expect(span).toBeTruthy();
   });
@@ -239,7 +336,7 @@ describe('retagTextOnlyFigures', () => {
 
     const result = retagTextOnlyFigures(doc);
 
-    expect(result).toEqual({ retaggedCount: 0, mergedCount: 0, standaloneCount: 0, pagesAffected: [] });
+    expect(result).toEqual({ retaggedCount: 0, mergedIntoFigureCount: 0, mergedIntoTextCount: 0, standaloneCount: 0, pagesAffected: [] });
     expect(tagOf(doc, extractStructureTagsForPage(doc, 1)[0].elementId)).toBe('Figure');
   });
 
@@ -259,7 +356,7 @@ describe('retagTextOnlyFigures', () => {
 
     const result = retagTextOnlyFigures(doc);
 
-    expect(result).toEqual({ retaggedCount: 0, mergedCount: 0, standaloneCount: 0, pagesAffected: [] });
+    expect(result).toEqual({ retaggedCount: 0, mergedIntoFigureCount: 0, mergedIntoTextCount: 0, standaloneCount: 0, pagesAffected: [] });
     const after = extractStructureTagsForPage(doc, 1);
     expect(after.filter((e) => e.tag === 'Figure')).toHaveLength(1);
   });
@@ -270,6 +367,6 @@ describe('retagTextOnlyFigures', () => {
 
     const result = retagTextOnlyFigures(doc);
 
-    expect(result).toEqual({ retaggedCount: 0, mergedCount: 0, standaloneCount: 0, pagesAffected: [] });
+    expect(result).toEqual({ retaggedCount: 0, mergedIntoFigureCount: 0, mergedIntoTextCount: 0, standaloneCount: 0, pagesAffected: [] });
   });
 });
