@@ -1,5 +1,15 @@
-# syntax=docker/dockerfile:1.4
-
+# No "# syntax=docker/dockerfile:N" directive here on purpose: that
+# directive makes BuildKit resolve an external frontend image from
+# docker.io/docker/dockerfile:N at build time -- a second, independent
+# Docker Hub dependency that pinning the buildx builder image alone
+# does not cover (confirmed: a Docker-Hub-blackholed build fails on
+# "resolve image config for docker-image://docker.io/docker/dockerfile:1.4"
+# even with the builder image itself coming from elsewhere). This
+# Dockerfile uses no syntax features beyond BuildKit's bundled default
+# frontend (no RUN --mount, heredocs, COPY --link/--chmod, etc.), so
+# omitting the directive removes the dependency entirely instead of
+# just re-pointing it at another registry.
+#
 # Base images are pinned to the ECR Public Gallery's mirror of the
 # official Docker Hub images, by exact digest. GitHub-hosted runners
 # share IP ranges across huge numbers of unrelated orgs, so Docker Hub's
