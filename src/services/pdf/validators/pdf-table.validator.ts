@@ -328,8 +328,32 @@ class PDFTableValidator {
     // overrule this (a decorative box can still carry a /Summary attribute)
     // if folded into the same additive score, so this returns early with
     // certainty instead of contributing points to it.
+    //
+    // pageReassigned tables (real corpus repro, Q1: 39 tables) are excluded
+    // from this early return -- and, below, from trusting ANY shape signal
+    // at all -- for the same reason isGenuinelyTabularDespiteTrivialMatch's
+    // own computation already skips them (structure-analyzer.service.ts):
+    // consumeNextTable's cross-page fallback means structureRowCount/
+    // CellCount here genuinely describe THIS element (trustworthy -- they
+    // come straight off its own struct-tree walk), but rowCount/columnCount/
+    // cells/position all still describe a DIFFERENT, unrelated page's
+    // LAYOUT-detected content. A trivial struct match is real evidence of a
+    // decorative box only when it's also the element the LAYOUT content
+    // actually belongs to -- for a reassigned table we know neither way: it
+    // could be a genuine decorative box coincidentally paired with foreign
+    // content, or (the confirmed Q1 case) a real, uniformly-coarse Table>TR>TD
+    // Seam C always emits for a freshly-detected table zone (see struct-tree-
+    // builder.ts's own "coarse but valid" comment) that simply never got
+    // its own LAYOUT-detected candidate on its real page. Neither the
+    // additive score below (every input but structureRowCount/CellCount is
+    // foreign-page data for a reassigned table) nor the early return can
+    // honestly call this "layout" -- declining returns it to validateDataTable,
+    // which raises MATTERHORN-15-002 off this element's own (trustworthy)
+    // hasHeaderRow/hasHeaderColumn instead of the wrong "mark as artifact"
+    // suggestion.
     if (
       table.structureMatched &&
+      !table.pageReassigned &&
       (table.structureRowCount ?? Infinity) <= 1 &&
       (table.structureCellCount ?? Infinity) <= 1
     ) {
@@ -338,6 +362,14 @@ class PDFTableValidator {
         confidence: 0.95,
         reasons: ['single-cell decorative box in structure tree'],
       };
+    }
+    if (
+      table.structureMatched &&
+      table.pageReassigned &&
+      (table.structureRowCount ?? Infinity) <= 1 &&
+      (table.structureCellCount ?? Infinity) <= 1
+    ) {
+      return { isLayoutTable: false, confidence: 0, reasons: [] };
     }
 
     const reasons: string[] = [];
