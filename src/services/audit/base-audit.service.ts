@@ -111,7 +111,7 @@ export interface AuditIssue {
    */
   linkPlacementData?:
     | { mode: 'whole-mcid'; mcids: number[]; chars?: number[] }
-    | { mode: 'splice'; fragments: Array<{ text: string; mcid: number; ordinal: number; occurrences: number }>; mcidsConfinedToLinkLines?: boolean }
+    | { mode: 'splice'; fragments: Array<{ text: string; mcid: number; ordinal: number; occurrences: number }> }
     | { mode: 'decline'; reason: string };
   /**
    * Populated only by PdfLinkCompletenessValidator for CROSS-REFERENCE-

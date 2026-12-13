@@ -228,41 +228,27 @@ const parentTreePageArr = (f: Fixture): PDFArray => {
 };
 
 describe('fixLinkAnnotPlacement: contents entries and shared text', () => {
-  it('a contents entry (TOCI) the splice cannot cut: the Link element takes the whole entry MCID', async () => {
+  it('a contents entry (TOCI) the splice cannot cut declines; the whole entry is never taken instead', async () => {
     const f = await buildDoc(`/TOCI <</MCID 0>> BDC BT\n[(Chapter one)]TJ\n200 0 Td\n[(7)]TJ\nET EMC`, [0], 'TOCI');
     const { linkRef, annotRef } = addObjrOnlyLink(f);
     // occurrences: 2 makes the text splice decline, as a mis-cut entry would.
     const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, {
-      mode: 'splice', fragments: [{ text: 'Chapter one', mcid: 0, ordinal: 0, occurrences: 2 }], mcidsConfinedToLinkLines: true,
-    }));
-    expect(r.success).toBe(true);
-    expect(kids(f.doc, f.pRef).map(refStr)).toEqual([refStr(linkRef)]);
-    expect(kids(f.doc, linkRef).map(refStr)[0]).toBe('0');
-  });
-
-  it('does not take a contents MCID that also holds text on other lines (another entry)', async () => {
-    const f = await buildDoc(`/TOCI <</MCID 0>> BDC BT\n[(Chapter one)]TJ\nET EMC`, [0], 'TOCI');
-    const { annotRef } = addObjrOnlyLink(f);
-    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, {
-      mode: 'splice', fragments: [{ text: 'Chapter one', mcid: 0, ordinal: 0, occurrences: 2 }], mcidsConfinedToLinkLines: false,
+      mode: 'splice', fragments: [{ text: 'Chapter one', mcid: 0, ordinal: 0, occurrences: 2 }],
     }));
     expect(r.declined).toBe(true);
     expect(kids(f.doc, f.pRef).map(refStr)).toEqual(['0']);
+    expect(kids(f.doc, f.docElRef).map(refStr)).toEqual([refStr(f.pRef), refStr(linkRef)]);
   });
 
-  it('a second annotation over the same text with the same target joins the first Link element', async () => {
+  it('a second annotation over text already in a Link element declines, even with the same target (no automatic join)', async () => {
     const f = await buildDoc(THREE, [0, 1, 2]);
     const a = addObjrOnlyLink(f, 1);
     const b = addObjrOnlyLink(f, 2);
     expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1] })).success).toBe(true);
     const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, { mode: 'whole-mcid', mcids: [1] }));
-    expect(r.success).toBe(true);
-    const lk = kids(f.doc, a.linkRef);
-    expect(lk.filter((k) => k instanceof PDFRef)).toHaveLength(2); // both OBJRs
-    expect(kids(f.doc, f.docElRef).map(refStr)).toEqual([refStr(f.pRef)]); // empty Link element gone
-    const pt = f.doc.context.lookup(f.rootRef, PDFDict).get(PDFName.of('ParentTree')) as PDFDict;
-    const nums = (pt.get(PDFName.of('Nums')) as PDFArray).asArray().map(refStr);
-    expect(nums[nums.indexOf('2') + 1]).toBe(refStr(a.linkRef)); // StructParent 2 re-pointed
+    expect(r.declined).toBe(true);
+    expect(kids(f.doc, a.linkRef).filter((k) => k instanceof PDFRef)).toHaveLength(1);
+    expect(kids(f.doc, f.docElRef).map(refStr)).toEqual([refStr(f.pRef), refStr(b.linkRef)]);
   });
 
   it('a second annotation over the same text with a different target declines; a Link never nests in a Link', async () => {
@@ -271,7 +257,7 @@ describe('fixLinkAnnotPlacement: contents entries and shared text', () => {
     const b = addObjrOnlyLink(f, 2, 'https://example.org/elsewhere');
     pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1] }));
     const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, {
-      mode: 'splice', fragments: [{ text: 'example', mcid: 1, ordinal: 0, occurrences: 1 }], mcidsConfinedToLinkLines: true,
+      mode: 'splice', fragments: [{ text: 'example', mcid: 1, ordinal: 0, occurrences: 1 }],
     }));
     expect(r.declined).toBe(true);
     expect(kids(f.doc, a.linkRef).some((k) => k instanceof PDFRef && refStr(k) === refStr(b.linkRef))).toBe(false);
@@ -307,7 +293,7 @@ describe('fixLinkAnnotPlacement: review cases', () => {
     f.doc.context.lookup(linkRef, PDFDict).set(PDFName.of('P'), f.pRef);
 
     const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, {
-      mode: 'splice', fragments: [{ text: URL, mcid: 2, ordinal: 0, occurrences: 1 }], mcidsConfinedToLinkLines: true,
+      mode: 'splice', fragments: [{ text: URL, mcid: 2, ordinal: 0, occurrences: 1 }],
     }));
     expect(r.success).toBe(true);
     const pK = kids(f.doc, f.pRef).map(refStr);
@@ -315,23 +301,4 @@ describe('fixLinkAnnotPlacement: review cases', () => {
     expect(pK.slice(0, 4)).toEqual(['0', '1', '2', refStr(linkRef)]);
   });
 
-  it('joining a Link element that holds several annotations re-points every one of their ParentTree entries', async () => {
-    const f = await buildDoc(THREE, [0, 1, 2]);
-    const a = addObjrOnlyLink(f, 1);
-    const b = addObjrOnlyLink(f, 2);
-    const c = addObjrOnlyLink(f, 3);
-    // b's Link element also holds c's annotation (a link printed over two lines).
-    const cObjr = kids(f.doc, c.linkRef)[0];
-    f.doc.context.lookup(b.linkRef, PDFDict).set(PDFName.of('K'), f.doc.context.obj([...kids(f.doc, b.linkRef) as PDFRef[], cObjr as PDFRef]));
-    const docEl = f.doc.context.lookup(f.docElRef, PDFDict);
-    docEl.set(PDFName.of('K'), f.doc.context.obj(kids(f.doc, f.docElRef).filter((k) => refStr(k) !== refStr(c.linkRef)) as PDFRef[]));
-
-    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1] })).success).toBe(true);
-    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, { mode: 'whole-mcid', mcids: [1] })).success).toBe(true);
-    const pt = f.doc.context.lookup(f.rootRef, PDFDict).get(PDFName.of('ParentTree')) as PDFDict;
-    const nums = (pt.get(PDFName.of('Nums')) as PDFArray).asArray().map(refStr);
-    expect(nums[nums.indexOf('2') + 1]).toBe(refStr(a.linkRef));
-    expect(nums[nums.indexOf('3') + 1]).toBe(refStr(a.linkRef));
-    expect(kids(f.doc, a.linkRef).filter((k) => k instanceof PDFRef)).toHaveLength(3);
-  });
 });

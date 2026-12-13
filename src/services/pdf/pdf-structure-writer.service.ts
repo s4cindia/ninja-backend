@@ -12690,25 +12690,17 @@ export class PdfStructureWriterService {
     plan = majority;
 
     // The text is already in another Link element (a second annotation over
-    // the same words, e.g. a contents entry linked twice): join it when both
-    // annotations go to the same place, else decline.
+    // the same words, e.g. a contents entry linked twice): decline -- a Link
+    // never nests in a Link, and the two are not merged automatically.
     const planMcids = plan.mode === 'whole-mcid' ? plan.mcids : plan.fragments.map((f) => f.mcid);
-    const holder = this.existingLinkHolding(doc, pageNumber, planMcids, linkRef);
-    if (holder) return this.mergeIntoLink(doc, issue, annotRef, linkRef, linkDict, holder);
+    if (this.existingLinkHolding(doc, pageNumber, planMcids, linkRef)) {
+      return fail('The text is already in another Link element -- declining');
+    }
 
     if (plan.mode === 'splice') {
       const r = this.spliceLinkFragments(doc, pageNumber, plan.fragments, { kind: 'existing', linkRef });
       if (r.ok) return { issueId: issue.id, success: true, before: 'Link element with no link text', after: `Moved the Link element to its text (${plan.fragments.length} fragment(s))` };
-      if (r.thrown) return fail(r.error, true);
-      // A contents entry: the link stands for the whole entry, and its
-      // spans (title, leader, page number) rarely cut cleanly by text. When
-      // every fragment's MCID belongs to one TOCI and has no text on lines
-      // outside the annotation (so it holds no other entry), the Link
-      // element takes those whole MCIDs instead (TOCI > Link > entry content).
-      const tociMcids = plan.mcidsConfinedToLinkLines ? this.mcidsOfOneToci(doc, pageNumber, plan.fragments.map((f) => f.mcid)) : null;
-      if (!tociMcids) return fail(r.error);
-      const moved = this.moveMcidsIntoLink(doc, issue, pageNumber, linkRef, linkDict, tociMcids);
-      return moved.success ? moved : fail(`${r.error}; whole-entry fallback: ${moved.error ?? 'declined'}`);
+      return fail(r.error, r.thrown);
     }
     return this.moveMcidsIntoLink(doc, issue, pageNumber, linkRef, linkDict, plan.mcids);
   }
@@ -12744,9 +12736,7 @@ export class PdfStructureWriterService {
       const keep = plan.mcids.map((m, i) => ({ m, c: plan.chars?.[i] })).filter(({ m }) => ownerOf(m) === best);
       return { mode: 'whole-mcid', mcids: keep.map((k) => k.m), chars: plan.chars ? keep.map((k) => k.c ?? 0) : undefined };
     }
-    // The other lines are no longer part of this link's text, so the
-    // whole-entry fallback's line-confinement no longer holds.
-    return { mode: 'splice', fragments: plan.fragments.filter((f) => ownerOf(f.mcid) === best), mcidsConfinedToLinkLines: false };
+    return { mode: 'splice', fragments: plan.fragments.filter((f) => ownerOf(f.mcid) === best) };
   }
 
   /** The Link element (not `self`) owning every one of `mcids`, else null. */
@@ -12760,130 +12750,6 @@ export class PdfStructureWriterService {
     const d = doc.context.lookup(ref);
     const s = d instanceof PDFDict ? d.get(PDFName.of('S')) : undefined;
     return s instanceof PDFName && s.decodeText() === 'Link' ? ref : null;
-  }
-
-  /** An annotation's target as a comparable string: the URI, or the destination. */
-  private linkTargetKey(doc: PDFDocument, annot: PDFDict): string | null {
-    const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
-    const a = look(annot.get(PDFName.of('A')));
-    if (a instanceof PDFDict) {
-      const sName = look(a.get(PDFName.of('S')));
-      const kind = sName instanceof PDFName ? sName.decodeText() : '';
-      if (kind === 'URI') {
-        const u = look(a.get(PDFName.of('URI')));
-        return u instanceof PDFString || u instanceof PDFHexString ? `uri:${u.decodeText()}` : null;
-      }
-      if (kind === 'GoTo') { const dd = look(a.get(PDFName.of('D'))); return dd ? `dest:${dd.toString()}` : null; }
-      return null;
-    }
-    const dest = look(annot.get(PDFName.of('Dest')));
-    return dest ? `dest:${dest.toString()}` : null;
-  }
-
-  /**
-   * Moves this annotation's OBJR(s) into `holder` (a Link element already
-   * holding the text) when every annotation there has the same target, and
-   * removes the now-empty Link element; the annotation's /StructParent
-   * entry re-points to `holder`.
-   */
-  private mergeIntoLink(doc: PDFDocument, issue: AuditIssue, annotRef: PDFRef, linkRef: PDFRef, linkDict: PDFDict, holder: PDFRef): FixResult {
-    const fail = (error: string, thrown = false): FixResult => (thrown
-      ? { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error }
-      : { issueId: issue.id, success: false, declined: true, before: 'unknown', after: 'unknown', error: `${LINK_FIX_DECLINED_MARKER}: ${error}` });
-    const kidsOf = (d: PDFDict): PDFObject[] => {
-      const k = d.get(PDFName.of('K'));
-      const r = k instanceof PDFRef ? doc.context.lookup(k) : k;
-      return r instanceof PDFArray ? r.asArray() : k !== undefined ? [k] : [];
-    };
-    const holderDict = doc.context.lookup(holder);
-    const annot = doc.context.lookup(annotRef);
-    if (!(holderDict instanceof PDFDict) || !(annot instanceof PDFDict)) return fail('Link element or annotation is not a dictionary');
-    const mine = this.linkTargetKey(doc, annot);
-    if (!mine) return fail('Annotation target cannot be compared');
-    const theirs = kidsOf(holderDict).filter((k) => this.isObjrKid(doc, k)).map((k) => {
-      const objr = (k instanceof PDFRef ? doc.context.lookup(k) : k) as PDFDict;
-      const o = objr.get(PDFName.of('Obj'));
-      const od = o instanceof PDFRef ? doc.context.lookup(o) : undefined;
-      return od instanceof PDFDict ? this.linkTargetKey(doc, od) : null;
-    });
-    if (theirs.length === 0 || theirs.some((t) => t !== mine)) {
-      return fail('The text is already in a Link element going somewhere else -- declining');
-    }
-    const objrs = kidsOf(linkDict);
-    if (objrs.some((k) => !this.isObjrKid(doc, k))) return fail('Link element already holds content other than OBJRs');
-    const oldParentRaw = linkDict.get(PDFName.of('P'));
-    const oldParent = oldParentRaw instanceof PDFRef ? doc.context.lookup(oldParentRaw) : undefined;
-    // Every annotation the moved OBJRs point to (one per printed line for a
-    // wrapped link): each /StructParent entry re-points to `holder`.
-    const keys: number[] = [];
-    for (const k of objrs) {
-      const objr = (k instanceof PDFRef ? doc.context.lookup(k) : k) as PDFDict;
-      const o = objr.get(PDFName.of('Obj'));
-      const od = o instanceof PDFRef ? doc.context.lookup(o) : undefined;
-      const sp = od instanceof PDFDict ? od.get(PDFName.of('StructParent')) : undefined;
-      const spn = sp instanceof PDFRef ? doc.context.lookup(sp) : sp;
-      if (spn instanceof PDFNumber) keys.push(spn.asNumber());
-    }
-    const savedSlots = keys.map((key) => this.lookupParentTreeValue(doc, key));
-    const saved = { hk: holderDict.get(PDFName.of('K')), ok: oldParent instanceof PDFDict ? oldParent.get(PDFName.of('K')) : undefined, lk: linkDict.get(PDFName.of('K')) };
-    try {
-      holderDict.set(PDFName.of('K'), doc.context.obj([...kidsOf(holderDict), ...objrs]));
-      if (oldParent instanceof PDFDict) {
-        oldParent.set(PDFName.of('K'), doc.context.obj(kidsOf(oldParent).filter((x) => !(x instanceof PDFRef && x.toString() === linkRef.toString()))));
-      }
-      linkDict.delete(PDFName.of('K'));
-      linkDict.delete(PDFName.of('P'));
-      for (const key of keys) {
-        if (!this.setParentTreeValue(doc, key, holder)) throw new Error(`Annotation /StructParent ${key} not found in the ParentTree`);
-      }
-      this.objrOwnerIndex.delete(doc);
-    } catch (err) {
-      if (saved.hk !== undefined) holderDict.set(PDFName.of('K'), saved.hk);
-      if (oldParent instanceof PDFDict && saved.ok !== undefined) oldParent.set(PDFName.of('K'), saved.ok);
-      if (saved.lk !== undefined) linkDict.set(PDFName.of('K'), saved.lk);
-      if (oldParentRaw !== undefined) linkDict.set(PDFName.of('P'), oldParentRaw);
-      keys.forEach((key, i) => { const v = savedSlots[i]; if (v !== undefined) this.setParentTreeValue(doc, key, v); });
-      return fail(err instanceof Error ? err.message : String(err), true);
-    }
-    return { issueId: issue.id, success: true, before: 'Link element with no link text', after: 'Joined the Link element already holding this text (same target)' };
-  }
-
-  /** Sets a ParentTree value by key; false when the key is absent. */
-  private setParentTreeValue(doc: PDFDocument, key: number, value: PDFObject): boolean {
-    const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
-    const visit = (n: PDFObject | undefined, depth: number): boolean => {
-      const d = look(n);
-      if (!(d instanceof PDFDict) || depth > 30) return false;
-      const na = look(d.get(PDFName.of('Nums')));
-      if (na instanceof PDFArray) {
-        for (let i = 0; i + 1 < na.size(); i += 2) {
-          const kk = look(na.get(i));
-          if (kk instanceof PDFNumber && kk.asNumber() === key) { na.set(i + 1, value); return true; }
-        }
-        return false;
-      }
-      const ka = look(d.get(PDFName.of('Kids')));
-      return ka instanceof PDFArray && ka.asArray().some((kid) => visit(kid, depth + 1));
-    };
-    return visit(this.getStructTreeRoot(doc)?.get(PDFName.of('ParentTree')), 0);
-  }
-
-  /** The distinct MCIDs, in order, when all belong to one TOCI element (by /S or RoleMap); else null. */
-  private mcidsOfOneToci(doc: PDFDocument, pageNumber: number, mcids: number[]): number[] | null {
-    const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
-    if (!pageArr || mcids.length === 0) return null;
-    const uniq = [...new Set(mcids)];
-    const owners = uniq.map((m) => pageArr.get(m));
-    if (owners.some((o) => !(o instanceof PDFRef)) || new Set(owners.map(String)).size !== 1) return null;
-    const d = doc.context.lookup(owners[0] as PDFRef);
-    const s = d instanceof PDFDict ? d.get(PDFName.of('S')) : undefined;
-    if (!(s instanceof PDFName)) return null;
-    const tag = s.decodeText();
-    const roleMap = this.getStructTreeRoot(doc)?.get(PDFName.of('RoleMap'));
-    const rm = roleMap instanceof PDFRef ? doc.context.lookup(roleMap) : roleMap;
-    const mapped = rm instanceof PDFDict ? rm.get(PDFName.of(tag)) : undefined;
-    const std = mapped instanceof PDFName ? mapped.decodeText() : tag;
-    return tag === 'TOCI' || std === 'TOCI' ? uniq : null;
   }
 
   /** whole-mcid placement: see fixLinkAnnotPlacement. */

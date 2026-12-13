@@ -28,17 +28,7 @@ import { PageLine, PageText, spanAt, textOccurrence } from './page-lines';
 
 export type LinkPlacementPlan =
   | { mode: 'whole-mcid'; mcids: number[]; /** Covered non-space characters per MCID, same order. */ chars?: number[] }
-  | {
-    mode: 'splice';
-    fragments: PlacementFragment[];
-    /**
-     * True when every MCID the annotation touches has text only on the
-     * lines the annotation covers (the rest is e.g. a contents leader and
-     * page number on the same line). Lets the writer take whole MCIDs for a
-     * contents entry without swallowing a neighbouring entry.
-     */
-    mcidsConfinedToLinkLines: boolean;
-  }
+  | { mode: 'splice'; fragments: PlacementFragment[] }
   | { mode: 'decline'; reason: string };
 
 export interface PlacementFragment {
@@ -148,8 +138,5 @@ export function planLinkPlacement(page: PageText, rect: [number, number, number,
     }
   }
   if (fragments.length === 0) return { mode: 'decline', reason: 'no-text-under-annotation' };
-  const linkLines = new Set(chosen.map((t) => t.line));
-  const mcidsConfinedToLinkLines = page.lines.every((line) => linkLines.has(line)
-    || line.spans.every((s) => s.mcid === null || !touched.has(s.mcid) || !line.text.slice(s.start, s.end).trim()));
-  return { mode: 'splice', fragments, mcidsConfinedToLinkLines };
+  return { mode: 'splice', fragments };
 }

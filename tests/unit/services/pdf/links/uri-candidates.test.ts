@@ -113,12 +113,7 @@ describe('planLinkPlacement', () => {
 
   it('splices the text under the annotation when it is part of a larger span', () => {
     const plan = planLinkPlacement(onePage([urlLine]), rect);
-    expect(plan).toEqual({ mode: 'splice', fragments: [{ text: 'https://example.com/page', mcid: 0, ordinal: 0, occurrences: 1 }], mcidsConfinedToLinkLines: true });
-  });
-
-  it('marks a splice not confined when the MCID also has text on other lines (e.g. a span holding several contents entries)', () => {
-    const plan = planLinkPlacement(onePage([urlLine, 'Another entry on the next line']), rect);
-    expect(plan).toMatchObject({ mode: 'splice', mcidsConfinedToLinkLines: false });
+    expect(plan).toEqual({ mode: 'splice', fragments: [{ text: 'https://example.com/page', mcid: 0, ordinal: 0, occurrences: 1 }] });
   });
 
   it('moves whole MCIDs when the annotation covers them exactly', () => {
