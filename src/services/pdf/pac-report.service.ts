@@ -132,12 +132,6 @@ const NINJA_TESTABLE_CONDITIONS: ReadonlySet<string> = new Set([
   '26-002', // Encryption /P flag does not allow text extraction
   '30-001', // Reference XObject present in page resources
 
-  // ── Link tagging validator ───────────────────────────────────────────────
-  '28-011', // Link annotation not nested within a Link structure element --
-            // pdf-link-tagging.validator.ts checks EVERY Link annotation on
-            // every page (and reports an untagged document's links as one
-            // issue), so a clean result is a real PASS.
-
   // ── Table validator ──────────────────────────────────────────────────────
   // Note: table validator sets code='MATTERHORN-15-00X' but not matterhornCheckpoint.
   // The PAC service resolves these via the code fallback below.
@@ -146,6 +140,19 @@ const NINJA_TESTABLE_CONDITIONS: ReadonlySet<string> = new Set([
   '15-003',
   '15-004',
   '15-005',
+]);
+
+/**
+ * Conditions pdf-link-tagging.validator.ts tests: it checks EVERY Link
+ * annotation on every page (an untagged document's links become one
+ * issue), so a clean result is a real PASS -- but only for an audit whose
+ * metadata says it actually ran (linkTaggingRan). Basic scans, custom
+ * scans without the links lane, a validator error, and audits from before
+ * this check existed all leave 28-011 UNTESTED, same gating as veraPDF and
+ * pdfa11y below.
+ */
+const LINK_TAGGING_TESTABLE_CONDITIONS: ReadonlySet<string> = new Set([
+  '28-011', // Link annotation not nested within a Link structure element
 ]);
 
 /**
@@ -194,9 +201,9 @@ const PDFA11Y_TESTABLE_CONDITIONS: ReadonlySet<string> = new Set([
   '28-005', // Form field missing /TU and no enclosing /Alt
   '28-007', // TrapNet annotation present
   '28-010', // Widget annotation not nested within a Form structure element
-  // 28-011 is also Ninja-testable now (pdf-link-tagging.validator.ts checks
-  // every existing Link annotation, the literal condition). Kept here too:
-  // pdfa11y still reports it when it runs.
+  // 28-011 is also testable by pdf-link-tagging.validator.ts when it ran
+  // (LINK_TAGGING_TESTABLE_CONDITIONS above); kept here too so a pdfa11y
+  // run still counts on its own.
   '28-011', // Link annotation not nested within a Link structure element
   '28-014', // Media clip data dictionary missing /CT entry
   '28-015', // Media clip data dictionary missing /Alt entry
@@ -244,7 +251,9 @@ class PacReportService {
     // genuinely ran, not just from the static per-tool condition lists.
     const veraPdfRan = metadata?.['veraPdfRan'] === true;
     const pdfa11yRan = metadata?.['pdfa11yRan'] === true;
+    const linkTaggingRan = metadata?.['linkTaggingRan'] === true;
     const effectiveTestableConditions = new Set(NINJA_TESTABLE_CONDITIONS);
+    if (linkTaggingRan) for (const id of LINK_TAGGING_TESTABLE_CONDITIONS) effectiveTestableConditions.add(id);
     if (veraPdfRan) for (const id of VERAPDF_TESTABLE_CONDITIONS) effectiveTestableConditions.add(id);
     if (pdfa11yRan) for (const id of PDFA11Y_TESTABLE_CONDITIONS) effectiveTestableConditions.add(id);
 

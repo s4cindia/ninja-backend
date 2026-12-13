@@ -107,7 +107,31 @@ describe('PdfLinkTaggingValidator', () => {
     const issues = await check({ annots: [{}], elements: [{ role: 'P', kids: [{ mcid: 0 }, { objrFor: 0 }] }] });
     expect(issues).toHaveLength(1);
     expect(issues[0].code).toBe('LINK-ANNOT-NOT-IN-LINK-TAG');
-    expect(issues[0].message).toContain('nested in a P structure element');
+    expect(issues[0].message).toContain('nested in a structure element with role P');
+  });
+
+  it('flags 28-011 for an annotation held by an Annot element', async () => {
+    const issues = await check({ annots: [{}], elements: [{ role: 'Annot', kids: [{ objrFor: 0 }] }] });
+    expect(issues).toHaveLength(1);
+    expect(issues[0].code).toBe('LINK-ANNOT-NOT-IN-LINK-TAG');
+    expect(issues[0].message).toContain('with role Annot');
+  });
+
+  it('lets a Link owner win when two OBJRs point at one annotation, in either order', async () => {
+    const link = { role: 'Link', kids: [{ mcid: 1 }, { objrFor: 0 }] };
+    const para = { role: 'P', kids: [{ mcid: 0 }, { objrFor: 0 }] };
+    expect(await check({ annots: [{}], elements: [para, link] })).toEqual([]);
+    expect(await check({ annots: [{}], elements: [link, para] })).toEqual([]);
+  });
+
+  it('stops on a /RoleMap cycle and judges the last role reached', async () => {
+    const issues = await check({
+      annots: [{}],
+      elements: [{ role: 'RoleA', kids: [{ mcid: 0 }, { objrFor: 0 }] }],
+      roleMap: { RoleA: 'RoleB', RoleB: 'RoleA' },
+    });
+    expect(issues).toHaveLength(1);
+    expect(issues[0].code).toBe('LINK-ANNOT-NOT-IN-LINK-TAG');
   });
 
   it('follows /RoleMap to Link', async () => {
@@ -164,6 +188,15 @@ describe('PdfLinkTaggingValidator', () => {
     expect(issues[0]).toMatchObject({ code: 'LINK-ANNOT-NOT-IN-LINK-TAG', matterhornCheckpoint: '28-011' });
     expect(issues[0].message).toContain('3 link annotations');
     expect(issues[0].pageNumber).toBeUndefined();
+  });
+
+  it('validate() reports ran: false without a pdf-lib document, ran: true with one', async () => {
+    const none = await pdfLinkTaggingValidator.validate({ pages: [], isTagged: false, metadata: {} } as never);
+    expect(none).toEqual({ ran: false, issues: [] });
+    const doc = await build({ annots: [{}], elements: [{ role: 'P', kids: [{ mcid: 0 }] }] });
+    const res = await pdfLinkTaggingValidator.validate({ pages: [], isTagged: true, metadata: {}, parsedPdf: { pdfLibDoc: doc } } as never);
+    expect(res.ran).toBe(true);
+    expect(res.issues).toHaveLength(1);
   });
 
   it('reports nothing for a document with no links', async () => {

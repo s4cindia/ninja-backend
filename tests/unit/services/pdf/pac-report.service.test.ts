@@ -31,6 +31,7 @@ function mockJob(overrides: {
   issues?: AuditIssue[];
   veraPdfRan?: boolean;
   pdfa11yRan?: boolean;
+  linkTaggingRan?: boolean;
 }) {
   return {
     id: 'job-1',
@@ -44,6 +45,7 @@ function mockJob(overrides: {
           isTagged: true,
           veraPdfRan: overrides.veraPdfRan ?? false,
           pdfa11yRan: overrides.pdfa11yRan ?? false,
+          linkTaggingRan: overrides.linkTaggingRan ?? false,
         },
       },
     },
@@ -122,14 +124,24 @@ describe('PacReportService.generateReport — veraPDF/pdfa11y ran-flag gating', 
     expect(condition?.status).toBe('PASS');
   });
 
-  it('marks 28-011 PASS with no failing issue and no pdfa11y run -- pdf-link-tagging.validator.ts checks every Link annotation', async () => {
+  it('marks 28-011 PASS with no failing issue when the link tagging check ran -- it checks every Link annotation', async () => {
     vi.mocked(prisma.job.findFirst).mockResolvedValue(
-      mockJob({ veraPdfRan: false, pdfa11yRan: false }) as never,
+      mockJob({ veraPdfRan: false, pdfa11yRan: false, linkTaggingRan: true }) as never,
     );
 
     const report = await pacReportService.generateReport('job-1', 'tenant-1');
 
     expect(findCondition(report, '28-011')?.status).toBe('PASS');
+  });
+
+  it('keeps 28-011 UNTESTED when the link tagging check did not run (basic scan, validator error, older audit)', async () => {
+    vi.mocked(prisma.job.findFirst).mockResolvedValue(
+      mockJob({ veraPdfRan: false, pdfa11yRan: false, linkTaggingRan: false }) as never,
+    );
+
+    const report = await pacReportService.generateReport('job-1', 'tenant-1');
+
+    expect(findCondition(report, '28-011')?.status).toBe('UNTESTED');
   });
 
   it('keeps 28-011 PASS when only advisory text-without-annotation issues exist (they carry no checkpoint)', async () => {
@@ -142,7 +154,7 @@ describe('PacReportService.generateReport — veraPDF/pdfa11y ran-flag gating', 
       advisory: true,
     };
     vi.mocked(prisma.job.findFirst).mockResolvedValue(
-      mockJob({ issues: [issue], veraPdfRan: false, pdfa11yRan: false }) as never,
+      mockJob({ issues: [issue], veraPdfRan: false, pdfa11yRan: false, linkTaggingRan: true }) as never,
     );
 
     const report = await pacReportService.generateReport('job-1', 'tenant-1');

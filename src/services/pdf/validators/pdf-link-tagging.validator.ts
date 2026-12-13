@@ -17,6 +17,10 @@
  * reading order. Auto-taggers that append link elements at the end of the
  * document produce exactly this shape. Reported per annotation, moderate.
  *
+ * Ownership is read from /OBJR kids in the structure tree, which is what
+ * 28-011 describes; /StructParent and /ParentTree are not consulted, so a
+ * tree whose ParentTree disagrees with its OBJRs is judged by its OBJRs.
+ *
  * Text that could be a link but has no annotation is a different, advisory
  * finding -- see pdf-link-completeness.validator.ts.
  */
@@ -46,16 +50,20 @@ class PdfLinkTaggingValidator {
   name = 'PdfLinkTaggingValidator';
   private issueCounter = 0;
 
-  async validate(parsed: PdfParseResult): Promise<AuditIssue[]> {
+  /**
+   * `ran` is false when the check could not run (no pdf-lib document), so
+   * pac-report.service.ts keeps 28-011 UNTESTED instead of a false PASS.
+   */
+  async validate(parsed: PdfParseResult): Promise<{ ran: boolean; issues: AuditIssue[] }> {
     this.issueCounter = 0;
     const doc = parsed.parsedPdf?.pdfLibDoc;
     if (!doc) {
       logger.warn('[PdfLinkTaggingValidator] No pdf-lib document available -- skipping');
-      return [];
+      return { ran: false, issues: [] };
     }
     const issues = this.check(doc, parsed);
     logger.info(`[PdfLinkTaggingValidator] Found ${issues.length} link tagging issue(s)`);
-    return issues;
+    return { ran: true, issues };
   }
 
   /** Exposed for unit tests (the parse result only feeds page sizes). */
@@ -95,7 +103,7 @@ class PdfLinkTaggingValidator {
             severity: 'serious',
             code: 'LINK-ANNOT-NOT-IN-LINK-TAG',
             message: owner
-              ? `Link annotation is nested in a ${owner.role} structure element, not a Link element`
+              ? `Link annotation is nested in a structure element with role ${owner.role}, not a Link element`
               : 'Link annotation is not referenced from the structure tree (no Link element holds it)',
             wcagCriteria: ['1.3.1', '4.1.2'],
             matterhornCheckpoint: '28-011',
@@ -154,7 +162,10 @@ class PdfLinkTaggingValidator {
   /**
    * Maps each annotation (by indirect-object identity) to the structure
    * element whose /K holds an /OBJR pointing at it. Depth-capped and cycle-
-   * safe; /RoleMap is followed up to MAX_ROLEMAP_HOPS.
+   * safe; /RoleMap is followed up to MAX_ROLEMAP_HOPS. When several OBJRs
+   * point at one annotation, a Link owner wins over any other (so the
+   * result never depends on traversal order), and among Link owners the
+   * annotation counts as having content if any of them does.
    */
   private collectAnnotOwners(doc: PDFDocument, structRoot: PDFDict): Map<string, AnnotOwner> {
     const roleMap = this.lookupDict(doc, structRoot.get(PDFName.of('RoleMap')));
@@ -205,7 +216,11 @@ class PdfLinkTaggingValidator {
       }
       if (rawRole) {
         const role = resolveRole(rawRole);
-        for (const key of objrTargets) owners.set(key, { role, hasContent });
+        for (const key of objrTargets) {
+          const prev = owners.get(key);
+          if (!prev || (role === 'Link' && prev.role !== 'Link')) owners.set(key, { role, hasContent });
+          else if (role === 'Link' && prev.role === 'Link') prev.hasContent = prev.hasContent || hasContent;
+        }
       }
     };
 
@@ -228,7 +243,10 @@ class PdfLinkTaggingValidator {
     });
     if (n.some((v) => v === null)) return null;
     const [x1, y1, x2, y2] = n as number[];
-    const llx = Math.min(x1, x2), urx = Math.max(x1, x2), lly = Math.min(y1, y2), ury = Math.max(y1, y2);
+    const llx = Math.min(x1, x2);
+    const urx = Math.max(x1, x2);
+    const lly = Math.min(y1, y2);
+    const ury = Math.max(y1, y2);
     return { x: llx, y: pageHeight - ury, width: urx - llx, height: ury - lly };
   }
 }

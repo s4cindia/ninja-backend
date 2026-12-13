@@ -111,6 +111,10 @@ export interface PdfValidationResult {
    */
   veraPdfRan: boolean;
   pdfa11yRan: boolean;
+  /** Whether PdfLinkTaggingValidator ran to completion (it only runs in the
+   *  links lane, and needs the pdf-lib document) -- 28-011 is only
+   *  Ninja-testable for an audit where this is true. */
+  linkTaggingRan: boolean;
 }
 
 /**
@@ -341,6 +345,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
       validatorErrors: [],
       veraPdfRan: false,
       pdfa11yRan: false,
+      linkTaggingRan: false,
     };
 
     // Determine which validators to run based on scan level
@@ -985,7 +990,8 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const linkTaggingStart = Date.now();
             try {
               logger.info(`[PdfAudit] Running PdfLinkTaggingValidator...`);
-              const linkTaggingIssues = await pdfLinkTaggingValidator.validate(parsed);
+              const { ran: linkTaggingRan, issues: linkTaggingIssues } = await pdfLinkTaggingValidator.validate(parsed);
+              result.linkTaggingRan = linkTaggingRan;
               result.linkIssues.push(...linkTaggingIssues);
               result.issues.push(...linkTaggingIssues);
               logger.info(`[PdfAudit] PdfLinkTaggingValidator found ${linkTaggingIssues.length} issues (${Date.now() - linkTaggingStart}ms)`);
@@ -1530,6 +1536,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // needs this rather than inferring it from "found zero failures".
         veraPdfRan: validation.veraPdfRan,
         pdfa11yRan: validation.pdfa11yRan,
+        linkTaggingRan: validation.linkTaggingRan,
       },
       auditedAt: new Date(),
     };
