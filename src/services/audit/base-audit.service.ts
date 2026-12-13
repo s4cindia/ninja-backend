@@ -189,6 +189,31 @@ export interface AuditIssue {
     objNum?: number;
     gen?: number;
   };
+  /**
+   * Populated by PdfLinkDestinationValidator for LINK-ANNOTATION-NO-TARGET
+   * and LINK-ANNOTATION-EXTERNAL-FILE-TARGET. Direct handle to the exact
+   * Link annotation (same annotIndex/objNum/gen shape and re-resolution
+   * convention as linkMissingContentsRef above, via
+   * pdfModifierService.resolveLinkAnnotationByIndex), so the fixer never
+   * needs to re-find this annotation by position. `externalDestPageIndex`
+   * is the GoToR action's own /D page-number component (0-based, in the
+   * REMOTE file's own numbering -- pdfModifierService.getGoToRDestPageIndex),
+   * present only for LINK-ANNOTATION-EXTERNAL-FILE-TARGET and only when
+   * that component is a plain page number, not a remote object reference.
+   * NOT used by fixDeadLinkRetarget to build a fix -- see that method's own
+   * doc comment for why this value is never safe to reuse as a same-
+   * document page index (confirmed on a real corpus document: it is
+   * authored against the ORIGINAL, separate per-chapter file's own
+   * numbering). Kept here purely
+   * as diagnostic context for manual review (surfaced in the validator's
+   * own issue `context`).
+   */
+  deadLinkRetargetData?: {
+    annotIndex: number;
+    objNum?: number;
+    gen?: number;
+    externalDestPageIndex?: number;
+  };
 }
 
 /**

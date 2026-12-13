@@ -752,6 +752,17 @@ const CROSS_REFERENCE_MISSING_LINK_CODES = new Set(['CROSS-REFERENCE-MISSING-LIN
 // unambiguously via this document's own /PageLabels before ever producing
 // this issue; see fixTocEntryLink's own doc comment for the apply-time gate.
 const TOC_LINK_MISSING_CODES = new Set(['TOC-LINK-MISSING']);
+// pdf-link-destination.validator.ts: a Link annotation that already
+// EXISTS but goes nowhere -- no /A and no /Dest (LINK-ANNOTATION-NO-TARGET),
+// or a /GoToR action targeting a different file (LINK-ANNOTATION-EXTERNAL-
+// FILE-TARGET). pdfStructureWriterService.fixDeadLinkRetarget retargets the
+// EXISTING annotation's own /A in place (no new annotation, no content-
+// stream splice) -- see that method's own doc comment for the real
+// resolution gate (a matching Contents-page entry, resolved via this
+// document's own /PageLabels or a chapter/section heading match) and why
+// most real instances on a document built from merged per-chapter files
+// still decline rather than guess.
+const DEAD_LINK_RETARGET_CODES = new Set(['LINK-ANNOTATION-NO-TARGET', 'LINK-ANNOTATION-EXTERNAL-FILE-TARGET']);
 // TOC-STRUCTURE-MISSING: pdfStructureWriterService.fixTocStructure retags a
 // TOC page's rows into real /TOC > /TOCI structure (ISO 32000-1 Table 333).
 // Deterministic, but unlike ROLEMAP_INDEX_CODES' 0.9 -- Table 333 defines a
@@ -4783,6 +4794,18 @@ class AiAnalysisService {
       };
     }
 
+    if (DEAD_LINK_RETARGET_CODES.has(code)) {
+      if (!issue.deadLinkRetargetData) return null;
+      return {
+        suggestionType: 'dead-link-retarget-fix',
+        guidance: 'This existing Link annotation goes nowhere -- it will be retargeted to a real internal destination when one can be resolved unambiguously from a matching Contents-page entry.',
+        confidence: 1.0,
+        rationale: 'Deterministic when it resolves -- fixDeadLinkRetarget\'s own resolution gate (this document\'s real /PageLabels or a chapter/section heading match) declines rather than guesses, same discipline as cross-reference-link-fix/toc-link-fix. Retargets the EXISTING annotation in place rather than creating a new one, so (unlike link-missing-annotation-fix/cross-reference-link-fix) this carries no risk of re-tripping a link-text-quality check on re-audit.',
+        model: 'rule-based',
+        applyMode: 'apply-to-pdf',
+      };
+    }
+
     if (TOC_STRUCTURE_MISSING_CODES.has(code)) {
       if (!issue.pageNumber) return null;
       return {
@@ -8527,7 +8550,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -9045,6 +9068,25 @@ markdown code fences. Your response must start with "{" and contain nothing else
           modification = { success: r.success, description: r.after, error: r.error };
           if (r.success && originalIssue.pageNumber !== undefined) {
             pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
+          }
+        } else if (suggestionType === 'dead-link-retarget-fix') {
+          // Same fresh-ParsedPDF-for-real-heading-text need (and parse/close
+          // shape) as cross-reference-link-fix above -- fixDeadLinkRetarget's
+          // own chapter/section fallback branch only matches a heading's REAL
+          // text via the pdfjs fallback when a parsedPdf is actually on hand.
+          // No pagesRewrittenSincePreResolve tracking needed: unlike every
+          // other link fixer in this file, this one only mutates an existing
+          // annotation's own /A dict entry -- it never touches a page's
+          // content stream.
+          let parsedForDeadLink: ParsedPDF | null = null;
+          try {
+            parsedForDeadLink = await pdfParserService.parseBuffer(pdfBuffer, fileName);
+            const r = await pdfStructureWriterService.fixDeadLinkRetarget(doc, originalIssue, parsedForDeadLink);
+            modification = { success: r.success, description: r.after, error: r.error };
+          } finally {
+            if (parsedForDeadLink) {
+              await pdfParserService.close(parsedForDeadLink).catch(() => {});
+            }
           }
         } else if (suggestionType === 'citation-link-fix') {
           // Same buildLinkAnnotationFix core (and same content-stream-
