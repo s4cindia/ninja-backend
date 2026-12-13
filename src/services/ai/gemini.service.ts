@@ -357,6 +357,72 @@ IMPORTANT: Respond ONLY with valid JSON. No markdown, no explanation, just the J
     );
   }
 
+  /**
+   * Multi-image analog of analyzeImage -- QC finding (2026-12-13): a
+   * single numbered figure made of several panel images needs one Gemini
+   * call that sees every panel at once (so it can describe how they relate
+   * and refer to each by its own printed label), not N independent
+   * single-image calls that each only see one crop. Same
+   * generateContent/finishReason/GeminiBlockedResponseError handling as
+   * analyzeImage -- the Gemini SDK call itself already accepts an array of
+   * inlineData parts; this only adds the array-building step.
+   */
+  async analyzeImages(
+    images: Array<{ imageBase64: string; mimeType: string }>,
+    prompt: string,
+    options: GeminiOptions = {}
+  ): Promise<GeminiResponse> {
+    await this.checkRateLimit();
+
+    return this.retryWithBackoff(async () => {
+      const model = this.getModel(options);
+
+      const imageParts = images.map((img) => ({
+        inlineData: {
+          data: img.imageBase64,
+          mimeType: img.mimeType,
+        },
+      }));
+
+      const result = await model.generateContent([prompt, ...imageParts]);
+      const response = result.response;
+
+      const finishReason = response.candidates?.[0]?.finishReason;
+      let text: string;
+      try {
+        text = response.text();
+      } catch (err) {
+        throw new GeminiBlockedResponseError(err instanceof Error ? err.message : String(err), finishReason);
+      }
+
+      return {
+        text,
+        usage: response.usageMetadata ? {
+          promptTokens: response.usageMetadata.promptTokenCount || 0,
+          completionTokens: response.usageMetadata.candidatesTokenCount || 0,
+          totalTokens: response.usageMetadata.totalTokenCount || 0,
+        } : undefined,
+        finishReason,
+      };
+    });
+  }
+
+  /** Multi-image analog of analyzeImageWithSchema -- see analyzeImages above. */
+  async analyzeImagesWithSchema<T>(
+    images: Array<{ imageBase64: string; mimeType: string }>,
+    prompt: string,
+    schema: ZodSchema<T>,
+    options: GeminiOptions = {},
+    parseOptions: { maxRetries?: number; correctionPrompt?: string } = {}
+  ): Promise<{ data: T; usage?: GeminiResponse['usage']; attempts: number }> {
+    return responseParserService.parseWithRetryUsing(
+      (currentPrompt) => this.analyzeImages(images, currentPrompt, options),
+      prompt,
+      schema,
+      parseOptions
+    );
+  }
+
   async chat(
     messages: Array<{ role: 'user' | 'model'; content: string }>,
     options: GeminiOptions = {}
