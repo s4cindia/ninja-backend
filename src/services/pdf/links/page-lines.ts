@@ -141,9 +141,16 @@ export function buildPageText(items: PdfjsContentItem[], pageWidth: number): Pag
   }
 
   const mid = pageWidth / 2;
+  // Two columns: enough lines on each side of the midline, or -- when the
+  // gutter is narrower than COLUMN_GAP, so each row's two halves were
+  // merged above -- enough rows with a gap of at least a font size over
+  // the midline, and most of the rows crossing it.
+  const crossing = lines.filter((l) => l.x0 < mid - 5 && l.x1 > mid + 5);
+  const gapped = crossing.filter((l) => hasMidlineGap(l, mid, NARROW_GUTTER_GAP));
   const twoColumn =
-    lines.filter((l) => l.x1 < mid - 5).length > MIN_COLUMN_LINES &&
-    lines.filter((l) => l.x0 > mid + 5).length > MIN_COLUMN_LINES;
+    (lines.filter((l) => l.x1 < mid - 5).length > MIN_COLUMN_LINES &&
+      lines.filter((l) => l.x0 > mid + 5).length > MIN_COLUMN_LINES) ||
+    (gapped.length > MIN_COLUMN_LINES && gapped.length * 2 > crossing.length);
   if (twoColumn) {
     const split = lines.flatMap((l) => splitAtGutter(l, mid));
     lines.length = 0;
@@ -157,6 +164,17 @@ export function buildPageText(items: PdfjsContentItem[], pageWidth: number): Pag
 
 /** Gap, in font sizes, that counts as a column gutter when it straddles the midline. */
 const GUTTER_GAP = 0.5;
+/** Gap, in font sizes, over the midline that marks a row as two narrow-gutter columns. */
+const NARROW_GUTTER_GAP = 1;
+
+function hasMidlineGap(line: PageLine, mid: number, gapFs: number): boolean {
+  for (let k = 1; k < line.spans.length; k++) {
+    const prevEnd = line.spans[k - 1].x + line.spans[k - 1].width;
+    const next = line.spans[k].x;
+    if (prevEnd <= mid + 2 && next >= mid - 2 && next - prevEnd >= gapFs * line.fontSize) return true;
+  }
+  return false;
+}
 
 /**
  * Two-column pages whose gutter is narrower than COLUMN_GAP produce rows

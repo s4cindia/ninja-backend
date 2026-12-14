@@ -27,7 +27,14 @@
 import { PageLine, PageText, spanAt, textOccurrence } from './page-lines';
 
 export type LinkPlacementPlan =
-  | { mode: 'whole-mcid'; mcids: number[]; /** Covered non-space characters per MCID, same order. */ chars?: number[] }
+  | {
+    mode: 'whole-mcid';
+    mcids: number[];
+    /** Covered non-space characters per MCID, same order. */
+    chars?: number[];
+    /** Per MCID, same order: its span's fingerprint (mcidSpanFingerprints), set by the audit. */
+    spanFingerprints?: Array<string | null>;
+  }
   | { mode: 'splice'; fragments: PlacementFragment[] }
   | { mode: 'decline'; reason: string };
 
@@ -61,6 +68,21 @@ function lineInRect(line: PageLine, rect: [number, number, number, number]): boo
   return line.y >= rect[1] - 0.3 * fs && line.y <= rect[3] - 0.1 * fs;
 }
 
+
+/** Trailing .,;: and edge brackets without a partner inside the text are removed. */
+export function stripUnpairedEdgePunctuation(raw: string): string {
+  let t = raw.trim();
+  const count = (s: string, c: string): number => s.split(c).length - 1;
+  for (let changed = true; changed && t;) {
+    changed = false;
+    const last = t[t.length - 1];
+    const first = t[0];
+    if (/[.,;:]/.test(last)) { t = t.slice(0, -1).trimEnd(); changed = true; continue; }
+    if ((last === ')' && count(t, ')') > count(t, '(')) || (last === ']' && count(t, ']') > count(t, '['))) { t = t.slice(0, -1).trimEnd(); changed = true; continue; }
+    if ((first === '(' && count(t, '(') > count(t, ')')) || (first === '[' && count(t, '[') > count(t, ']'))) { t = t.slice(1).trimStart(); changed = true; }
+  }
+  return t;
+}
 
 export function planLinkPlacement(page: PageText, rect: [number, number, number, number]): LinkPlacementPlan {
   const [x0, , x1] = rect;
@@ -130,8 +152,9 @@ export function planLinkPlacement(page: PageText, rect: [number, number, number,
     }
     for (const r of ranges) {
       const raw = line.text.slice(r.start, r.end);
-      // Sentence punctuation the rect barely touched is left out, as for printed addresses.
-      const text = raw.replace(/^[(\[]+/, '').replace(/[.,;:)\]]+$/, '').trim();
+      // Sentence punctuation the rect barely touched is left out; a bracket
+      // only when it has no partner inside the label ("API(v2)" keeps its ")").
+      const text = stripUnpairedEdgePunctuation(raw);
       if (!text) continue;
       const at = r.start + raw.indexOf(text);
       fragments.push({ text, mcid: r.mcid, ...textOccurrence(page, line, at, text) });

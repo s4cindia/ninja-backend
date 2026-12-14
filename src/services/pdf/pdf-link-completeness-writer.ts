@@ -243,7 +243,10 @@ export function resolveBytesToChars(bytes: DecodedByte[], fontTag: string | null
   bytes.forEach((b, byteIndex) => {
     const resolved = fontTag && resolveGlyphText ? resolveGlyphText(fontTag, b.byte) : null;
     const text = resolved ?? String.fromCharCode(b.byte);
-    for (const ch of text) out.push({ char: ch, byteIndex });
+    // One entry per UTF-16 code unit, the unit callers' offsets count in
+    // (indexOf, .length): a glyph mapped to an astral character (an emoji)
+    // is two entries, and a cut between them is inside one glyph.
+    for (let u = 0; u < text.length; u++) out.push({ char: text[u], byteIndex });
   });
   return out;
 }
@@ -671,6 +674,8 @@ interface SubOp {
   precededByLineBreak: boolean;
   /** A BT or ET since the previous text-show op: a different text object. */
   precededByTextObjectBoundary: boolean;
+  /** A move to another baseline since the previous text-show op (Td/TD with a vertical part, T*, a changed Tm y, or ' and "). */
+  precededByVerticalMove: boolean;
   fontTag: string | null;
 }
 
@@ -680,18 +685,30 @@ function buildSubOps(content: string, rangeStart: number, rangeEnd: number, reso
   const operands: Token[] = [];
   let sawLineBreakSinceLastShow = false;
   let sawTextObjectBoundary = false;
+  let sawVerticalMove = false;
+  let tmY: string | null = null;
   let currentFontTag: string | null = null;
   for (const tk of tokens) {
     if (tk.t !== 'op') { operands.push(tk); continue; }
+    if (tk.v === "'" || tk.v === '"') sawVerticalMove = true;
+    if ((tk.v === 'Td' || tk.v === 'TD') && operands.length >= 2 && Number(operands[operands.length - 1].v) !== 0) sawVerticalMove = true;
+    if (tk.v === 'T*') sawVerticalMove = true;
+    if (tk.v === 'Tm' && operands.length >= 6) {
+      const y = operands[operands.length - 1].v;
+      if (tmY !== null && Number(y) !== Number(tmY)) sawVerticalMove = true;
+      tmY = y;
+    }
+    if (tk.v === 'BT') tmY = null;
     if (TEXT_SHOW_OPS.has(tk.v)) {
       const pieces: SubPiece[] = operands
         .filter((o) => o.t === 's' || o.t === 'h')
         .map((o) => ({ raw: o.v, rawStart: rangeStart + o.start, text: applyGlyphResolver(decodePdfStringLiteral(o.v), currentFontTag, resolveGlyphText) }));
       const text = pieces.map((p) => p.text).join('');
       const opStart = operands.length ? operands[0].start : tk.start;
-      ops.push({ start: rangeStart + opStart, end: rangeStart + tk.end, opKeyword: tk.v, pieces, text, precededByLineBreak: sawLineBreakSinceLastShow, precededByTextObjectBoundary: sawTextObjectBoundary, fontTag: currentFontTag });
+      ops.push({ start: rangeStart + opStart, end: rangeStart + tk.end, opKeyword: tk.v, pieces, text, precededByLineBreak: sawLineBreakSinceLastShow, precededByTextObjectBoundary: sawTextObjectBoundary, precededByVerticalMove: sawVerticalMove, fontTag: currentFontTag });
       sawLineBreakSinceLastShow = false;
       sawTextObjectBoundary = false;
+      sawVerticalMove = false;
     } else if (LINE_BREAK_OPS.has(tk.v)) {
       sawLineBreakSinceLastShow = true;
       if (tk.v === 'BT' || tk.v === 'ET') sawTextObjectBoundary = true;
@@ -850,6 +867,31 @@ export interface UrlSubstringSplice {
  *                     caller whose count left Artifact text out (pdfjs text
  *                     read with links/page-lines.ts).
  */
+/**
+ * True when `position` is inside an Artifact marked-content sequence at any
+ * depth (`/Artifact BMC /Span BMC ... EMC EMC` included), as the audit's
+ * page text treats it (links/page-lines.ts).
+ */
+export function isInsideArtifact(content: string, position: number): boolean {
+  const stack: string[] = [];
+  const operands: Token[] = [];
+  let dictDepth = 0;
+  for (const tk of tokenize(content)) {
+    if (tk.start >= position) break;
+    if (dictDepth > 0) {
+      if (tk.t === '<<') dictDepth++;
+      else if (tk.t === '>>') dictDepth--;
+      continue;
+    }
+    if (tk.t === '<<') { dictDepth = 1; continue; }
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    if (tk.v === 'BDC' || tk.v === 'BMC') stack.push((operands[0]?.v ?? '').replace(/^\//, ''));
+    else if (tk.v === 'EMC') stack.pop();
+    operands.length = 0;
+  }
+  return stack.includes('Artifact');
+}
+
 export function findAllTextRuns(
   content: string,
   text: string,
@@ -868,7 +910,11 @@ export function findAllTextRuns(
     // haystack index -> concatenated index (identity unless ignoring whitespace)
     const toConcat: number[] = [];
     for (let j = i; j < Math.min(ops.length, i + (ws ? MAX_SPACED_RUN_OPERATORS : MAX_RUN_OPERATORS)); j++) {
-      if (j > i && (ws ? ops[j].precededByTextObjectBoundary : ops[j].precededByLineBreak)) break;
+      // Whitespace mode joins the words of one printed line (shown by
+      // separate operators) but never crosses to another baseline: the
+      // audit counts occurrences line by line, so a match over two lines
+      // would shift the ordinal onto the wrong copy.
+      if (j > i && (ws ? ops[j].precededByTextObjectBoundary || ops[j].precededByVerticalMove : ops[j].precededByLineBreak)) break;
       const t = ops[j].text;
       for (let c = 0; c < t.length; c++) {
         if (ws && /\s/.test(t[c])) continue;
@@ -886,7 +932,7 @@ export function findAllTextRuns(
         while (k < j && local >= ops[k].text.length) { local -= ops[k].text.length; k++; }
         const key = `${k}:${local}`;
         if (found.has(key)) continue;
-        if (options.excludeArtifact && findEnclosingTagSpan(content, ops[k].start)?.tag === 'Artifact') {
+        if (options.excludeArtifact && isInsideArtifact(content, ops[k].start)) {
           found.set(key, { op: -1, local: -1, run: null });
           continue;
         }

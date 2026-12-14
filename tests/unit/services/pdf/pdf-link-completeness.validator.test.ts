@@ -414,3 +414,16 @@ describe('PdfLinkCompletenessValidator -- index page-reference detection', () =>
     }
   });
 });
+
+describe('LINK-URI-DIFFERS-FROM-TEXT target comparison', () => {
+  type Cmp = { uriDiffersFromText: (c: { confidence: string; url: string }, l: { url: string }) => unknown };
+  const differs = (printed: string, target: string): boolean =>
+    (pdfLinkCompletenessValidator as unknown as Cmp).uriDiffersFromText({ confidence: 'auto', url: printed }, { url: target }) !== null;
+  it('ignores scheme, www. and host case, but not path or query case (except a DOI)', () => {
+    expect(differs('https://Example.com/Report', 'http://www.example.com/Report/')).toBe(false);
+    expect(differs('https://example.com/Report', 'https://example.com/report')).toBe(true);
+    expect(differs('https://example.com/a?Q=1', 'https://example.com/a?q=1')).toBe(true);
+    expect(differs('https://doi.org/10.1000/ABC', 'https://doi.org/10.1000/abc')).toBe(false);
+  });
+});
+

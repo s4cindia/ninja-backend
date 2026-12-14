@@ -8,7 +8,7 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFRef, PDFDict, PDFArray, PDFNumber, PDFString } from 'pdf-lib';
 import { pdfStructureWriterService, isLinkFixDeclined } from '../../../../src/services/pdf/pdf-structure-writer.service';
-import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { decodePageContent, writePageContent, mcidSpanFingerprints } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
 const LINE1 = 'https://example.com/a-rather-';
@@ -76,6 +76,11 @@ function uriIssue(fragments: Array<{ text: string; ordinal?: number; occurrences
       fragments: fragments.map((f, i) => ({ text: f.text, ordinal: f.ordinal ?? 0, occurrences: f.occurrences ?? 1, rect: [100, 600 - i * 14, 300, 612 - i * 14] as [number, number, number, number] })),
     },
   } as AuditIssue;
+}
+
+/** A whole-MCID plan as the audit makes it: with the spans' fingerprints from the page as it is now. */
+function wm(f: Fixture, mcids: number[], chars?: number[], page = 1): NonNullable<AuditIssue['linkPlacementData']> {
+  return { mode: 'whole-mcid', mcids, ...(chars && { chars }), spanFingerprints: mcidSpanFingerprints(decodePageContent(f.doc, page)!, mcids) };
 }
 
 function placementIssue(annotRef: PDFRef, plan: AuditIssue['linkPlacementData']): AuditIssue {
@@ -188,7 +193,7 @@ describe('fixLinkAnnotPlacement (Link element holding only its OBJR)', () => {
     const { linkRef, annotRef } = addObjrOnlyLink(f);
     const before = decodePageContent(f.doc, 1);
 
-    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, { mode: 'whole-mcid', mcids: [1] }));
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, wm(f, [1])));
     expect(r.success).toBe(true);
     expect(decodePageContent(f.doc, 1)).toBe(before); // no content-stream change
     expect(kids(f.doc, f.pRef).map(refStr)).toEqual(['0', refStr(linkRef), '2']);
@@ -204,7 +209,7 @@ describe('fixLinkAnnotPlacement (Link element holding only its OBJR)', () => {
     const content = `/P <</MCID 0>> BDC BT\n[(a)]TJ\nET EMC\n/P <</MCID 1>> BDC BT\n[(b)]TJ\nET EMC\n/P <</MCID 2>> BDC BT\n[(c)]TJ\nET EMC`;
     const f = await buildDoc(content, [0, 1, 2]);
     const { linkRef, annotRef } = addObjrOnlyLink(f);
-    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, { mode: 'whole-mcid', mcids: [0, 2] }));
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, wm(f, [0, 2])));
     expect(r.success).toBe(false);
     expect(r.declined).toBe(true);
     expect(kids(f.doc, f.pRef).map(refStr)).toEqual(['0', '1', '2']);
@@ -244,8 +249,8 @@ describe('fixLinkAnnotPlacement: contents entries and shared text', () => {
     const f = await buildDoc(THREE, [0, 1, 2]);
     const a = addObjrOnlyLink(f, 1);
     const b = addObjrOnlyLink(f, 2);
-    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1] })).success).toBe(true);
-    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, { mode: 'whole-mcid', mcids: [1] }));
+    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, wm(f, [1]))).success).toBe(true);
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, wm(f, [1])));
     expect(r.declined).toBe(true);
     expect(kids(f.doc, a.linkRef).filter((k) => k instanceof PDFRef)).toHaveLength(1);
     expect(kids(f.doc, f.docElRef).map(refStr)).toEqual([refStr(f.pRef), refStr(b.linkRef)]);
@@ -255,7 +260,7 @@ describe('fixLinkAnnotPlacement: contents entries and shared text', () => {
     const f = await buildDoc(THREE, [0, 1, 2]);
     const a = addObjrOnlyLink(f, 1);
     const b = addObjrOnlyLink(f, 2, 'https://example.org/elsewhere');
-    pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1] }));
+    pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, wm(f, [1])));
     const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, {
       mode: 'splice', fragments: [{ text: 'example', mcid: 1, ordinal: 0, occurrences: 1 }],
     }));
@@ -273,9 +278,9 @@ describe('fixLinkAnnotPlacement: contents entries and shared text', () => {
     const docEl = f.doc.context.lookup(f.docElRef, PDFDict);
     docEl.set(PDFName.of('K'), f.doc.context.obj([f.pRef, other]));
     const a = addObjrOnlyLink(f, 1);
-    const even = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1, 2], chars: [10, 10] }));
+    const even = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, wm(f, [1, 2], [10, 10])));
     expect(even.declined).toBe(true);
-    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, { mode: 'whole-mcid', mcids: [1, 2], chars: [24, 3] }));
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(a.annotRef, wm(f, [1, 2], [24, 3])));
     expect(r.success).toBe(true);
     expect(kids(f.doc, f.pRef).map(refStr)).toEqual(['0', refStr(a.linkRef)]);
     expect(kids(f.doc, other).map(refStr)).toEqual(['2']); // the minority text stays where it was
@@ -301,4 +306,103 @@ describe('fixLinkAnnotPlacement: review cases', () => {
     expect(pK.slice(0, 4)).toEqual(['0', '1', '2', refStr(linkRef)]);
   });
 
+});
+
+describe('fixLinkAnnotPlacement / fragments: second review round', () => {
+  it('a decline puts back the original /Contents entry (a multi-stream array stays an array)', async () => {
+    const f = await buildDoc(WRAPPED, [0]);
+    const page = f.doc.getPage(0);
+    const one = decodePageContent(f.doc, 1)!;
+    const cut = one.indexOf('0 -14 Td');
+    const s1 = f.doc.context.register(f.doc.context.flateStream(Buffer.from(one.slice(0, cut), 'latin1')));
+    const s2 = f.doc.context.register(f.doc.context.flateStream(Buffer.from(one.slice(cut), 'latin1')));
+    const contents = f.doc.context.obj([s1, s2]);
+    page.node.set(PDFName.of('Contents'), contents);
+    const r = pdfStructureWriterService.fixLinkMissingAnnotation(f.doc, uriIssue([{ text: LINE1, occurrences: 2 }, { text: LINE2 }]));
+    expect(r.declined).toBe(true);
+    expect(page.node.get(PDFName.of('Contents'))).toBe(contents);
+  });
+
+  it('a decline after the annotations were keyed removes their ParentTree keys and keeps /ParentTreeNextKey', async () => {
+    const f = await buildDoc(WRAPPED, [0]);
+    // The Document element is not under the root: the reachability check fails last.
+    f.doc.context.lookup(f.rootRef, PDFDict).set(PDFName.of('K'), f.doc.context.obj([]));
+    const root = f.doc.context.lookup(f.rootRef, PDFDict);
+    root.set(PDFName.of('ParentTreeNextKey'), PDFNumber.of(1));
+    const nums = (root.get(PDFName.of('ParentTree')) as PDFDict).get(PDFName.of('Nums')) as PDFArray;
+    const before = nums.asArray().map(refStr);
+    const r = pdfStructureWriterService.fixLinkMissingAnnotation(f.doc, uriIssue([{ text: LINE1 }, { text: LINE2 }]));
+    expect(r.success).toBe(false);
+    expect(nums.asArray().map(refStr)).toEqual(before);
+    expect(refStr(root.get(PDFName.of('ParentTreeNextKey')))).toBe('1');
+    expect(f.doc.getPage(0).node.get(PDFName.of('Annots'))).toBeUndefined();
+  });
+
+  it('whole-mcid matches the /K entry by page as well as MCID number', async () => {
+    const f = await buildDoc(`/P <</MCID 0>> BDC BT\n[(Intro)]TJ\nET EMC`, [0]);
+    const page2 = f.doc.addPage([612, 792]);
+    page2.node.set(PDFName.of('StructParents'), f.doc.context.obj(7));
+    page2.node.set(PDFName.of('Resources'), f.doc.getPage(0).node.get(PDFName.of('Resources'))!);
+    writePageContent(f.doc, 2, `/P <</MCID 0>> BDC BT\n/F1 12 Tf\n[(${URL})]TJ\nET EMC`);
+    const p1 = f.doc.getPage(0).ref;
+    // One /P owning MCID 0 on both pages; page 1's MCR comes first.
+    const mcr1 = f.doc.context.obj({ Type: PDFName.of('MCR'), MCID: 0, Pg: p1 });
+    const mcr2 = f.doc.context.obj({ Type: PDFName.of('MCR'), MCID: 0, Pg: page2.ref });
+    f.doc.context.lookup(f.pRef, PDFDict).set(PDFName.of('K'), f.doc.context.obj([mcr1, mcr2]));
+    const pt = f.doc.context.lookup(f.rootRef, PDFDict).get(PDFName.of('ParentTree')) as PDFDict;
+    pt.set(PDFName.of('Nums'), f.doc.context.obj([0, f.doc.context.obj([f.pRef]), 7, f.doc.context.obj([f.pRef])]));
+    const { linkRef, annotRef } = addObjrOnlyLink(f, 9);
+    const issue = { ...placementIssue(annotRef, wm(f, [0], undefined, 2)), pageNumber: 2 };
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, issue);
+    expect(r.success).toBe(true);
+    expect(kids(f.doc, f.pRef)[0]).toBe(mcr1); // page 1's text stays in the /P
+    expect(kids(f.doc, linkRef)[0]).toBe(mcr2); // page 2's moves into the Link
+  });
+
+  it('declines when the text is in another Link element through a child Span', async () => {
+    const f = await buildDoc(THREE, [0, 1, 2]);
+    const page = f.doc.getPage(0);
+    // An existing Link holding MCID 1 through a Span: /P -> Link -> Span -> 1.
+    const linkA = f.doc.context.register(f.doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Link'), P: f.pRef, Pg: page.ref }));
+    const span = f.doc.context.register(f.doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Span'), P: linkA, Pg: page.ref, K: [1] }));
+    f.doc.context.lookup(linkA, PDFDict).set(PDFName.of('K'), f.doc.context.obj([span]));
+    f.doc.context.lookup(f.pRef, PDFDict).set(PDFName.of('K'), f.doc.context.obj([0, linkA, 2]));
+    parentTreePageArr(f).set(1, span);
+    const b = addObjrOnlyLink(f, 2);
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(b.annotRef, wm(f, [1])));
+    expect(r.declined).toBe(true);
+    expect(kids(f.doc, span).map(refStr)).toEqual(['1']);
+  });
+
+  it('accepts a Link element whose role is mapped (/WebLink -> /Link)', async () => {
+    const f = await buildDoc(THREE, [0, 1, 2]);
+    const { linkRef, annotRef } = addObjrOnlyLink(f);
+    f.doc.context.lookup(linkRef, PDFDict).set(PDFName.of('S'), PDFName.of('WebLink'));
+    f.doc.context.lookup(f.rootRef, PDFDict).set(PDFName.of('RoleMap'), f.doc.context.obj({ WebLink: PDFName.of('Link') }));
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, wm(f, [1])));
+    expect(r.success).toBe(true);
+  });
+
+  it('declines a whole-mcid plan whose MCID number is also used inside a Form XObject on the page', async () => {
+    const f = await buildDoc(THREE + '\n/Fm0 Do', [0, 1, 2]);
+    const form = f.doc.context.register(f.doc.context.flateStream(Buffer.from('/Span <</MCID 1>> BDC BT\n/F1 12 Tf\n(x)Tj\nET EMC', 'latin1'), {
+      Type: PDFName.of('XObject'), Subtype: PDFName.of('Form'), BBox: [0, 0, 612, 792],
+    }));
+    const res = f.doc.context.lookup(f.doc.getPage(0).node.get(PDFName.of('Resources')), PDFDict);
+    res.set(PDFName.of('XObject'), f.doc.context.obj({ Fm0: form }));
+    const { annotRef } = addObjrOnlyLink(f);
+    const r = pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, wm(f, [1])));
+    expect(r.declined).toBe(true);
+    expect(kids(f.doc, f.pRef).map(refStr)).toEqual(['0', '1', '2']);
+  });
+
+  it('declines a whole-mcid plan whose span changed after the audit (an earlier rewrite), and one without a fingerprint', async () => {
+    const f = await buildDoc(THREE, [0, 1, 2]);
+    const { annotRef } = addObjrOnlyLink(f);
+    const plan = wm(f, [1]);
+    writePageContent(f.doc, 1, decodePageContent(f.doc, 1)!.replace(`[(${URL})]TJ`, '[(https://example.com/a)]TJ'));
+    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, plan)).declined).toBe(true);
+    expect(pdfStructureWriterService.fixLinkAnnotPlacement(f.doc, placementIssue(annotRef, { mode: 'whole-mcid', mcids: [1] })).declined).toBe(true);
+    expect(kids(f.doc, f.pRef).map(refStr)).toEqual(['0', '1', '2']);
+  });
 });

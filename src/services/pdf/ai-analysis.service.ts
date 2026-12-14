@@ -31,7 +31,7 @@ import { getHeadingPlan } from './heading-plan-store';
 import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
-import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined } from './pdf-structure-writer.service';
+import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
@@ -281,6 +281,43 @@ const DIAGRAM_OR_CHART_TYPES = new Set(['diagram', ...CHART_TYPES]);
  * not-applicable converges like a job with nothing left.
  */
 export const NOT_APPLICABLE_STATUS = 'not-applicable';
+
+/**
+ * A stored automatic link fix is applied only while its tenant switch is
+ * still on: an administrator who turns linkAutoUri or linkAutoPlacement off
+ * after an analysis keeps that type guidance-only, without a re-analysis.
+ * Returns the decline reason (a LINK_FIX_DECLINED_MARKER no-op) when the
+ * switch is off now, else null. Every apply-to-pdf row of these two types
+ * comes from its switch (see the suggestion builders).
+ */
+export function linkAutoSwitchOffReason(config: Pick<AiRemediationConfig, 'linkAutoUri' | 'linkAutoPlacement'>, suggestionType: string): string | null {
+  if (suggestionType === 'link-annot-placement-fix' && config.linkAutoPlacement !== true) {
+    return `${LINK_FIX_DECLINED_MARKER}: the tenant's linkAutoPlacement ${LINK_AUTO_SWITCH_OFF}`;
+  }
+  if (suggestionType === 'link-missing-annotation-fix' && config.linkAutoUri !== true) {
+    return `${LINK_FIX_DECLINED_MARKER}: the tenant's linkAutoUri ${LINK_AUTO_SWITCH_OFF}`;
+  }
+  return null;
+}
+
+const LINK_AUTO_SWITCH_OFF = 'switch is now off';
+
+/**
+ * A switch-off decline is recorded without its issue fingerprint, so the
+ * next analysis re-derives the row's status (resolveSuggestionStatus)
+ * instead of keeping the decline once the switch is back on.
+ */
+export function isLinkAutoSwitchOffDecline(reason: string | undefined | null): boolean {
+  return isLinkFixDeclined(reason ?? undefined) && (reason ?? '').endsWith(LINK_AUTO_SWITCH_OFF);
+}
+
+/**
+ * Deterministic link fixes carry no `value` (the fix is re-derived from the
+ * audit's issue data); for these an absent value on both sides counts as
+ * unchanged, so a terminal status (a deliberate decline) is kept while the
+ * finding is the same instead of being reset to pending every analysis.
+ */
+const VALUELESS_SUGGESTION_TYPES = new Set(['link-annot-placement-fix', 'link-missing-annotation-fix']);
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
 /**
@@ -1079,11 +1116,13 @@ export function resolveSuggestionStatus(
     return { status: defaultStatus, appliedButUnresolved: false, findingUnchanged: false, reviewCompleted: false };
   }
 
+  const sameValue = VALUELESS_SUGGESTION_TYPES.has(suggestion.suggestionType)
+    ? existing.value == null && suggestion.value == null
+    : existing.value != null && existing.value === suggestion.value;
   const unchanged =
     existing.issueFingerprint === issueFingerprint &&
     existing.suggestionType === suggestion.suggestionType &&
-    existing.value != null &&
-    existing.value === suggestion.value;
+    sameValue;
 
   if (!unchanged) return { status: defaultStatus, appliedButUnresolved: false, findingUnchanged: false, reviewCompleted: false };
 
@@ -7587,6 +7626,12 @@ class AiAnalysisService {
     }
   }
 
+  /** linkAutoSwitchOffReason against the tenant's switches as they are now. */
+  async linkAutoSwitchOffReasonNow(tenantId: string | null | undefined, suggestionType: string): Promise<string | null> {
+    if (suggestionType !== 'link-annot-placement-fix' && suggestionType !== 'link-missing-annotation-fix') return null;
+    return linkAutoSwitchOffReason(tenantId ? await this.getTenantConfig(tenantId) : {}, suggestionType);
+  }
+
   private async getTenantConfig(tenantId: string): Promise<Partial<AiRemediationConfig>> {
     try {
       const tenant = await prisma.tenant.findUnique({
@@ -7764,6 +7809,8 @@ class AiAnalysisService {
     applyEventLoopDelay.enable();
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) throw AppError.notFound('Job not found');
+    // The automatic link switches as they are now (linkAutoSwitchOffReason).
+    const linkSwitchesNow = job.tenantId ? await this.getTenantConfig(job.tenantId) : {};
 
     const statusFilter = options.includePending
       ? { in: ['approved', 'pending'] as string[] }
@@ -8749,7 +8796,8 @@ class AiAnalysisService {
             pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
           }
         } else if (suggestionType === 'link-annot-placement-fix') {
-          const r = pdfStructureWriterService.fixLinkAnnotPlacement(doc, originalIssue);
+          const off = linkAutoSwitchOffReason(linkSwitchesNow, suggestionType);
+          const r = off ? { success: false, after: 'unknown', error: off } : pdfStructureWriterService.fixLinkAnnotPlacement(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
           // A splice placement rewrites the page content stream, the same
           // as link-missing-annotation-fix below.
@@ -8757,7 +8805,8 @@ class AiAnalysisService {
             pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
           }
         } else if (suggestionType === 'link-missing-annotation-fix') {
-          const r = pdfStructureWriterService.fixLinkMissingAnnotation(doc, originalIssue);
+          const off = linkAutoSwitchOffReason(linkSwitchesNow, suggestionType);
+          const r = off ? { success: false, after: 'unknown', error: off } : pdfStructureWriterService.fixLinkMissingAnnotation(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
           // Rewrites the page's own content stream (splices in a /Link
           // span + reattaches the remainder under a fresh MCID) and adds
@@ -8958,7 +9007,10 @@ class AiAnalysisService {
           declinedExistingContentIssueIds.add(issueId);
           await prisma.aiAnalysis.update({
             where: { jobId_issueId: { jobId, issueId } },
-            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date() },
+            data: {
+              status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date(),
+              ...(isLinkAutoSwitchOffDecline(modification.error) && { issueFingerprint: null }),
+            },
           });
         } else {
           failed++;

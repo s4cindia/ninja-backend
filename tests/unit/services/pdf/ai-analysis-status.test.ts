@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS } from '../../../../src/services/pdf/ai-analysis.service';
+import { resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
 
 const FP = 'MATTERHORN-13-001:img_p150_0_Im0';
 
@@ -497,5 +497,36 @@ describe('buildIssueFingerprint', () => {
   it('gives the same contrast issue the same fingerprint on repeat calls', () => {
     const issue = { code: 'COLOR-CONTRAST', element: undefined, pageNumber: 3, boundingBox: box(100, 450) };
     expect(buildIssueFingerprint(issue)).toBe(buildIssueFingerprint({ ...issue }));
+  });
+});
+
+describe('deterministic link fixes (no value)', () => {
+  const FP_L = 'fp-link';
+  it('keeps a decline terminal while the finding is unchanged, though neither side has a value', () => {
+    const existing = { status: NOT_APPLICABLE_STATUS, suggestionType: 'link-annot-placement-fix', value: null, issueFingerprint: FP_L };
+    const r = resolveSuggestionStatus(existing, { suggestionType: 'link-annot-placement-fix', value: undefined }, FP_L, 'apply-to-pdf');
+    expect(r.status).toBe(NOT_APPLICABLE_STATUS);
+    expect(r.findingUnchanged).toBe(true);
+  });
+
+  it('a decline recorded without its fingerprint (switch turned off) is re-derived', () => {
+    const existing = { status: NOT_APPLICABLE_STATUS, suggestionType: 'link-annot-placement-fix', value: null, issueFingerprint: null };
+    expect(resolveSuggestionStatus(existing, { suggestionType: 'link-annot-placement-fix', value: undefined }, FP_L, 'apply-to-pdf').status).toBe('pending');
+  });
+
+  it('other value-less types still reset', () => {
+    const existing = { status: 'failed', suggestionType: 'heading-fix', value: null, issueFingerprint: FP_L };
+    expect(resolveSuggestionStatus(existing, { suggestionType: 'heading-fix', value: undefined }, FP_L, 'apply-to-pdf').status).toBe('pending');
+  });
+});
+
+describe('linkAutoSwitchOffReason', () => {
+  it('declines a stored link fix whose tenant switch is off now, each type on its own switch', () => {
+    const off = linkAutoSwitchOffReason({ linkAutoUri: true, linkAutoPlacement: false }, 'link-annot-placement-fix');
+    expect(isLinkAutoSwitchOffDecline(off)).toBe(true);
+    expect(linkAutoSwitchOffReason({ linkAutoUri: true, linkAutoPlacement: false }, 'link-missing-annotation-fix')).toBeNull();
+    expect(isLinkAutoSwitchOffDecline(linkAutoSwitchOffReason({}, 'link-missing-annotation-fix'))).toBe(true);
+    expect(linkAutoSwitchOffReason({}, 'heading-fix')).toBeNull();
+    expect(isLinkAutoSwitchOffDecline('Link fix declined, left as guidance: text moved')).toBe(false);
   });
 });

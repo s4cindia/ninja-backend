@@ -266,15 +266,21 @@ class PdfLinkCompletenessValidator {
    * over a printed address the matcher reads as complete ('auto'), and its
    * URI is a different address. Reported only; the URI is never changed
    * (the publisher's link may be the right one -- a typo in print is as
-   * likely as one in the link). Scheme, a trailing slash and trailing
-   * sentence punctuation are ignored when comparing.
+   * likely as one in the link). Scheme, a leading www., host case, a
+   * trailing slash and trailing sentence punctuation are ignored when
+   * comparing; path and query case count (they can name different
+   * resources), except for a DOI, whose names are case-insensitive.
    */
   private uriDiffersFromText(c: UriCandidate, link: PdfLink): ((page: number, w: number, h: number, n: number) => AuditIssue) | null {
     if (c.confidence !== 'auto' || !link.url) return null;
     const norm = (u: string): string => {
       let x = u;
       try { x = decodeURI(u); } catch { /* keep as is */ }
-      return x.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/[.,;:]+$/, '').replace(/\/$/, '').toLowerCase();
+      x = x.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/[.,;:]+$/, '').replace(/\/$/, '');
+      const cut = x.search(/[/?#]/);
+      const host = (cut === -1 ? x : x.slice(0, cut)).toLowerCase();
+      const rest = cut === -1 ? '' : x.slice(cut);
+      return host + (/^(dx\.)?doi\.org$/.test(host) ? rest.toLowerCase() : rest);
     };
     if (norm(link.url) === norm(c.url)) return null;
     const linkUrl = link.url;

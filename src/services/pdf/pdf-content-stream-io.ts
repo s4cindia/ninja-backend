@@ -392,6 +392,26 @@ export function mcidHasImageOrVectorContent(content: string, mcid: number): bool
  *  more than a whitespace/pattern check on the result should extract
  *  their own copy with a real PDF string decoder). Empty string if the
  *  MCID has no span or no direct text-show operator at all. */
+/**
+ * A fingerprint of each MCID's marked-content span (its raw bytes, BDC to
+ * EMC), or null for an MCID with no span. The audit stores it with a
+ * whole-MCID link placement plan; the fixer recomputes it and declines when
+ * a span changed in between (an earlier fix cut text out of it), so a
+ * stale plan never moves text it was not made for.
+ */
+export function mcidSpanFingerprints(content: string, mcids: number[]): Array<string | null> {
+  return mcids.map((m) => {
+    const span = findMcidContentSpan(content, m);
+    if (!span) return null;
+    let h = 0x811c9dc5;
+    for (let i = span.start; i < span.end; i++) {
+      h ^= content.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return `${span.end - span.start}:${h.toString(16)}`;
+  });
+}
+
 export function extractMcidText(content: string, mcid: number): string {
   const span = findMcidContentSpan(content, mcid);
   if (!span) return '';

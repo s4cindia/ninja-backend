@@ -110,7 +110,7 @@ export interface AuditIssue {
    * can move the Link element there (see links/link-placement.ts).
    */
   linkPlacementData?:
-    | { mode: 'whole-mcid'; mcids: number[]; chars?: number[] }
+    | { mode: 'whole-mcid'; mcids: number[]; chars?: number[]; spanFingerprints?: Array<string | null> }
     | { mode: 'splice'; fragments: Array<{ text: string; mcid: number; ordinal: number; occurrences: number }> }
     | { mode: 'decline'; reason: string };
   /**

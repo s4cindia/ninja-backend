@@ -63,6 +63,7 @@ vi.mock('../../../src/services/pdf/pdf-parser.service', () => ({
 }));
 vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   aiAnalysisService: {
+    linkAutoSwitchOffReasonNow: vi.fn().mockResolvedValue(null),
     recordApplyFailure: vi.fn().mockResolvedValue(undefined),
   },
   CONTRAST_CODES: new Set(),
@@ -72,6 +73,7 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   isFontToUnicodeExtendNoOp: (reason: string | undefined) => reason?.includes('no font had a /ToUnicode CMap needing extension') ?? false,
   FONT_TOUNICODE_EXTEND_NO_OP_MARKER: 'no font had a /ToUnicode CMap needing extension',
   PUBLISHER_OUTLINE_KEPT_REASON: "The publisher's own outline is kept (declining to overwrite automatically)",
+  isLinkAutoSwitchOffDecline: () => false,
 }));
 
 const { structResult } = vi.hoisted(() => ({
@@ -93,6 +95,7 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     fixArtifactActualTextSibling: vi.fn().mockReturnValue(structResult),
     fixActualTextMissingMcid: vi.fn().mockReturnValue(structResult),
     fixLinkMissingAnnotation: vi.fn().mockReturnValue(structResult),
+    fixLinkAnnotPlacement: vi.fn().mockReturnValue(structResult),
     fixTocEntryLink: vi.fn().mockReturnValue(structResult),
     fixCitationLink: vi.fn().mockReturnValue(structResult),
     retagPlacedPdfAsFigure: vi.fn().mockReturnValue(structResult),
@@ -106,6 +109,7 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     isPublisherOutline: vi.fn().mockReturnValue(false),
     generateBookmarksFromHeadings: vi.fn().mockResolvedValue({ generated: 3 }),
   },
+  isLinkFixDeclined: (e: string | undefined) => e?.startsWith('Link fix declined, left as guidance') ?? false,
 }));
 vi.mock('../../../src/services/pdf/heading-plan-store', () => ({
   getHeadingPlan: vi.fn().mockResolvedValue({ sourceHasOutline: true }),
@@ -121,6 +125,7 @@ import { pdfStructureWriterService } from '../../../src/services/pdf/pdf-structu
 import { pdfModifierService } from '../../../src/services/pdf/pdf-modifier.service';
 import { fontToUnicodeService } from '../../../src/services/pdf/font-tounicode.service';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
+import { aiAnalysisService } from '../../../src/services/pdf/ai-analysis.service';
 
 function makeRes(): Response {
   const res: any = {};
@@ -175,6 +180,7 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
     ['artifact-actualtext-fix', 'fixArtifactActualTextSibling'],
     ['actualtext-missing-mcid-fix', 'fixActualTextMissingMcid'],
     ['link-missing-annotation-fix', 'fixLinkMissingAnnotation'],
+    ['link-annot-placement-fix', 'fixLinkAnnotPlacement'],
     ['toc-link-fix', 'fixTocEntryLink'],
     ['citation-link-fix', 'fixCitationLink'],
     ['placedpdf-retag-fix', 'retagPlacedPdfAsFigure'],
@@ -189,6 +195,20 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
         data: expect.objectContaining({ modification: { success: true, description: 'after', error: undefined } }),
       })
     );
+  });
+
+  it.each([
+    ['link-missing-annotation-fix', 'fixLinkMissingAnnotation', 'linkAutoUri'],
+    ['link-annot-placement-fix', 'fixLinkAnnotPlacement', 'linkAutoPlacement'],
+  ] as const)('declines a stored %s as not-applicable, without writing, when the tenant switch is off now', async (suggestionType, method, flag) => {
+    vi.mocked(aiAnalysisService.linkAutoSwitchOffReasonNow).mockResolvedValueOnce(`Link fix declined, left as guidance: the tenant's ${flag} switch is now off`);
+    const { next } = await run(suggestionType, null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect((pdfStructureWriterService as any)[method]).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: expect.stringContaining(`${flag} switch is now off`) }),
+    }));
   });
 
   it.each([

@@ -40,10 +40,10 @@ vi.mock('../../../../src/services/pdf/header-footer-varying-content', () => ({
 }));
 
 import prisma from '../../../../src/lib/prisma';
-import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, buildIssueFingerprint } from '../../../../src/services/pdf/ai-analysis.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
-import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { fontToUnicodeService } from '../../../../src/services/pdf/font-tounicode.service';
@@ -121,6 +121,39 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
       data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: reason }),
     }));
+  });
+
+  it('applies a stored automatic link fix only while its tenant switch is still on', async () => {
+    const issues = [
+      { id: 'place-1', code: 'LINK-ANNOT-READING-ORDER', pageNumber: 1, linkAnnotRef: { annotIndex: 0, objNum: 5, gen: 0 }, linkPlacementData: { mode: 'whole-mcid', mcids: [1] } },
+      { id: 'uri-1', code: 'LINK-MISSING-ANNOTATION', pageNumber: 1, linkCompletenessData: { url: 'https://example.com/a', confidence: 'auto', fragments: [] } },
+    ];
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ ...jobRow, tenantId: 'tenant-1', output: { ...jobRow.output, auditReport: { issues } } } as any);
+    // linkAutoPlacement was turned off after the analysis; linkAutoUri is still on.
+    (prisma as unknown as { tenant: unknown }).tenant = {
+      findUnique: vi.fn().mockResolvedValue({ settings: { aiRemediation: { linkAutoUri: true, linkAutoPlacement: false } } }),
+    };
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'place-1', suggestionType: 'link-annot-placement-fix', value: null, applyMode: 'apply-to-pdf', issueFingerprint: buildIssueFingerprint(issues[0] as any) },
+      { issueId: 'uri-1', suggestionType: 'link-missing-annotation-fix', value: null, applyMode: 'apply-to-pdf', issueFingerprint: buildIssueFingerprint(issues[1] as any) },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+    vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+    vi.mocked(isLinkFixDeclined).mockImplementation((e) => e?.startsWith('Link fix declined, left as guidance') ?? false);
+    vi.mocked(pdfStructureWriterService.fixLinkMissingAnnotation).mockReturnValue({ issueId: 'uri-1', success: true, before: 'x', after: 'linked' } as any);
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+    expect(pdfStructureWriterService.fixLinkAnnotPlacement).not.toHaveBeenCalled();
+    expect(pdfStructureWriterService.fixLinkMissingAnnotation).toHaveBeenCalledTimes(1);
+    expect(result.failed).toBe(0);
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { jobId_issueId: { jobId: 'job-1', issueId: 'place-1' } },
+      data: expect.objectContaining({ status: 'not-applicable', issueFingerprint: null, lastErrorReason: expect.stringContaining('linkAutoPlacement switch is now off') }),
+    }));
+    delete (prisma as unknown as { tenant?: unknown }).tenant;
   });
 
   it('applies suggestions in deterministic page order (by issueFingerprint), regardless of the order the DB query returned them in', async () => {
@@ -1446,6 +1479,11 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
    * rather than discovered live.
    */
   it('dispatches a link-missing-annotation-fix suggestion (no value, rule-based) to fixLinkMissingAnnotation', async () => {
+    // Applied only while the tenant's linkAutoUri switch is on (linkAutoSwitchOffReason).
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ ...jobRow, tenantId: 'tenant-1' } as any);
+    (prisma as unknown as { tenant: unknown }).tenant = {
+      findUnique: vi.fn().mockResolvedValue({ settings: { aiRemediation: { linkAutoUri: true } } }),
+    };
     vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
       { issueId: 'link-missing-1', suggestionType: 'link-missing-annotation-fix' },
     ] as any);
@@ -1463,7 +1501,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
     expect(pdfStructureWriterService.fixLinkMissingAnnotation).toHaveBeenCalled();
     expect(result.applied).toBe(1);
-    expect(result.failed).toBe(0);
+    expect(result.failed).toBe(0);    delete (prisma as unknown as { tenant?: unknown }).tenant;
   });
 
   /**

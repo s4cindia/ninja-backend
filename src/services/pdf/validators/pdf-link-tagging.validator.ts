@@ -31,6 +31,7 @@ import { PdfParseResult } from '../pdf-comprehensive-parser.service';
 import { logger } from '../../../lib/logger';
 import { buildPageText, type PdfjsContentItem } from '../links/page-lines';
 import { planLinkPlacement } from '../links/link-placement';
+import { decodePageContent, mcidSpanFingerprints } from '../pdf-content-stream-io';
 
 const MAX_DEPTH = 200;
 const MAX_ROLEMAP_HOPS = 10;
@@ -64,7 +65,7 @@ class PdfLinkTaggingValidator {
       return { ran: false, issues: [] };
     }
     const issues = this.check(doc, parsed);
-    await this.attachPlacementPlans(issues, parsed);
+    await this.attachPlacementPlans(issues, parsed, doc);
     logger.info(`[PdfLinkTaggingValidator] Found ${issues.length} link tagging issue(s)`);
     return { ran: true, issues };
   }
@@ -76,7 +77,7 @@ class PdfLinkTaggingValidator {
    * that has such an issue. A page that fails leaves its issues without a
    * plan (guidance only); it never fails the audit.
    */
-  private async attachPlacementPlans(issues: AuditIssue[], parsed: PdfParseResult): Promise<void> {
+  private async attachPlacementPlans(issues: AuditIssue[], parsed: PdfParseResult, doc: PDFDocument): Promise<void> {
     const pdfjsDoc = parsed.parsedPdf?.pdfjsDoc;
     if (!pdfjsDoc) return;
     const byPage = new Map<number, AuditIssue[]>();
@@ -91,9 +92,16 @@ class PdfLinkTaggingValidator {
         const viewport = page.getViewport({ scale: 1 });
         const content = await page.getTextContent({ includeMarkedContent: true });
         const text = buildPageText(content.items as PdfjsContentItem[], viewport.width);
+        let streamText: string | null | undefined;
         for (const issue of pageIssues) {
           const b = issue.boundingBox!;
-          issue.linkPlacementData = planLinkPlacement(text, [b.x, b.pageHeight - b.y - b.height, b.x + b.width, b.pageHeight - b.y]);
+          const plan = planLinkPlacement(text, [b.x, b.pageHeight - b.y - b.height, b.x + b.width, b.pageHeight - b.y]);
+          // The fixer declines a whole-MCID plan whose spans changed since.
+          if (plan.mode === 'whole-mcid') {
+            if (streamText === undefined) streamText = decodePageContent(doc, pageNumber);
+            if (streamText) plan.spanFingerprints = mcidSpanFingerprints(streamText, plan.mcids);
+          }
+          issue.linkPlacementData = plan;
         }
       } catch (err) {
         logger.warn(`[PdfLinkTaggingValidator] Placement plan failed on page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);

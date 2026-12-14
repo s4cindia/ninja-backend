@@ -6,7 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { buildPageText, type PdfjsContentItem } from '../../../../../src/services/pdf/links/page-lines';
 import { findUriCandidates, checkDoiJoin, extendBalancedParens } from '../../../../../src/services/pdf/links/uri-candidates';
-import { planLinkPlacement } from '../../../../../src/services/pdf/links/link-placement';
+import { planLinkPlacement, stripUnpairedEdgePunctuation } from '../../../../../src/services/pdf/links/link-placement';
 
 const FS = 10;
 const CHAR_W = 5; // fixed advance per character, so offsets map to x exactly
@@ -129,5 +129,26 @@ describe('planLinkPlacement', () => {
 
   it('declines when there is no text under the annotation', () => {
     expect(planLinkPlacement(onePage([urlLine]), [400, 100, 450, 110]).mode).toBe('decline');
+  });
+});
+
+describe('second review round', () => {
+  it('a narrow gutter (under three font sizes) still splits two columns', () => {
+    const items: PdfjsContentItem[] = [];
+    for (let i = 0; i < 12; i++) {
+      items.push({ str: 'L'.repeat(50), transform: [FS, 0, 0, FS, 40, 700 - i * 14], width: 250 });
+      items.push({ str: 'R'.repeat(50), transform: [FS, 0, 0, FS, 310, 700 - i * 14], width: 250 });
+    }
+    const page = buildPageText(mc(0, ...items), 600);
+    expect(page.lines).toHaveLength(24);
+    expect(page.lines.every((l) => !/L/.test(l.text) || !/R/.test(l.text))).toBe(true);
+    expect(page.lines.filter((l) => l.column === 1)).toHaveLength(12);
+  });
+
+  it('a placement fragment keeps a bracket that is paired inside the label', () => {
+    expect(stripUnpairedEdgePunctuation('API(v2)')).toBe('API(v2)');
+    expect(stripUnpairedEdgePunctuation('(see example.com/x).')).toBe('(see example.com/x)');
+    expect(stripUnpairedEdgePunctuation('[Table 2],')).toBe('[Table 2]');
+    expect(stripUnpairedEdgePunctuation('example.com/x)')).toBe('example.com/x');
   });
 });
