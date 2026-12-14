@@ -101,6 +101,31 @@ describe('findTocRowForAnnotation -- continuation line match', () => {
     const annot = doc.context.lookup(annots.get(0), PDFDict);
     expect(annot.get(PDFName.of('A'))).toBeUndefined();
   });
+
+  it('declines when some other span under the SAME rect belongs to no closed row at all, even though another span in the rect does', async () => {
+    // Row 0 (mcids [0,1,2]: two-line wrapped title "Foo"/"Title" plus its
+    // own label "20") owns the continuation line at y=700. A fourth span at
+    // the SAME y, "Stray", sits after row 0's own label closes it, so it
+    // never becomes part of any row's mcids (no further label ever closes
+    // it) -- it's unowned. A rect wide enough to cover both the owned
+    // continuation span and the unowned stray span -- but not row 0's own
+    // label, so exact-match can't resolve this first -- must not resolve
+    // via row 0 just because ONE of its spans happens to match; the unowned
+    // span is itself evidence this rect's content isn't fully understood.
+    const content =
+      span(0, 100, 700, 'Foo') + span(1, 100, 690, 'Title') + span(2, 550, 690, '20') + span(3, 300, 700, 'Stray');
+    const doc = await buildDoc({
+      content,
+      annotRect: [90, 695, 350, 708], // covers (100,700) and (300,700); excludes the label at (550,690)
+      pageLabels: { start: 0, firstNum: 19 },
+    });
+
+    const result = await pdfStructureWriterService.fixDeadLinkRetarget(doc, deadLinkIssue(1, 0));
+    expect(result.success).toBe(false);
+    const annots = doc.context.lookup(doc.getPage(0).node.get(PDFName.of('Annots')), PDFArray);
+    const annot = doc.context.lookup(annots.get(0), PDFDict);
+    expect(annot.get(PDFName.of('A'))).toBeUndefined();
+  });
 });
 
 describe('findTocRowForAnnotation -- exact match nearest-candidate tie-break', () => {
@@ -147,6 +172,22 @@ describe('findTocRowForAnnotation -- same-line proximity match', () => {
     const doc = await buildDoc({
       content: twoRowContent,
       annotRect: [300, 685, 400, 695], // centered at y=690 -- exactly 10pt from both rows (tolerance = half of the 20pt gap)
+      pageLabels: { start: 0, firstNum: 9 },
+    });
+
+    const result = await pdfStructureWriterService.fixDeadLinkRetarget(doc, deadLinkIssue(1, 0));
+    expect(result.success).toBe(false);
+  });
+
+  it('declines a same-Y annotation that sits nowhere near the matched row\'s own horizontal extent (e.g. a running head or margin note at the same height)', async () => {
+    // Same two rows as above, but the rect sits far to the right of BOTH
+    // rows' own content (title spans at x=100, labels at x=550) -- still
+    // the single closest row in Y (exactly on row 0's own line, nowhere
+    // near row 1's), but nothing about this rect actually relates to that
+    // row's printed line. Y-proximity alone used to be enough to match it.
+    const doc = await buildDoc({
+      content: twoRowContent,
+      annotRect: [700, 695, 800, 705], // same y-band as row 0 (y=700), far outside its x-range [100,550]
       pageLabels: { start: 0, firstNum: 9 },
     });
 

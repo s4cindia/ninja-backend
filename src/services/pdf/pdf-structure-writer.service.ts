@@ -12922,6 +12922,28 @@ export class PdfStructureWriterService {
    *    one hold ordinary paragraph text, not a Contents listing, and a
    *    handful of its own leftover GoToR annotations land there too),
    *    declines rather than guessing.
+   *
+   *    MCID-ownership / leading content: TocRowCandidate.mcids' own doc
+   *    comment documents that row #1 of a page can carry a LEADING prefix
+   *    (the page's own heading, swept in because nothing closed a row
+   *    before it) ahead of that row's real content. In principle a stray
+   *    annotation sitting over that heading's own span could misattribute
+   *    via this same ownership check. Measured directly against this
+   *    corpus rather than assumed away: every one of the real continuation
+   *    matches found (including the single largest span-to-label gap seen,
+   *    far bigger than an ordinary line height) independently checks out
+   *    correct against position-based ground truth, and neither the gap
+   *    between a span and its row's label nor the span's own font size
+   *    (checked as a possible "this looks like a different kind of text"
+   *    signal) separates a genuine multi-line wrapped title from this
+   *    theoretical leading-content case -- there's no real occurrence here
+   *    to fix, and any heuristic narrow enough to guard against the
+   *    theoretical case would also decline real wrapped titles that
+   *    legitimately span just as wide a gap. Left as syntax rather than
+   *    sole arbiter: resolveTocRowDestination's own label/PageLabels cross-
+   *    check, and fixDeadLinkRetarget's own offset cross-check when an
+   *    offset signal exists, both still have to independently agree before
+   *    any retarget this strategy finds is actually applied.
    * 3. Same-line proximity: nothing extractable sits under the rect at all
    *    (no span's origin falls inside it) -- confirmed real causes: an
    *    untagged dot-leader run (routinely emitted with no enclosing marked
@@ -12969,7 +12991,15 @@ export class PdfStructureWriterService {
       const owningRows = new Set<TocRowCandidate>();
       for (const s of spansInRect) {
         const owner = rows.find((r) => r.mcids.includes(s.mcid));
-        if (owner) owningRows.add(owner);
+        // A span inside the rect that traces back to NO closed row at all is
+        // itself ambiguous evidence -- some other span in this SAME rect
+        // tracing to a real row doesn't make the unowned one go away, so
+        // this must decline rather than silently ignore it (confirmed real:
+        // every actual case measured on this corpus has every in-rect span
+        // owned, so this never fires there today -- it's a safety net for a
+        // shape that hasn't happened yet, not a guessed-away one).
+        if (!owner) return null;
+        owningRows.add(owner);
       }
       return owningRows.size === 1 ? [...owningRows][0] : null;
     }
@@ -12984,7 +13014,20 @@ export class PdfStructureWriterService {
         const tolerance = medianGap / 2;
         const rectCenterY = (lly + ury) / 2;
         const nearby = rows.filter((r) => Math.abs(r.labelOriginY - rectCenterY) <= tolerance);
-        if (nearby.length === 1) return nearby[0];
+        if (nearby.length === 1) {
+          const row = nearby[0];
+          // Y-proximity alone can't tell this row's own real line apart from
+          // an unrelated block that happens to sit at the same height (a
+          // running head, a footnote, a second column) -- also require the
+          // rect to overlap this row's own real horizontal extent (every
+          // span belonging to its own tracked mcids, title through label),
+          // not a guessed width.
+          const rowSpans = spans.filter((s) => row.mcids.includes(s.mcid));
+          if (rowSpans.length === 0) return null;
+          const rowMinX = Math.min(...rowSpans.map((s) => s.originX));
+          const rowMaxX = Math.max(...rowSpans.map((s) => s.originX));
+          if (urx >= rowMinX - MARGIN && llx <= rowMaxX + MARGIN) return row;
+        }
       }
     }
 
