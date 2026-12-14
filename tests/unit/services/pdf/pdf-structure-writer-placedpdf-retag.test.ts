@@ -338,4 +338,96 @@ describe('retagPlacedPdfAsFigure', () => {
     expect(pageArr.size()).toBe(6);
     expect((pageArr.get(5) as PDFRef).toString()).toBe(figureRef.toString());
   });
+
+  // allocateNextMcidForPage's own cross-check: getPageParentTreeArraySize
+  // alone can UNDERcount too, not just overcount -- the converse risk to
+  // the padded-array test above.
+  describe('allocateNextMcidForPage cross-check (via retagPlacedPdfAsFigure)', () => {
+    it('declines when the content stream already has a real MCID at or above the ParentTree array\'s current size (orphaned marked content)', async () => {
+      // Array is only 2 entries long ([leftRef, rightRef]), but the content
+      // stream already has a real, literal "/MCID 5" span the array never
+      // registered -- allocating MCID 2 (the array's own count) here would
+      // silently collide with nothing yet, but would leave MCID 5's own
+      // span still orphaned AND risk a future allocation landing on 5
+      // itself. Must decline rather than guess.
+      const content =
+        `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+        PLACED_ART +
+        `/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n` +
+        `/P <</MCID 5 >>BDC\n(Orphaned)Tj\nEMC\n`;
+      const { doc } = await buildDoc(content);
+
+      const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/Orphaned marked content on page 1/);
+      // Nothing mutated -- the throw happens before any content/struct edit.
+      expect(decodePageContent(doc, 1)).toBe(content);
+    });
+
+    it('allocates at the real ParentTree array size when it is longer than the content-stream scan implies (no orphan, just unwritten slots)', async () => {
+      const content =
+        `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+        PLACED_ART +
+        `/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n`;
+      const { doc, leftRef, rightRef } = await buildDoc(content);
+      const structTreeRootRef = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
+      // Length 4, not 2 -- mirrors a real Form-XObject-shared-MCID-space
+      // page: slots 2/3 are claimed by content the array knows about but
+      // this page's own content stream never writes a literal MCID token
+      // for.
+      setFlatParentTree(doc, structTreeRootRef, [leftRef, rightRef, leftRef, leftRef]);
+
+      const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+      expect(result.success).toBe(true);
+      const fixedContent = decodePageContent(doc, 1)!;
+      // MCID 4 (the array's real length), not 2 (what a content-stream
+      // scan of MCIDs 0/1 would have computed).
+      expect(fixedContent).toContain('/Figure <</MCID 4>> BDC');
+    });
+
+    it('allocates normally when the array size and content-scan-max agree exactly (no false decline)', async () => {
+      // The ordinary, non-padded shape every other happy-path test in this
+      // file already uses: array length 2, content's own real MCIDs {0, 1}
+      // -- contentMax (2) equals arraySize (2) exactly. Must NOT be treated
+      // as a conflict.
+      const content =
+        `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+        PLACED_ART +
+        `/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n`;
+      const { doc } = await buildDoc(content);
+
+      const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+      expect(result.success).toBe(true);
+      const fixedContent = decodePageContent(doc, 1)!;
+      expect(fixedContent).toContain('/Figure <</MCID 2>> BDC');
+    });
+
+    it('declines when the content stream already contains a real MCID exactly equal to the array size (an orphan sitting exactly in the next slot)', async () => {
+      // Array length 2 (the default/ordinary shape), but the content
+      // stream already has a real, literal "/MCID 2" span -- MCID 2 is
+      // exactly the value allocateNextMcidForPage would otherwise hand out
+      // as "the next slot" (arraySize). Allocating it would duplicate an
+      // MCID the content stream already uses. contentNextMcid here is 3
+      // (one past the real max of 2), which is > arraySize (2), so this
+      // must decline -- the sharpest version of the orphan case, where the
+      // collision would land exactly on the boundary rather than a few
+      // slots past it.
+      const content =
+        `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+        PLACED_ART +
+        `/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n` +
+        `/P <</MCID 2 >>BDC\n(Orphaned)Tj\nEMC\n`;
+      const { doc } = await buildDoc(content);
+
+      const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/Orphaned marked content on page 1/);
+      // Nothing mutated -- the throw happens before any content/struct edit.
+      expect(decodePageContent(doc, 1)).toBe(content);
+    });
+  });
 });

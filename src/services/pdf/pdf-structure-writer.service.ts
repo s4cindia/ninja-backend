@@ -6409,6 +6409,45 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * getPageParentTreeArraySize's own count is the real append floor
+   * extendParentTree enforces, but trusting it alone has a converse risk:
+   * it undercounts if the page's own content stream already carries a
+   * real "/MCID n" BDC span orphaned from the /ParentTree array (never
+   * registered there), or if the page has no /ParentTree entry at all yet
+   * (getPageParentTreeArraySize then returns 0, matching a brand-new
+   * page -- but not a page whose content stream already has real MCIDs
+   * with no tree entry to match). Either way, allocating the tree's own
+   * count as the next MCID would silently collide with/duplicate an MCID
+   * the content stream already uses -- worse than the original bug
+   * (which failed loudly via extendParentTree's contiguity guard instead
+   * of corrupting the tree). Cross-checks both counts and declines rather
+   * than guessing when they disagree.
+   *
+   * contentMax is one PAST the content stream's own highest real MCID
+   * (0 when it has none), so contentMax === arraySize is the normal,
+   * non-orphaned case -- both sides agree on the next free slot. Only
+   * contentMax > arraySize means the content stream references a real
+   * MCID at or beyond what the array accounts for.
+   */
+  private allocateNextMcidForPage(doc: PDFDocument, pageNumber: number): number {
+    const arraySize = this.getPageParentTreeArraySize(doc, pageNumber);
+    const contentMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
+    // One PAST the content stream's own highest real MCID (0 when it has
+    // none) -- i.e. the next MCID number the content stream itself hasn't
+    // used yet, not the highest MCID it has used. contentNextMcid ===
+    // arraySize is therefore the normal, non-orphaned case: both sides
+    // agree on which number is next and free. Only contentNextMcid >
+    // arraySize means the content stream already contains a real MCID at
+    // or beyond what the array accounts for (an orphan sitting in or past
+    // the array's own next slot).
+    const contentNextMcid = contentMcids.size > 0 ? Math.max(...contentMcids) + 1 : 0;
+    if (contentNextMcid > arraySize) {
+      throw new Error(`Orphaned marked content on page ${pageNumber}; next MCID can't be allocated safely`);
+    }
+    return arraySize;
+  }
+
+  /**
    * Recursively walks a hierarchical /ParentTree number-tree node's /Kids
    * chain (PDF32000 7.9.7 -- arbitrary depth is legal; a node has /Kids
    * XOR /Nums, never both) to the leaf whose /Limits range covers pageKey,
@@ -8089,12 +8128,13 @@ export class PdfStructureWriterService {
       anchorBefore: boolean;
     }
 
-    // getPageParentTreeArraySize's own doc comment explains why this,
-    // not a content-stream MCID scan, is the real floor extendParentTree
-    // enforces -- can throw if no /ParentTree leaf covers this page yet.
+    // allocateNextMcidForPage's own doc comment explains why this, not a
+    // bare content-stream MCID scan, is the real floor extendParentTree
+    // enforces -- can throw if the array and content stream disagree, or
+    // if no /ParentTree leaf covers this page yet.
     let nextMcid: number;
     try {
-      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
     } catch (err) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
     }
@@ -8277,7 +8317,7 @@ export class PdfStructureWriterService {
 
     let nextMcid: number;
     try {
-      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
     } catch (err) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
     }
@@ -8470,7 +8510,7 @@ export class PdfStructureWriterService {
 
     let nextMcid: number;
     try {
-      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
@@ -8998,7 +9038,7 @@ export class PdfStructureWriterService {
 
     let nextMcid: number;
     try {
-      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
@@ -9262,7 +9302,7 @@ export class PdfStructureWriterService {
 
     let nextMcid: number;
     try {
-      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
     } catch (err) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
     }
@@ -12147,7 +12187,7 @@ export class PdfStructureWriterService {
     const resolveGlyphText = this.buildGlyphTextResolver(doc, pageNumber);
     let nextMcid: number;
     try {
-      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
@@ -13397,7 +13437,7 @@ export class PdfStructureWriterService {
     const run: UrlOperatorRun = { start: enclosing.contentStart, end: enclosing.closeOpStart, matchedText: label };
     let nextMcid: number;
     try {
-      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
