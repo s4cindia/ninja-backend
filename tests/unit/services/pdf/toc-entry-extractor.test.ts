@@ -198,6 +198,68 @@ describe('extractTocRowCandidates', () => {
     expect(extractTocRowCandidates('q /GS0 gs Q')).toEqual([]);
   });
 
+  // Real, confirmed shape: some Contents rows bundle their own title, dot
+  // leaders, AND trailing label into ONE marked-content span with no
+  // internal MCID break at all -- a span whose FULL text never matches
+  // LABEL_RE on its own. Getting this wrong has a real, confirmed cost, not
+  // a cosmetic one: left unrecognized, the span never closes a row, so
+  // every span since the previous real label gets silently swept into
+  // whichever row's label is next recognized, and THAT row's own mcids
+  // then spuriously absorb every swallowed entry's MCIDs too.
+  it('closes a row from a single span bundling title, dot leaders, and the trailing label together', () => {
+    const content =
+      '/P <</MCID 0>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 48 600 Tm\n' +
+      '(Some Entry Title ..................... 42) Tj\nET EMC\n';
+    const rows = extractTocRowCandidates(content);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].label).toBe('42');
+    expect(rows[0].titleText).toBe('Some Entry Title');
+    expect(rows[0].labelMcid).toBe(0);
+    expect(rows[0].mcids).toEqual([0]);
+  });
+
+  it('closes a row from a single bundled span ending in a roman numeral label too', () => {
+    const content =
+      '/P <</MCID 0>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 48 600 Tm\n' +
+      '(Preface ..................... xi) Tj\nET EMC\n';
+    const rows = extractTocRowCandidates(content);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].label).toBe('xi');
+    expect(rows[0].titleText).toBe('Preface');
+  });
+
+  // The real bug shape this fixes: several consecutive bundled-span entries
+  // followed by one entry using the ordinary separate-label-span shape --
+  // before the fix, ALL of the bundled entries silently vanished into the
+  // next (separate-span) row's own titleText and mcids instead of each
+  // closing a row of its own.
+  it('closes each of several consecutive bundled-span rows on its own, not just the one that happens to end the page', () => {
+    const content =
+      '/P <</MCID 0>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 48 700 Tm\n(Row A Title ......... 3) Tj\nET EMC\n' +
+      '/P <</MCID 1>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 48 689 Tm\n(Row B Title ......... 4) Tj\nET EMC\n' +
+      '/P <</MCID 2>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 117 678 Tm\n(Row C Title) Tj\nET EMC\n' +
+      '/P <</MCID 3>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 554 678 Tm\n(20) Tj\nET EMC\n';
+    const rows = extractTocRowCandidates(content);
+    expect(rows.map((r) => r.label)).toEqual(['3', '4', '20']);
+    expect(rows[0].titleText).toBe('Row A Title');
+    expect(rows[1].titleText).toBe('Row B Title');
+    expect(rows[2].titleText).toBe('Row C Title');
+    // The separate-label-span row's own mcids are unaffected -- it never
+    // absorbs the earlier bundled rows' MCIDs.
+    expect(rows[2].mcids).toEqual([2, 3]);
+  });
+
+  it('does not mistake an ordinary title ending in a number for a label when there are no dot leaders before it', () => {
+    const content =
+      '/P <</MCID 0>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 48 600 Tm\n' +
+      '(World War 2) Tj\nET EMC\n' +
+      '/P <</MCID 1>> BDC BT\n/T1_0 1 Tf\n10.5 0 0 10.5 554 600 Tm\n(15) Tj\nET EMC\n';
+    const rows = extractTocRowCandidates(content);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].label).toBe('15');
+    expect(rows[0].titleText).toBe('World War 2');
+  });
+
   // Real, live-confirmed shape on T1.pdf: a
   // row's own existing struct element bundles title + dot-leader + label
   // MCIDs together in its own /K (e.g. one /CFM element with /K [36,37,38]

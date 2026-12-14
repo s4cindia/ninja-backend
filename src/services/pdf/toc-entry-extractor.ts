@@ -72,6 +72,37 @@ const LABEL_RE = /^(?:[ivxlcdm]{1,8}|\d{1,4})$/i;
  *  dots, bullets, ellipsis, or whitespace) -- never a real title or label. */
 const DOT_LEADER_ONLY_RE = /^[.\s·•…]*$/;
 
+/**
+ * A trailing run of dot leaders and then a page label, inside one run --
+ * used both by extractTocRowCandidates below (a single marked-content span
+ * can bundle an entry's title, its dot leaders, AND its trailing page
+ * number together with no internal MCID break at all; confirmed real: a
+ * document's own front-matter Contents rows routinely do this while its
+ * later, numbered rows split the label into its own separate span -- see
+ * extractTocRowCandidates' own "embedded label" branch for why a span that
+ * fails LABEL_RE's bare-label-only test still needs this check before
+ * being swept into titleText) and by extractTocRowsFromLayout/
+ * titleBeforeLabel further below (the same shape, read from layout runs
+ * instead of marked-content spans).
+ */
+const LEADER_THEN_LABEL_RE = /^(.*?)\s*[.·•…]{2,}\s*((?:[ivxlcdm]{1,8}|\d{1,4}))$/i;
+
+/**
+ * The trailing page-label in an already-assembled line of text, if any --
+ * either the whole line is a bare label, or 2+ dot leaders precede it.
+ * Pattern-based only (LABEL_RE / LEADER_THEN_LABEL_RE), with no notion of
+ * MCIDs or row ownership -- for a caller that has grouped text into lines
+ * some other way (e.g. by Y-position alone) and needs the same label
+ * recognition extractTocRowCandidates uses, without its row-grouping.
+ */
+export function trailingLabelInText(text: string): string | null {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || DOT_LEADER_ONLY_RE.test(trimmed)) return null;
+  if (LABEL_RE.test(trimmed)) return trimmed;
+  const m = LEADER_THEN_LABEL_RE.exec(trimmed);
+  return m ? m[2] : null;
+}
+
 export interface TocSpan {
   mcid: number;
   text: string;
@@ -290,12 +321,28 @@ export function extractTocSpans(content: string): TocSpan[] {
 /**
  * Groups a page's bare-MCID spans (in reading order) into TOC row
  * candidates: every span whose own text is a bare page-number/roman-
- * numeral label (LABEL_RE) closes one row; everything collected since the
- * previous label (skipping pure dot-leader filler and empty spans) becomes
- * that row's own display-only title text. A label with no real title text
- * before it (e.g. a stray page number right after a page heading) is still
- * returned -- title emptiness is cosmetic, not a reason to decline the
- * link.
+ * numeral label (LABEL_RE) closes one row, OR -- a span that bundles its
+ * own title, dot leaders, AND trailing label together with no internal
+ * MCID break at all (LEADER_THEN_LABEL_RE; confirmed real: a document's
+ * own front-matter Contents rows routinely do this while its later rows
+ * split the label into its own separate span) also closes one row, using
+ * that span's own leading title fragment as this row's final title piece.
+ * Everything collected since the previous label (skipping pure dot-leader
+ * filler and empty spans) becomes that row's own display-only title text.
+ * A label with no real title text before it (e.g. a stray page number
+ * right after a page heading) is still returned -- title emptiness is
+ * cosmetic, not a reason to decline the link.
+ *
+ * Getting this wrong has a real, confirmed cost, not just a cosmetic one:
+ * a span that bundles title+label and goes unrecognized here never closes
+ * a row at all, so every span since the PREVIOUS real label -- which can
+ * be several real Contents entries' worth -- gets silently swept into
+ * whichever row's label the scan next DOES recognize. That row's own
+ * `mcids` then spuriously includes every one of those swallowed entries'
+ * MCIDs too, so findTocRowForAnnotation's own continuation step (which
+ * looks up row ownership purely by MCID membership) confidently resolves
+ * annotations meant for the swallowed entries to this unrelated row
+ * instead of correctly declining them.
  */
 export function extractTocRowCandidates(content: string): TocRowCandidate[] {
   const spans = extractTocSpans(content);
@@ -316,6 +363,24 @@ export function extractTocRowCandidates(content: string): TocRowCandidate[] {
       rows.push({
         titleText: titleParts.join(' ').trim(),
         label: text,
+        labelMcid: span.mcid,
+        labelOriginX: span.originX,
+        labelOriginY: span.originY,
+        labelFontSize: span.fontSize,
+        mcids: mcidsSinceLastLabel,
+      });
+      titleParts = [];
+      mcidsSinceLastLabel = [];
+      continue;
+    }
+
+    const embedded = LEADER_THEN_LABEL_RE.exec(text);
+    if (embedded) {
+      const titlePrefix = embedded[1].trim();
+      if (titlePrefix) titleParts.push(titlePrefix);
+      rows.push({
+        titleText: titleParts.join(' ').trim(),
+        label: embedded[2],
         labelMcid: span.mcid,
         labelOriginX: span.originX,
         labelOriginY: span.originY,
@@ -346,8 +411,6 @@ const SAME_BASELINE = 1 / 3;
 const SAME_INDENT_PT = 2;
 /** A line belongs with the next one only within normal line spacing (in font sizes); a running head sits further above. */
 const MAX_ROW_GAP = 1.8;
-/** A trailing run of dot leaders and then a page label, inside one run. */
-const LEADER_THEN_LABEL_RE = /^(.*?)\s*[.·•…]{2,}\s*((?:[ivxlcdm]{1,8}|\d{1,4}))$/i;
 
 interface LayoutLine { runs: TocLayoutRun[]; x: number; y: number; size: number }
 
