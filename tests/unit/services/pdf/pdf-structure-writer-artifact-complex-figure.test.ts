@@ -168,7 +168,7 @@ describe('fixComplexArtifactAsFigure', () => {
     expect(result.error).toContain('no usable tagged neighbor');
   });
 
-  it('rolls back every created struct element AND restores the original page bytes when extendParentTree rejects a non-contiguous ParentTree array', async () => {
+  it('uses the real ParentTree array length as the next MCID, not a content-stream scan, when the array is padded beyond the content stream\'s own MCIDs', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     page.node.set(PDFName.of('StructParents'), doc.context.obj(0));
@@ -186,16 +186,32 @@ describe('fixComplexArtifactAsFigure', () => {
 
     const structTreeRootRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [flowParentRef] }));
     doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
-    // Length 5, not 2 -- same non-contiguity trap as the sibling fixers' own rollback tests.
+    // Length 5, not 2 -- mirrors a real Form-XObject-shared-MCID-space page;
+    // same padding shape as the sibling fixers' own equivalent regression tests.
     setFlatParentTree(doc, structTreeRootRef, [leftRef, rightRef, leftRef, leftRef, leftRef]);
 
     const result = pdfStructureWriterService.fixComplexArtifactAsFigure(doc, issueForPage(1), JSON.stringify([signatureOf(content)]));
 
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
     const kids = kidsOf(doc, flowParentRef).filter((k): k is PDFRef => k instanceof PDFRef);
-    expect(kids).toHaveLength(2);
+    expect(kids).toHaveLength(3);
     expect(kids[0].objectNumber).toBe(leftRef.objectNumber);
-    expect(kids[1].objectNumber).toBe(rightRef.objectNumber);
-    expect(decodePageContent(doc, 1)).toBe(content);
+    expect(kids[2].objectNumber).toBe(rightRef.objectNumber);
+
+    const figureRef = kids[1];
+    const figureDict = doc.context.lookup(figureRef, PDFDict);
+    expect(figureDict.get(PDFName.of('S'))?.toString()).toBe('/Figure');
+    const mcid = figureDict.get(PDFName.of('K'));
+    expect(mcid).toBeInstanceOf(PDFNumber);
+    // MCID 5 (the padded array's real length), not 2 (what a content-stream
+    // scan of MCIDs 0/1 would have wrongly computed).
+    expect((mcid as PDFNumber).asNumber()).toBe(5);
+
+    const structRoot = doc.context.lookup(structTreeRootRef, PDFDict);
+    const parentTree = doc.context.lookup(structRoot.get(PDFName.of('ParentTree')), PDFDict);
+    const nums = doc.context.lookup(parentTree.get(PDFName.of('Nums')), PDFArray);
+    const pageArr = doc.context.lookup(nums.get(1), PDFArray);
+    expect(pageArr.size()).toBe(6);
+    expect((pageArr.get(5) as PDFRef).toString()).toBe(figureRef.toString());
   });
 });

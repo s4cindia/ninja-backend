@@ -159,6 +159,32 @@ describe('fixTocEntryLink', () => {
     expect(result.error).toContain('out of range');
   });
 
+  it('uses the real ParentTree array length as the next MCID, not a content-stream scan, when the array is padded beyond the content stream\'s own MCIDs', async () => {
+    const { doc, pRef } = await buildDoc();
+    const structTreeRootRef = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
+    // Length 4, not 1 -- mirrors a real Form-XObject-shared-MCID-space page.
+    setFlatParentTree(doc, structTreeRootRef, [pRef, pRef, pRef, pRef]);
+
+    const result = pdfStructureWriterService.fixTocEntryLink(
+      doc, tocLinkIssue(1, { mcid: 0, label: '25', targetPageIndex: 2, entryText: 'Chapter 2' })
+    );
+
+    expect(result.success).toBe(true);
+
+    const structRoot = doc.context.lookup(structTreeRootRef, PDFDict);
+    const parentTree = doc.context.lookup(structRoot.get(PDFName.of('ParentTree')), PDFDict);
+    const nums = doc.context.lookup(parentTree.get(PDFName.of('Nums')), PDFArray);
+    const pageArr = doc.context.lookup(nums.get(1), PDFArray);
+    // The padded array's real length (4) was used as the new MCID, not 1
+    // (what a content-stream scan of MCID 0 would have wrongly computed)
+    // -- so the new entry lands at index 4, a genuinely new ref, not one
+    // of the 4 padding copies of pRef.
+    expect(pageArr.size()).toBeGreaterThan(4);
+    const newEntry = pageArr.get(4);
+    expect(newEntry).toBeInstanceOf(PDFRef);
+    expect((newEntry as PDFRef).toString()).not.toBe(pRef.toString());
+  });
+
   it('rolls back page content, /Annots, and the enclosing element\'s /K on failure after the content splice begins', async () => {
     // Out-of-range target page index is only discovered AFTER the splice is
     // already built (buildLinkCompletenessSplice succeeds), but BEFORE the

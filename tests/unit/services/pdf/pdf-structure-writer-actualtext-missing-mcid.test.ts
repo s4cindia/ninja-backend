@@ -117,6 +117,46 @@ describe('PdfStructureWriterService.fixActualTextMissingMcid', () => {
     expect(fixedContent).toContain('/Span<</MCID 5 /ActualText<FEFF006E>>> BDC');
   });
 
+  it('uses the real ParentTree array length as the next MCID, not a content-stream scan, when the array is padded beyond the content stream\'s own MCIDs', async () => {
+    // The page's own /ParentTree array is 5 entries long (padded beyond
+    // what the content stream's own MCIDs 0/1 use) -- mirrors a real
+    // Form-XObject-shared-MCID-space page. The fix must use the array's
+    // real length (5) as the floor for the run's 4 fresh MCIDs, not a
+    // content-stream scan (which would wrongly compute 2).
+    const content = `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n${DESCRIPTION_RUN}/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n`;
+    const { doc, flowParentRef, leftRef, rightRef } = await buildDoc(content);
+
+    const structTreeRootRef = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
+    setFlatParentTree(doc, structTreeRootRef, [leftRef, rightRef, leftRef, leftRef, leftRef]); // length 5, not 2
+
+    const result = pdfStructureWriterService.fixActualTextMissingMcid(doc, issueForPage(1));
+    expect(result.success).toBe(true);
+
+    const kids = kidsOf(doc, flowParentRef).filter((k): k is PDFRef => k instanceof PDFRef);
+    expect(kids).toHaveLength(3);
+    const newSpanRef = kids[1];
+    const newSpanDict = doc.context.lookup(newSpanRef, PDFDict);
+    const kArr = newSpanDict.get(PDFName.of('K'));
+    const mcids = (kArr as PDFArray).asArray().map((n) => (n as PDFNumber).asNumber());
+    // [5, 6, 7, 8] (the padded array's real length and up), not [2, 3, 4, 5]
+    // (what a content-stream scan of MCIDs 0/1 would have wrongly computed).
+    expect(mcids).toEqual([5, 6, 7, 8]);
+
+    const fixedContent = decodePageContent(doc, 1)!;
+    expect(fixedContent).toContain('/Span <</MCID 5 /ActualText (D)>> BDC');
+    expect(fixedContent).toContain('/Span<</MCID 8 /ActualText<FEFF006E>>> BDC');
+
+    const structRoot = doc.context.lookup(structTreeRootRef, PDFDict);
+    const parentTree = doc.context.lookup(structRoot.get(PDFName.of('ParentTree')), PDFDict);
+    const nums = doc.context.lookup(parentTree.get(PDFName.of('Nums')), PDFArray);
+    const pageArr = doc.context.lookup(nums.get(1), PDFArray);
+    // 5 original + one new slot per fresh MCID (4), all pointing at the
+    // same new /Span struct element (which owns all 4 MCIDs via its /K).
+    expect(pageArr.size()).toBe(9);
+    expect((pageArr.get(5) as PDFRef).toString()).toBe(newSpanRef.toString());
+    expect((pageArr.get(8) as PDFRef).toString()).toBe(newSpanRef.toString());
+  });
+
   it('fails cleanly when the issue has no pageNumber', async () => {
     const content = `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n${DESCRIPTION_RUN}/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n`;
     const { doc } = await buildDoc(content);

@@ -225,20 +225,15 @@ describe('fixLinkMissingAnnotation', () => {
     expect(result.error).toContain('no boundingBox');
   });
 
-  it('rolls back content, /Annots, and the enclosing /K when a later ParentTree extension fails', async () => {
+  it('uses the real ParentTree array length as the next MCID, not a content-stream scan, on a hierarchical /Kids ParentTree padded beyond the content stream\'s own MCIDs', async () => {
     // A legitimate, real document shape -- a HIERARCHICAL /Kids ParentTree
-    // -- that resolveParentTreePageArray (used EARLY, to find the
-    // enclosing /P) fully supports, and that extendParentTree's own
-    // resolveParentTreeNumsArray/findParentTreeLeafNums now also walks
+    // -- that resolveParentTreeNumsArray (used internally by both
+    // getPageParentTreeArraySize and extendParentTree) fully supports
     // (fixing 11 real permanently-failed suggestions on T1).
-    // The leaf's /Limits correctly covers this page's key (so both the
-    // early read and the leaf-find below succeed, reaching real /Annots +
-    // content-stream + /K mutation first) -- the late failure instead
-    // comes from a deliberately STALE page array (3 slots, though the
-    // real content only ever used MCID 0), so extendParentTree's own
-    // contiguity check rejects the commit once the real MCIDs are known.
-    // Keeps this a REALISTIC late failure, after mutation has already
-    // happened -- exactly the rollback path this test exists to exercise.
+    // The page array is padded to 3 slots, though the real content only
+    // ever used MCID 0 -- mirrors a real Form-XObject-shared-MCID-space
+    // page. The fix must use the array's real length (3) as the next
+    // MCID, not a content-stream scan (which would wrongly compute 1).
     const { doc, pRef, structTreeRootRef } = await buildDoc(PAGE_CONTENT);
     const structRoot = doc.context.lookup(structTreeRootRef, PDFDict);
     const staleEntryArray = doc.context.obj([pRef, pRef, pRef]);
@@ -248,17 +243,38 @@ describe('fixLinkMissingAnnotation', () => {
     structRoot.set(PDFName.of('ParentTree'), hierarchicalParentTree);
 
     const result = pdfStructureWriterService.fixLinkMissingAnnotation(doc, issueFor(1, URL));
-    expect(result.success).toBe(false);
-    expect(result.error).toMatch(/contiguously/);
+    expect(result.success).toBe(true);
 
-    // Rollback must have restored all three mutated surfaces.
+    // Enclosing /P's own /K: [0, linkRef, 4] -- link gets MCID 3 (the
+    // padded array's real length), remainder gets MCID 4; not 1/2 (what a
+    // content-stream scan of MCID 0 would have wrongly computed).
+    const pK = kidsOf(doc, pRef);
+    expect(pK).toHaveLength(3);
+    expect((pK[0] as PDFNumber).asNumber()).toBe(0);
+    const linkRef = pK[1] as PDFRef;
+    expect(linkRef).toBeInstanceOf(PDFRef);
+    expect((pK[2] as PDFNumber).asNumber()).toBe(4);
+
+    const linkDict = doc.context.lookup(linkRef, PDFDict);
+    expect(linkDict.get(PDFName.of('S'))?.toString()).toBe('/Link');
+    const linkK = linkDict.get(PDFName.of('K'));
+    const linkKArr = (linkK as PDFArray).asArray();
+    expect((linkKArr[0] as PDFNumber).asNumber()).toBe(3);
+
     const page = doc.getPage(0);
-    expect(page.node.get(PDFName.of('Annots'))).toBeUndefined();
-    const pDict = doc.context.lookup(pRef, PDFDict);
-    const restoredK = pDict.get(PDFName.of('K'));
-    expect(restoredK).toBeInstanceOf(PDFNumber);
-    expect((restoredK as PDFNumber).asNumber()).toBe(0);
-    expect(decodePageContent(doc, 1)).toBe(PAGE_CONTENT);
+    const annots = doc.context.lookup(page.node.get(PDFName.of('Annots')), PDFArray);
+    expect(annots.size()).toBe(1);
+
+    const fixedContent = decodePageContent(doc, 1)!;
+    expect(fixedContent).toContain(`EMC /Link <</MCID 3>> BDC `);
+    expect(fixedContent).toContain(`EMC /P <</MCID 4>> BDC `);
+
+    // The page-level array grew from 3 to 5 slots: slot 3 -> linkRef,
+    // slot 4 -> pRef (the remainder's owner is still the original /P).
+    const pageArr = doc.context.lookup(pageArrRef, PDFArray);
+    expect(pageArr.size()).toBe(5);
+    expect((pageArr.get(3) as PDFRef).toString()).toBe(linkRef.toString());
+    expect((pageArr.get(4) as PDFRef).toString()).toBe(pRef.toString());
   });
 
   // Real, live-confirmed root cause of 11/209 of X3.pdf's
@@ -515,7 +531,7 @@ describe('fixLinkMissingAnnotation', () => {
       expect(result.error).toContain('0 time(s)');
     });
 
-    it('rolls back to the original, untouched /K array when a later step fails on an already-widened paragraph', async () => {
+    it('uses the real ParentTree array length as the next MCID on the second fix, when the array is padded beyond the content stream\'s own MCIDs', async () => {
       const { doc, pRef, structTreeRootRef } = await buildDoc(twoUrlContent);
       registerSimpleFont(doc);
 
@@ -523,43 +539,54 @@ describe('fixLinkMissingAnnotation', () => {
       expect(first.success).toBe(true);
       const afterFirstK = kidsOf(doc, pRef);
       expect(afterFirstK).toHaveLength(3); // [0, link1Ref, remainder1Mcid]
+      const remainder1Mcid = (afterFirstK[2] as PDFNumber).asNumber();
 
-      // Same late-failure trigger as the scalar-/K rollback test above: a
-      // hierarchical /ParentTree (now wrapping the SAME page array the
-      // first fix already extended, with its own key correctly covered by
-      // the one leaf's /Limits, so the first fix's already-committed state
-      // reads back fine) but with one extra bogus slot appended -- a stale
-      // page array, so the first fix above succeeds normally (ran before
-      // this injection) and only the second hits extendParentTree's own
-      // contiguity decline.
+      // A hierarchical /ParentTree (wrapping the SAME page array the first
+      // fix already extended, with its own key correctly covered by the
+      // one leaf's /Limits, so the first fix's already-committed state
+      // reads back fine) but with one extra bogus slot appended -- a
+      // stale/padded page array, mirroring a real Form-XObject-shared-
+      // MCID-space page. The first fix above ran before this injection
+      // (unaffected); the second fix must use the padded array's real
+      // length as its own next MCID, not a content-stream scan.
       const structRoot = doc.context.lookup(structTreeRootRef, PDFDict);
       const existingParentTree = doc.context.lookup(structRoot.get(PDFName.of('ParentTree')), PDFDict);
       const existingNums = doc.context.lookup(existingParentTree.get(PDFName.of('Nums')), PDFArray);
       const existingPageArr = doc.context.lookup(existingNums.get(1), PDFArray);
+      const paddedLength = existingPageArr.size() + 1;
       const pageArrRef = doc.context.register(doc.context.obj([...existingPageArr.asArray(), pRef]));
       const leafNodeRef = doc.context.register(doc.context.obj({ Limits: [0, 0], Nums: [0, pageArrRef] }));
       const hierarchicalParentTree = doc.context.obj({ Kids: [leafNodeRef] });
       structRoot.set(PDFName.of('ParentTree'), hierarchicalParentTree);
 
       const second = pdfStructureWriterService.fixLinkMissingAnnotation(doc, issueFor(1, urlB));
-      expect(second.success).toBe(false);
-      expect(second.error).toMatch(/contiguously/);
+      expect(second.success).toBe(true);
 
-      // Rollback must restore the array /K to EXACTLY its pre-second-fix
-      // shape -- not lose link1's own already-committed splice from the
-      // first fix, and not leave a half-applied second splice behind
-      // either. This is the real hazard the no-in-place-mutation design
-      // (building a brand new array rather than calling k.insert()
-      // in-place) exists to avoid.
-      const pDict = doc.context.lookup(pRef, PDFDict);
-      const restoredK = pDict.get(PDFName.of('K'));
-      expect(restoredK).toBeInstanceOf(PDFArray);
-      const restoredArr = (restoredK as PDFArray).asArray();
-      expect(restoredArr).toHaveLength(3);
-      expect((restoredArr[0] as PDFNumber).asNumber()).toBe(0);
-      expect(restoredArr[1]).toBeInstanceOf(PDFRef);
-      expect(restoredArr[1].toString()).toBe(afterFirstK[1].toString()); // same link1Ref, untouched
-      expect((restoredArr[2] as PDFNumber).asNumber()).toBe((afterFirstK[2] as PDFNumber).asNumber());
+      // Final /K: [0, link1Ref, remainder1Mcid, link2Ref, remainder2Mcid]
+      // -- link1/remainder1 untouched from the first fix; link2 gets the
+      // padded array's real length (paddedLength), remainder2 the next
+      // slot after it -- not whatever a content-stream scan would have
+      // (under-)computed.
+      const finalK = kidsOf(doc, pRef);
+      expect(finalK).toHaveLength(5);
+      expect((finalK[0] as PDFNumber).asNumber()).toBe(0);
+      expect(finalK[1].toString()).toBe(afterFirstK[1].toString()); // same link1Ref, untouched
+      expect((finalK[2] as PDFNumber).asNumber()).toBe(remainder1Mcid);
+      const link2Ref = finalK[3] as PDFRef;
+      expect(link2Ref).toBeInstanceOf(PDFRef);
+      expect(link2Ref.toString()).not.toBe(afterFirstK[1].toString());
+      const link2Dict = doc.context.lookup(link2Ref, PDFDict);
+      expect(link2Dict.get(PDFName.of('S'))?.toString()).toBe('/Link');
+      const link2K = (link2Dict.get(PDFName.of('K')) as PDFArray).asArray();
+      expect((link2K[0] as PDFNumber).asNumber()).toBe(paddedLength);
+      const remainder2Mcid = (finalK[4] as PDFNumber).asNumber();
+      expect(remainder2Mcid).toBe(paddedLength + 1);
+
+      // The page-level array grew from paddedLength to paddedLength + 2.
+      const pageArr = doc.context.lookup(pageArrRef, PDFArray);
+      expect(pageArr.size()).toBe(paddedLength + 2);
+      expect((pageArr.get(paddedLength) as PDFRef).toString()).toBe(link2Ref.toString());
+      expect((pageArr.get(paddedLength + 1) as PDFRef).toString()).toBe(pRef.toString());
     });
   });
 

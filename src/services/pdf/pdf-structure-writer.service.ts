@@ -8089,8 +8089,15 @@ export class PdfStructureWriterService {
       anchorBefore: boolean;
     }
 
-    const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
-    let nextMcid = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
+    // getPageParentTreeArraySize's own doc comment explains why this,
+    // not a content-stream MCID scan, is the real floor extendParentTree
+    // enforces -- can throw if no /ParentTree leaf covers this page yet.
+    let nextMcid: number;
+    try {
+      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+    } catch (err) {
+      return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
+    }
 
     const planned: PlannedInsertion[] = [];
     for (let i = 0; i < spans.length; i++) {
@@ -8268,8 +8275,12 @@ export class PdfStructureWriterService {
       anchorBefore: boolean;
     }
 
-    const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
-    let nextMcid = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
+    let nextMcid: number;
+    try {
+      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+    } catch (err) {
+      return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
+    }
 
     const allEdits: Array<{ offset: number; text: string }> = [];
     const planned: PlannedSegment[] = [];
@@ -8457,8 +8468,12 @@ export class PdfStructureWriterService {
       anchorBefore: boolean;
     }
 
-    const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
-    let nextMcid = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
+    let nextMcid: number;
+    try {
+      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
 
     const allEdits: Array<{ offset: number; deleteThrough: number; text: string }> = [];
     const planned: PlannedFigure[] = [];
@@ -8981,8 +8996,12 @@ export class PdfStructureWriterService {
       return p instanceof PDFRef ? p : null;
     };
 
-    const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
-    let nextMcid = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
+    let nextMcid: number;
+    try {
+      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
 
     interface PlannedRun {
       mcids: number[];
@@ -9241,8 +9260,12 @@ export class PdfStructureWriterService {
       anchorBefore: boolean;
     }
 
-    const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
-    let nextMcid = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
+    let nextMcid: number;
+    try {
+      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+    } catch (err) {
+      return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
+    }
 
     const allEdits: Array<{ offset: number; deleteThrough: number; text: string }> = [];
     const planned: PlannedFigure[] = [];
@@ -12122,8 +12145,12 @@ export class PdfStructureWriterService {
     if (!originalContent) return fail(`Page ${pageNumber} has no content stream`);
 
     const resolveGlyphText = this.buildGlyphTextResolver(doc, pageNumber);
-    const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
-    const nextMcid = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
+    let nextMcid: number;
+    try {
+      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
 
     let splice: LinkCompletenessSplice | UrlSubstringSplice | null = null;
     let method: 'clean' | 'substring' = 'clean';
@@ -13368,8 +13395,12 @@ export class PdfStructureWriterService {
     }
 
     const run: UrlOperatorRun = { start: enclosing.contentStart, end: enclosing.closeOpStart, matchedText: label };
-    const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
-    const nextMcid = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
+    let nextMcid: number;
+    try {
+      nextMcid = this.getPageParentTreeArraySize(doc, pageNumber);
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
 
     const splice = buildLinkCompletenessSplice(originalContent, run, nextMcid);
     if (!splice) {
