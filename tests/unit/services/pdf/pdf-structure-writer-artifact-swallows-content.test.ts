@@ -268,18 +268,16 @@ describe('fixArtifactSwallowsContent', () => {
     expect(kidsOf(doc, flowParentRef)).toHaveLength(2);
   });
 
-  it('rolls back every created struct element AND restores the original page bytes when extendParentTree rejects a non-contiguous ParentTree array', async () => {
+  it('uses the real ParentTree array length as the next MCID, not a content-stream scan, when the array is padded beyond the content stream\'s own MCIDs', async () => {
     // The page's own /ParentTree array is 5 entries long (padded beyond
-    // what the content stream's own MCIDs 0/1 use), but
-    // pageContentMcids-derived allocation (this writer's own MCID source)
-    // only sees {0, 1} and allocates MCID 2 next -- extendParentTree's
-    // OWN contiguity check is keyed off the ParentTree array's actual
-    // length (5), not the content stream, so handing it MCID 2 is
-    // rejected. This is the one real way to reach a failure AFTER
-    // writePageContent has already run in this writer, confirming the
-    // fix for the exact rollback gap CodeRabbit/Codex caught on PR #555's
-    // sibling function (buildFigureFromImage): deleteElement alone isn't
-    // enough once the page bytes are already mutated.
+    // what the content stream's own MCIDs 0/1 use) -- mirrors a real
+    // Form-XObject-shared-MCID-space page (MCIDs consumed by content
+    // inside a Form XObject invoked via Do share the page's numbering
+    // space but never appear as /MCID tokens in the page's OWN content
+    // stream). getPageParentTreeArraySize's doc comment covers the real
+    // incident this regression test exists for: a content-stream scan
+    // would compute 2 here and get rejected by extendParentTree's own
+    // contiguity check, which is keyed off the array's real length (5).
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     page.node.set(PDFName.of('StructParents'), doc.context.obj(0));
@@ -299,14 +297,27 @@ describe('fixArtifactSwallowsContent', () => {
 
     const result = pdfStructureWriterService.fixArtifactSwallowsContent(doc, issueForPage(1), JSON.stringify([REAL_TEXT]));
 
-    expect(result.success).toBe(false);
-    // The new struct element must not survive -- deleted on rollback.
+    expect(result.success).toBe(true);
     const kids = kidsOf(doc, flowParentRef).filter((k): k is PDFRef => k instanceof PDFRef);
-    expect(kids).toHaveLength(2);
+    expect(kids).toHaveLength(3);
     expect(kids[0].objectNumber).toBe(leftRef.objectNumber);
-    expect(kids[1].objectNumber).toBe(rightRef.objectNumber);
-    // The page's own bytes must be restored verbatim -- not left with an
-    // orphaned /Span tag and MCID that no struct element owns.
-    expect(decodePageContent(doc, 1)).toBe(PAGE_CONTENT);
+    expect(kids[2].objectNumber).toBe(rightRef.objectNumber);
+    const newSpanRef = kids[1];
+    const spanDict = doc.context.lookup(newSpanRef, PDFDict);
+    expect(spanDict.get(PDFName.of('S'))?.toString()).toBe('/Span');
+
+    // The new MCID is 5 (the padded array's real length) -- not 2 (what a
+    // content-stream scan of MCIDs 0/1 would have wrongly computed).
+    const fixedContent = decodePageContent(doc, 1)!;
+    expect(fixedContent).toMatch(/\(filler 19\)Tj\n EMC \/Span <<\/MCID 5>> BDC \(Real content opens here\)Tj\nET\nEMC\n/);
+
+    // The ParentTree array itself grew from 5 to 6, with the new slot (5)
+    // pointing at the new struct element -- no slot skipped or reused.
+    const structRoot = doc.context.lookup(structTreeRootRef, PDFDict);
+    const parentTree = doc.context.lookup(structRoot.get(PDFName.of('ParentTree')), PDFDict);
+    const nums = doc.context.lookup(parentTree.get(PDFName.of('Nums')), PDFArray);
+    const pageArr = doc.context.lookup(nums.get(1), PDFArray);
+    expect(pageArr.size()).toBe(6);
+    expect((pageArr.get(5) as PDFRef).toString()).toBe(newSpanRef.toString());
   });
 });
