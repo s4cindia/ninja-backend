@@ -1,11 +1,9 @@
 /**
  * PDF Reading-Order Float-Interruption Validator
  *
- * Confirmed real on a live S4 Carlisle manual QC report
- * (T1.pdf, Round 2, item #2): "Highlight tags
- * were not associated with their respective content locations. Instead,
- * many highlight tags were found grouped at the end of the document." See
- * reading-order-float.ts's own header comment for the full real-incident
+ * Confirmed real on a live QC report (T1.pdf): struct elements for
+ * front-of-document content were placed after the main flow container.
+ * See reading-order-float.ts's own header comment for the full real-incident
  * reasoning -- direct inspection found no literal /Highlight anywhere in
  * the file; the real shape is 27 top-level struct-tree siblings (epigraph
  * pull-quotes, standalone tables, floated figure+caption groups, cover
@@ -19,8 +17,8 @@
  * not in logical reading order") -- verified via the PDF Association's own
  * Matterhorn 1.1 checklist (reproduced by powermapper.com's PDF/UA-1
  * Matterhorn rule list). 09-001 is human-testing-only (no automated rule),
- * which is exactly why this was caught by S4's manual QC and never by
- * PAC's own automated checker. This codebase's existing
+ * which is exactly why this was a human-testing-only finding, not
+ * something an automated checker would catch. This codebase's existing
  * 'MATTERHORN-09-004' references elsewhere are a pre-existing mislabeling
  * (09-004 is really about table structure syntax, ISO 32000-1 Table 337,
  * and is never actually produced by any validator) -- deliberately not

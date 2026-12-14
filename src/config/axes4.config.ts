@@ -11,10 +11,10 @@
  * audit pipeline -- see axes4-pac.service.ts's own header for why it's
  * on-demand only.
  *
- * As of this integration landing, no real axes4 subscription exists yet --
- * S4C is meeting axes4 to discuss pricing first. AXES4_API_KEY/
- * AXES4_SUBSCRIPTION_ID are unset in every environment until then, which
- * makes isAvailable() false and the whole integration a safe no-op -- see
+ * As of this integration landing, no real axes4 subscription exists yet.
+ * AXES4_API_KEY/AXES4_SUBSCRIPTION_ID are unset in every environment until
+ * a real subscription exists, which makes isAvailable() false and the
+ * whole integration a safe no-op -- see
  * axes4-pac.service.ts's isAvailable(). Nothing here needs to change once a
  * real key exists; only the env vars do.
  */

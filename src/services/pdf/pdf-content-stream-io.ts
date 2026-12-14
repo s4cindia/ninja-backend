@@ -446,7 +446,7 @@ export function mcidHasDrawableContent(content: string, mcid: number): boolean {
 // each a short run of letters/digits/dots/hyphens with no internal space
 // (a real sentence or label always has at least one space-separated
 // multi-word segment; a production stamp like
-// "E7808/McConnell/F09.02/678320/mh-R2" never does). Deliberately
+// "X1234/Smith/A01.01/123456/ab-R2" never does). Deliberately
 // conservative (3+ segments, not 2+) to avoid matching a genuine two-part
 // reference like "Figure/3.2" or a URL-shaped caption.
 const PRODUCTION_STAMP_RE = /^[A-Za-z0-9.-]+(?:\/[A-Za-z0-9.-]+){2,}$/;

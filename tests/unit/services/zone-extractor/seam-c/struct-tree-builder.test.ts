@@ -195,7 +195,7 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
     const page = doc.addPage([450, H]);
     const font = await doc.embedFont(StandardFonts.Helvetica);
     page.drawText('Chapter One', { x: 50, y: 560, size: 18, font });
-    page.drawText('E7808/McConnell/F09.02/678320/mh-R2', { x: 50, y: 520, size: 6, font });
+    page.drawText('X1234/Smith/A01.01/123456/ab-R2', { x: 50, y: 520, size: 6, font });
     const untagged = await doc.save();
 
     const loaded = await PDFDocument.load(untagged);

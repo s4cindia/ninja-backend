@@ -472,7 +472,7 @@ export function buildStructTreeFromZones(
     // to a zone whenever ANY marked content falls inside its bbox -- but
     // "some marked content" can itself be content-free from a reader's
     // point of view (a clip-rect no-op with nothing drawn, or a lone
-    // internal production stamp like "E7808/McConnell/F09.02/678320/mh-R2"
+    // internal production stamp like "X1234/Smith/A01.01/123456/ab-R2"
     // with no image/vector at all). Confirmed live on a real title: a
     // "figure" zone over blank page space got an MCID (so the OLD
     // mcids.length > 0 check in build() below kept it) but wrapped no

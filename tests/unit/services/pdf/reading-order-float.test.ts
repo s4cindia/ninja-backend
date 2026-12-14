@@ -1,9 +1,8 @@
 /**
  * Tests for findFloatInterruptions -- see reading-order-float.ts's own
- * header comment for the real incident this was built for
- * (T1.pdf, S4 Carlisle manual QC Round 2
- * item #2, informally described as "highlight tags... grouped at the end
- * of the document"). The real shape: a two-element /Story wrapper (whose
+ * header comment for the real incident this was built for (T1.pdf):
+ * struct elements for front-of-document content were placed after the
+ * main flow container. The real shape: a two-element /Story wrapper (whose
  * own child -- an /EPI epigraph -- carries the real /Pg) is a top-level
  * sibling of the book's one big flat flow /Story, positioned AFTER it,
  * even though its own content sits on a page the flow container's own
