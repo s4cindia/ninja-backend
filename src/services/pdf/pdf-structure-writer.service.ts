@@ -299,6 +299,30 @@ interface TocStructIndex {
 
 // ─── Service ─────────────────────────────────────────────────────────────────
 
+/**
+ * Why the header fixers decline when promoting would leave no TD at all --
+ * every cell a header, nothing for the headers to label: a one-cell table
+ * (isOneCellTable), the header-row fix on a single-row table, the
+ * header-column fix on a single-column table. Left for manual tagging.
+ */
+export const NO_DATA_CELLS_ERROR =
+  'Promoting the header cells would leave the table with no data cells (every cell a header): its rows and cells must be tagged by hand (manual)';
+
+/** TD cells left after the header-row fix promotes every TD in row `headerRowIndex`. */
+function tdsLeftAfterRowFix(rows: StructTableCell[][], headerRowIndex: number): number {
+  return rows.reduce((n, row, i) => (i === headerRowIndex ? n : n + row.filter((c) => c.role === 'TD').length), 0);
+}
+
+/** TD cells left after the header-column fix promotes each row's first cell. */
+function tdsLeftAfterColumnFix(rows: StructTableCell[][]): number {
+  return rows.reduce((n, row) => n + row.slice(1).filter((c) => c.role === 'TD').length, 0);
+}
+
+/** One row holding one cell: the whole table in a single TD. */
+function isOneCellRows(rows: StructTableCell[][]): boolean {
+  return rows.length === 1 && rows[0].length === 1;
+}
+
 export class PdfStructureWriterService {
 
   /**
@@ -789,7 +813,37 @@ export class PdfStructureWriterService {
     const target = this.findTargetTable(doc, structRoot, elementId);
     if (!target) return false;
     const detection = this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc));
-    return detection.ok && detection.width <= maxColumns;
+    return detection.ok && detection.width <= maxColumns && tdsLeftAfterRowFix(detection.rows, detection.headerRowIndex) > 0;
+  }
+
+  /**
+   * True when the header-row fix ('row') or the header-column fix ('column')
+   * would leave the table with no TD cell -- the fixers decline it
+   * (NO_DATA_CELLS_ERROR). Read-only.
+   */
+  headerFixLeavesNoDataCells(doc: PDFDocument, elementId: string | undefined, axis: 'row' | 'column'): boolean {
+    const structRoot = this.getStructTreeRoot(doc);
+    if (!structRoot) return false;
+    const target = this.findTargetTable(doc, structRoot, elementId);
+    if (!target) return false;
+    const detection = this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc));
+    if (axis === 'column') return detection.rows.some((r) => r.length > 0) && tdsLeftAfterColumnFix(detection.rows) === 0;
+    return detection.ok && tdsLeftAfterRowFix(detection.rows, detection.headerRowIndex) === 0;
+  }
+
+  /**
+   * True when the table element is tagged as ONE cell holding the whole
+   * table (one TR, one TD) -- the shape the struct tree builder writes for
+   * every detected table zone before its grid is known. There is no header
+   * row or column to promote in it: promoting that cell would make the whole
+   * table one header. The header fixers below decline it.
+   */
+  isOneCellTable(doc: PDFDocument, elementId: string | undefined): boolean {
+    const structRoot = this.getStructTreeRoot(doc);
+    if (!structRoot) return false;
+    const target = this.findTargetTable(doc, structRoot, elementId);
+    if (!target) return false;
+    return isOneCellRows(this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc)).rows);
   }
 
   /** Find all direct children of parent with the given tag type. */
@@ -5199,6 +5253,10 @@ export class PdfStructureWriterService {
           continue;
         }
         const { headerRowIndex, rows } = detection;
+        if (tdsLeftAfterRowFix(rows, headerRowIndex) === 0) {
+          results.push({ issueId: issue.id, success: false, before: 'no header cells', after: 'unchanged', error: NO_DATA_CELLS_ERROR });
+          continue;
+        }
         const headerRow = rows[headerRowIndex];
 
         const tds = headerRow.filter(c => c.role === 'TD');
@@ -5338,6 +5396,11 @@ export class PdfStructureWriterService {
         }
         const table = target.dict;
 
+        const cellRows = this.detectTableHeaderRow(doc, table, buildTableRowContext(doc)).rows;
+        if (cellRows.some((r) => r.length > 0) && tdsLeftAfterColumnFix(cellRows) === 0) {
+          results.push({ issueId: issue.id, success: false, before: 'no header cells', after: 'unchanged', error: NO_DATA_CELLS_ERROR });
+          continue;
+        }
         const rows = this.collectAllRows(doc, table);
 
         if (rows.length === 0) {

@@ -123,6 +123,11 @@ describe('MCID-based page resolution fallback (no /Pg anywhere in the subtree)',
 
   it('fixSimpleTableHeaders (table-header-fix) succeeds via the same fallback', async () => {
     const doc = await buildDocWithPgLessTableOnGenuineMcid();
+    // A data row (no MCID, no /Pg) under the one-cell header row: the
+    // header-row fix declines a table it would leave with no TD at all.
+    const table = findFirstDict(doc, 'Table');
+    const dataTr = doc.context.obj({ S: PDFName.of('TR'), K: [doc.context.register(doc.context.obj({ S: PDFName.of('TD') }))] }) as PDFDict;
+    (table.get(PDFName.of('K')) as PDFArray).push(doc.context.register(dataTr));
 
     const issue: AuditIssue = {
       id: 'pdf-table-1',

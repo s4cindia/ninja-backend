@@ -18,16 +18,21 @@ import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-stru
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
 /**
- * Builds a /Table -> /TR -> /TD(x2) structure element, registered as real
- * indirect objects (fixSimpleTableHeaders' helpers only follow PDFRef
+ * Builds a /Table -> /TR(x2) -> /TD(x2) structure element, registered as
+ * real indirect objects (fixSimpleTableHeaders' helpers only follow PDFRef
  * children, not inline dicts). /Pg lives only on the first /TD, matching
- * Seam C's real tagging convention (no /Pg on /Table or /TR).
+ * Seam C's real tagging convention (no /Pg on /Table or /TR). The second
+ * (data) row matters: on a single-row table the header-row fix declines,
+ * since promoting its only row would leave no data cells.
  */
 function buildTableWithTdRow(doc: PDFDocument, pageRef: PDFRef): PDFRef {
   const td1Ref = doc.context.register(doc.context.obj({ S: PDFName.of('TD'), Pg: pageRef }));
   const td2Ref = doc.context.register(doc.context.obj({ S: PDFName.of('TD'), Pg: pageRef }));
   const trRef = doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: [td1Ref, td2Ref] }));
-  return doc.context.register(doc.context.obj({ S: PDFName.of('Table'), K: [trRef] }));
+  const td3Ref = doc.context.register(doc.context.obj({ S: PDFName.of('TD') }));
+  const td4Ref = doc.context.register(doc.context.obj({ S: PDFName.of('TD') }));
+  const dataTrRef = doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: [td3Ref, td4Ref] }));
+  return doc.context.register(doc.context.obj({ S: PDFName.of('Table'), K: [trRef, dataTrRef] }));
 }
 
 function issueFor(elementId: string): AuditIssue {
