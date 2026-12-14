@@ -17,6 +17,7 @@ import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
 import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined } from '../services/pdf/pdf-structure-writer.service';
+import { isNoDataCellsDecline } from '../services/pdf/table-header-decline';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
 import { pdfContrastWriterService, resolveColorContrastTargets } from '../services/pdf/pdf-contrast-writer.service';
 import { pdfReauditService } from '../services/pdf/pdf-reaudit.service';
@@ -903,11 +904,12 @@ export class PdfAiAnalysisController {
         return;
       }
 
-      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error))) {
+      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error))) {
         // setAltText/setLinkAltText correctly declined (a real, non-generic
         // existing alt/link-description was found and the guard refused to
         // silently replace it), OR font-tounicode-extend-fix genuinely had no
-        // font it could safely extend. Terminal not-applicable with the
+        // font it could safely extend, OR a table header fix declined
+        // because it would leave the table with no data cells (manual). Terminal not-applicable with the
         // reason, same shape as the alreadyTagged branch above (and
         // applyApprovedSuggestions' own bulk path) -- not a failure: no
         // failedAttempts bump, no retry-cap pressure, and the operator sees

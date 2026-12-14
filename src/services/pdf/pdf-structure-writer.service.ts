@@ -34,7 +34,10 @@ import {
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
-import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
+import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
+import { NO_DATA_CELLS_ERROR } from './table-header-decline';
+
+export { NO_DATA_CELLS_ERROR };
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
@@ -300,22 +303,23 @@ interface TocStructIndex {
 // ─── Service ─────────────────────────────────────────────────────────────────
 
 /**
- * Why the header fixers decline when promoting would leave no TD at all --
- * every cell a header, nothing for the headers to label: a one-cell table
- * (isOneCellTable), the header-row fix on a single-row table, the
- * header-column fix on a single-column table. Left for manual tagging.
+ * TD cells left after fixSimpleTableHeaders, counted before it changes
+ * anything and over BOTH of its steps, with the same cells and the same
+ * tests it uses: every TD (with a ref) in row `headerRowIndex` becomes TH,
+ * then -- when pickHeaderColumn accepts a label column -- each data row's
+ * first cell, if it is a TD at column 0 with a ref. Zero means the fix
+ * would make every cell a header: it declines (NO_DATA_CELLS_ERROR).
  */
-export const NO_DATA_CELLS_ERROR =
-  'Promoting the header cells would leave the table with no data cells (every cell a header): its rows and cells must be tagged by hand (manual)';
-
-/** TD cells left after the header-row fix promotes every TD in row `headerRowIndex`. */
 function tdsLeftAfterRowFix(rows: StructTableCell[][], headerRowIndex: number): number {
-  return rows.reduce((n, row, i) => (i === headerRowIndex ? n : n + row.filter((c) => c.role === 'TD').length), 0);
-}
-
-/** TD cells left after the header-column fix promotes each row's first cell. */
-function tdsLeftAfterColumnFix(rows: StructTableCell[][]): number {
-  return rows.reduce((n, row) => n + row.slice(1).filter((c) => c.role === 'TD').length, 0);
+  const promoted = new Set<StructTableCell>(rows[headerRowIndex].filter((c) => c.role === 'TD' && c.ref));
+  const columnPlan = pickHeaderColumn(rows, headerRowIndex);
+  if (columnPlan.headerColumn) {
+    for (const row of columnPlan.dataRows) {
+      const first = row[0];
+      if (first && first.colIndex === 0 && first.ref && first.role === 'TD') promoted.add(first);
+    }
+  }
+  return rows.reduce((n, row) => n + row.filter((c) => c.role === 'TD' && !promoted.has(c)).length, 0);
 }
 
 /** One row holding one cell: the whole table in a single TD. */
@@ -826,8 +830,8 @@ export class PdfStructureWriterService {
     if (!structRoot) return false;
     const target = this.findTargetTable(doc, structRoot, elementId);
     if (!target) return false;
+    if (axis === 'column') return this.columnFixLeavesNoDataCells(doc, target.dict);
     const detection = this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc));
-    if (axis === 'column') return detection.rows.some((r) => r.length > 0) && tdsLeftAfterColumnFix(detection.rows) === 0;
     return detection.ok && tdsLeftAfterRowFix(detection.rows, detection.headerRowIndex) === 0;
   }
 
@@ -844,6 +848,38 @@ export class PdfStructureWriterService {
     const target = this.findTargetTable(doc, structRoot, elementId);
     if (!target) return false;
     return isOneCellRows(this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc)).rows);
+  }
+
+  /**
+   * True when fixSimpleTableColumnHeaders would leave the table with no TD.
+   * Counted before it changes anything, over the SAME rows and the same
+   * first-cell test it uses (collectAllRows; a row's K[0] is promoted only
+   * when its raw tag is TD), so the guard and the fixer can never disagree:
+   * every TH/TD cell (RoleMap-resolved) that is a TD and is not the cell
+   * the fixer promotes stays a data cell. A table with no cells at all is
+   * left to the fixer's own errors.
+   */
+  private columnFixLeavesNoDataCells(doc: PDFDocument, table: PDFDict): boolean {
+    const ctx = buildTableRowContext(doc);
+    let cells = 0;
+    let tdsLeft = 0;
+    for (const row of this.collectAllRows(doc, table)) {
+      const first = this.firstKidOfAnyType(doc, row.dict);
+      const promotedRef = first && first.dict.get(PDFName.of('S'))?.toString() === '/TD' ? first.ref.toString() : null;
+      const k = row.dict.get(PDFName.of('K'));
+      const kids = k instanceof PDFArray ? k.asArray() : k ? [k] : [];
+      for (const kid of kids) {
+        const cell = kid instanceof PDFRef ? doc.context.lookup(kid) : kid;
+        if (!(cell instanceof PDFDict)) continue;
+        const raw = cell.get(PDFName.of('S'));
+        if (!(raw instanceof PDFName)) continue;
+        const cellRole = resolveRole(ctx, raw.toString().replace(/^\//, ''));
+        if (cellRole !== 'TD' && cellRole !== 'TH') continue;
+        cells++;
+        if (cellRole === 'TD' && !(kid instanceof PDFRef && kid.toString() === promotedRef)) tdsLeft++;
+      }
+    }
+    return cells > 0 && tdsLeft === 0;
   }
 
   /** Find all direct children of parent with the given tag type. */
@@ -5254,7 +5290,7 @@ export class PdfStructureWriterService {
         }
         const { headerRowIndex, rows } = detection;
         if (tdsLeftAfterRowFix(rows, headerRowIndex) === 0) {
-          results.push({ issueId: issue.id, success: false, before: 'no header cells', after: 'unchanged', error: NO_DATA_CELLS_ERROR });
+          results.push({ issueId: issue.id, success: false, before: 'no data cells after promotion', after: 'unchanged', error: NO_DATA_CELLS_ERROR });
           continue;
         }
         const headerRow = rows[headerRowIndex];
@@ -5396,9 +5432,8 @@ export class PdfStructureWriterService {
         }
         const table = target.dict;
 
-        const cellRows = this.detectTableHeaderRow(doc, table, buildTableRowContext(doc)).rows;
-        if (cellRows.some((r) => r.length > 0) && tdsLeftAfterColumnFix(cellRows) === 0) {
-          results.push({ issueId: issue.id, success: false, before: 'no header cells', after: 'unchanged', error: NO_DATA_CELLS_ERROR });
+        if (this.columnFixLeavesNoDataCells(doc, table)) {
+          results.push({ issueId: issue.id, success: false, before: 'no data cells after promotion', after: 'unchanged', error: NO_DATA_CELLS_ERROR });
           continue;
         }
         const rows = this.collectAllRows(doc, table);

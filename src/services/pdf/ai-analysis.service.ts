@@ -32,6 +32,7 @@ import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-wri
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
+import { isNoDataCellsDecline } from './table-header-decline';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
@@ -9423,7 +9424,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
             // human reject does.
             data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
           });
-        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error)) {
+        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error)) {
+          // Also a table header fix that declined because it would leave
+          // the table with no data cells (table-header-decline.ts): manual.
           // setAltText/setLinkAltText correctly declined (a real, non-generic
           // alt/link-description already exists and the guard refused to
           // silently replace it), OR font-tounicode-extend-fix genuinely had

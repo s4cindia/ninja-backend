@@ -127,7 +127,9 @@ describe('MCID-based page resolution fallback (no /Pg anywhere in the subtree)',
     // header-row fix declines a table it would leave with no TD at all.
     const table = findFirstDict(doc, 'Table');
     const dataTr = doc.context.obj({ S: PDFName.of('TR'), K: [doc.context.register(doc.context.obj({ S: PDFName.of('TD') }))] }) as PDFDict;
-    (table.get(PDFName.of('K')) as PDFArray).push(doc.context.register(dataTr));
+    const tableKids = table.get(PDFName.of('K'));
+    if (!(tableKids instanceof PDFArray)) throw new Error('fixture: the Table /K must be an array of rows');
+    tableKids.push(doc.context.register(dataTr));
 
     const issue: AuditIssue = {
       id: 'pdf-table-1',
