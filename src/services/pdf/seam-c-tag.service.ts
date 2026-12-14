@@ -4,6 +4,7 @@ import { ensureYoloServiceUp, touchYoloIdleTimer } from '../zone-extractor/yolo-
 import { mapYoloLabel } from '../zone-extractor/yolo-label-mapper';
 import { buildStructTreeFromZones } from '../zone-extractor/seam-c/struct-tree-builder';
 import { fontToUnicodeService } from './font-tounicode.service';
+import { retagTextOnlyFigures, type RetagTextOnlyFiguresResult } from './retag-text-only-figures';
 import type { OrderableZone } from '../zone-extractor/seam-c/reading-order';
 import type { RawYoloZone, LookupCachedZonesResult, StoreDetectedZonesOutcome } from '../zone-extractor/zone-detection-cache.service';
 import { lookupCachedZones, storeDetectedZones } from '../zone-extractor/zone-detection-cache.service';
@@ -53,6 +54,7 @@ export interface SeamCTagResult {
   source: 'seam-c';
   buildResult: { elements: number; mcids: number; pages: number };
   zoneDetectionCache: ZoneDetectionCacheOutcome;
+  textOnlyFiguresRetagged: RetagTextOnlyFiguresResult;
 }
 
 type DetectResponse = { zones: RawYoloZone[]; modelInfo?: { weightsSha256?: string | null } };
@@ -201,6 +203,21 @@ export class SeamCTagService {
       else delete elementCounts[zoneType];
     }
 
+    // 2.5 — retag any /Figure this build just created whose content turns
+    // out to be text-only (no image, no vector paint) into what it really
+    // is -- see retag-text-only-figures.ts. Only ever runs on the tree this
+    // call just built (tagPdf already refused above if one pre-existed).
+    const textOnlyFiguresRetagged = retagTextOnlyFigures(doc);
+    if (textOnlyFiguresRetagged.retaggedCount > 0) {
+      logger.info(
+        `[SeamC] job ${jobId}: retagged ${textOnlyFiguresRetagged.retaggedCount} text-only Figure(s) ` +
+        `(${textOnlyFiguresRetagged.mergedIntoFigureCount} merged into a Figure, ` +
+        `${textOnlyFiguresRetagged.mergedIntoTextCount} merged into text, ` +
+        `${textOnlyFiguresRetagged.standaloneCount} standalone) ` +
+        `on page(s) ${textOnlyFiguresRetagged.pagesAffected.join(', ')}`,
+      );
+    }
+
     // 3 — synthesise /ToUnicode for fonts missing one (veraPDF 7.21.7). Best-effort,
     // deterministic, and never wrong for standard text; math fonts fall to a PUA
     // mapping whose real reading comes from the Formula /ActualText (rec #2).
@@ -222,6 +239,7 @@ export class SeamCTagService {
       source: 'seam-c',
       buildResult,
       zoneDetectionCache: cacheOutcome,
+      textOnlyFiguresRetagged,
     };
   }
 }

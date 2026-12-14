@@ -6,10 +6,14 @@
  * validator's own header comment for why this reads the raw annotation
  * dict (not pdfjs's interpreted .url/.dest) and why there is deliberately
  * no auto-fix/auto-removal dispatch for this code.
+ *
+ * Also covers the validator's second, distinct shape: a /GoToR action (an
+ * internal destination in a DIFFERENT file) -- see the validator's own
+ * header comment for why every GoToR found here is treated as external.
  */
 
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFString, PDFArray } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFString, PDFArray, PDFNumber } from 'pdf-lib';
 import { pdfLinkDestinationValidator } from '../../../../src/services/pdf/validators/pdf-link-destination.validator';
 import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 
@@ -135,5 +139,69 @@ describe('PdfLinkDestinationValidator', () => {
     expect(result.issues).toHaveLength(2);
     expect(result.issues.map((i) => i.pageNumber).sort()).toEqual([1, 3]);
     expect(result.metadata.linkAnnotationCount).toBe(3);
+  });
+
+  it('populates deadLinkRetargetData with a direct annotation handle for a dead link', async () => {
+    const doc = await buildDoc();
+    addAnnot(doc, 0, {});
+    const parsedPdf = { pdfLibDoc: doc } as unknown as ParsedPDF;
+
+    const result = await pdfLinkDestinationValidator.validate(parsedPdf);
+
+    expect(result.issues[0].deadLinkRetargetData?.annotIndex).toBe(0);
+    expect(result.issues[0].deadLinkRetargetData?.externalDestPageIndex).toBeUndefined();
+  });
+
+  it('flags a /GoToR action as LINK-ANNOTATION-EXTERNAL-FILE-TARGET instead of skipping it', async () => {
+    const doc = await buildDoc();
+    addAnnot(doc, 0, {
+      A: doc.context.obj({
+        Type: 'Action', S: 'GoToR',
+        F: PDFString.of('chapter02.pdf'),
+        D: [PDFNumber.of(3), PDFName.of('Fit')],
+      }),
+    });
+    const parsedPdf = { pdfLibDoc: doc } as unknown as ParsedPDF;
+
+    const result = await pdfLinkDestinationValidator.validate(parsedPdf);
+
+    expect(result.issues).toHaveLength(1);
+    expect(result.issues[0].code).toBe('LINK-ANNOTATION-EXTERNAL-FILE-TARGET');
+    expect(result.issues[0].message).toContain('chapter02.pdf');
+    expect(result.issues[0].context).toContain('chapter02.pdf');
+    expect(result.metadata.linksWithExternalFileTarget).toBe(1);
+    expect(result.metadata.linksWithNoDestination).toBe(0);
+  });
+
+  it('carries the GoToR destination\'s own page index in deadLinkRetargetData', async () => {
+    const doc = await buildDoc();
+    addAnnot(doc, 0, {
+      A: doc.context.obj({ Type: 'Action', S: 'GoToR', F: PDFString.of('chapter02.pdf'), D: [PDFNumber.of(3), PDFName.of('Fit')] }),
+    });
+    const parsedPdf = { pdfLibDoc: doc } as unknown as ParsedPDF;
+
+    const result = await pdfLinkDestinationValidator.validate(parsedPdf);
+
+    expect(result.issues[0].deadLinkRetargetData?.externalDestPageIndex).toBe(3);
+  });
+
+  it('omits externalDestPageIndex when the GoToR has no filename and no resolvable /D page number', async () => {
+    const doc = await buildDoc();
+    addAnnot(doc, 0, { A: doc.context.obj({ Type: 'Action', S: 'GoToR', F: PDFString.of('other.pdf') }) });
+    const parsedPdf = { pdfLibDoc: doc } as unknown as ParsedPDF;
+
+    const result = await pdfLinkDestinationValidator.validate(parsedPdf);
+
+    expect(result.issues[0].deadLinkRetargetData?.externalDestPageIndex).toBeUndefined();
+  });
+
+  it('still does not flag a Link annotation with an internal /GoTo action', async () => {
+    const doc = await buildDoc(2);
+    addAnnot(doc, 0, { A: doc.context.obj({ Type: 'Action', S: 'GoTo', D: [doc.getPage(1).ref, PDFName.of('Fit')] }) });
+    const parsedPdf = { pdfLibDoc: doc } as unknown as ParsedPDF;
+
+    const result = await pdfLinkDestinationValidator.validate(parsedPdf);
+
+    expect(result.issues).toHaveLength(0);
   });
 });

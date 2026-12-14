@@ -191,6 +191,7 @@ export async function autoTagIfNeeded(
         elementCounts: unknown;
         parsedFlags: unknown;
         zoneDetectionCache?: unknown;
+        textOnlyFiguresRetagged?: unknown;
       };
       let taggerSource: 'seam-c' | 'adobe' = 'adobe';
       autoTagResult = await runWithJobHeartbeat(dbJobId, async () => {
@@ -253,6 +254,10 @@ export async function autoTagIfNeeded(
         // bug this closes, 2026-11-26 (see git log): the cache went live
         // but couldn't be confirmed working or broken from this environment.
         ...(autoTagResult.zoneDetectionCache ? { zoneDetectionCache: autoTagResult.zoneDetectionCache } : {}),
+        // Seam C only, same reasoning as zoneDetectionCache above -- surfaced
+        // to job.output so the retag pass's own count/pages are observable
+        // without AWS log access.
+        ...(autoTagResult.textOnlyFiguresRetagged ? { textOnlyFiguresRetagged: autoTagResult.textOnlyFiguresRetagged } : {}),
       };
       logger.info(`[PdfAutoTagOrchestrator] ${taggerSource} tagging complete for job ${dbJobId}`);
     };

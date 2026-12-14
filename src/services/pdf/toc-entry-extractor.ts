@@ -176,12 +176,26 @@ export function extractTocSpans(content: string): TocSpan[] {
   let dictTokens: Token[] = [];
   const operands: Token[] = [];
 
-  // Current text matrix's own scale/translation -- every real sample seen
-  // uses an unrotated, uniform-scale `Tm` (a === d, b === c === 0)
-  // immediately at the start of each span's own BT...ET block, so only the
-  // most recently seen Tm needs tracking (no Td/TD running-offset support
-  // needed; none of this module's real target spans use one).
-  let lastTm = { a: 12, e: 0, f: 0 };
+  // Current text LINE matrix's own scale/translation -- every real sample
+  // seen uses an unrotated, uniform-scale `Tm`/text space (a === d,
+  // b === c === 0, no `cm`/CTM composition inside a Contents page's own
+  // text), so this only needs {a, e, f}, not a full 6-component matrix.
+  // Reset to identity at each BT (PDF32000 9.4.2) and updated by Tm
+  // (absolute) or Td/TD/T* (relative, scaled by the CURRENT a -- same
+  // `[1 0 0 1 tx ty] x Tlm` composition content-stream.ts's own lineMove
+  // already proves correct for this codebase's real samples). Confirmed
+  // real and necessary, not a defensive-only case: on a real corpus
+  // document, several of a Contents section's own pages emit one row per
+  // repeated bare `Td ... Tj` inside a SINGLE BT block (one real explicit
+  // `Tm` for the whole block, if any) -- the previous Tm-only tracking left
+  // EVERY row on such a page reporting the exact same stale origin,
+  // silently collapsing dozens of real rows onto one Y value and making
+  // every annotation-to-row geometry match on that page fail outright.
+  let tlm = { a: 12, e: 0, f: 0 };
+  let leading = 0;
+  const lineMove = (tx: number, ty: number): void => {
+    tlm = { a: tlm.a, e: tlm.a * tx + tlm.e, f: tlm.a * ty + tlm.f };
+  };
 
   const finalize = (): void => {
     if (activeMcid !== null) {
@@ -227,9 +241,25 @@ export function extractTocSpans(content: string): TocSpan[] {
 
     if (tk.t !== 'op') { operands.push(tk); continue; }
 
-    if (tk.v === 'Tm') {
+    if (tk.v === 'BT') {
+      // PDF32000 9.4.2: BT resets both Tm and Tlm to identity.
+      tlm = { a: 1, e: 0, f: 0 };
+      leading = 0;
+    } else if (tk.v === 'Tm') {
       const nums = operands.filter(o => o.t === 'n').map(o => parseFloat(o.v));
-      if (nums.length === 6) lastTm = { a: nums[0], e: nums[4], f: nums[5] };
+      if (nums.length === 6) tlm = { a: nums[0], e: nums[4], f: nums[5] };
+    } else if (tk.v === 'TL') {
+      const n = operands.filter(o => o.t === 'n').map(o => parseFloat(o.v)).pop();
+      if (n !== undefined) leading = n;
+    } else if (tk.v === 'Td' || tk.v === 'TD') {
+      const nums = operands.filter(o => o.t === 'n').map(o => parseFloat(o.v));
+      if (nums.length >= 2) {
+        const [tx, ty] = nums.slice(-2);
+        if (tk.v === 'TD') leading = -ty;
+        lineMove(tx, ty);
+      }
+    } else if (tk.v === 'T*') {
+      lineMove(0, -leading);
     } else if (tk.v === 'BDC' || tk.v === 'BMC') {
       const mcid = tk.v === 'BDC' && lastClosedDict && lastClosedDict.closeTokenIndex === k - 1 ? lastClosedDict.mcid : null;
       mcDepth++;
@@ -241,12 +271,13 @@ export function extractTocSpans(content: string): TocSpan[] {
       if (activeMcid !== null && mcDepth === activeDepth) finalize();
       mcDepth = Math.max(0, mcDepth - 1);
     } else if (activeMcid !== null && TEXT_SHOW_OPS.has(tk.v)) {
+      if (tk.v === "'" || tk.v === '"') lineMove(0, -leading); // these move to the next line before showing (PDF32000 9.4.3)
       let added = '';
       for (const o of operands) {
         if (o.t === 's' || o.t === 'h') added += decodeLiteral(o.v);
       }
       if (activeOrigin === null && added.length > 0) {
-        activeOrigin = { x: lastTm.e, y: lastTm.f, fontSize: Math.abs(lastTm.a) || 12 };
+        activeOrigin = { x: tlm.e, y: tlm.f, fontSize: Math.abs(tlm.a) || 12 };
       }
       activeText += added;
     }

@@ -44,7 +44,9 @@ class PdfReauditService {
   async reauditAndCompare(
     jobId: string,
     remediatedPdfBuffer: Buffer,
-    fileName: string
+    fileName: string,
+    /** Forwarded to compareAuditResults -- see its own param doc comment. */
+    resolvedHistory: AuditIssue[] = []
   ): Promise<ReauditComparisonResult> {
     try {
       logger.info(`[PdfReaudit] Starting re-audit for job ${jobId}`);
@@ -287,7 +289,7 @@ class PdfReauditService {
       logger.info(`[PdfReaudit] Re-audit found ${newIssues.length} issues`);
 
       // Step 3: Compare results
-      const comparison = this.compareAuditResults(originalIssues, newIssues);
+      const comparison = this.compareAuditResults(originalIssues, newIssues, resolvedHistory);
       logger.info(
         `[PdfReaudit] Comparison: ${comparison.resolved.length} resolved, ` +
         `${comparison.remaining.length} remaining, ${comparison.regressions.length} regressions`
@@ -443,9 +445,70 @@ class PdfReauditService {
    * @param newIssues - Issues from re-audit
    * @returns Categorized comparison
    */
+  /**
+   * The same 3-tier matching rules compareAuditResults uses for original-
+   * vs-new, extracted so the regressions/newlyRevealed split below (new
+   * issue vs this run's own resolved history) can reuse them rather than
+   * re-implementing a second, looser notion of "same issue". `excludeIds`
+   * is only ever used to stop two DIFFERENT target issues both claiming
+   * the same candidate within one pass (as compareAuditResults' own loop
+   * does over `matchedNewIssueIds`) -- pass a fresh, unshared Set when a
+   * candidate may legitimately match more than one target (e.g. matching
+   * against resolved history below, where nothing is "consumed").
+   */
+  private findMatchingIssue(
+    target: AuditIssue,
+    candidates: AuditIssue[],
+    excludeIds: Set<string>
+  ): AuditIssue | undefined {
+    // Tier 1: strict match -- code + location.
+    let matched = candidates.find(
+      (candidate) =>
+        !excludeIds.has(candidate.id) &&
+        candidate.code === target.code &&
+        this.isSameLocation(target, candidate)
+    );
+
+    // Tier 2: code + severity + matching bounding-box position (handles
+    // page reflow -- see compareAuditResults' own doc comment above).
+    if (!matched) {
+      matched = candidates.find(
+        (candidate) =>
+          !excludeIds.has(candidate.id) &&
+          candidate.code === target.code &&
+          candidate.severity === target.severity &&
+          this.isSameBoundingBox(target, candidate)
+      );
+    }
+
+    // Tier 3 (original fallback): code + severity only -- only when
+    // bounding-box comparison genuinely wasn't possible for this pair (at
+    // least one side lacks the data), not when it was possible and failed.
+    if (!matched) {
+      matched = candidates.find(
+        (candidate) =>
+          !excludeIds.has(candidate.id) &&
+          candidate.code === target.code &&
+          candidate.severity === target.severity &&
+          (!target.boundingBox || !candidate.boundingBox)
+      );
+    }
+
+    return matched;
+  }
+
   private compareAuditResults(
     originalIssues: AuditIssue[],
-    newIssues: AuditIssue[]
+    newIssues: AuditIssue[],
+    /** Issues this auto-mode run has already resolved in an earlier round
+     *  (any round, not just the immediately preceding one) -- used only to
+     *  split `regressions` into `trueRegressions`/`newlyRevealed` below.
+     *  Omitted (or empty) by every caller except the auto-remediation
+     *  loop's own per-round accumulator, in which case every unmatched-new
+     *  issue is reported as `newlyRevealed` (see its own doc comment for
+     *  why that, not `trueRegressions`, is the safer default absent
+     *  evidence). */
+    resolvedHistory: AuditIssue[] = []
   ): IssueComparison {
     logger.info(`[PdfReaudit] Comparing ${originalIssues.length} original vs ${newIssues.length} new issues`);
 
@@ -458,40 +521,7 @@ class PdfReauditService {
 
     // For each original issue, try to find a match in new issues
     for (const originalIssue of originalIssues) {
-      // Try strict match: code + location
-      let matched = newIssues.find(
-        (newIssue) =>
-          !matchedNewIssueIds.has(newIssue.id) &&
-          newIssue.code === originalIssue.code &&
-          this.isSameLocation(originalIssue, newIssue)
-      );
-
-      // Fuzzy match, tier 2: code + severity + matching bounding-box
-      // position (handles page reflow -- see method doc comment above).
-      if (!matched) {
-        matched = newIssues.find(
-          (newIssue) =>
-            !matchedNewIssueIds.has(newIssue.id) &&
-            newIssue.code === originalIssue.code &&
-            newIssue.severity === originalIssue.severity &&
-            this.isSameBoundingBox(originalIssue, newIssue)
-        );
-      }
-
-      // Fuzzy match, tier 3 (original fallback): code + severity only --
-      // only when bounding-box comparison genuinely wasn't possible for
-      // this pair (at least one side lacks the data), not when it was
-      // possible and failed.
-      if (!matched) {
-        matched = newIssues.find(
-          (newIssue) =>
-            !matchedNewIssueIds.has(newIssue.id) &&
-            newIssue.code === originalIssue.code &&
-            newIssue.severity === originalIssue.severity &&
-            (!originalIssue.boundingBox || !newIssue.boundingBox)
-        );
-      }
-
+      const matched = this.findMatchingIssue(originalIssue, newIssues, matchedNewIssueIds);
       if (matched) {
         // Issue still exists (not fixed)
         remaining.push(matched);
@@ -509,9 +539,32 @@ class PdfReauditService {
       }
     }
 
+    // Split regressions into "something we fixed earlier this run is back"
+    // (trueRegressions) vs "a different problem this round's own fixes
+    // exposed" (newlyRevealed) -- real incident (2026-12): resolving an
+    // outer table-structure issue made a deeper, previously-
+    // masked validator finding visible on the SAME elements, which the old
+    // undifferentiated `regressions` count (and the stall check keyed off
+    // it) charged against net progress exactly like a fix that broke
+    // something, even though nothing was actually broken. `excludeIds` is
+    // a fresh Set per call -- one historical resolved issue can legitimately
+    // explain more than one of this round's regressions (match, don't
+    // consume).
+    const trueRegressions: AuditIssue[] = [];
+    const newlyRevealed: AuditIssue[] = [];
+    for (const issue of regressions) {
+      const matchedPriorResolve = this.findMatchingIssue(issue, resolvedHistory, new Set());
+      if (matchedPriorResolve) {
+        trueRegressions.push(issue);
+      } else {
+        newlyRevealed.push(issue);
+      }
+    }
+
     logger.info(
       `[PdfReaudit] Comparison results: ` +
-      `${resolved.length} resolved, ${remaining.length} remaining, ${regressions.length} regressions`
+      `${resolved.length} resolved, ${remaining.length} remaining, ${regressions.length} regressions ` +
+      `(${trueRegressions.length} true, ${newlyRevealed.length} newly revealed)`
     );
 
     // Diagnostic only (no behavior change): identifies WHICH issues flip
@@ -532,7 +585,7 @@ class PdfReauditService {
       );
     }
 
-    return { resolved, remaining, regressions };
+    return { resolved, remaining, regressions, trueRegressions, newlyRevealed };
   }
 
   /**
@@ -599,13 +652,15 @@ class PdfReauditService {
    * @returns Success metrics (% resolved, severity breakdown, etc.)
    */
   private calculateSuccessMetrics(comparison: IssueComparison): SuccessMetrics {
-    const { resolved, remaining, regressions } = comparison;
+    const { resolved, remaining, regressions, trueRegressions, newlyRevealed } = comparison;
 
     const totalOriginal = resolved.length + remaining.length;
     const totalNew = remaining.length + regressions.length;
     const resolvedCount = resolved.length;
     const remainingCount = remaining.length;
     const regressionCount = regressions.length;
+    const trueRegressionCount = trueRegressions?.length;
+    const newlyRevealedCount = newlyRevealed?.length;
 
     // Calculate resolution rate (avoid division by zero)
     const resolutionRate = totalOriginal > 0
@@ -650,6 +705,8 @@ class PdfReauditService {
       resolvedCount,
       remainingCount,
       regressionCount,
+      trueRegressionCount,
+      newlyRevealedCount,
       resolutionRate,
       criticalResolved,
       criticalRemaining,
@@ -669,6 +726,8 @@ class PdfReauditService {
       resolvedCount: 0,
       remainingCount: 0,
       regressionCount: 0,
+      trueRegressionCount: 0,
+      newlyRevealedCount: 0,
       resolutionRate: 0,
       criticalResolved: 0,
       criticalRemaining: 0,

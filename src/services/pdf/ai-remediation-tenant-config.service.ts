@@ -51,6 +51,17 @@ export const DEFAULT_AI_REMEDIATION_CONFIG = {
   // remediation-cycle-history.service.ts and its use in
   // auto-remediation-loop.service.ts's runRound.
   autoSkipStuckSuggestionTypesDefault: false,
+  // Tenant-wide default for the percentage half of the magnitude-aware
+  // stall threshold: a round counts as stalled when (resolvedCount -
+  // trueRegressionCount) is below max(STALL_MIN_NET_PROGRESS_FLOOR,
+  // remainingAtRoundStart * autoStallMinProgressPercentDefault / 100). The
+  // absolute floor itself is not tenant-configurable (see
+  // STALL_MIN_NET_PROGRESS_FLOOR's own doc comment in
+  // auto-remediation-loop.service.ts). 0.5% chosen to match the real
+  // incident that prompted this: a run stuck re-applying the same ~540
+  // issues/round against ~3,700 remaining for 9 rounds before the old
+  // sign-only check finally caught it.
+  autoStallMinProgressPercentDefault: 0.5,
   // Tenant-wide default for "Full QC" -- when true, the page-by-page
   // structure-tag review mode (GET/PATCH /pdf/:jobId/structure-tags) is
   // visible on a job's Audit Results page unless the individual file's own
