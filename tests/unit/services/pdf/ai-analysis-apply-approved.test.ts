@@ -48,6 +48,7 @@ import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.servic
 import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { fontToUnicodeService } from '../../../../src/services/pdf/font-tounicode.service';
 import { logger } from '../../../../src/lib/logger';
+import { NO_DATA_CELLS_ERROR } from '../../../../src/services/pdf/table-header-decline';
 
 const jobRow = { id: 'job-1', output: { fileName: 'doc.pdf', auditReport: { issues: [] } } };
 
@@ -121,6 +122,43 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
       data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: reason }),
     }));
+  });
+
+  it('ends a stored table header fix that would leave no data cells as not-applicable (manual), never failed', async () => {
+    // A suggestion stored as apply-to-pdf before the header fixers learned
+    // to decline: the decline is deliberate, not a retryable failure.
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      ...jobRow,
+      output: { ...jobRow.output, auditReport: { issues: [
+        { id: 'th-row', code: 'MATTERHORN-15-002', element: 'table_p1_0', pageNumber: 1 },
+        { id: 'th-col', code: 'MATTERHORN-15-002', element: 'table_p2_0', pageNumber: 2 },
+      ] } },
+    } as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'th-row', suggestionType: 'table-header-fix', value: null, applyMode: 'apply-to-pdf', failedAttempts: 1 },
+      { issueId: 'th-col', suggestionType: 'table-header-fix-column', value: null, applyMode: 'apply-to-pdf', failedAttempts: 1 },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfStructureWriterService.resolveTableTargets).mockReturnValueOnce(new Map());
+    const decline = (issueId: string) => [{ issueId, success: false, before: 'no data cells after promotion', after: 'unchanged', error: NO_DATA_CELLS_ERROR }];
+    vi.mocked(pdfStructureWriterService.fixSimpleTableHeaders).mockReturnValueOnce(decline('th-row'));
+    vi.mocked(pdfStructureWriterService.fixSimpleTableColumnHeaders).mockReturnValueOnce(decline('th-col'));
+    const recordFailure = vi.spyOn(aiAnalysisService, 'recordApplyFailure');
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+    expect(pdfStructureWriterService.fixSimpleTableHeaders).toHaveBeenCalledTimes(1);
+    expect(pdfStructureWriterService.fixSimpleTableColumnHeaders).toHaveBeenCalledTimes(1);
+    expect(result.failed).toBe(0);
+    expect(recordFailure).not.toHaveBeenCalled();
+    for (const issueId of ['th-row', 'th-col']) {
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { jobId_issueId: { jobId: 'job-1', issueId } },
+        data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: NO_DATA_CELLS_ERROR }),
+      }));
+    }
+    recordFailure.mockRestore();
   });
 
   it('applies a stored automatic link fix only while its tenant switch is still on', async () => {

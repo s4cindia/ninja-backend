@@ -108,6 +108,8 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     regenerateGenericBookmarkTitles: vi.fn().mockResolvedValue({ updated: 1 }),
     isPublisherOutline: vi.fn().mockReturnValue(false),
     generateBookmarksFromHeadings: vi.fn().mockResolvedValue({ generated: 3 }),
+    fixSimpleTableHeaders: vi.fn(),
+    fixSimpleTableColumnHeaders: vi.fn(),
   },
   isLinkFixDeclined: (e: string | undefined) => e?.startsWith('Link fix declined, left as guidance') ?? false,
 }));
@@ -126,6 +128,7 @@ import { pdfModifierService } from '../../../src/services/pdf/pdf-modifier.servi
 import { fontToUnicodeService } from '../../../src/services/pdf/font-tounicode.service';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
 import { aiAnalysisService } from '../../../src/services/pdf/ai-analysis.service';
+import { NO_DATA_CELLS_ERROR } from '../../../src/services/pdf/table-header-decline';
 
 function makeRes(): Response {
   const res: any = {};
@@ -256,6 +259,23 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
   });
 
   // QC Theme C3: same publisher-outline decline as the bulk apply path.
+  it.each([
+    ['table-header-fix', 'fixSimpleTableHeaders'],
+    ['table-header-fix-column', 'fixSimpleTableColumnHeaders'],
+  ] as const)('ends a stored %s that would leave no data cells as not-applicable (manual), never a failed attempt', async (suggestionType, method) => {
+    vi.mocked((pdfStructureWriterService as any)[method]).mockReturnValueOnce([
+      { issueId: 'issue-1', success: false, before: 'no data cells after promotion', after: 'unchanged', error: NO_DATA_CELLS_ERROR },
+    ]);
+    const { next } = await run(suggestionType, null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect((pdfStructureWriterService as any)[method]).toHaveBeenCalledTimes(1);
+    expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: NO_DATA_CELLS_ERROR }),
+    }));
+  });
+
   it("declines bookmark-generate on a publisher's own outline as not-applicable, without generating", async () => {
     vi.mocked(pdfStructureWriterService.isPublisherOutline).mockReturnValueOnce(true);
     vi.mocked(pdfStructureWriterService.generateBookmarksFromHeadings).mockClear();

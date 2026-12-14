@@ -32,6 +32,7 @@ import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-wri
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
+import { isNoDataCellsDecline } from './table-header-decline';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
@@ -4131,6 +4132,40 @@ class AiAnalysisService {
     if (TABLE_HEADERS_CODES.has(code) || TABLE_SCOPE_CODES.has(code)) {
       const table = (issue.element ? tableById.get(issue.element) : undefined) ?? page?.tables[0];
       if (!table) return null;
+      // A table tagged as ONE cell holding the whole table (the struct tree
+      // builder's shape for a detected table zone before its grid is known)
+      // has no header row or column to promote: the header fixers would make
+      // the whole table a single TH. Manual until its rows and columns exist.
+      if (
+        TABLE_HEADER_AUTO_FIX_CODES.has(code) &&
+        parsed.parsedPdf &&
+        pdfStructureWriterService.isOneCellTable(parsed.parsedPdf.pdfLibDoc, table.id)
+      ) {
+        return {
+          suggestionType: 'table-header-fix',
+          guidance: 'This table is tagged as a single cell holding the whole table. Tag its rows and cells (TR, TH, TD) in Acrobat Pro, then mark the header cells as TH with a Scope attribute.',
+          confidence: 0.5,
+          rationale: 'One-cell table: no header row or column exists to promote automatically',
+          model: 'rule-based',
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+        };
+      }
+      // The header fixers decline when promoting would leave no data cell
+      // (every cell a header): the header-row fix on a single-row table,
+      // the header-column fix on a single-column table.
+      const noDataCellsGuidance = (axis: 'row' | 'column'): AiSuggestionResult | null =>
+        parsed.parsedPdf && pdfStructureWriterService.headerFixLeavesNoDataCells(parsed.parsedPdf.pdfLibDoc, table.id, axis)
+          ? {
+              suggestionType: axis === 'row' ? 'table-header-fix' : 'table-header-fix-column',
+              guidance: `Promoting the table's header ${axis} would leave it with no data cells. Check its rows and cells in Acrobat Pro and tag only the real header cells as TH with a Scope attribute.`,
+              confidence: 0.5,
+              rationale: `Single-${axis === 'row' ? 'row' : 'column'} table: the automatic header fix would make every cell a header`,
+              model: 'rule-based',
+              applyMode: 'guidance-only',
+              requiresManualReview: true,
+            }
+          : null;
       // Simple tables (≤SIMPLE_TABLE_MAX_COLUMNS columns) in tagged PDFs can have TD
       // cells mechanically promoted to TH. Two independent checks, tried in order --
       // COLUMN before ROW, deliberately: a fully-populated table (every row has
@@ -4191,6 +4226,8 @@ class AiAnalysisService {
         const headerApplyMode = config.tableFixMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf';
         const orientation = classifyTableHeaderOrientation(table);
         if (orientation === 'column') {
+          const manual = noDataCellsGuidance('column');
+          if (manual) return manual;
           return {
             suggestionType: 'table-header-fix-column',
             guidance: `First-column cells will be promoted to TH with scope="Row" in the PDF structure tree.`,
@@ -4214,6 +4251,10 @@ class AiAnalysisService {
         // struct-tree-based check the writer itself runs, read-only) only
         // when the cheap check disagrees keeps the common, already-working
         // case free of the extra doc/struct-tree lookup.
+        if (orientation !== 'ambiguous') {
+          const manual = noDataCellsGuidance('row');
+          if (manual) return manual;
+        }
         if (
           orientation !== 'ambiguous' &&
           (findRegularHeaderRowIndex(table) !== null ||
@@ -9383,7 +9424,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
             // human reject does.
             data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
           });
-        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error)) {
+        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error)) {
+          // Also a table header fix that declined because it would leave
+          // the table with no data cells (table-header-decline.ts): manual.
           // setAltText/setLinkAltText correctly declined (a real, non-generic
           // alt/link-description already exists and the guard refused to
           // silently replace it), OR font-tounicode-extend-fix genuinely had

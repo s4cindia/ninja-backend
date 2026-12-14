@@ -120,7 +120,7 @@ function rawTagOf(node: PDFDict): string | null {
   return s instanceof PDFName ? s.toString().replace(/^\//, '') : null;
 }
 
-function resolveRole(ctx: Ctx, raw: string): string {
+export function resolveRole(ctx: Ctx, raw: string): string {
   let name = raw;
   const seen = new Set<string>();
   while (!isValidStructureTag(name) && ctx.roleMap.has(name) && !seen.has(name)) {
