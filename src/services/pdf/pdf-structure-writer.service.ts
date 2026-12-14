@@ -3793,9 +3793,9 @@ export class PdfStructureWriterService {
    * AFTER the document's own main flow container despite its own content
    * range falling entirely inside that container's span -- see
    * reading-order-float.ts's own header comment for the full real
-   * incident (T1.pdf, S4 Carlisle manual QC
-   * Round 2 item #2, informally described as "highlight tags... grouped
-   * at the end of the document") and exact detection algorithm.
+   * incident (a QC corpus title): struct elements for front-of-document
+   * content were placed after the main flow container, and for the
+   * exact detection algorithm.
    *
    * Re-runs findFloatInterruptions fresh (never trusts the issue's own
    * analysis-time snapshot) and only mutates if the EXACT same misplaced

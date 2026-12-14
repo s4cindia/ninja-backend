@@ -1,16 +1,16 @@
 /**
  * Reading-Order Float-Interruption Detection
  *
- * Real incident (T1.pdf -- S4 Carlisle manual
- * QC, Round 2, item #2): "Highlight tags were not associated with their
- * respective content locations. Instead, many highlight tags were found
- * grouped at the end of the document." Direct inspection of the real
- * struct tree found NO literal /Highlight structure type or annotation
- * anywhere in the file (both exhaustively ruled out). The screenshot in
- * the actual report shows Acrobat's Tags panel on page 15 with <CT> and
- * <TXL> selected around an italicized pull-quote ("Marketers always find
- * a way to spend money."), which S4 informally called a "highlight" --
- * the real defect is structural, not a literal Highlight tag.
+ * Real incident (T1.pdf): structural siblings whose content sits near
+ * the front of the document were positioned after the document's main
+ * flow container in the struct tree, so a reader walking the tree in
+ * logical order would reach them only after the entire body, not near
+ * their visual location, even though no literal /Highlight structure
+ * type or annotation exists anywhere in the file (both exhaustively
+ * ruled out). The symptom was visible in Acrobat's Tags panel on page
+ * 15, where <CT> and <TXL> selected an italicized pull-quote informally
+ * called a "highlight" at the time -- the real defect is structural,
+ * not a literal Highlight tag.
  *
  * The quote's own 4 lines (content-stream MCIDs 265-268 on page 15) are
  * split across THREE struct elements: MCID 265 is /CT and MCID 268 is
@@ -28,9 +28,9 @@
  * page range (1-185) despite being array-positioned after it, so a reader
  * that walks the struct tree in order reads the ENTIRE 185-page body
  * first, then ALL of these detached pieces afterward, right before the
- * back-matter Index -- i.e. "grouped at the end of the document", exactly
- * as reported. 20 of the 27 have an unambiguous MCID-interpolated splice
- * point back into the flow container (auto-fixable); 8 do not (their MCID
+ * back-matter Index, matching the originally reported symptom. 20 of
+ * the 27 have an unambiguous MCID-interpolated splice point back into
+ * the flow container (auto-fixable); 8 do not (their MCID
  * range is nested inside a single flow-container SIBLING's own range
  * rather than falling cleanly between two siblings -- e.g. a standalone
  * table whose content was fully carved out of what is, on the page, one
@@ -43,8 +43,9 @@
  * logical reading order") -- confirmed via the PDF Association's own
  * Matterhorn 1.1 checklist (reproduced by powermapper.com's PDF/UA-1
  * Matterhorn rule list), which also confirms 09-001 is human-testing-only
- * (no automated rule), consistent with this being caught by S4's manual QC
- * and not by PAC's own automated checker. NOTE: this codebase's existing
+ * (no automated rule), consistent with this being a human-testing-only
+ * finding rather than something an automated checker would catch. NOTE:
+ * this codebase's existing
  * 'MATTERHORN-09-004' references (ai-analysis.service.ts's
  * READING_ORDER_CODES, pdf-fix-classification.ts, smart-triage.service.ts,
  * validators/README.md) are a pre-existing mislabeling -- checkpoint 09-004
