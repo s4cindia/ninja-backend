@@ -339,6 +339,49 @@ export function convertSamplesToRgb(
   }
 }
 
+/**
+ * Scans a JPEG codestream's marker segments for an APP14 (0xFFEE) marker
+ * whose payload starts with the "Adobe" signature -- NOT a blind
+ * byte-substring search, since the entropy-coded scan data between SOS
+ * and EOI can contain those same literal bytes by chance. Real-world
+ * convention used by libjpeg-turbo, ImageMagick, etc: a 4-component JPEG
+ * written by Adobe tooling (Photoshop/InDesign/Illustrator/Distiller)
+ * that carries this marker stores its CMYK samples INVERTED (0 == full
+ * ink, backwards from convertSamplesToRgb's 'cmyk' case); one without the
+ * marker is not inverted. Walks marker segments explicitly, stopping at
+ * the first SOS (0xFFDA, where entropy-coded data begins) rather than
+ * scanning the whole file, since APP14 -- if present -- always precedes it.
+ */
+export function hasAdobeApp14Marker(data: Uint8Array): boolean {
+  if (data.length < 4 || data[0] !== 0xFF || data[1] !== 0xD8) return false;
+  let i = 2;
+  while (i + 1 < data.length) {
+    if (data[i] !== 0xFF) return false; // not aligned on a marker -- bail out rather than risk a false match
+    let j = i + 1;
+    while (j < data.length && data[j] === 0xFF) j++; // skip 0xFF fill bytes preceding the real marker code
+    if (j >= data.length) return false;
+    const marker = data[j];
+    i = j + 1;
+    if (marker === 0xD9) return false; // EOI
+    if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue; // TEM/RSTn: no length field
+    if (i + 1 >= data.length) return false;
+    const length = (data[i] << 8) | data[i + 1]; // includes these 2 length bytes themselves
+    if (marker === 0xEE) {
+      const sig = i + 2;
+      if (
+        sig + 5 <= data.length &&
+        data[sig] === 0x41 && data[sig + 1] === 0x64 && data[sig + 2] === 0x6F &&
+        data[sig + 3] === 0x62 && data[sig + 4] === 0x65
+      ) {
+        return true; // "Adobe"
+      }
+    }
+    if (marker === 0xDA) return false; // SOS -- entropy-coded data follows
+    i += length;
+  }
+  return false;
+}
+
 interface ImagePlacement {
   xObjectName: string;
   x: number;
@@ -1286,6 +1329,48 @@ class ImageExtractorService {
               }
             } catch (err) {
               console.warn('Failed to decode DeviceN/Separation JPEG, using raw bytes:', err);
+            }
+          }
+
+          if (colorSpaceInfo?.kind === 'cmyk') {
+            try {
+              // Plain sharp(...).raw() silently auto-converts a CMYK JPEG
+              // down to 3-channel RGB on its own -- confirmed empirically
+              // against real CMYK images (both sharp-encoded and genuine
+              // Adobe-tool-authored ones): info.channels comes back 3, not
+              // 4, with NO Adobe-marker/inversion awareness applied, which
+              // is the actual mechanism behind the dark/near-black
+              // rendering this branch exists to fix. .toColourspace('cmyk')
+              // forces the real 4-channel ink samples through instead (no
+              // .greyscale() here, unlike the separation branch above --
+              // that would collapse 3 of the 4 channels). info.channels is
+              // still checked, not assumed, for the same reason the
+              // separation branch checks it: sharp's own decode isn't
+              // governed by the PDF's declared /ColorSpace.
+              const { data: raw, info } = await sharp(Buffer.from(data)).toColourspace('cmyk').raw().toBuffer({ resolveWithObject: true });
+              if (info.channels === 4) {
+                let samples: Uint8Array = raw;
+                if (hasAdobeApp14Marker(data)) {
+                  // Adobe-tool CMYK JPEGs store inverted samples (0 == full
+                  // ink) -- un-invert before handing to convertSamplesToRgb,
+                  // whose 'cmyk' case assumes the standard, non-inverted
+                  // convention.
+                  samples = new Uint8Array(raw.length);
+                  for (let k = 0; k < raw.length; k++) samples[k] = 255 - raw[k];
+                }
+                const rgbSamples = convertSamplesToRgb(samples, colorSpaceInfo, info.width * info.height, invertSeparationTint);
+                if (rgbSamples) {
+                  const converted = await sharp(Buffer.from(rgbSamples), {
+                    raw: { width: info.width, height: info.height, channels: 3 },
+                  })
+                    .resize(maxSize, maxSize, { fit: 'inside' })
+                    .png()
+                    .toBuffer();
+                  return converted.toString('base64');
+                }
+              }
+            } catch (err) {
+              console.warn('Failed to decode CMYK JPEG, using raw bytes:', err);
             }
           }
 
