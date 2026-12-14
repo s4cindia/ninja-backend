@@ -243,7 +243,10 @@ export function resolveBytesToChars(bytes: DecodedByte[], fontTag: string | null
   bytes.forEach((b, byteIndex) => {
     const resolved = fontTag && resolveGlyphText ? resolveGlyphText(fontTag, b.byte) : null;
     const text = resolved ?? String.fromCharCode(b.byte);
-    for (const ch of text) out.push({ char: ch, byteIndex });
+    // One entry per UTF-16 code unit, the unit callers' offsets count in
+    // (indexOf, .length): a glyph mapped to an astral character (an emoji)
+    // is two entries, and a cut between them is inside one glyph.
+    for (let u = 0; u < text.length; u++) out.push({ char: text[u], byteIndex });
   });
   return out;
 }
@@ -305,6 +308,8 @@ const MAX_LEFTOVER_CHARS = 8;
  *  hyphen-continuation); anything longer is far more likely a coincidental
  *  textual match than a genuine multi-operator URL. */
 const MAX_RUN_OPERATORS = 5;
+/** findAllTextRuns' window for multi-word text (ignoreWhitespace): one word per op is common. */
+const MAX_SPACED_RUN_OPERATORS = 40;
 
 /**
  * Finds the shortest run of consecutive Tj/TJ/'/" operators within
@@ -659,6 +664,113 @@ export interface UrlSubstringRun {
   afterOpBoundary: number;
 }
 
+interface SubPiece { raw: string; rawStart: number; text: string }
+interface SubOp {
+  start: number;
+  end: number;
+  opKeyword: string;
+  pieces: SubPiece[];
+  text: string;
+  precededByLineBreak: boolean;
+  /** A BT or ET since the previous text-show op: a different text object. */
+  precededByTextObjectBoundary: boolean;
+  /** A move to another baseline since the previous text-show op (Td/TD with a vertical part, T*, a changed Tm y, or ' and "). */
+  precededByVerticalMove: boolean;
+  fontTag: string | null;
+}
+
+function buildSubOps(content: string, rangeStart: number, rangeEnd: number, resolveGlyphText?: GlyphTextResolver): SubOp[] {
+  const tokens = tokenize(content.slice(rangeStart, rangeEnd));
+  const ops: SubOp[] = [];
+  const operands: Token[] = [];
+  let sawLineBreakSinceLastShow = false;
+  let sawTextObjectBoundary = false;
+  let sawVerticalMove = false;
+  let tmY: string | null = null;
+  let currentFontTag: string | null = null;
+  for (const tk of tokens) {
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    if (tk.v === "'" || tk.v === '"') sawVerticalMove = true;
+    if ((tk.v === 'Td' || tk.v === 'TD') && operands.length >= 2 && Number(operands[operands.length - 1].v) !== 0) sawVerticalMove = true;
+    if (tk.v === 'T*') sawVerticalMove = true;
+    if (tk.v === 'Tm' && operands.length >= 6) {
+      const y = operands[operands.length - 1].v;
+      if (tmY !== null && Number(y) !== Number(tmY)) sawVerticalMove = true;
+      tmY = y;
+    }
+    if (tk.v === 'BT') tmY = null;
+    if (TEXT_SHOW_OPS.has(tk.v)) {
+      const pieces: SubPiece[] = operands
+        .filter((o) => o.t === 's' || o.t === 'h')
+        .map((o) => ({ raw: o.v, rawStart: rangeStart + o.start, text: applyGlyphResolver(decodePdfStringLiteral(o.v), currentFontTag, resolveGlyphText) }));
+      const text = pieces.map((p) => p.text).join('');
+      const opStart = operands.length ? operands[0].start : tk.start;
+      ops.push({ start: rangeStart + opStart, end: rangeStart + tk.end, opKeyword: tk.v, pieces, text, precededByLineBreak: sawLineBreakSinceLastShow, precededByTextObjectBoundary: sawTextObjectBoundary, precededByVerticalMove: sawVerticalMove, fontTag: currentFontTag });
+      sawLineBreakSinceLastShow = false;
+      sawTextObjectBoundary = false;
+      sawVerticalMove = false;
+    } else if (LINE_BREAK_OPS.has(tk.v)) {
+      sawLineBreakSinceLastShow = true;
+      if (tk.v === 'BT' || tk.v === 'ET') sawTextObjectBoundary = true;
+    } else if (tk.v === FONT_SELECT_OP) {
+      currentFontTag = operands[0]?.t === 'name' ? operands[0].v : currentFontTag;
+    }
+    operands.length = 0;
+  }
+  return ops;
+}
+
+function locateInOps(ops: SubOp[], globalOffset: number, i: number, j: number): { op: SubOp; localOffset: number } | null {
+  let consumed = 0;
+  for (let k = i; k <= j; k++) {
+    if (globalOffset <= consumed + ops[k].text.length) return { op: ops[k], localOffset: globalOffset - consumed };
+    consumed += ops[k].text.length;
+  }
+  return null;
+}
+
+function buildSubstringCut(
+  located: { op: SubOp; localOffset: number },
+  resolveGlyphText?: GlyphTextResolver,
+  isSimpleFont?: (fontTag: string) => boolean,
+): SubstringCutPoint | null {
+  const { op, localOffset } = located;
+  const isArray = op.opKeyword === 'TJ';
+  if (localOffset <= 0) return { offset: op.start, closeSuffix: '', openPrefix: '' };
+  if (localOffset >= op.text.length) return { offset: op.end, closeSuffix: '', openPrefix: '' };
+
+  let consumed = 0;
+  for (const piece of op.pieces) {
+    const pieceLen = piece.text.length;
+    if (localOffset <= consumed + pieceLen) {
+      const withinPiece = localOffset - consumed;
+      if (withinPiece === 0) {
+        return { offset: piece.rawStart, closeSuffix: isArray ? '] TJ' : '', openPrefix: isArray ? '[' : '' };
+      }
+      if (withinPiece === pieceLen) {
+        return { offset: piece.rawStart + piece.raw.length, closeSuffix: isArray ? '] TJ' : '', openPrefix: isArray ? '[' : '' };
+      }
+      // Mid-literal: genuinely need to cut inside this piece's own raw bytes.
+      if (op.fontTag === null) return null; // unknown font -- decline rather than guess
+      if (isSimpleFont && !isSimpleFont(op.fontTag)) return null; // CID/Type0 -- out of this module's scope
+      const bytes = decodePdfStringLiteralBytes(piece.raw);
+      const chars = resolveBytesToChars(bytes, op.fontTag, resolveGlyphText);
+      const localSourceOffset = findSafeCutPoint(bytes, chars, withinPiece);
+      if (localSourceOffset === null) return null; // mid-ligature -- decline
+      const isHex = piece.raw.startsWith('<');
+      const closeDelim = isHex ? '>' : ')';
+      const openDelim = isHex ? '<' : '(';
+      return {
+        offset: piece.rawStart + localSourceOffset,
+        closeSuffix: closeDelim + (isArray ? '] TJ' : ' Tj'),
+        openPrefix: (isArray ? '[' : '') + openDelim,
+      };
+    }
+    consumed += pieceLen;
+  }
+  return null;
+}
+
 /**
  * Same real-URL-shape scan as findUrlOperatorRun (same MAX_RUN_OPERATORS
  * multi-op merge, same LINE_BREAK_OPS hard stop), but with NO leftover
@@ -685,86 +797,9 @@ export function findUrlSubstringRun(
   isSimpleFont?: (fontTag: string) => boolean
 ): UrlSubstringRun | null {
   if (!targetUrl) return null;
-  const tokens = tokenize(content.slice(rangeStart, rangeEnd));
-
-  interface SubPiece { raw: string; rawStart: number; text: string }
-  interface SubOp {
-    start: number;
-    end: number;
-    opKeyword: string;
-    pieces: SubPiece[];
-    text: string;
-    precededByLineBreak: boolean;
-    fontTag: string | null;
-  }
-  const ops: SubOp[] = [];
-  const operands: Token[] = [];
-  let sawLineBreakSinceLastShow = false;
-  let currentFontTag: string | null = null;
-  for (const tk of tokens) {
-    if (tk.t !== 'op') { operands.push(tk); continue; }
-    if (TEXT_SHOW_OPS.has(tk.v)) {
-      const pieces: SubPiece[] = operands
-        .filter((o) => o.t === 's' || o.t === 'h')
-        .map((o) => ({ raw: o.v, rawStart: rangeStart + o.start, text: applyGlyphResolver(decodePdfStringLiteral(o.v), currentFontTag, resolveGlyphText) }));
-      const text = pieces.map((p) => p.text).join('');
-      const opStart = operands.length ? operands[0].start : tk.start;
-      ops.push({ start: rangeStart + opStart, end: rangeStart + tk.end, opKeyword: tk.v, pieces, text, precededByLineBreak: sawLineBreakSinceLastShow, fontTag: currentFontTag });
-      sawLineBreakSinceLastShow = false;
-    } else if (LINE_BREAK_OPS.has(tk.v)) {
-      sawLineBreakSinceLastShow = true;
-    } else if (tk.v === FONT_SELECT_OP) {
-      currentFontTag = operands[0]?.t === 'name' ? operands[0].v : currentFontTag;
-    }
-    operands.length = 0;
-  }
-
-  const locate = (globalOffset: number, i: number, j: number): { op: SubOp; localOffset: number } | null => {
-    let consumed = 0;
-    for (let k = i; k <= j; k++) {
-      if (globalOffset <= consumed + ops[k].text.length) return { op: ops[k], localOffset: globalOffset - consumed };
-      consumed += ops[k].text.length;
-    }
-    return null;
-  };
-
-  const buildCut = (located: { op: SubOp; localOffset: number }): SubstringCutPoint | null => {
-    const { op, localOffset } = located;
-    const isArray = op.opKeyword === 'TJ';
-    if (localOffset <= 0) return { offset: op.start, closeSuffix: '', openPrefix: '' };
-    if (localOffset >= op.text.length) return { offset: op.end, closeSuffix: '', openPrefix: '' };
-
-    let consumed = 0;
-    for (const piece of op.pieces) {
-      const pieceLen = piece.text.length;
-      if (localOffset <= consumed + pieceLen) {
-        const withinPiece = localOffset - consumed;
-        if (withinPiece === 0) {
-          return { offset: piece.rawStart, closeSuffix: isArray ? '] TJ' : '', openPrefix: isArray ? '[' : '' };
-        }
-        if (withinPiece === pieceLen) {
-          return { offset: piece.rawStart + piece.raw.length, closeSuffix: isArray ? '] TJ' : '', openPrefix: isArray ? '[' : '' };
-        }
-        // Mid-literal: genuinely need to cut inside this piece's own raw bytes.
-        if (op.fontTag === null) return null; // unknown font -- decline rather than guess
-        if (isSimpleFont && !isSimpleFont(op.fontTag)) return null; // CID/Type0 -- out of this module's scope
-        const bytes = decodePdfStringLiteralBytes(piece.raw);
-        const chars = resolveBytesToChars(bytes, op.fontTag, resolveGlyphText);
-        const localSourceOffset = findSafeCutPoint(bytes, chars, withinPiece);
-        if (localSourceOffset === null) return null; // mid-ligature -- decline
-        const isHex = piece.raw.startsWith('<');
-        const closeDelim = isHex ? '>' : ')';
-        const openDelim = isHex ? '<' : '(';
-        return {
-          offset: piece.rawStart + localSourceOffset,
-          closeSuffix: closeDelim + (isArray ? '] TJ' : ' Tj'),
-          openPrefix: (isArray ? '[' : '') + openDelim,
-        };
-      }
-      consumed += pieceLen;
-    }
-    return null;
-  };
+  const ops = buildSubOps(content, rangeStart, rangeEnd, resolveGlyphText);
+  const locate = (globalOffset: number, i: number, j: number) => locateInOps(ops, globalOffset, i, j);
+  const buildCut = (located: { op: SubOp; localOffset: number }) => buildSubstringCut(located, resolveGlyphText, isSimpleFont);
 
   for (let i = 0; i < ops.length; i++) {
     let concatenated = '';
@@ -806,6 +841,124 @@ export interface UrlSubstringSplice {
   remainderMcid: number | null;
   enclosingTag: string;
   enclosingMcid: number | null;
+}
+
+/**
+ * Every occurrence of `text` in the page content stream, in stream order,
+ * each with exact cut points (the same cut rules as findUrlSubstringRun).
+ * An occurrence whose cut would be unsafe (a CID font or a ligature at an
+ * edge) is kept as null so the count still matches what pdfjs sees; the
+ * caller declines when the occurrence it needs is null or the counts
+ * differ. Occurrences are found within a line (the same LINE_BREAK_OPS hard
+ * stop and MAX_RUN_OPERATORS window as findUrlSubstringRun).
+ *
+ * Options, both off by default:
+ *   ignoreWhitespace  compare with whitespace removed on both sides. pdfjs
+ *                     reports a space wherever the gap between words is wide
+ *                     enough, while the stream often spaces words with TJ
+ *                     offsets and no space glyph; the cut points still map
+ *                     to the real first and last characters.
+ *                     With it, a match may also cross text-positioning
+ *                     operators (Td, TD, T*, Tm -- words set one by one) and
+ *                     up to MAX_SPACED_RUN_OPERATORS ops, but never BT/ET: a
+ *                     marked-content span cut around it stays inside one
+ *                     text object.
+ *   excludeArtifact   drop occurrences inside an Artifact span, to match a
+ *                     caller whose count left Artifact text out (pdfjs text
+ *                     read with links/page-lines.ts).
+ */
+/**
+ * True when `position` is inside an Artifact marked-content sequence at any
+ * depth (`/Artifact BMC /Span BMC ... EMC EMC` included), as the audit's
+ * page text treats it (links/page-lines.ts).
+ */
+export function isInsideArtifact(content: string, position: number): boolean {
+  const stack: string[] = [];
+  const operands: Token[] = [];
+  let dictDepth = 0;
+  for (const tk of tokenize(content)) {
+    if (tk.start >= position) break;
+    if (dictDepth > 0) {
+      if (tk.t === '<<') dictDepth++;
+      else if (tk.t === '>>') dictDepth--;
+      continue;
+    }
+    if (tk.t === '<<') { dictDepth = 1; continue; }
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    if (tk.v === 'BDC' || tk.v === 'BMC') stack.push((operands[0]?.v ?? '').replace(/^\//, ''));
+    else if (tk.v === 'EMC') stack.pop();
+    operands.length = 0;
+  }
+  return stack.includes('Artifact');
+}
+
+export function findAllTextRuns(
+  content: string,
+  text: string,
+  resolveGlyphText?: GlyphTextResolver,
+  isSimpleFont?: (fontTag: string) => boolean,
+  options: { ignoreWhitespace?: boolean; excludeArtifact?: boolean } = {},
+): Array<UrlSubstringRun | null> {
+  const ws = options.ignoreWhitespace === true;
+  const needle = ws ? text.replace(/\s+/g, '') : text;
+  if (!needle) return [];
+  const ops = buildSubOps(content, 0, content.length, resolveGlyphText);
+  const found = new Map<string, { op: number; local: number; run: UrlSubstringRun | null }>();
+  for (let i = 0; i < ops.length; i++) {
+    let concatenated = '';
+    let haystack = '';
+    // haystack index -> concatenated index (identity unless ignoring whitespace)
+    const toConcat: number[] = [];
+    for (let j = i; j < Math.min(ops.length, i + (ws ? MAX_SPACED_RUN_OPERATORS : MAX_RUN_OPERATORS)); j++) {
+      // Whitespace mode joins the words of one printed line (shown by
+      // separate operators) but never crosses to another baseline: the
+      // audit counts occurrences line by line, so a match over two lines
+      // would shift the ordinal onto the wrong copy.
+      if (j > i && (ws ? ops[j].precededByTextObjectBoundary || ops[j].precededByVerticalMove : ops[j].precededByLineBreak)) break;
+      const t = ops[j].text;
+      for (let c = 0; c < t.length; c++) {
+        if (ws && /\s/.test(t[c])) continue;
+        toConcat.push(concatenated.length + c);
+        haystack += t[c];
+      }
+      concatenated += t;
+      for (let h = haystack.indexOf(needle); h !== -1; h = haystack.indexOf(needle, h + 1)) {
+        const idx = toConcat[h];
+        const idxEnd = toConcat[h + needle.length - 1] + 1;
+        // Identify the occurrence by the op its first character is in, so
+        // windows starting at earlier ops on the same line find it once.
+        let k = i;
+        let local = idx;
+        while (k < j && local >= ops[k].text.length) { local -= ops[k].text.length; k++; }
+        const key = `${k}:${local}`;
+        if (found.has(key)) continue;
+        if (options.excludeArtifact && isInsideArtifact(content, ops[k].start)) {
+          found.set(key, { op: -1, local: -1, run: null });
+          continue;
+        }
+        // Locate the start from op k (the op holding the first character):
+        // from op i, an offset at the end of a whitespace-only op would
+        // resolve to that op's end -- before any EMC/BDC between them.
+        const startLocated = locateInOps(ops, local, k, j);
+        const endLocated = locateInOps(ops, idxEnd, i, j);
+        const leadingCut = startLocated ? buildSubstringCut(startLocated, resolveGlyphText, isSimpleFont) : null;
+        const trailingCut = leadingCut && endLocated ? buildSubstringCut(endLocated, resolveGlyphText, isSimpleFont) : null;
+        const run: UrlSubstringRun | null = leadingCut && trailingCut && endLocated
+          ? {
+            urlStart: leadingCut.offset,
+            urlEnd: trailingCut.offset,
+            matchedText: concatenated.slice(idx, idxEnd),
+            leadingCut,
+            trailingCut,
+            hasTrailingContentInSameOp: endLocated.op.text.slice(endLocated.localOffset).trim().length > 0,
+            afterOpBoundary: endLocated.op.end,
+          }
+          : null;
+        found.set(key, { op: k, local, run });
+      }
+    }
+  }
+  return [...found.values()].filter((f) => f.op >= 0).sort((a, b) => a.op - b.op || a.local - b.local).map((f) => f.run);
 }
 
 /**

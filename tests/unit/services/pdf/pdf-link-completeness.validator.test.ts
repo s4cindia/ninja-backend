@@ -112,13 +112,15 @@ describe('PdfLinkCompletenessValidator', () => {
     // baseline, which sits near the BOTTOM of a line of text -- a box
     // anchored there extending further down covers blank space under the
     // line, not the text itself. Page height 300, drawText at y:200,
-    // size:12 -> baseline (top-down) = 300-200 = 100; the box's top should
-    // be ~fontSize above that (88), not AT it (100).
+    // size:12 -> baseline (top-down) = 300-200 = 100. The box (from
+    // links/page-lines.ts rangeRect) spans 0.85 x size above the baseline
+    // (ascenders) to 0.25 x size below it (descenders): top 89.8, height 13.2
+    // -- above the baseline, not AT it (100).
     const issues = await linkIssuesFor('Visit https://example.com/boxcheck for details.');
 
     expect(issues.length).toBe(1);
-    expect(issues[0].boundingBox!.y).toBeCloseTo(88, 0);
-    expect(issues[0].boundingBox!.height).toBeCloseTo(12, 0);
+    expect(issues[0].boundingBox!.y).toBeCloseTo(89.8, 0);
+    expect(issues[0].boundingBox!.height).toBeCloseTo(13.2, 0);
   });
 
   it('does not flag a URL that already has a real Link annotation covering it', async () => {
@@ -412,3 +414,16 @@ describe('PdfLinkCompletenessValidator -- index page-reference detection', () =>
     }
   });
 });
+
+describe('LINK-URI-DIFFERS-FROM-TEXT target comparison', () => {
+  type Cmp = { uriDiffersFromText: (c: { confidence: string; url: string }, l: { url: string }) => unknown };
+  const differs = (printed: string, target: string): boolean =>
+    (pdfLinkCompletenessValidator as unknown as Cmp).uriDiffersFromText({ confidence: 'auto', url: printed }, { url: target }) !== null;
+  it('ignores scheme, www. and host case, but not path or query case (except a DOI)', () => {
+    expect(differs('https://Example.com/Report', 'http://www.example.com/Report/')).toBe(false);
+    expect(differs('https://example.com/Report', 'https://example.com/report')).toBe(true);
+    expect(differs('https://example.com/a?Q=1', 'https://example.com/a?q=1')).toBe(true);
+    expect(differs('https://doi.org/10.1000/ABC', 'https://doi.org/10.1000/abc')).toBe(false);
+  });
+});
+

@@ -80,6 +80,8 @@ const aiRemediationConfigUpdateSchema = z.object({
   linkTextMode: z.enum(['guidance-only', 'disabled', 'apply-to-pdf']).optional(),
   formFieldMode: z.enum(['guidance-only', 'disabled', 'apply-to-pdf']).optional(),
   bookmarkMode: z.enum(['guidance-only', 'disabled', 'apply-to-pdf']).optional(),
+  linkAutoUri: z.boolean().optional(),
+  linkAutoPlacement: z.boolean().optional(),
   confidenceThreshold: z.number().min(0.5).max(0.95).optional(),
   autoApplyHighConfidence: z.boolean().optional(),
   // Tenant-wide default for "Full Auto Mode" -- when true, a newly uploaded

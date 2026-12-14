@@ -39,22 +39,11 @@ import { AuditIssue } from '../../audit/base-audit.service';
 import { PdfParseResult, PdfLink } from '../pdf-comprehensive-parser.service';
 import { pdfModifierService } from '../pdf-modifier.service';
 import { logger } from '../../../lib/logger';
+import { buildPageText, type PdfjsContentItem } from '../links/page-lines';
+import { findUriCandidates, type UriCandidate } from '../links/uri-candidates';
 
-// Matches a URL starting at a word boundary. Excludes whitespace and common
-// closing/quoting characters that are essentially never part of the URL
-// itself (the ")" closing "(see https://example.com)", a wrapping quote,
-// etc.) -- trailing sentence punctuation ("." ending a sentence) is
-// stripped separately below since it's syntactically valid in a URL path
-// and can't be excluded from the character class itself.
-// Global flag required for matchAll -- a single text item can legitimately
-// contain more than one URL (CodeRabbit finding on PR #637).
-const URL_IN_TEXT_GLOBAL_RE = /\b(?:https?:\/\/|www\.)[^\s)\]}>"']+/gi;
-const TRAILING_PUNCTUATION_RE = /[.,;:]+$/;
-
-// Floor beneath which a match is almost certainly a stray fragment (e.g. a
-// lone "www." with nothing meaningful after it), not a real citation URL
-// worth flagging.
-const MIN_LINK_TEXT_LENGTH = 10;
+// Printed web addresses are found by links/uri-candidates.ts (column-aware
+// lines, wrapped-address joins, per-candidate confidence); see that file.
 
 // Prose-style internal cross-references -- "see Chapter 3", "see p. 45",
 // "see Fig. 2" -- confirmed real via a live S4 Carlisle manual QC report
@@ -65,9 +54,7 @@ const MIN_LINK_TEXT_LENGTH = 10;
 // requires a specific numbered target (Chapter/Section/Figure/Table/page
 // + a number) -- an unqualified "see above"/"see below" has no specific
 // destination to link to, and guessing one would be worse than not
-// flagging it at all (same "bail rather than guess" convention as
-// URL_IN_TEXT_GLOBAL_RE's own deliberate non-handling of line-wrapped
-// URLs, above). This validator only DETECTS and captures keyword+number
+// flagging it at all. This validator only DETECTS and captures keyword+number
 // (crossReferenceData, below) -- resolving WHICH chapter/page this means,
 // and deciding whether that resolution is unambiguous enough to trust, is
 // ai-analysis.service.ts's dispatch gate / pdf-structure-writer.service
@@ -140,11 +127,6 @@ interface Box {
   height: number;
 }
 
-interface UrlSpan {
-  url: string;
-  box: Box;
-}
-
 interface CrossRefSpan {
   text: string;
   keyword: string;
@@ -192,11 +174,18 @@ class PdfLinkCompletenessValidator {
 
     for (const page of parsed.pages) {
       try {
-        const { items, viewport } = await this.getTextItems(pdfjsDoc, page.pageNumber);
+        const { items, contentItems, viewport } = await this.getTextItems(pdfjsDoc, page.pageNumber);
 
-        const urlSpans = this.findMissingLinkSpans(items, viewport, page.links);
-        for (const span of urlSpans) {
-          issues.push(this.createIssue(page.pageNumber, span, page.width, page.height));
+        const candidates = findUriCandidates(buildPageText(contentItems, viewport.width));
+        for (const c of candidates) {
+          const boxes = c.fragments.map((f) => this.rectToBox(f.rect, viewport.height));
+          const covering = page.links.find((l) => boxes.some((b) => this.boxesOverlap(b, l.position)));
+          if (!covering) {
+            issues.push(this.createUriIssue(page.pageNumber, c, boxes, page.width, page.height));
+            continue;
+          }
+          const differs = this.uriDiffersFromText(c, covering);
+          if (differs) issues.push(differs(page.pageNumber, page.width, page.height, ++this.issueCounter));
         }
 
         const crossRefSpans = this.findMissingCrossReferenceSpans(items, viewport, page.links);
@@ -241,17 +230,19 @@ class PdfLinkCompletenessValidator {
   private async getTextItems(
     pdfjsDoc: pdfjsLib.PDFDocumentProxy,
     pageNumber: number
-  ): Promise<{ items: Array<{ str: string; transform: number[]; width?: number }>; viewport: pdfjsLib.PageViewport }> {
+  ): Promise<{ items: Array<{ str: string; transform: number[]; width?: number }>; contentItems: PdfjsContentItem[]; viewport: pdfjsLib.PageViewport }> {
     const page = await pdfjsDoc.getPage(pageNumber);
     try {
       const viewport = page.getViewport({ scale: 1 });
-      const content = await page.getTextContent();
+      // Marked content kept so the URL matcher can drop Artifact text and
+      // read each item's MCID; the other checks below use the text items only.
+      const content = await page.getTextContent({ includeMarkedContent: true });
       const items: Array<{ str: string; transform: number[]; width?: number }> = [];
       for (const rawItem of content.items) {
         if (!('str' in rawItem)) continue;
         items.push(rawItem as { str: string; transform: number[]; width?: number });
       }
-      return { items, viewport };
+      return { items, contentItems: content.items as PdfjsContentItem[], viewport };
     } finally {
       // See text-extractor.service.ts's own fix comment -- same uncleaned-
       // pdfjs-page-cache OOM contributor, every page.
@@ -259,50 +250,54 @@ class PdfLinkCompletenessValidator {
     }
   }
 
-  private findMissingLinkSpans(
-    items: Array<{ str: string; transform: number[]; width?: number }>,
-    viewport: pdfjsLib.PageViewport,
-    existingLinks: PdfLink[]
-  ): UrlSpan[] {
-    // Deliberately does NOT attempt to join a URL that wraps across physical
-    // lines back into one span. Tried first, then abandoned as unsafe: in a
-    // hanging-indent bibliography (this validator's real target case), a
-    // genuine line-wrap continuation and the START OF THE NEXT, UNRELATED
-    // CITATION are geometrically indistinguishable -- both are a new line
-    // starting at the same left margin. Confirmed live on
-    // X3.pdf: a geometry-based join produced garbage like
-    // "https://doi.org/10.1093/bjsw/bcad186Canadian" (silently concatenating
-    // one citation's URL with the NEXT citation's author name) and
-    // "...Standards-for-Practice...v2-7.pdfBaker" -- actively wrong, not
-    // merely an undercount, and dangerous if a later fixer used it to build
-    // a real hyperlink pointing at a URL that was never actually printed
-    // anywhere. Reporting a wrapped URL's own line-fragment as-is (an
-    // accurate, if incomplete, quote of what's actually rendered) is the
-    // safe direction to be wrong in; a false merge is not. See this
-    // project's own recurring "bail rather than guess" convention
-    // (contrast-content-stream.ts, findPrecedingColor, etc.) for the same
-    // reasoning applied elsewhere in this codebase.
-    const spans: UrlSpan[] = [];
-    for (const item of items) {
-      // matchAll (not a single exec) -- CodeRabbit finding on PR #637,
-      // confirmed real: a single item can legitimately contain more than
-      // one URL (e.g. "See https://a.com or https://b.com"); exec() alone
-      // silently dropped every match after the first.
-      for (const match of item.str.matchAll(URL_IN_TEXT_GLOBAL_RE)) {
-        const url = match[0].replace(TRAILING_PUNCTUATION_RE, '');
-        if (url.length < MIN_LINK_TEXT_LENGTH) continue;
-        // Requires a domain-name dot somewhere after the scheme/www prefix --
-        // filters obviously-incomplete fragments (e.g. a bare "https://www"
-        // or "https://cyccb" cut off mid-domain by an unrelated line/kerning
-        // split) that aren't a usable link target as printed.
-        if (!/[a-z0-9-]\.[a-z]{2,}/i.test(url)) continue;
-        const box = this.itemBox(item, viewport);
-        if (this.hasNearbyLinkAnnotation(box, existingLinks)) continue;
-        spans.push({ url, box });
-      }
-    }
+  /** PDF user-space rect to the top-left-origin box PdfLink.position uses. */
+  private rectToBox(rect: [number, number, number, number], viewportHeight: number): Box {
+    return { x: rect[0], y: viewportHeight - rect[3], width: rect[2] - rect[0], height: rect[3] - rect[1] };
+  }
 
-    return spans;
+  private boxesOverlap(a: Box, b: Box): boolean {
+    const xo = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+    const yo = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+    return xo > 0 && yo > 0;
+  }
+
+  /**
+   * LINK-URI-DIFFERS-FROM-TEXT (advisory, decision D4): an existing link sits
+   * over a printed address the matcher reads as complete ('auto'), and its
+   * URI is a different address. Reported only; the URI is never changed
+   * (the publisher's link may be the right one -- a typo in print is as
+   * likely as one in the link). Scheme, a leading www., host case, a
+   * trailing slash and trailing sentence punctuation are ignored when
+   * comparing; path and query case count (they can name different
+   * resources), except for a DOI, whose names are case-insensitive.
+   */
+  private uriDiffersFromText(c: UriCandidate, link: PdfLink): ((page: number, w: number, h: number, n: number) => AuditIssue) | null {
+    if (c.confidence !== 'auto' || !link.url) return null;
+    const norm = (u: string): string => {
+      let x = u;
+      try { x = decodeURI(u); } catch { /* keep as is */ }
+      x = x.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/[.,;:]+$/, '').replace(/\/$/, '');
+      const cut = x.search(/[/?#]/);
+      const host = (cut === -1 ? x : x.slice(0, cut)).toLowerCase();
+      const rest = cut === -1 ? '' : x.slice(cut);
+      return host + (/^(dx\.)?doi\.org$/.test(host) ? rest.toLowerCase() : rest);
+    };
+    if (norm(link.url) === norm(c.url)) return null;
+    const linkUrl = link.url;
+    return (pageNumber, pageWidth, pageHeight, n) => ({
+      id: `link-completeness-${n}`,
+      source: 'link-completeness-validator',
+      severity: 'minor',
+      advisory: true,
+      code: 'LINK-URI-DIFFERS-FROM-TEXT',
+      message: `This link's target differs from the printed web address ("${c.url.slice(0, 80)}")`,
+      location: `Page ${pageNumber}`,
+      category: 'links',
+      suggestion: 'Check which address is right. If the printed address is right, change the link target to it in Acrobat Pro or your authoring tool; if the link is right, correct the printed text at source.',
+      context: `Printed: "${c.url.slice(0, 120)}"; link target: "${linkUrl.slice(0, 120)}"`,
+      pageNumber,
+      boundingBox: { ...link.position, pageWidth, pageHeight },
+    });
   }
 
   /** Unscaled PDF-point box, top-left origin (y grows downward) -- matches
@@ -479,29 +474,31 @@ class PdfLinkCompletenessValidator {
     return found;
   }
 
-  private createIssue(pageNumber: number, span: UrlSpan, pageWidth: number, pageHeight: number): AuditIssue {
+  private createUriIssue(pageNumber: number, c: UriCandidate, boxes: Box[], pageWidth: number, pageHeight: number): AuditIssue {
+    const first = boxes[0];
+    const wrapped = c.fragments.length > 1 ? ` (printed over ${c.fragments.length} lines)` : '';
     return {
       id: `link-completeness-${++this.issueCounter}`,
       source: 'link-completeness-validator',
       severity: 'minor',
       code: 'LINK-MISSING-ANNOTATION',
-      message: `Text reads as a hyperlink ("${span.url.substring(0, 80)}") but has no underlying Link annotation`,
+      message: `Text reads as a hyperlink ("${c.url.substring(0, 80)}")${wrapped} but has no underlying Link annotation`,
       advisory: true,
-      location: `Page ${pageNumber} at (${Math.round(span.box.x)}, ${Math.round(span.box.y)})`,
+      location: `Page ${pageNumber} at (${Math.round(first.x)}, ${Math.round(first.y)})`,
       category: 'links',
-      suggestion:
-        'Convert this text into a real hyperlink: add a Link annotation with a URI action pointing to the address, and wrap it in a matching Link structure element.',
-      context: `URL-shaped text: "${span.url.substring(0, 120)}"`,
-      linkCompletenessData: { url: span.url },
-      pageNumber,
-      boundingBox: {
-        x: span.box.x,
-        y: span.box.y,
-        width: span.box.width,
-        height: span.box.height,
-        pageWidth,
-        pageHeight,
+      suggestion: c.confidence === 'auto'
+        ? 'Convert this text into a real hyperlink: add a Link annotation with a URI action pointing to the address, and wrap it in a matching Link structure element.'
+        : `Check the address first (${c.reason}): the printed text${wrapped} may not be the whole address. If it is, add a Link annotation with a URI action for it, wrapped in a Link structure element.`,
+      context: `URL-shaped text: "${c.url.substring(0, 120)}"`,
+      linkCompletenessData: {
+        url: c.url,
+        key: c.key,
+        confidence: c.confidence,
+        reason: c.reason,
+        fragments: c.fragments.map((f) => ({ text: f.text, rect: f.rect, ordinal: f.ordinal, occurrences: f.occurrences })),
       },
+      pageNumber,
+      boundingBox: { x: first.x, y: first.y, width: first.width, height: first.height, pageWidth, pageHeight },
     };
   }
 

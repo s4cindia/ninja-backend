@@ -59,6 +59,19 @@ describe('PdfHyphenatedLineBreakValidator', () => {
     expect(result.issues.every(i => i.code === 'HYPHENATED-LINE-BREAK')).toBe(true);
   });
 
+  it('does not pair a link wrapped after a hyphen (each line its own Link span): the hyphen is part of the address', async () => {
+    const page1 =
+      '/F1 1 Tf\nBT\n' +
+      '/Link <</MCID 1>> BDC\n12 0 0 12 72 700 Tm\n(https://example.com/a-)Tj\nEMC\n' +
+      '/Link <</MCID 2>> BDC\n12 0 0 12 72 688 Tm\n(path)Tj\nEMC\n' +
+      'ET\n';
+    const parsedPdf = await buildParsedPdf([page1]);
+
+    const result = await pdfHyphenatedLineBreakValidator.validate(parsedPdf);
+
+    expect(result.issues).toHaveLength(0);
+  });
+
   it('reports nothing for a page with no hyphenated line breaks', async () => {
     const page1 =
       '/F1 1 Tf\nBT\n' +

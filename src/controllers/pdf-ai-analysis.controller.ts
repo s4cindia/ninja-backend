@@ -11,12 +11,12 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
-import { pdfStructureWriterService, isDecorativeFigureHasText } from '../services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined } from '../services/pdf/pdf-structure-writer.service';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
 import { pdfContrastWriterService, resolveColorContrastTargets } from '../services/pdf/pdf-contrast-writer.service';
 import { pdfReauditService } from '../services/pdf/pdf-reaudit.service';
@@ -720,8 +720,14 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'actualtext-missing-mcid-fix') {
         const r = pdfStructureWriterService.fixActualTextMissingMcid(doc, originalIssue);
         modification = { success: r.success, description: r.after, error: r.error };
-      } else if (suggestionType === 'link-missing-annotation-fix') {
-        const r = pdfStructureWriterService.fixLinkMissingAnnotation(doc, originalIssue);
+      } else if (suggestionType === 'link-missing-annotation-fix' || suggestionType === 'link-annot-placement-fix') {
+        // Applied only while the tenant's switch for this type is still on.
+        const off = await aiAnalysisService.linkAutoSwitchOffReasonNow(job.tenantId, suggestionType);
+        const r = off
+          ? { success: false, after: 'unknown', error: off }
+          : suggestionType === 'link-missing-annotation-fix'
+            ? pdfStructureWriterService.fixLinkMissingAnnotation(doc, originalIssue)
+            : pdfStructureWriterService.fixLinkAnnotPlacement(doc, originalIssue);
         modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'cross-reference-link-fix') {
         // Needs real pdfjs-decoded heading text to resolve a "chapter"/
@@ -897,7 +903,7 @@ export class PdfAiAnalysisController {
         return;
       }
 
-      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error))) {
+      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error))) {
         // setAltText/setLinkAltText correctly declined (a real, non-generic
         // existing alt/link-description was found and the guard refused to
         // silently replace it), OR font-tounicode-extend-fix genuinely had no
@@ -909,7 +915,10 @@ export class PdfAiAnalysisController {
         logger.info(`[ApplySuggestion] ${suggestionType} for ${issueId} not applicable: ${modification.error}`);
         const notApplicable = await prisma.aiAnalysis.update({
           where: { jobId_issueId: { jobId, issueId } },
-          data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date() },
+          data: {
+            status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date(),
+            ...(isLinkAutoSwitchOffDecline(modification.error) && { issueFingerprint: null }),
+          },
         });
         res.json({ success: true, data: { ...notApplicable, modification } });
         return;

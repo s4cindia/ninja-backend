@@ -47,9 +47,11 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     retagDecorativeFigureAsArtifact: vi.fn(),
   },
   isDecorativeFigureHasText: (e: string | undefined) => e?.startsWith('Figure has text of its own') ?? false,
+  isLinkFixDeclined: (e: string | undefined) => e?.startsWith('Link fix declined, left as guidance') ?? false,
 }));
 vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   aiAnalysisService: {
+    linkAutoSwitchOffReasonNow: vi.fn().mockResolvedValue(null),
     recordApplyFailure: vi.fn().mockResolvedValue(undefined),
     ensureFigureForImages: vi.fn().mockResolvedValue(new Set()),
   },
@@ -59,6 +61,7 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
   isFontToUnicodeExtendNoOp: (reason: string | undefined) => reason?.includes('no font had a /ToUnicode CMap needing extension') ?? false,
   FONT_TOUNICODE_EXTEND_NO_OP_MARKER: 'no font had a /ToUnicode CMap needing extension',
+  isLinkAutoSwitchOffDecline: () => false,
 }));
 
 vi.mock('../../../src/services/pdf/table-struct-check', () => ({
