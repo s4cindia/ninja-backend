@@ -103,6 +103,29 @@ describe('findTocRowForAnnotation -- continuation line match', () => {
   });
 });
 
+describe('findTocRowForAnnotation -- exact match nearest-candidate tie-break', () => {
+  it('picks the row closest to the rect\'s own center when more than one row\'s label origin falls inside the margin-expanded rect, not whichever comes first in row order', async () => {
+    // Real corpus shape: ~11pt row spacing with a ~10pt-tall rect and a 6pt
+    // margin on both edges creates an effective ~22pt matching window --
+    // wider than the real row spacing -- so a rect centered on the SECOND
+    // row's own label still (correctly) also catches the FIRST row's label
+    // inside its margin. Picking row order (what .find() used to do) would
+    // silently return the first, wrong, row every time this happens.
+    const content =
+      span(0, 100, 700, 'Foo') + span(1, 550, 700, '20') +
+      span(2, 100, 689, 'Bar') + span(3, 550, 689, '21');
+    const doc = await buildDoc({
+      content,
+      annotRect: [545, 684, 565, 694], // centered almost exactly on the SECOND row's own label (550, 689)
+      pageLabels: { start: 0, firstNum: 19 }, // index 0 -> "19", index 1 -> "20", index 2 -> "21"
+    });
+
+    const result = await pdfStructureWriterService.fixDeadLinkRetarget(doc, deadLinkIssue(1, 0));
+    expect(result.success).toBe(true);
+    expect(destPageIndex(doc)).toBe(2); // label "21" (the second, closer row), not "20"
+  });
+});
+
 describe('findTocRowForAnnotation -- same-line proximity match', () => {
   const twoRowContent =
     span(0, 100, 700, 'Foo') + span(1, 550, 700, '10') +

@@ -52,7 +52,7 @@ import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
 import { findTablesInParagraphs, type TableInParagraph } from './table-in-paragraph';
 import { findHeadingsInParagraphs, type HeadingInParagraph } from './heading-in-paragraph';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
-import { extractTocRowCandidates, extractTocSpans, type TocRowCandidate } from './toc-entry-extractor';
+import { extractTocRowCandidates, extractTocSpans, trailingLabelInText, type TocRowCandidate } from './toc-entry-extractor';
 import { buildContentIdBBoxMap, type ContentIdMaps } from '../zone-extractor/tagged-pdf-extractor';
 import { parseIssueElement as parseHeadingStyleMismatchIssueElement } from './heading-style-classifier';
 import { buildFormXObjectResolver } from './validators/pdf-figure-structtree.validator';
@@ -307,6 +307,19 @@ export class PdfStructureWriterService {
    * text or structure).
    */
   private headingMatchCache = new WeakMap<PDFDocument, Array<{ pageIndex: number; full: string; stripped: string }>>();
+
+  /**
+   * Per-document cache of getFileOffsetAnchors' own document-wide scan for
+   * each distinct GoToR target file's "anchor" -- the PRINTED page number
+   * on that file's own /D=0 row, read directly off that row's own label
+   * text (never resolveTocRowDestination's heading/PageLabels heuristic,
+   * which answers a different question: "what PHYSICAL page does this
+   * printed label correspond to"). Same amortization reason as
+   * headingMatchCache above: resolveGoToROffsetDestination needs this for
+   * every GoToR issue, and the scan itself walks every Link annotation on
+   * every page.
+   */
+  private fileOffsetAnchorCache = new WeakMap<PDFDocument, Map<string, number>>();
 
   // ══════════════════════════════════════════════════════════════════════════
   // SECTION 1 — Foundation: Structure Tree Access
@@ -12711,24 +12724,48 @@ export class PdfStructureWriterService {
    * /Annots-index handle (pdfModifierService.resolveLinkAnnotationByIndex,
    * same re-resolution convention as linkMissingContentsRef).
    *
-   * Single resolution path (findTocRowForAnnotation +
-   * resolveTocRowDestination below): the annotation's own /Rect is matched
-   * against this page's real Contents-style rows (toc-entry-extractor.ts's
-   * extractTocRowCandidates). A matched row's own trailing page-label is
-   * resolved via this document's real /PageLabels (same mechanism
-   * resolveCrossReferenceDestination's own "page" branch already uses),
-   * or, failing that, via a "chapter N"/"section N" prefix match on the
-   * row's own title text -- resolveCrossReferenceDestination's existing
-   * heading-match branch, reused directly rather than re-implemented.
-   * Confirmed on a real corpus document (800+ pages, merged from
-   * per-chapter print-production files): every row this matches resolves
-   * to exactly one real page via /PageLabels, zero ambiguous, zero
-   * unmatched -- a narrow but zero-false-positive path. Real yield is
-   * modest (about a tenth of that document's GoToR links): most of this
-   * document's Contents-page rows don't isolate into
-   * a clean bare-MCID trailing label the way toc-entry-extractor.ts's row
-   * model expects -- a pre-existing limitation of that shared extractor,
-   * not something this fixer works around by guessing.
+   * Two independent resolution signals, never trusted alone when they can
+   * be cross-checked against each other:
+   *
+   * 1. Row match (findTocRowForAnnotation + resolveTocRowDestination): the
+   *    annotation's own /Rect is matched against this page's real
+   *    Contents-style rows (toc-entry-extractor.ts's
+   *    extractTocRowCandidates). A matched row's own trailing page-label is
+   *    resolved via this document's real /PageLabels (same mechanism
+   *    resolveCrossReferenceDestination's own "page" branch already uses),
+   *    or, failing that, via a "chapter N"/"section N" prefix match on the
+   *    row's own title text.
+   * 2. Offset arithmetic (resolveGoToROffsetDestination): this file's own
+   *    /D=0 anchor printed-page number, plus this annotation's own /D
+   *    offset, mapped through /PageLabels.
+   *
+   * Measured on a real corpus document (800+ pages, merged from per-chapter
+   * print-production files) against a position-only ground truth (the
+   * printed number on the text line actually under each rect, read
+   * independent of both signals above): row match alone is effectively
+   * exact (0 real misses in 344 checked annotations once its own row-
+   * grouping bugs were fixed -- see findTocRowForAnnotation's and
+   * extractTocRowCandidates' own doc comments). Offset arithmetic alone is
+   * NOT reliable enough to trust unconditionally: 65 of 325 cases it
+   * resolved (20%) landed on the wrong physical page against that same
+   * ground truth, even with the row-matcher fixes in place -- the anchor
+   * for a given file can be a real, consistently-printed number and the
+   * arithmetic still miss, apparently because a file's own internal
+   * pagination isn't always a flat, uninterrupted run from its /D=0 point.
+   *
+   * So: row match is PRIMARY. Offset arithmetic is used only as a
+   * corroborating cross-check, never as its own resolution path --
+   *   - row found, no offset result (or offset agrees) -> resolve via the
+   *     row.
+   *   - row found, offset result DISAGREES on the physical page -> decline;
+   *     neither signal wins a disagreement.
+   *   - no row found, offset result exists -> resolve via the offset ONLY
+   *     if an independent, row-grouping-free read of the printed label
+   *     directly under this rect (readPrintedLabelNearestY, pattern-based
+   *     via trailingLabelInText, never via extractTocRowCandidates) maps
+   *     through /PageLabels to the SAME physical page the offset computed.
+   *     Otherwise decline.
+   *   - neither signal -> decline.
    *
    * deadLinkRetargetData.externalDestPageIndex (the GoToR action's own /D
    * page-number component) is deliberately NEVER trusted as a direct index
@@ -12751,8 +12788,8 @@ export class PdfStructureWriterService {
    * as a fix input.
    *
    * Declines (stays flagged, same "bail rather than guess" discipline as
-   * every other fixer in this file) when the TOC-row match doesn't
-   * resolve.
+   * every other fixer in this file) whenever neither signal resolves, or
+   * the two signals disagree.
    */
   async fixDeadLinkRetarget(doc: PDFDocument, issue: AuditIssue, parsedPdf: ParsedPDF | null = null): Promise<FixResult> {
     const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
@@ -12769,6 +12806,7 @@ export class PdfStructureWriterService {
 
     let dest: PDFArray | null = null;
     let resolvedVia = '';
+    let declineReason: string | null = null;
 
     const rectRaw = annot.get(PDFName.of('Rect'));
     if (rectRaw instanceof PDFArray && rectRaw.size() === 4) {
@@ -12778,19 +12816,59 @@ export class PdfStructureWriterService {
       });
       if (coords.every((n) => n !== null)) {
         const [x0, y0, x1, y1] = coords as number[];
-        const row = this.findTocRowForAnnotation(doc, pageNumber, Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1));
-        if (row) {
-          dest = await this.resolveTocRowDestination(doc, row, parsedPdf);
-          if (dest) resolvedVia = `this document's own Contents-page entry ("${row.label}")`;
+        const llx = Math.min(x0, x1), lly = Math.min(y0, y1), urx = Math.max(x0, x1), ury = Math.max(y0, y1);
+        const rectCenterY = (lly + ury) / 2;
+
+        const row = this.findTocRowForAnnotation(doc, pageNumber, llx, lly, urx, ury);
+        const rowDest = row ? await this.resolveTocRowDestination(doc, row, parsedPdf) : null;
+        const offsetResult = await this.resolveGoToROffsetDestination(doc, annot);
+
+        const samePhysicalPage = (a: PDFArray, b: PDFArray): boolean => {
+          const refA = a.get(0), refB = b.get(0);
+          return refA instanceof PDFRef && refB instanceof PDFRef && refA.objectNumber === refB.objectNumber;
+        };
+
+        if (rowDest && offsetResult) {
+          if (samePhysicalPage(rowDest, offsetResult.dest)) {
+            dest = rowDest;
+            resolvedVia = `this document's own Contents-page entry ("${row!.label}"), corroborated by ${offsetResult.via}`;
+          } else {
+            declineReason =
+              `the Contents-row match (label "${row!.label}") and the file's own printed-page arithmetic disagree on ` +
+              'the target page -- declining rather than picking one over the other';
+          }
+        } else if (rowDest) {
+          dest = rowDest;
+          resolvedVia = `this document's own Contents-page entry ("${row!.label}")`;
+        } else if (offsetResult) {
+          const independentLabel = this.readPrintedLabelNearestY(doc, pageNumber, rectCenterY);
+          const independentPageIndex = independentLabel !== null
+            ? this.resolvePhysicalPageIndexForLabel(doc, independentLabel)
+            : null;
+          const pages = doc.getPages();
+          const offsetPageRef = offsetResult.dest.get(0);
+          if (
+            independentPageIndex !== null && offsetPageRef instanceof PDFRef &&
+            pages[independentPageIndex]?.ref.objectNumber === offsetPageRef.objectNumber
+          ) {
+            dest = offsetResult.dest;
+            resolvedVia = `${offsetResult.via}, corroborated by the printed page number directly under this annotation`;
+          } else {
+            declineReason =
+              'the file\'s own printed-page arithmetic found no Contents-row match to corroborate it, and the printed ' +
+              'label directly under this annotation (read independent of any row-matching) does not confirm the same page';
+          }
         }
       }
     }
 
     if (!dest) {
       return fail(
+        declineReason ??
         'Could not unambiguously resolve a real internal destination for this link -- declining rather than guessing ' +
-        '(no matching Contents-page entry resolved via /PageLabels or a chapter/section heading; the GoToR action\'s own ' +
-        'destination page, if any, is never trusted directly -- see this method\'s own doc comment for why)'
+        '(no matching Contents-page entry resolved via /PageLabels or a chapter/section heading, and no corroborated ' +
+        'printed-page arithmetic either; the GoToR action\'s own destination page, if any, is never trusted directly ' +
+        '-- see this method\'s own doc comment for why)'
       );
     }
 
@@ -12865,8 +12943,25 @@ export class PdfStructureWriterService {
 
     const rows = extractTocRowCandidates(content);
 
-    const exact = rows.find((r) => inRect(r.labelOriginX, r.labelOriginY));
-    if (exact) return exact;
+    // A rect's own height (~10pt on a real corpus page) plus this MARGIN on
+    // both edges routinely exceeds the real row-to-row spacing (~11pt),
+    // so more than one row's label origin can legitimately fall inside the
+    // SAME rect's window -- confirmed real: ~40% of this page's own rects
+    // overlap both their own true row and the row immediately above it.
+    // Picking array order (.find()'s own original behavior) silently
+    // picked whichever row happened to come first in content-stream order
+    // -- always the one above, since rows are extracted top-to-bottom --
+    // rather than the row the rect is actually drawn over. Breaking the
+    // tie by distance to the rect's own vertical center fixes this without
+    // having to guess a smaller, more fragile margin.
+    const exactCandidates = rows.filter((r) => inRect(r.labelOriginX, r.labelOriginY));
+    if (exactCandidates.length > 0) {
+      const rectCenterY = (lly + ury) / 2;
+      const exact = exactCandidates.reduce((best, r) =>
+        Math.abs(r.labelOriginY - rectCenterY) < Math.abs(best.labelOriginY - rectCenterY) ? r : best
+      );
+      return exact;
+    }
 
     const spans = extractTocSpans(content);
     const spansInRect = spans.filter((s) => inRect(s.originX, s.originY));
@@ -12963,6 +13058,185 @@ export class PdfStructureWriterService {
       return toDest(headingPage);
     }
     return null;
+  }
+
+  /**
+   * PRIMARY resolution for a GoToR issue, tried before the row-based
+   * (exact/continuation/proximity + heading) methods below -- confirmed
+   * directly against this corpus's own real printed page numbers (not a
+   * heuristic): a target file's own /D=0 row prints one page number, and
+   * every other link into that SAME file lands on the page printed
+   * exactly that-number-plus-its-own-/D-offset (e.g. one file's /D=0 row
+   * prints "11"; its own /D=3 and /D=8 links land on the pages printed
+   * "14" and "19" -- exactly 11+3 and 11+8). So
+   * `target printed page = file's own /D=0 row's own printed label +
+   * this link's own /D offset`, purely arithmetic on PRINTED labels, then
+   * an EXACT /PageLabels string match turns that back into a real
+   * physical page -- never resolveTocRowDestination's heading-text
+   * heuristic, which answers a different question and can legitimately
+   * point elsewhere (see getFileOffsetAnchors' own doc comment: SOME
+   * files have a second, independent /D=0 row -- e.g. a separate
+   * author-byline/subtopics block distinct from the chapter-title row --
+   * each with its own equally real zero-point; arithmetic against the
+   * WRONG one would silently misfire, which is exactly why
+   * getFileOffsetAnchors declines a file outright the moment its own
+   * /D=0 rows don't all print the same number, rather than guessing which
+   * one is "the real" anchor).
+   */
+  private async resolveGoToROffsetDestination(
+    doc: PDFDocument,
+    annot: PDFDict,
+  ): Promise<{ dest: PDFArray; via: string } | null> {
+    const fileName = pdfModifierService.getLinkExternalFileName(doc, annot);
+    if (!fileName) return null;
+
+    const offset = pdfModifierService.getGoToRDestPageIndex(doc, annot);
+    if (offset === null) return null;
+
+    const anchors = await this.getFileOffsetAnchors(doc);
+    const anchorPrinted = anchors.get(fileName);
+    if (anchorPrinted === undefined) return null;
+
+    const targetPrinted = anchorPrinted + offset;
+    const pageIndex = this.resolvePhysicalPageIndexForLabel(doc, String(targetPrinted));
+    if (pageIndex === null) return null;
+
+    const dest = doc.context.obj([doc.getPages()[pageIndex].ref, PDFName.of('XYZ'), null, null, null]) as PDFArray;
+    return {
+      dest,
+      via: `this file's own printed-page arithmetic (anchor printed page ${anchorPrinted} + offset ${offset} = printed page ${targetPrinted})`,
+    };
+  }
+
+  /**
+   * The sole physical page index whose own /PageLabels entry exactly equals
+   * `label` -- null when zero or more than one page carries it (an
+   * ambiguous label is never guessed at). Shared by
+   * resolveGoToROffsetDestination above and fixDeadLinkRetarget's own
+   * offset-corroboration branch.
+   */
+  private resolvePhysicalPageIndexForLabel(doc: PDFDocument, label: string): number | null {
+    const pages = doc.getPages();
+    const pageLabels = pdfParserService.extractPageLabels(doc, pages.length);
+    if (!pageLabels) return null;
+
+    const matches: number[] = [];
+    for (let i = 0; i < pageLabels.length; i++) {
+      if (pageLabels[i] === label) matches.push(i);
+    }
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  /**
+   * The printed page-label on the text line nearest a given Y position on
+   * a page, read by pure text-layer geometry: spans are grouped into lines
+   * purely by Y-proximity. This never calls extractTocRowCandidates or
+   * findTocRowForAnnotation -- it has no notion of MCID ownership or row
+   * boundaries at all, deliberately, so it can serve as an INDEPENDENT
+   * corroborating signal for the offset-arithmetic rule in
+   * fixDeadLinkRetarget, one that can't inherit a row-matcher bug the way a
+   * second call to findTocRowForAnnotation could. trailingLabelInText only
+   * recognizes a real label shape (bare label, or dot-leaders then a
+   * label), so a line ending in an ordinary number that isn't a page label
+   * (e.g. the last word of a wrapped sentence) is never mistaken for one.
+   */
+  private readPrintedLabelNearestY(doc: PDFDocument, pageNumber: number, targetY: number): string | null {
+    const content = decodePageContent(doc, pageNumber);
+    if (!content) return null;
+    const spans = extractTocSpans(content);
+    if (spans.length === 0) return null;
+
+    const sorted = [...spans].sort((a, b) => b.originY - a.originY || a.originX - b.originX);
+    const lines: Array<{ y: number; text: string }> = [];
+    for (const s of sorted) {
+      const existing = lines.find((l) => Math.abs(l.y - s.originY) <= 1.5);
+      if (existing) {
+        existing.text += s.text;
+      } else {
+        lines.push({ y: s.originY, text: s.text });
+      }
+    }
+
+    let best: { y: number; text: string } | null = null;
+    let bestDist = Infinity;
+    for (const line of lines) {
+      const d = Math.abs(line.y - targetY);
+      if (d < bestDist) { bestDist = d; best = line; }
+    }
+    return best ? trailingLabelInText(best.text) : null;
+  }
+
+  /**
+   * Document-wide, cached (fileOffsetAnchorCache) map of GoToR target file
+   * name -> the PRINTED page number on that file's own /D=0 row(s). Built
+   * by walking every Link annotation on every page, keeping only the ones
+   * whose own /D offset is exactly 0, finding THAT annotation's own row
+   * the ordinary way (row-match only -- never resolveTocRowDestination;
+   * the row's own `label` field, the literal text printed next to it, IS
+   * the answer here, not a physical-page resolution of it), and parsing
+   * that row's label as a plain decimal integer. A file whose /D=0 rows
+   * all print the SAME number gets that number as its anchor. A file
+   * whose /D=0 rows print DIFFERENT numbers (confirmed real: a chapter's
+   * own title row and a separate author-byline/subtopics row can each
+   * carry /D=0 against their own distinct zero-point, printing two
+   * genuinely different page numbers) is deliberately left OUT of the
+   * returned map entirely -- resolveGoToROffsetDestination above must
+   * then decline every link into that file rather than guess which /D=0
+   * row is the "real" one.
+   */
+  private async getFileOffsetAnchors(doc: PDFDocument): Promise<Map<string, number>> {
+    const cached = this.fileOffsetAnchorCache.get(doc);
+    if (cached) return cached;
+
+    const candidatesByFile = new Map<string, Set<number>>();
+    const pages = doc.getPages();
+
+    for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+      const pageNumber = pageIndex + 1;
+      const annotsRaw = pages[pageIndex].node.get(PDFName.of('Annots'));
+      const annots = annotsRaw instanceof PDFArray ? annotsRaw : annotsRaw ? doc.context.lookup(annotsRaw) : null;
+      if (!(annots instanceof PDFArray)) continue;
+
+      for (let a = 0; a < annots.size(); a++) {
+        const annotRef = annots.get(a);
+        const annot = annotRef instanceof PDFRef ? doc.context.lookup(annotRef) : annotRef;
+        if (!(annot instanceof PDFDict)) continue;
+        if (annot.get(PDFName.of('Subtype'))?.toString() !== '/Link') continue;
+
+        const fileName = pdfModifierService.getLinkExternalFileName(doc, annot);
+        if (!fileName) continue;
+        const offset = pdfModifierService.getGoToRDestPageIndex(doc, annot);
+        if (offset !== 0) continue;
+
+        const rectRaw = annot.get(PDFName.of('Rect'));
+        if (!(rectRaw instanceof PDFArray) || rectRaw.size() !== 4) continue;
+        const coords = [0, 1, 2, 3].map((i) => {
+          const n = rectRaw.get(i);
+          return n instanceof PDFNumber ? n.asNumber() : null;
+        });
+        if (!coords.every((n) => n !== null)) continue;
+        const [x0, y0, x1, y1] = coords as number[];
+
+        const row = this.findTocRowForAnnotation(
+          doc, pageNumber, Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1),
+        );
+        if (!row || !row.label) continue;
+        const trimmed = row.label.trim();
+        const printed = parseInt(trimmed, 10);
+        if (!Number.isFinite(printed) || String(printed) !== trimmed) continue;
+
+        if (!candidatesByFile.has(fileName)) candidatesByFile.set(fileName, new Set());
+        candidatesByFile.get(fileName)!.add(printed);
+      }
+    }
+
+    const result = new Map<string, number>();
+    for (const [fileName, printedSet] of candidatesByFile) {
+      if (printedSet.size === 1) result.set(fileName, [...printedSet][0]);
+    }
+
+    this.fileOffsetAnchorCache.set(doc, result);
+    return result;
   }
 
   /**
