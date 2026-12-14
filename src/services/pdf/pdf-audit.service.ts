@@ -629,10 +629,9 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         }
 
         // 1j. Reading-Order Float-Interruption Validator (Matterhorn
-        // 09-001) -- confirmed real via a live S4 Carlisle manual QC
-        // report (Round 2, item #2, informally described as "highlight
-        // tags... grouped at the end of the document"): top-level
-        // struct-tree siblings (epigraph pull-quotes, standalone tables,
+        // 09-001) -- confirmed real on a live QC report: struct elements
+        // for front-of-document content were placed after the main flow
+        // container. Top-level struct-tree siblings (epigraph pull-quotes, standalone tables,
         // floated figure+caption groups) whose own content range falls
         // entirely inside the document's main flow container's own span,
         // yet are array-positioned AFTER it, so a reader walking the
