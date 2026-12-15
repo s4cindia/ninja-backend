@@ -133,10 +133,24 @@
  * also what keeps this from oscillating the way an earlier, never-shipped
  * "escape outside the list" prototype did when multiple floats targeted
  * the same list in one round (filed as #1025, not fixed by this exception).
+ *
+ * A fifth rule, added for QC finding D-17: a float goes at a paragraph
+ * boundary on its own page, never mid-sentence. When afterInterruptedHost's
+ * host runs on past the float's page, "after the whole host" is a boundary in
+ * one long linear read but not on the float's page: anything that reads a
+ * page's tags in order reaches the float right after the page's last line,
+ * mid-sentence. Such a float goes right after the paragraph on its page that
+ * cites it ("Figure 7.1"), otherwise right before the host when the host
+ * starts on that page (see pageBoundaryAnchor). With neither, the after-host
+ * placement is kept and the settled float is reported for manual review
+ * (anchor null) on the next scan. Likewise a lead-in ending in ":" and its
+ * list are one sentence, so beforeListFallback places the float after such a
+ * list instead of between the two, or before the lead-in when the list runs
+ * on past the float's page.
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
-import { decodePageContent } from './pdf-content-stream-io';
+import { decodePageContent, extractMcidText } from './pdf-content-stream-io';
 import { locateMcidBoundingBoxes, tokenizeContent, type ContentTokens } from './mcid-bounding-box';
 
 export interface FloatInterruption {
@@ -177,8 +191,59 @@ export interface FloatInterruption {
    * before that whole list instead (see beforeListFallback); absent for an
    * ordinary between-two-siblings split.
    */
-  anchor: { afterRef: PDFRef; spliceParent: PDFRef; mode?: 'after-interrupted-host' | 'before-list' } | null;
+  anchor: { afterRef: PDFRef; spliceParent: PDFRef; mode?: AnchorMode } | null;
+  /**
+   * Why a float that is already placed is reported for manual review (anchor
+   * null), when that is the reason (D-17): it sits after a paragraph that
+   * runs on past its page ('no-paragraph-boundary-on-page'), or between a
+   * lead-in ending in ":" and a list that runs on past its page
+   * ('list-runs-past-page'), and its page offers no paragraph boundary.
+   */
+  reviewReason?: FloatReviewReason;
 }
+
+export type FloatReviewReason = 'no-paragraph-boundary-on-page' | 'list-runs-past-page';
+
+/**
+ * How a fallback anchor was chosen (absent for an ordinary between-two-siblings
+ * split). See afterInterruptedHost, pageBoundaryAnchor and beforeListFallback.
+ */
+export type AnchorMode =
+  | 'after-interrupted-host'
+  | 'after-citing-paragraph'
+  | 'before-interrupted-host'
+  | 'before-list'
+  | 'after-list'
+  | 'before-lead-in';
+
+/** A float's own label, e.g. Figure 7.1: the kind (Fig. counts as Figure) and its number. */
+interface FloatLabel {
+  kind: string;
+  num: string;
+}
+
+const LABEL_RE = /\b(Figure|Fig\.|Table|Exhibit|Box)\s*(\d+(?:\.\d+)*)/i;
+
+function labelKind(word: string): string {
+  const w = word.toLowerCase();
+  return w === 'fig.' ? 'figure' : w;
+}
+
+/** True when `text` mentions `label` with the same kind and exactly the same number. */
+export function citesLabel(text: string, label: FloatLabel): boolean {
+  const re = new RegExp(LABEL_RE.source, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const after = text.slice(m.index + m[0].length);
+    // "Figure 1.1" must not match inside "Figure 1.12" or "Figure 1.1.3".
+    if (/^(\d|\.\d)/.test(after)) continue;
+    if (labelKind(m[1]) === label.kind && m[2] === label.num) return true;
+  }
+  return false;
+}
+
+/** Sentence-ending punctuation, optionally followed by closing quotes or brackets. */
+const SENTENCE_END_RE = /[.!?]["'\u2019\u201D)\]]*$/;
 
 interface SubtreeRange {
   minMcid: number;
@@ -335,6 +400,43 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       pageTokensCache.set(pageNumber, tokens);
     }
     return tokens;
+  }
+
+  // Text of one content position, as the content stream shows it. Only read
+  // for the few floats whose placement depends on wording (pageBoundaryAnchor,
+  // beforeListFallback); empty when the page or MCID can't be read.
+  const textCache = new Map<string, string>();
+  function positionText([page, mcid]: Position): string {
+    const key = `${page}:${mcid}`;
+    let text = textCache.get(key);
+    if (text === undefined) {
+      const content = getPageContent(page);
+      text = content ? extractMcidText(content, mcid) : '';
+      textCache.set(key, text);
+    }
+    return text;
+  }
+
+  function elementText(dict: PDFDict): string {
+    return subtreePositions(dict, null).map(positionText).join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  /** The float's own label (Figure 7.1, Table 4.1, ...), from its own text; null when none can be read. */
+  function floatLabel(dict: PDFDict): FloatLabel | null {
+    const m = LABEL_RE.exec(elementText(dict));
+    return m ? { kind: labelKind(m[1]), num: m[2] } : null;
+  }
+
+  /**
+   * True when the gap between `before` and `after` is mid-sentence: `before`
+   * has no sentence-ending punctuation and `after` starts lower-case. Both are
+   * required, so an unreadable text never declines on its own.
+   */
+  function isMidSentenceGap(before: PDFDict, after: PDFDict): boolean {
+    const a = elementText(before);
+    const b = elementText(after);
+    if (!a || !b) return false;
+    return !SENTENCE_END_RE.test(a) && /^[a-z]/.test(b);
   }
 
   function computeRange(ref: PDFRef, dict: PDFDict, inheritedPage: number | null): SubtreeRange | null {
@@ -549,7 +651,8 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     target: SubtreeRange,
     misplacedRole: string,
     isFloat: boolean,
-  ): { afterRef: PDFRef; spliceParent: PDFRef; mode: 'after-interrupted-host' } | null {
+    label: FloatLabel | null,
+  ): { afterRef: PDFRef; spliceParent: PDFRef; mode: AnchorMode } | null {
     const host = children[hostIndex];
     if (!host.range) return null;
     const ownPos = ownPositions(host.dict, null);
@@ -573,7 +676,53 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     }
     const next = children[k + 1]?.range;
     if (next && comparePositions(next.first, target.last) <= 0) return null;
+    // The host runs on past the float's page: after it is mid-sentence for
+    // that page (D-17). Prefer a paragraph boundary on the float's own page;
+    // with none, keep the after-host placement (reported for review once
+    // settled, see visitParent).
+    if (k === hostIndex && host.range.last[0] > target.first[0]) {
+      const onPage = pageBoundaryAnchor(containerRef, children, hostIndex, target, label);
+      if (onPage) return onPage;
+    }
     return { afterRef: children[k].ref, spliceParent: containerRef, mode: 'after-interrupted-host' };
+  }
+
+  /**
+   * A paragraph boundary on the float's own page, for a float carved out of a
+   * host that starts on or before that page and runs on past it (D-17):
+   *   1. right after the paragraph that cites the float's label, when that
+   *      paragraph ends on the float's page, before the float's content;
+   *   2. otherwise right before the host, when the host starts on the float's
+   *      page and that gap is not itself mid-sentence (isMidSentenceGap).
+   * Null when neither exists (the whole page is one paragraph's middle).
+   */
+  function pageBoundaryAnchor(
+    containerRef: PDFRef,
+    children: Array<{ ref: PDFRef; dict: PDFDict; range: SubtreeRange | null }>,
+    hostIndex: number,
+    target: SubtreeRange,
+    label: FloatLabel | null,
+  ): { afterRef: PDFRef; spliceParent: PDFRef; mode: 'after-citing-paragraph' | 'before-interrupted-host' } | null {
+    const page = target.first[0];
+    const host = children[hostIndex];
+    if (label) {
+      for (let i = hostIndex - 1; i >= 0; i--) {
+        const r = children[i].range;
+        if (!r) continue;
+        if (r.last[0] < page) break;
+        if (r.last[0] !== page || comparePositions(r.last, target.first) >= 0) continue;
+        if (citesLabel(elementText(children[i].dict), label)) {
+          return { afterRef: children[i].ref, spliceParent: containerRef, mode: 'after-citing-paragraph' };
+        }
+      }
+    }
+    const prev = children[hostIndex - 1];
+    if (hostIndex > 0 && prev.range && host.range && host.range.first[0] === page && comparePositions(prev.range.last, target.first) < 0) {
+      if (!isMidSentenceGap(prev.dict, host.dict)) {
+        return { afterRef: prev.ref, spliceParent: containerRef, mode: 'before-interrupted-host' };
+      }
+    }
+    return null;
   }
 
   /**
@@ -620,10 +769,41 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     children: Array<{ ref: PDFRef; dict: PDFDict; range: SubtreeRange | null }>,
     hostIndex: number,
     isFloat: boolean,
-  ): { afterRef: PDFRef; spliceParent: PDFRef; mode: 'before-list' } | null {
+    target: SubtreeRange,
+  ): { afterRef: PDFRef; spliceParent: PDFRef; mode: 'before-list' | 'after-list' | 'before-lead-in' } | null {
     if (!canSpliceHere || !isFloat || hostIndex === 0) return null;
     if (nameStr(children[hostIndex].dict.get(PDFName.of('S'))) !== 'L') return null;
+    // A lead-in ending in ":" and its list are one sentence (D-17): the float
+    // goes after the whole list instead, unless the next sibling starts
+    // before the float ends. When the list runs on past the float's page,
+    // "after the list" is not on the float's page either: the float goes
+    // before the lead-in instead, when the lead-in starts on the float's
+    // page and that gap is not itself mid-sentence. Otherwise it keeps the
+    // before-list placement.
+    if (endsWithColon(children[hostIndex - 1].dict)) {
+      const list = children[hostIndex].range;
+      if (list && list.last[0] > target.first[0]) {
+        const lead = children[hostIndex - 1];
+        const prev = children[hostIndex - 2];
+        if (
+          prev?.range && lead.range &&
+          lead.range.first[0] === target.first[0] &&
+          comparePositions(prev.range.last, target.first) < 0 &&
+          !isMidSentenceGap(prev.dict, lead.dict)
+        ) {
+          return { afterRef: prev.ref, spliceParent: containerRef, mode: 'before-lead-in' };
+        }
+        return { afterRef: lead.ref, spliceParent: containerRef, mode: 'before-list' };
+      }
+      const next = children[hostIndex + 1]?.range;
+      if (next && comparePositions(next.first, target.last) <= 0) return null;
+      return { afterRef: children[hostIndex].ref, spliceParent: containerRef, mode: 'after-list' };
+    }
     return { afterRef: children[hostIndex - 1].ref, spliceParent: containerRef, mode: 'before-list' };
+  }
+
+  function endsWithColon(dict: PDFDict): boolean {
+    return /:["'\u2019\u201D)\]]*$/.test(elementText(dict));
   }
 
   // Resolve a container's own DIRECT struct-element children (refs + dicts,
@@ -929,6 +1109,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     depth: number,
     misplacedRole: string,
     isFloat: boolean,
+    label: FloatLabel | null,
   ): FloatInterruption["anchor"] {
     if (depth > 4) return null;
 
@@ -960,12 +1141,12 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
         : null;
     }
 
-    const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1, misplacedRole, isFloat);
+    const nested = findAnchorRecursive(children[hostIndex].ref, children[hostIndex].dict, target, depth + 1, misplacedRole, isFloat, label);
     if (nested) return nested;
     if (!canSpliceHere) return null;
     return (
-      afterInterruptedHost(containerRef, children, hostIndex, target, misplacedRole, isFloat) ??
-      beforeListFallback(containerRef, canSpliceHere, children, hostIndex, isFloat)
+      afterInterruptedHost(containerRef, children, hostIndex, target, misplacedRole, isFloat, label) ??
+      beforeListFallback(containerRef, canSpliceHere, children, hostIndex, isFloat, target)
     );
   }
 
@@ -1020,6 +1201,21 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
         );
       };
 
+      // Already where beforeListFallback's "after-list" rule puts it: right
+      // after a list (only other floats in between) whose lead-in ends in ":"
+      // and which ends on the float's own page.
+      const isSettledAfterList = (listIdx: number, targetIdx: number): boolean => {
+        const list = ranges[listIdx].range;
+        if (!list || listIdx === 0) return false;
+        if (nameStr(children[listIdx].dict.get(PDFName.of('S'))) !== 'L') return false;
+        for (let k = listIdx + 1; k < targetIdx; k++) {
+          const between = ranges[k].range;
+          if (!between || !isContained(list, between)) return false;
+        }
+        const target = ranges[targetIdx].range;
+        return !!target && list.last[0] <= target.first[0] && endsWithColon(children[listIdx - 1].dict);
+      };
+
       for (let i = 0; i < ranges.length; i++) {
         const container = ranges[i];
         if (!container.range) continue;
@@ -1047,10 +1243,25 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           const placementRange = anchoringRange(children[j].dict, target.range);
           const misplacedRole = nameStr(children[j].dict.get(PDFName.of('S'))) ?? 'Unknown';
           const isFloat = subtreeContainsFloat(children[j].dict);
-          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0, misplacedRole, isFloat);
-          if (!anchor && isSettledAfterHost(i, j)) {
+          const label = floatLabel(children[j].dict);
+          let reviewReason: FloatReviewReason | undefined;
+          const anchor = findAnchorRecursive(container.ref, children[i].dict, placementRange, 0, misplacedRole, isFloat, label);
+          if (!anchor && isSettledAfterList(i, j)) {
             claimed.add(j);
             continue;
+          }
+          if (!anchor && isSettledAfterHost(i, j)) {
+            // Settled after a host that runs on past the float's page with no
+            // paragraph boundary on that page (D-17): kept, but reported for
+            // review (anchor null). When a boundary does exist, this is a
+            // float an older version placed; it is left as it is.
+            const crossesPage = container.range.last[0] > placementRange.first[0];
+            const withDicts = children.map((c, k) => ({ ref: c.ref, dict: c.dict, range: ranges[k].range }));
+            if (!crossesPage || pageBoundaryAnchor(parentRef, withDicts, i, placementRange, label)) {
+              claimed.add(j);
+              continue;
+            }
+            reviewReason = 'no-paragraph-boundary-on-page';
           }
 
           results.push({
@@ -1065,9 +1276,45 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
             maxPage: target.range.maxPage,
             first: placementRange.first,
             anchor,
+            ...(reviewReason ? { reviewReason } : {}),
           });
           claimed.add(j);
         }
+      }
+
+      // A float already sitting between a lead-in ending in ":" and the list
+      // it was carved out of, where that list runs on past the float's page
+      // and no paragraph boundary exists before the lead-in on that page
+      // (beforeListFallback's last resort, D-17): reported for review. When
+      // such a boundary exists, an older version placed it; left as it is.
+      for (let j = 1; j + 1 < children.length; j++) {
+        const float = ranges[j].range;
+        const list = ranges[j + 1].range;
+        if (!float || !list || claimed.has(j)) continue;
+        if (nameStr(children[j + 1].dict.get(PDFName.of('S'))) !== 'L') continue;
+        if (!subtreeContainsFloat(children[j].dict) || !isContained(list, float)) continue;
+        if (list.last[0] <= float.first[0] || !endsWithColon(children[j - 1].dict)) continue;
+        const lead = ranges[j - 1].range;
+        const prev = j >= 2 ? ranges[j - 2].range : null;
+        const boundaryBeforeLead =
+          !!prev && !!lead && lead.first[0] === float.first[0] &&
+          comparePositions(prev.last, float.first) < 0 &&
+          !isMidSentenceGap(children[j - 2].dict, children[j - 1].dict);
+        if (boundaryBeforeLead) continue;
+        results.push({
+          misplacedRef: children[j].ref,
+          misplacedS: nameStr(children[j].dict.get(PDFName.of('S'))) ?? 'Unknown',
+          parentRef,
+          containerRef: children[j + 1].ref,
+          containerS: 'L',
+          minMcid: float.minMcid,
+          maxMcid: float.maxMcid,
+          minPage: float.minPage,
+          maxPage: float.maxPage,
+          first: float.first,
+          anchor: null,
+          reviewReason: 'list-runs-past-page',
+        });
       }
     }
 
