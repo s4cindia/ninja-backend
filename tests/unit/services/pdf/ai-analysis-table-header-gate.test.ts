@@ -428,3 +428,65 @@ describe('dispatchIssue: table-header-fix rule-based column-count gate', () => {
     expect(analyzeSpy).toHaveBeenCalledWith(scopeIssue, table);
   });
 });
+
+/** A tagged PDF whose one /Table has rows of the given widths (TD cells only). */
+async function taggedTableDoc(rowWidths: number[]): Promise<PDFDocument> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([400, 600]);
+  let mcid = 0;
+  const rows = rowWidths.map((w) => {
+    const cells = [];
+    for (let i = 0; i < w; i++) cells.push(doc.context.register(doc.context.obj({ S: PDFName.of('TD'), K: mcid++ })));
+    return doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: doc.context.obj(cells) }));
+  });
+  const tableRef = doc.context.register(doc.context.obj({ S: PDFName.of('Table'), Pg: page.ref, K: doc.context.obj(rows) }));
+  const documentRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: tableRef }));
+  doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: documentRef })));
+  return doc;
+}
+
+// A layout table borrowed from another page (pageReassigned) describes that
+// page's content: its column count says nothing about the tagged table's
+// width, so the column limit is judged on the tagged table alone.
+describe('dispatchIssue: table-header-fix for a borrowed (pageReassigned) layout table', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const wideLayout = (pageReassigned: boolean): TableInfo => ({ ...buildTable(12), rowCount: 2, pageReassigned });
+
+  it('applies the rule-based header fix when the borrowed layout is 12 columns wide but the tagged table is 5 wide', async () => {
+    const doc = await taggedTableDoc([5, 5, 3, 3, 3]);
+    const tableById = new Map([['table_p1_0', wideLayout(true)]]);
+    const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } as ParsedPDF } as unknown as PdfParseResult;
+    const analyzeSpy = vi.spyOn(svc, 'analyzeTableHeaders').mockResolvedValue(null);
+
+    const res = await svc.dispatchIssue(ISSUE, parsed, CONFIG, new Map(), tableById, new Map());
+
+    expect(analyzeSpy).not.toHaveBeenCalled();
+    expect(res.suggestionType).toBe('table-header-fix');
+    expect(res.model).toBe('rule-based');
+    expect(res.applyMode).toBe('apply-to-pdf');
+  });
+
+  it('still goes to AI review when the borrowed layout is wide and the tagged table is wider than the limit too', async () => {
+    const doc = await taggedTableDoc([7, 7, 7]);
+    const tableById = new Map([['table_p1_0', wideLayout(true)]]);
+    const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } as ParsedPDF } as unknown as PdfParseResult;
+    const analyzeSpy = vi.spyOn(svc, 'analyzeTableHeaders').mockResolvedValue(null);
+
+    await svc.dispatchIssue(ISSUE, parsed, CONFIG, new Map(), tableById, new Map());
+
+    expect(analyzeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('unchanged: a same-page wide layout table still goes to AI review, whatever the tagged table looks like', async () => {
+    const doc = await taggedTableDoc([5, 5, 3, 3, 3]);
+    const table = wideLayout(false);
+    const tableById = new Map([['table_p1_0', table]]);
+    const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } as ParsedPDF } as unknown as PdfParseResult;
+    const analyzeSpy = vi.spyOn(svc, 'analyzeTableHeaders').mockResolvedValue(null);
+
+    await svc.dispatchIssue(ISSUE, parsed, CONFIG, new Map(), tableById, new Map());
+
+    expect(analyzeSpy).toHaveBeenCalledWith(ISSUE, table);
+  });
+});
