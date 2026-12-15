@@ -73,6 +73,7 @@ import {
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
   TABLE_STRUCT_TRAILING_NOTE_CODE,
 } from './table-struct-check';
+import { resolveTableRetagTarget, detectTableRetagPlan } from './table-prose-list-retag';
 import type { ParsedPDF } from './pdf-parser.service';
 import type { TextRunMatch } from './contrast-content-stream';
 import { computeCompliantColor } from './color-contrast-correction';
@@ -4121,6 +4122,34 @@ class AiAnalysisService {
       }
     }
 
+    // Separate, self-contained check ahead of the existing TABLE-STRUCT
+    // branch below (left untouched): a Seam-C one-row one-cell Table > TR >
+    // TD that is actually a misdetected prose callout or list (see
+    // table-prose-list-retag.ts's own doc comment) raises the same code as
+    // a real content-bearing table with no headers, but needs retagging as
+    // /P or /L, not headers added. Falls through to the unmodified branch
+    // below for every other case (no doc, unparseable element id, wrong
+    // shape, or no clear prose/list signal).
+    if (code === TABLE_STRUCT_NO_HEADERS_CODE) {
+      const doc = parsed.parsedPdf?.pdfLibDoc;
+      const objNum = doc ? parseTableStructElementId(issue.element) : null;
+      const tableRef = objNum !== null ? PDFRef.of(objNum) : null;
+      const target = doc && tableRef ? resolveTableRetagTarget(doc, tableRef) : null;
+      const plan = doc && target ? detectTableRetagPlan(doc, target) : null;
+      if (plan) {
+        return {
+          suggestionType: plan.kind === 'L' ? 'table-struct-list-retag' : 'table-struct-prose-retag',
+          guidance: plan.kind === 'L'
+            ? 'This table has no real table structure -- it reads as a numbered or bulleted list and will be retagged as L > LI > LBody.'
+            : 'This table has no real table structure -- it reads as a single prose paragraph and will be retagged as P.',
+          confidence: 0.9,
+          rationale: `Detected via table-prose-list-retag.ts: ${plan.reason}`,
+          model: 'rule-based',
+          applyMode: config.tableFixMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf',
+        };
+      }
+    }
+
     if (code === TABLE_STRUCT_NO_HEADERS_CODE || code === TABLE_STRUCT_SUMMARY_MISSING_CODE || code === TABLE_STRUCT_TRAILING_NOTE_CODE) {
       const doc = parsed.parsedPdf?.pdfLibDoc;
       if (!doc) return null;
@@ -4297,6 +4326,32 @@ class AiAnalysisService {
         }
       }
       return this.analyzeTableHeaders(issue, table);
+    }
+
+    // Separate, self-contained check ahead of the existing TABLE_LAYOUT_CODES
+    // branch below (left untouched). Resolves independently via
+    // parseTableStructElementId + a direct struct-tree lookup -- these
+    // Seam-C one-cell tables may not appear in tableById (a
+    // structure-analyzer.service.ts-derived map keyed by a different
+    // element-id scheme) at all. Falls through unchanged otherwise.
+    if (TABLE_LAYOUT_CODES.has(code)) {
+      const doc = parsed.parsedPdf?.pdfLibDoc;
+      const objNum = doc ? parseTableStructElementId(issue.element) : null;
+      const tableRef = objNum !== null ? PDFRef.of(objNum) : null;
+      const target = doc && tableRef ? resolveTableRetagTarget(doc, tableRef) : null;
+      const plan = doc && target ? detectTableRetagPlan(doc, target) : null;
+      if (plan) {
+        return {
+          suggestionType: plan.kind === 'L' ? 'table-struct-list-retag' : 'table-struct-prose-retag',
+          guidance: plan.kind === 'L'
+            ? 'This table has no real table structure -- it reads as a numbered or bulleted list and will be retagged as L > LI > LBody.'
+            : 'This table has no real table structure -- it reads as a single prose paragraph and will be retagged as P.',
+          confidence: 0.9,
+          rationale: `Detected via table-prose-list-retag.ts: ${plan.reason}`,
+          model: 'rule-based',
+          applyMode: config.tableFixMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf',
+        };
+      }
     }
 
     if (TABLE_LAYOUT_CODES.has(code)) {
@@ -8956,6 +9011,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-struct-empty-shell-removal') {
           const r = pdfStructureWriterService.removeEmptyTableShell(doc, originalIssue);
+          modification = { success: r.success, description: r.after, error: r.error };
+        } else if (suggestionType === 'table-struct-prose-retag' || suggestionType === 'table-struct-list-retag') {
+          const r = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-artifact-fix') {
           // Already applied above, batched with every other table-artifact-fix
