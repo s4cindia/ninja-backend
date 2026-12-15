@@ -187,6 +187,37 @@ describe('reading-order float lands at a paragraph boundary on its own page', ()
     expect(r.anchor?.afterRef.objectNumber).toBe(list.objectNumber);
   });
 
+  it('a lead-in ending in ":" before the interrupted paragraph is not a boundary: after-host kept, then flagged', async () => {
+    // The interrupted paragraph starts with a capital, so the gap is not
+    // mid-sentence, but it is what the lead-in introduces.
+    const { doc, refs: [p1, p2] } = await pages(
+      [
+        { mcid: 0, y: 700, text: 'There are two cases:' },
+        { mcid: 1, y: 80, text: 'First, the host paragraph starts and' },
+        { mcid: 2, y: 500, text: 'chart body' },
+        { mcid: 3, y: 450, text: 'A caption' },
+      ],
+      [
+        { mcid: 4, y: 700, text: 'runs on past the page break.' },
+        { mcid: 5, y: 500, text: 'The next paragraph.' },
+      ],
+    );
+    const lead = el(doc, 'P', [[p1, 0]]);
+    const host = el(doc, 'P', [[p1, 1], [p2, 4]]);
+    const story = wrap(doc, 'Sect', [lead, host, el(doc, 'P', [[p2, 5]])]);
+    const float = wrap(doc, 'Sect', [el(doc, 'Figure', [[p1, 2]]), el(doc, 'Caption', [[p1, 3]])]);
+    finish(doc, [story, float]);
+    const [r] = findFloatInterruptions(doc);
+    expect(r.misplacedRef.objectNumber).toBe(float.objectNumber);
+    expect(r.anchor?.mode).toBe('after-interrupted-host');
+    expect(r.anchor?.afterRef.objectNumber).toBe(host.objectNumber);
+    applyAll(doc);
+    const flagged = findFloatInterruptions(doc);
+    expect(flagged).toHaveLength(1);
+    expect(flagged[0].anchor).toBeNull();
+    expect(flagged[0].reviewReason).toBe('no-paragraph-boundary-on-page');
+  });
+
   it('a different number is not a citation ("Figure 11" does not cite "Figure 1.1")', async () => {
     const { doc, paraB } = await build({ citeA: 'Figure 11' });
     const [r] = findFloatInterruptions(doc);

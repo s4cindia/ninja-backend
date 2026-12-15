@@ -714,9 +714,21 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    *   1. right after the paragraph that cites the float's label, when that
    *      paragraph ends on the float's page, before the float's content;
    *   2. otherwise right before the host, when the host starts on the float's
-   *      page and that gap is not itself mid-sentence (isMidSentenceGap).
+   *      page and that gap is a real paragraph boundary (isParagraphBoundary).
    * Null when neither exists (the whole page is one paragraph's middle).
    */
+  /**
+   * Whether the gap between two adjacent siblings is a real paragraph
+   * boundary a float may sit in: not between two fragments of one inline run
+   * (isInlineOnlySplit), not mid-sentence (isMidSentenceGap), and not after a
+   * lead-in ending in ":" (it belongs with what follows, e.g. its list).
+   * Both rules of pageBoundaryAnchor use it.
+   */
+  function isParagraphBoundary(before: PDFDict, after: PDFDict): boolean {
+    const roleOf = (d: PDFDict) => nameStr(d.get(PDFName.of('S')));
+    return !isInlineOnlySplit(roleOf(before), roleOf(after)) && !isMidSentenceGap(before, after) && !endsWithColon(before);
+  }
+
   function pageBoundaryAnchor(
     containerRef: PDFRef,
     children: Array<{ ref: PDFRef; dict: PDFDict; range: SubtreeRange | null }>,
@@ -733,17 +745,8 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
         if (r.last[0] < page) break;
         if (r.last[0] !== page || comparePositions(r.last, target.first) >= 0) continue;
         if (citesLabel(elementText(children[i].dict), label)) {
-          // Only at a real paragraph boundary: not between two fragments of
-          // one inline run (isInlineOnlySplit), not mid-sentence, and not
-          // after a lead-in ending in ":" (it belongs with what follows, e.g.
-          // its list). Otherwise fall through to rule 2.
-          const after = children[i + 1];
-          const roleOf = (d: PDFDict) => nameStr(d.get(PDFName.of('S')));
-          if (
-            !isInlineOnlySplit(roleOf(children[i].dict), roleOf(after.dict)) &&
-            !isMidSentenceGap(children[i].dict, after.dict) &&
-            !endsWithColon(children[i].dict)
-          ) {
+          // Only at a real paragraph boundary; otherwise fall through to rule 2.
+          if (isParagraphBoundary(children[i].dict, children[i + 1].dict)) {
             return { afterRef: children[i].ref, spliceParent: containerRef, mode: 'after-citing-paragraph' };
           }
           break;
@@ -752,7 +755,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     }
     const prev = children[hostIndex - 1];
     if (hostIndex > 0 && prev.range && host.range && host.range.first[0] === page && comparePositions(prev.range.last, target.first) < 0) {
-      if (!isMidSentenceGap(prev.dict, host.dict)) {
+      if (isParagraphBoundary(prev.dict, host.dict)) {
         return { afterRef: prev.ref, spliceParent: containerRef, mode: 'before-interrupted-host' };
       }
     }
