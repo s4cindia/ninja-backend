@@ -67,6 +67,7 @@ import {
   applyTableStructHeaders,
   applyTableStructSummary,
   applyTrailingSourceNoteMove,
+  parseTableStructElementId,
   planTableStructSuggestion,
   TABLE_STRUCT_NO_HEADERS_CODE,
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
@@ -4094,6 +4095,30 @@ class AiAnalysisService {
         model: 'rule-based',
         applyMode: config.altTextMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf',
       };
+    }
+
+    // Separate, self-contained check ahead of the existing TABLE-STRUCT
+    // branch below (left untouched): an empty Seam-C Table > TR > TD shell
+    // (no real content anywhere in its subtree, nothing referencing it --
+    // see isEmptyTableShell's own doc comment) raises the same two issue
+    // codes as a real content-bearing table with no headers, but needs the
+    // shell removed, not headers added. Falls through to the unmodified
+    // branch below for every other case (no doc, unparseable element id,
+    // or a table that does have real content).
+    if (code === TABLE_STRUCT_NO_HEADERS_CODE || code === TABLE_STRUCT_SUMMARY_MISSING_CODE) {
+      const doc = parsed.parsedPdf?.pdfLibDoc;
+      const objNum = doc ? parseTableStructElementId(issue.element) : null;
+      const tableRef = objNum !== null ? PDFRef.of(objNum) : null;
+      if (doc && tableRef && pdfStructureWriterService.isEmptyTableShell(doc, tableRef)) {
+        return {
+          suggestionType: 'table-struct-empty-shell-removal',
+          guidance: 'This table has no real content anywhere in it and nothing in the document references it -- it will be removed from the structure tree.',
+          confidence: 0.95,
+          rationale: 'Structure-tree walk confirms an empty placeholder table (no MCID, MCR or OBJR anywhere in its subtree, and no /ParentTree or /IDTree entry points at it) -- safe to remove rather than add headers to nothing',
+          model: 'rule-based',
+          applyMode: config.tableFixMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf',
+        };
+      }
     }
 
     if (code === TABLE_STRUCT_NO_HEADERS_CODE || code === TABLE_STRUCT_SUMMARY_MISSING_CODE || code === TABLE_STRUCT_TRAILING_NOTE_CODE) {
@@ -8928,6 +8953,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-struct-trailing-note-move') {
           const r = applyTrailingSourceNoteMove(doc, elementId);
+          modification = { success: r.success, description: r.after, error: r.error };
+        } else if (suggestionType === 'table-struct-empty-shell-removal') {
+          const r = pdfStructureWriterService.removeEmptyTableShell(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-artifact-fix') {
           // Already applied above, batched with every other table-artifact-fix

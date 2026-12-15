@@ -34,7 +34,7 @@ import {
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
-import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
+import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
 
 export { NO_DATA_CELLS_ERROR };
@@ -9503,6 +9503,214 @@ export class PdfStructureWriterService {
       success: true,
       before: `${spans.length} /PlacedPDF span(s) with no real MCID, unreachable from the structure tree`,
       after: `${spans.length} span(s) retagged as /Figure with a real MCID, wired into the document flow (alt text to follow via the normal missing-alt-text pipeline)`,
+    };
+  }
+
+  /**
+   * Flattens a number tree (/ParentTree) or name tree (/IDTree) -- same
+   * shape, a leaf array of alternating key/value pairs plus an optional
+   * /Kids hierarchy of sub-nodes with their own /Limits -- into just its
+   * VALUES (every odd-indexed entry), across every leaf. Used by
+   * isEmptyTableShell to check "does anything in the document still point
+   * at this subtree", where only the values (never the keys, which are
+   * MCIDs or standalone /StructParent numbers, not refs) can matter.
+   */
+  private collectNumberTreeValues(doc: PDFDocument, root: PDFDict, leafKey: 'Nums' | 'Names'): PDFObject[] {
+    const values: PDFObject[] = [];
+    const visited = new Set<PDFDict>();
+    const walk = (node: PDFDict): void => {
+      if (visited.has(node)) return; // defensive: malformed cyclic /Kids
+      visited.add(node);
+      const leafRaw = node.get(PDFName.of(leafKey));
+      const leaf = leafRaw instanceof PDFRef ? doc.context.lookup(leafRaw) : leafRaw;
+      if (leaf instanceof PDFArray) {
+        const arr = leaf.asArray();
+        for (let i = 1; i < arr.length; i += 2) values.push(arr[i]);
+      }
+      const kidsRaw = node.get(PDFName.of('Kids'));
+      const kids = kidsRaw instanceof PDFRef ? doc.context.lookup(kidsRaw) : kidsRaw;
+      if (kids instanceof PDFArray) {
+        for (const kidRef of kids.asArray()) {
+          const kidDict = kidRef instanceof PDFRef ? doc.context.lookup(kidRef) : kidRef;
+          if (kidDict instanceof PDFDict) walk(kidDict);
+        }
+      }
+    };
+    walk(root);
+    return values;
+  }
+
+  /**
+   * True when /StructTreeRoot's /ParentTree (page-MCID entries AND
+   * standalone-object /StructParent entries both live in this one number
+   * tree -- see appendAnnotationParentTreeEntry's own doc comment for why
+   * they share a keyspace) or /IDTree has any VALUE -- a struct element
+   * ref, or an array of them -- whose object number is in refNums. Used to
+   * confirm a subtree genuinely has nothing pointing at it before removing
+   * it: a page's content MCIDs and an annotation's /StructParent are both
+   * just different key ranges into this same tree, so checking every value
+   * covers both without walking pages or annotations separately.
+   */
+  private anyParentTreeOrIdTreeValueReferences(doc: PDFDocument, refNums: Set<number>): boolean {
+    const structRoot = this.getStructTreeRoot(doc);
+    if (!structRoot) return false;
+
+    const matches = (value: PDFObject): boolean => {
+      if (value instanceof PDFRef) return refNums.has(value.objectNumber);
+      if (value instanceof PDFArray) return value.asArray().some((v) => v instanceof PDFRef && refNums.has(v.objectNumber));
+      return false;
+    };
+
+    const parentTreeRaw = structRoot.get(PDFName.of('ParentTree'));
+    const parentTree = parentTreeRaw instanceof PDFRef ? doc.context.lookup(parentTreeRaw) : parentTreeRaw;
+    if (parentTree instanceof PDFDict && this.collectNumberTreeValues(doc, parentTree, 'Nums').some(matches)) return true;
+
+    const idTreeRaw = structRoot.get(PDFName.of('IDTree'));
+    const idTree = idTreeRaw instanceof PDFRef ? doc.context.lookup(idTreeRaw) : idTreeRaw;
+    if (idTree instanceof PDFDict && this.collectNumberTreeValues(doc, idTree, 'Names').some(matches)) return true;
+
+    return false;
+  }
+
+  /**
+   * True only when every StructElem in this /Table's subtree has empty /K
+   * (no bare MCID, no MCR, no OBJR anywhere) AND nothing anywhere in the
+   * document's /ParentTree or /IDTree points at the table or any
+   * descendant. Seam-C's struct-tree-builder.ts `case 'table':` branch
+   * builds a placeholder Table > TR > TD unconditionally, even for a zone
+   * that turned out to hold no real marked content on the page (unlike its
+   * `case 'block':` sibling, which already drops such zones) -- this is
+   * the detection half of removeEmptyTableShell below, and also what
+   * ai-analysis.service.ts's dispatch uses to tell an empty shell apart
+   * from a real content-bearing table that merely has no headers (the
+   * existing TABLE-STRUCT-NO-HEADERS header-fix path, untouched by this).
+   *
+   * A dict found inside /K with no /S can only be an MCR (explicit
+   * /Type /MCR, or a bare /MCID with no /Type at all -- the same tolerance
+   * prepareSplitReparent's own MCR check already applies elsewhere in this
+   * file) or an OBJR: either way, real content, so /S presence alone is
+   * enough to tell a child StructElem (recurse) from real content (stop).
+   * Anything unresolvable is treated as content, not as empty -- this
+   * function only ever answers "safe to remove", never "probably empty".
+   */
+  isEmptyTableShell(doc: PDFDocument, tableRef: PDFRef): boolean {
+    const tableDict = doc.context.lookup(tableRef);
+    if (!(tableDict instanceof PDFDict)) return false;
+    const tag = tableDict.get(PDFName.of('S'));
+    if (!tag || tag.toString().replace(/^\//, '') !== 'Table') return false;
+
+    const subtreeRefNums = new Set<number>([tableRef.objectNumber]);
+    const visited = new Set<number>([tableRef.objectNumber]);
+    let hasContent = false;
+
+    const walk = (dict: PDFDict): void => {
+      if (hasContent) return;
+      const kRaw = dict.get(PDFName.of('K'));
+      const resolvedOnce = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+      const items: PDFObject[] = resolvedOnce instanceof PDFArray ? resolvedOnce.asArray() : kRaw !== undefined ? [kRaw] : [];
+      for (const entry of items) {
+        if (hasContent) return;
+        if (entry instanceof PDFNumber) { hasContent = true; return; }
+        const resolved = entry instanceof PDFRef ? doc.context.lookup(entry) : entry;
+        if (!(resolved instanceof PDFDict)) { hasContent = true; return; }
+        const isStructElem = resolved.get(PDFName.of('S')) !== undefined;
+        if (!isStructElem) { hasContent = true; return; }
+        if (entry instanceof PDFRef) {
+          if (visited.has(entry.objectNumber)) continue; // defensive: malformed cyclic tree
+          visited.add(entry.objectNumber);
+          subtreeRefNums.add(entry.objectNumber);
+        }
+        walk(resolved);
+      }
+    };
+    walk(tableDict);
+    if (hasContent) return false;
+
+    return !this.anyParentTreeOrIdTreeValueReferences(doc, subtreeRefNums);
+  }
+
+  /**
+   * Existing-document counterpart to isEmptyTableShell's source-time
+   * prevention (a follow-up, not part of this fix): removes a /Table whose
+   * whole subtree genuinely has no content and nothing references it, from
+   * its parent's /K. Declines on anything else -- a non-/Table element, a
+   * table with real content, or one still referenced somewhere -- rather
+   * than guessing. Re-finds the target by object number at apply time
+   * (same discipline as retagPlacedPdfAsFigure/fixTableInParagraph above),
+   * never trusting cached positions from analysis time.
+   */
+  removeEmptyTableShell(doc: PDFDocument, issue: AuditIssue): FixResult {
+    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
+
+    const objNum = parseTableStructElementId(issue.element);
+    if (objNum === null) return fail(`Unrecognized element id "${issue.element}"`);
+
+    const catalog = doc.context.lookup(doc.context.trailerInfo.Root);
+    if (!(catalog instanceof PDFDict)) return fail('No document catalog found');
+    const structRootRef = catalog.get(PDFName.of('StructTreeRoot'));
+    if (!(structRootRef instanceof PDFRef)) return fail('No /StructTreeRoot found');
+    const structRoot = doc.context.lookup(structRootRef);
+    if (!(structRoot instanceof PDFDict)) return fail('/StructTreeRoot does not resolve to a dictionary');
+
+    const visited = new Set<number>();
+    const searchChildren = (dict: PDFDict, dictRef: PDFRef): { ref: PDFRef; dict: PDFDict; parentRef: PDFRef } | null => {
+      const kRaw = dict.get(PDFName.of('K'));
+      const resolvedOnce = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+      const items: PDFObject[] = resolvedOnce instanceof PDFArray ? resolvedOnce.asArray() : kRaw !== undefined ? [kRaw] : [];
+      for (const item of items) {
+        if (!(item instanceof PDFRef) || visited.has(item.objectNumber)) continue;
+        const childDict = doc.context.lookup(item);
+        if (!(childDict instanceof PDFDict) || childDict.get(PDFName.of('S')) === undefined) continue;
+        visited.add(item.objectNumber);
+        if (item.objectNumber === objNum) {
+          return { ref: item, dict: childDict, parentRef: dictRef };
+        }
+        const nested = searchChildren(childDict, item);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    const found = searchChildren(structRoot, structRootRef);
+
+    if (!found) return fail(`No structure element with object number ${objNum} found -- may already be fixed, or the document changed`);
+    const { ref: tableRef, dict: tableDict, parentRef } = found;
+
+    const tag = tableDict.get(PDFName.of('S'))?.toString().replace(/^\//, '');
+    if (tag !== 'Table') return fail(`Object ${objNum} is a /${tag ?? 'unknown'}, not a /Table -- declining rather than guessing`);
+
+    if (!this.isEmptyTableShell(doc, tableRef)) {
+      return fail(`Table (object ${objNum}) has real content, or is still referenced elsewhere in the document -- not a true empty shell, declining rather than removing something that may still matter`);
+    }
+
+    const parentDict = doc.context.lookup(parentRef);
+    if (!(parentDict instanceof PDFDict)) return fail("The table's recorded parent does not resolve to a dictionary");
+
+    const parentKRaw = parentDict.get(PDFName.of('K'));
+    const parentKResolved = parentKRaw instanceof PDFRef ? doc.context.lookup(parentKRaw) : parentKRaw;
+    if (parentKResolved instanceof PDFArray) {
+      // The table must already be one of this array's entries (searchChildren
+      // only returns a match found inside the parent's own /K) -- a single
+      // remaining entry means removing it would leave the parent with an
+      // empty /K array, i.e. no children at all.
+      if (parentKResolved.asArray().length <= 1) {
+        return fail(`Removing table (object ${objNum}) would leave its parent with no children -- declining rather than creating an orphan structure element with an empty /K`);
+      }
+      this.removeFromKids(doc, parentRef, tableRef);
+    } else if (parentKRaw instanceof PDFRef && parentKRaw.objectNumber === tableRef.objectNumber) {
+      // The table is its parent's ONLY child (a bare, non-array /K pointing
+      // straight at it) -- deleting /K here would leave the parent with no
+      // /K at all, the same orphan-structure-element failure mode this
+      // codebase's Seam-C tagging code explicitly avoids creating elsewhere.
+      return fail(`Removing table (object ${objNum}) would leave its parent with no /K at all -- declining rather than creating an orphan structure element`);
+    } else {
+      return fail("The table is no longer a child of its recorded parent's /K -- may already be fixed, or the document changed");
+    }
+
+    return {
+      issueId: issue.id,
+      success: true,
+      before: 'Empty /Table > TR > TD shell with no marked content, unreachable from page content',
+      after: 'Empty table shell removed from the structure tree',
     };
   }
 
