@@ -277,12 +277,12 @@ function decodeHexString(hex: string): string {
 
 /** Every string operand (literal or hex) inside a TJ array body, decoded
  *  and concatenated -- the array's own interleaved numbers are ignored. */
-function decodeTJArrayBody(body: string): string {
+function decodeTJArrayBody(body: string, decodeLiteral: (s: string) => string = collapseEscapes): string {
   let out = '';
   let m: RegExpExecArray | null;
   STRING_OPERAND_RE.lastIndex = 0;
   while ((m = STRING_OPERAND_RE.exec(body)) !== null) {
-    out += m[1] !== undefined ? collapseEscapes(m[1]) : decodeHexString(m[2] ?? '');
+    out += m[1] !== undefined ? decodeLiteral(m[1]) : decodeHexString(m[2] ?? '');
   }
   return out;
 }
@@ -412,7 +412,13 @@ export function mcidSpanFingerprints(content: string, mcids: number[]): Array<st
   });
 }
 
-export function extractMcidText(content: string, mcid: number): string {
+/**
+ * The text an MCID's own content shows. `decodeLiteral` decodes each literal
+ * string's backslash escapes; the default only collapses them (enough for
+ * the whitespace/pattern checks most callers make). A caller that reads the
+ * wording itself can pass a full decoder.
+ */
+export function extractMcidText(content: string, mcid: number, decodeLiteral: (s: string) => string = collapseEscapes): string {
   const span = findMcidContentSpan(content, mcid);
   if (!span) return '';
   const body = stripNestedMarkedContent(content.slice(span.start, span.end));
@@ -420,9 +426,9 @@ export function extractMcidText(content: string, mcid: number): string {
   let m: RegExpExecArray | null;
   TEXT_SHOW_RE.lastIndex = 0;
   while ((m = TEXT_SHOW_RE.exec(body)) !== null) {
-    if (m[1] !== undefined) out += collapseEscapes(m[1]);
+    if (m[1] !== undefined) out += decodeLiteral(m[1]);
     else if (m[2] !== undefined) out += decodeHexString(m[2]);
-    else out += decodeTJArrayBody(m[3] ?? '');
+    else out += decodeTJArrayBody(m[3] ?? '', decodeLiteral);
   }
   return out;
 }

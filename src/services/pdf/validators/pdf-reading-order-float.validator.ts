@@ -39,7 +39,17 @@
 
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';
-import { findFloatInterruptions } from '../reading-order-float';
+import { findFloatInterruptions, type FloatReviewReason } from '../reading-order-float';
+
+/** Manual-review text for a float that is placed but read mid-sentence on its page (D-17). */
+const REVIEW_REASON_TEXT: Record<FloatReviewReason, string> = {
+  'no-paragraph-boundary-on-page':
+    'Manual review recommended -- this element sits after the paragraph it interrupts, which runs on to the next page, and its ' +
+    "own page has no paragraph boundary to place it at, so on that page it is read mid-sentence. Check where it should be read.",
+  'list-runs-past-page':
+    'Manual review recommended -- this element sits between a lead-in ending in ":" and its list, which runs on to the next page, ' +
+    "and its own page has no paragraph boundary before the lead-in, so it is read mid-sentence. Check where it should be read.",
+};
 import { logger } from '../../../lib/logger';
 
 export interface ReadingOrderFloatValidationResult {
@@ -71,7 +81,9 @@ class PdfReadingOrderFloatValidator {
           `though its real content sits earlier, inside that same span.`,
         wcagCriteria: ['1.3.2'],
         location: `Page ${f.minPage}`,
-        suggestion: autoFixable
+        suggestion: f.reviewReason
+          ? REVIEW_REASON_TEXT[f.reviewReason]
+          : autoFixable
           ? `Relocate this element into the main flow container at the position matching its own page/content, immediately after its ` +
             'confirmed neighbor there -- safe, since no content-stream bytes or MCIDs change, only where in the structure tree this ' +
             'element is reachable from.'
