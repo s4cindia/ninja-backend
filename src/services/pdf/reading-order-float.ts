@@ -722,7 +722,8 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
    * boundary a float may sit in: not between two fragments of one inline run
    * (isInlineOnlySplit), not mid-sentence (isMidSentenceGap), and not after a
    * lead-in ending in ":" (it belongs with what follows, e.g. its list).
-   * Both rules of pageBoundaryAnchor use it.
+   * Both rules of pageBoundaryAnchor use it, and so does the gap before a
+   * lead-in whose list runs past the float's page (beforeListFallback).
    */
   function isParagraphBoundary(before: PDFDict, after: PDFDict): boolean {
     const roleOf = (d: PDFDict) => nameStr(d.get(PDFName.of('S')));
@@ -815,8 +816,9 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     // before the float ends. When the list runs on past the float's page,
     // "after the list" is not on the float's page either: the float goes
     // before the lead-in instead, when the lead-in starts on the float's
-    // page and that gap is not itself mid-sentence. Otherwise it keeps the
-    // before-list placement.
+    // page and that gap is a real paragraph boundary (isParagraphBoundary).
+    // Otherwise it keeps the before-list placement, and the next scan
+    // reports it for review.
     if (endsWithColon(children[hostIndex - 1].dict)) {
       const list = children[hostIndex].range;
       if (list && list.last[0] > target.first[0]) {
@@ -826,7 +828,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
           prev?.range && lead.range &&
           lead.range.first[0] === target.first[0] &&
           comparePositions(prev.range.last, target.first) < 0 &&
-          !isMidSentenceGap(prev.dict, lead.dict)
+          isParagraphBoundary(prev.dict, lead.dict)
         ) {
           return { afterRef: prev.ref, spliceParent: containerRef, mode: 'before-lead-in' };
         }
@@ -1347,7 +1349,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
         const boundaryBeforeLead =
           !!prev && !!lead && lead.first[0] === float.first[0] &&
           comparePositions(prev.last, float.first) < 0 &&
-          !isMidSentenceGap(children[leadIdx - 1].dict, children[leadIdx].dict);
+          isParagraphBoundary(children[leadIdx - 1].dict, children[leadIdx].dict);
         if (boundaryBeforeLead) continue;
         results.push({
           misplacedRef: children[j].ref,

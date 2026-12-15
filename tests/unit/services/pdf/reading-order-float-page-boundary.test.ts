@@ -411,6 +411,43 @@ describe('reading-order float lands at a paragraph boundary on its own page', ()
       expect(flagged.every((f) => f.anchor === null && f.reviewReason === 'list-runs-past-page')).toBe(true);
     });
 
+    it('when the list runs past the page and the gap before the lead-in is not a boundary (":" before it): before-list kept, then flagged with the list reason', async () => {
+      // Same layout as the before-lead-in case, but the paragraph before the
+      // lead-in ends in ":", so the gap before the lead-in is not a boundary.
+      const { doc, refs: [p1, p2] } = await pages(
+        [
+          { mcid: 0, y: 700, text: 'Consider two steps:' },
+          { mcid: 1, y: 600, text: 'Do the following:' },
+          { mcid: 2, y: 100, text: 'The unbreak-' },
+          { mcid: 3, y: 500, text: 'chart body' },
+          { mcid: 4, y: 450, text: 'Figure 5.1 A caption' },
+        ],
+        [
+          { mcid: 5, y: 700, text: 'able item ends here.' },
+          { mcid: 6, y: 650, text: 'Second item.' },
+          { mcid: 7, y: 500, text: 'The paragraph after the list.' },
+        ],
+      );
+      const lbody = wrap(doc, 'LBody', [el(doc, 'Span', [[p1, 2]]), el(doc, 'Span', [[p2, 5]])]);
+      const list = wrap(doc, 'L', [wrap(doc, 'LI', [lbody]), wrap(doc, 'LI', [wrap(doc, 'LBody', [el(doc, 'P', [[p2, 6]])])])]);
+      const earlier = el(doc, 'P', [[p1, 0]]);
+      const lead = el(doc, 'P', [[p1, 1]]);
+      const next = el(doc, 'P', [[p2, 7]]);
+      const story = wrap(doc, 'Sect', [earlier, lead, list, next]);
+      const float = wrap(doc, 'Sect', [el(doc, 'Figure', [[p1, 3]]), el(doc, 'Caption', [[p1, 4]])]);
+      finish(doc, [story, float]);
+      const [r] = findFloatInterruptions(doc);
+      expect(r.anchor?.mode).toBe('before-list');
+      expect(r.anchor?.afterRef.objectNumber).toBe(lead.objectNumber);
+      applyAll(doc);
+      expect(kidsOf(doc, story)).toEqual([earlier, lead, float, list, next].map((x) => x.objectNumber));
+      const flagged = findFloatInterruptions(doc);
+      expect(flagged).toHaveLength(1);
+      expect(flagged[0].misplacedRef.objectNumber).toBe(float.objectNumber);
+      expect(flagged[0].anchor).toBeNull();
+      expect(flagged[0].reviewReason).toBe('list-runs-past-page');
+    });
+
     it('unchanged: any other lead-in still takes the float before the list', async () => {
       const { doc, lead } = await buildList('A complete paragraph.');
       const [r] = findFloatInterruptions(doc);
