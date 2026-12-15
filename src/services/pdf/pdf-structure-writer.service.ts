@@ -36,6 +36,7 @@ import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
 import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
+import { resolveTableRetagTarget, detectTableRetagPlan, type TableRetagTarget } from './table-prose-list-retag';
 
 export { NO_DATA_CELLS_ERROR };
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
@@ -14622,6 +14623,165 @@ export class PdfStructureWriterService {
 
     const escapedYear = `${yearBase}${yearSuffix}`;
     return new RegExp(`\\b${escapedYear}\\b`).test(trimmed);
+  }
+
+  /**
+   * Existing-document counterpart to the as-yet-unbuilt source-time
+   * prevention in struct-tree-builder.ts (a follow-up, not part of this
+   * fix): retags a misdetected one-row one-cell Table > TR > TD as /P or
+   * as /L > /LI > /LBody when table-prose-list-retag.ts's detection clearly
+   * confirms a prose callout or a numbered/bulleted list, by repurposing
+   * the existing TD dict in place (keeping its /Pg and content MCIDs
+   * untouched) rather than moving content between objects. The Table and
+   * TR StructElems are left unreferenced once the replacement lands in the
+   * parent's /K -- same "harmless garbage, never freed" convention as
+   * every other dissolve/retag fixer in this file. Re-resolves the target
+   * and re-confirms the detection fresh at apply time, never trusting an
+   * audit-time snapshot (same discipline as fixSpanIllegalNesting above).
+   */
+  retagMisdetectedTableAsProse(doc: PDFDocument, issue: AuditIssue): FixResult {
+    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
+
+    const objNum = parseTableStructElementId(issue.element);
+    if (objNum === null) return fail(`Unrecognized element id "${issue.element}"`);
+
+    const catalog = doc.context.lookup(doc.context.trailerInfo.Root);
+    if (!(catalog instanceof PDFDict)) return fail('No document catalog found');
+    const structRootRef = catalog.get(PDFName.of('StructTreeRoot'));
+    if (!(structRootRef instanceof PDFRef)) return fail('No /StructTreeRoot found');
+    const structRoot = doc.context.lookup(structRootRef);
+    if (!(structRoot instanceof PDFDict)) return fail('/StructTreeRoot does not resolve to a dictionary');
+
+    const visited = new Set<number>();
+    const searchChildren = (dict: PDFDict, dictRef: PDFRef): { ref: PDFRef; dict: PDFDict; parentRef: PDFRef } | null => {
+      const kRaw = dict.get(PDFName.of('K'));
+      const resolvedOnce = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+      const items: PDFObject[] = resolvedOnce instanceof PDFArray ? resolvedOnce.asArray() : kRaw !== undefined ? [kRaw] : [];
+      for (const item of items) {
+        if (!(item instanceof PDFRef) || visited.has(item.objectNumber)) continue;
+        const childDict = doc.context.lookup(item);
+        if (!(childDict instanceof PDFDict) || childDict.get(PDFName.of('S')) === undefined) continue;
+        visited.add(item.objectNumber);
+        if (item.objectNumber === objNum) return { ref: item, dict: childDict, parentRef: dictRef };
+        const nested = searchChildren(childDict, item);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    const found = searchChildren(structRoot, structRootRef);
+    if (!found) return fail(`No structure element with object number ${objNum} found -- may already be fixed, or the document changed`);
+    const { ref: tableRef, dict: tableDict, parentRef } = found;
+
+    const tag = tableDict.get(PDFName.of('S'))?.toString().replace(/^\//, '');
+    if (tag !== 'Table') return fail(`Object ${objNum} is a /${tag ?? 'unknown'}, not a /Table -- declining rather than guessing`);
+
+    const target: TableRetagTarget | null = resolveTableRetagTarget(doc, tableRef);
+    if (!target) return fail('Table is not the simple one-row one-cell shape this fix handles, or its content could not be re-confirmed -- declining rather than guessing');
+
+    const plan = detectTableRetagPlan(doc, target);
+    if (!plan) return fail('Could not re-confirm a clear prose or list signal for this table -- declining rather than guessing');
+
+    const parentDict = doc.context.lookup(parentRef);
+    if (!(parentDict instanceof PDFDict)) return fail("The table's recorded parent does not resolve to a dictionary");
+
+    const replaceInParentKids = (newRefs: PDFRef[]): boolean => {
+      const kRaw = parentDict.get(PDFName.of('K'));
+      if (kRaw instanceof PDFRef && kRaw.objectNumber === tableRef.objectNumber) {
+        parentDict.set(PDFName.of('K'), newRefs.length === 1 ? newRefs[0] : doc.context.obj(newRefs as unknown as PDFObject[]));
+        return true;
+      }
+      const resolved = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+      if (resolved instanceof PDFArray) {
+        const arr = resolved.asArray();
+        const idx = arr.findIndex((item) => item instanceof PDFRef && item.objectNumber === tableRef.objectNumber);
+        if (idx === -1) return false;
+        const newArr = [...arr.slice(0, idx), ...newRefs, ...arr.slice(idx + 1)];
+        parentDict.set(PDFName.of('K'), doc.context.obj(newArr as unknown as PDFObject[]));
+        return true;
+      }
+      return false;
+    };
+
+    const { tdRef, tdDict } = target;
+
+    if (plan.kind === 'P') {
+      tdDict.set(PDFName.of('S'), PDFName.of('P'));
+      tdDict.delete(PDFName.of('A'));
+      tdDict.set(PDFName.of('P'), parentRef);
+      if (!replaceInParentKids([tdRef])) {
+        return fail("The table is no longer a child of its recorded parent's /K -- may already be fixed, or the document changed");
+      }
+      return {
+        issueId: issue.id,
+        success: true,
+        before: 'Misdetected one-cell /Table > TR > TD wrapping a prose callout',
+        after: `Retagged as /P (${plan.reason})`,
+      };
+    }
+
+    if (!plan.items) {
+      // Markers detected via the whole-line text fraction (LIST_MARKER_RE):
+      // one merged LI/LBody, repurposing the existing TD in place.
+      const lDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('L'), P: parentRef }) as PDFDict;
+      const lRef = doc.context.register(lDict);
+      const liDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('LI'), P: lRef }) as PDFDict;
+      const liRef = doc.context.register(liDict);
+
+      tdDict.set(PDFName.of('S'), PDFName.of('LBody'));
+      tdDict.delete(PDFName.of('A'));
+      tdDict.set(PDFName.of('P'), liRef);
+
+      liDict.set(PDFName.of('K'), tdRef);
+      lDict.set(PDFName.of('K'), liRef);
+
+      if (!replaceInParentKids([lRef])) {
+        return fail("The table is no longer a child of its recorded parent's /K -- may already be fixed, or the document changed");
+      }
+
+      return {
+        issueId: issue.id,
+        success: true,
+        before: 'Misdetected one-cell /Table > TR > TD wrapping a numbered/bulleted list',
+        after: `Retagged as /L > /LI > /LBody (${plan.reason})`,
+      };
+    }
+
+    // Markers isolated in their own MCID (detectMcidIsolatedListItems):
+    // a full /LI > (/Lbl, /LBody) per item, each new Lbl/LBody carrying the
+    // original TD's /Pg. The TD itself is left behind unreferenced, same
+    // "harmless garbage, never freed" convention as the Table/TR above --
+    // there's no single item to repurpose it into once there's more than one.
+    const tdPg = tdDict.get(PDFName.of('Pg'));
+    const lDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('L'), P: parentRef }) as PDFDict;
+    const lRef = doc.context.register(lDict);
+
+    const liRefs: PDFRef[] = [];
+    for (const item of plan.items) {
+      const lblDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Lbl'), Pg: tdPg, K: PDFNumber.of(item.markerMcid) }) as PDFDict;
+      const lblRef = doc.context.register(lblDict);
+      const lBodyK = item.bodyMcids.length === 1
+        ? PDFNumber.of(item.bodyMcids[0])
+        : doc.context.obj(item.bodyMcids.map((m) => PDFNumber.of(m)) as unknown as PDFObject[]);
+      const lBodyDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('LBody'), Pg: tdPg, K: lBodyK }) as PDFDict;
+      const lBodyRef = doc.context.register(lBodyDict);
+      const liDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('LI'), P: lRef, K: doc.context.obj([lblRef, lBodyRef]) }) as PDFDict;
+      const liRef = doc.context.register(liDict);
+      lblDict.set(PDFName.of('P'), liRef);
+      lBodyDict.set(PDFName.of('P'), liRef);
+      liRefs.push(liRef);
+    }
+    lDict.set(PDFName.of('K'), liRefs.length === 1 ? liRefs[0] : doc.context.obj(liRefs as unknown as PDFObject[]));
+
+    if (!replaceInParentKids([lRef])) {
+      return fail("The table is no longer a child of its recorded parent's /K -- may already be fixed, or the document changed");
+    }
+
+    return {
+      issueId: issue.id,
+      success: true,
+      before: 'Misdetected one-cell /Table > TR > TD wrapping a numbered/bulleted list',
+      after: `Retagged as /L > ${plan.items.length} /LI > (/Lbl, /LBody) (${plan.reason})`,
+    };
   }
 }
 
