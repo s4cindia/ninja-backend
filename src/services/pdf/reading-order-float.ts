@@ -242,6 +242,27 @@ export function citesLabel(text: string, label: FloatLabel): boolean {
   return false;
 }
 
+/**
+ * A PDF literal string's backslash escapes, decoded (ISO 32000-1 7.3.4.2):
+ * \n \r \t \b \f, \( \) \\, octal \ddd (one to three digits), and a
+ * backslash before a line break (dropped). Used only by the wording checks
+ * below (label, colon, sentence end), so "\072" reads as ":" there.
+ */
+function decodePdfLiteral(s: string): string {
+  return s.replace(/\\(?:([0-7]{1,3})|(\r\n|\r|\n)|(.))/g, (_m, oct: string | undefined, eol: string | undefined, ch: string | undefined) => {
+    if (oct !== undefined) return String.fromCharCode(parseInt(oct, 8) & 0xff);
+    if (eol !== undefined) return '';
+    switch (ch) {
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case 'b': return '\b';
+      case 'f': return '\f';
+      default: return ch ?? '';
+    }
+  });
+}
+
 /** Sentence-ending punctuation, optionally followed by closing quotes or brackets. */
 const SENTENCE_END_RE = /[.!?]["'\u2019\u201D)\]]*$/;
 
@@ -411,7 +432,7 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     let text = textCache.get(key);
     if (text === undefined) {
       const content = getPageContent(page);
-      text = content ? extractMcidText(content, mcid) : '';
+      text = content ? extractMcidText(content, mcid, decodePdfLiteral) : '';
       textCache.set(key, text);
     }
     return text;
@@ -713,11 +734,16 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
         if (r.last[0] !== page || comparePositions(r.last, target.first) >= 0) continue;
         if (citesLabel(elementText(children[i].dict), label)) {
           // Only at a real paragraph boundary: not between two fragments of
-          // one inline run (isInlineOnlySplit), and not mid-sentence.
-          // Otherwise fall through to rule 2.
+          // one inline run (isInlineOnlySplit), not mid-sentence, and not
+          // after a lead-in ending in ":" (it belongs with what follows, e.g.
+          // its list). Otherwise fall through to rule 2.
           const after = children[i + 1];
           const roleOf = (d: PDFDict) => nameStr(d.get(PDFName.of('S')));
-          if (!isInlineOnlySplit(roleOf(children[i].dict), roleOf(after.dict)) && !isMidSentenceGap(children[i].dict, after.dict)) {
+          if (
+            !isInlineOnlySplit(roleOf(children[i].dict), roleOf(after.dict)) &&
+            !isMidSentenceGap(children[i].dict, after.dict) &&
+            !endsWithColon(children[i].dict)
+          ) {
             return { afterRef: children[i].ref, spliceParent: containerRef, mode: 'after-citing-paragraph' };
           }
           break;
@@ -1295,25 +1321,36 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
       // and no paragraph boundary exists before the lead-in on that page
       // (beforeListFallback's last resort, D-17): reported for review. When
       // such a boundary exists, an older version placed it; left as it is.
+      // Several floats can share that spot ([lead-in, F1, F2, list]): the
+      // lead-in and the list are found across the whole run of floats, and
+      // each float is checked on its own.
+      const isFloatSibling = (k: number): boolean =>
+        nameStr(children[k].dict.get(PDFName.of('S'))) !== 'L' && subtreeContainsFloat(children[k].dict);
       for (let j = 1; j + 1 < children.length; j++) {
+        if (claimed.has(j) || !isFloatSibling(j)) continue;
+        let leadIdx = j - 1;
+        while (leadIdx >= 0 && isFloatSibling(leadIdx)) leadIdx--;
+        let listIdx = j + 1;
+        while (listIdx < children.length && isFloatSibling(listIdx)) listIdx++;
+        if (leadIdx < 0 || listIdx >= children.length) continue;
         const float = ranges[j].range;
-        const list = ranges[j + 1].range;
-        if (!float || !list || claimed.has(j)) continue;
-        if (nameStr(children[j + 1].dict.get(PDFName.of('S'))) !== 'L') continue;
-        if (!subtreeContainsFloat(children[j].dict) || !isContained(list, float)) continue;
-        if (list.last[0] <= float.first[0] || !endsWithColon(children[j - 1].dict)) continue;
-        const lead = ranges[j - 1].range;
-        const prev = j >= 2 ? ranges[j - 2].range : null;
+        const list = ranges[listIdx].range;
+        if (!float || !list) continue;
+        if (nameStr(children[listIdx].dict.get(PDFName.of('S'))) !== 'L') continue;
+        if (!isContained(list, float)) continue;
+        if (list.last[0] <= float.first[0] || !endsWithColon(children[leadIdx].dict)) continue;
+        const lead = ranges[leadIdx].range;
+        const prev = leadIdx >= 1 ? ranges[leadIdx - 1].range : null;
         const boundaryBeforeLead =
           !!prev && !!lead && lead.first[0] === float.first[0] &&
           comparePositions(prev.last, float.first) < 0 &&
-          !isMidSentenceGap(children[j - 2].dict, children[j - 1].dict);
+          !isMidSentenceGap(children[leadIdx - 1].dict, children[leadIdx].dict);
         if (boundaryBeforeLead) continue;
         results.push({
           misplacedRef: children[j].ref,
           misplacedS: nameStr(children[j].dict.get(PDFName.of('S'))) ?? 'Unknown',
           parentRef,
-          containerRef: children[j + 1].ref,
+          containerRef: children[listIdx].ref,
           containerS: 'L',
           minMcid: float.minMcid,
           maxMcid: float.maxMcid,

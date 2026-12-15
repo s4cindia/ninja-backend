@@ -153,6 +153,40 @@ describe('reading-order float lands at a paragraph boundary on its own page', ()
     expect(r.anchor?.afterRef.objectNumber).toBe(paraB.objectNumber);
   });
 
+  it('reads escaped characters in the text as what they encode (octal space in a citation)', async () => {
+    // "Figure\0401.1" is "Figure 1.1" with the space written as an octal escape.
+    const { doc, paraA } = await build({ citeA: 'Figure\\0401.1' });
+    const [r] = findFloatInterruptions(doc);
+    expect(r.anchor?.mode).toBe('after-citing-paragraph');
+    expect(r.anchor?.afterRef.objectNumber).toBe(paraA.objectNumber);
+  });
+
+  it('a citing lead-in ending in ":" stays with its list: falls through to before the interrupted paragraph', async () => {
+    const { doc, refs: [p1, p2] } = await pages(
+      [
+        { mcid: 0, y: 700, text: 'See Figure 1.1 for these cases:' },
+        { mcid: 1, y: 600, text: 'First case.' },
+        { mcid: 2, y: 80, text: 'The host paragraph starts and' },
+        { mcid: 3, y: 500, text: 'chart body' },
+        { mcid: 4, y: 450, text: 'Figure 1.1 A caption' },
+      ],
+      [
+        { mcid: 5, y: 700, text: 'runs on past the page break.' },
+        { mcid: 6, y: 500, text: 'The next paragraph.' },
+      ],
+    );
+    const lead = el(doc, 'P', [[p1, 0]]);
+    const list = wrap(doc, 'L', [wrap(doc, 'LI', [wrap(doc, 'LBody', [el(doc, 'P', [[p1, 1]])])])]);
+    const host = el(doc, 'P', [[p1, 2], [p2, 5]]);
+    const story = wrap(doc, 'Sect', [lead, list, host, el(doc, 'P', [[p2, 6]])]);
+    const float = wrap(doc, 'Sect', [el(doc, 'Figure', [[p1, 3]]), el(doc, 'Caption', [[p1, 4]])]);
+    finish(doc, [story, float]);
+    const [r] = findFloatInterruptions(doc);
+    expect(r.misplacedRef.objectNumber).toBe(float.objectNumber);
+    expect(r.anchor?.mode).toBe('before-interrupted-host');
+    expect(r.anchor?.afterRef.objectNumber).toBe(list.objectNumber);
+  });
+
   it('a different number is not a citation ("Figure 11" does not cite "Figure 1.1")', async () => {
     const { doc, paraB } = await build({ citeA: 'Figure 11' });
     const [r] = findFloatInterruptions(doc);
@@ -305,6 +339,45 @@ describe('reading-order float lands at a paragraph boundary on its own page', ()
       expect(issues).toHaveLength(1);
       expect(issues[0].code).toBe('READING-ORDER-FLOAT-INTERRUPTION-MANUAL');
       expect(issues[0].suggestion).toContain('its list, which runs on to the next page');
+    });
+
+    it('an escaped colon ("\\072") still marks a lead-in: the float goes after the list', async () => {
+      const { doc, list } = await buildList('Do the following\\072');
+      const [r] = findFloatInterruptions(doc);
+      expect(r.anchor?.mode).toBe('after-list');
+      expect(r.anchor?.afterRef.objectNumber).toBe(list.objectNumber);
+    });
+
+    it('two floats left between the lead-in and a list running past the page are both flagged', async () => {
+      const { doc, refs: [p1, p2, p3] } = await pages(
+        [
+          { mcid: 0, y: 700, text: 'An earlier paragraph.' },
+          { mcid: 1, y: 600, text: 'Do the following:' },
+          { mcid: 2, y: 100, text: 'The unbreak-' },
+        ],
+        [
+          { mcid: 3, y: 700, text: 'chart body' },
+          { mcid: 4, y: 600, text: 'table body' },
+          { mcid: 5, y: 500, text: 'able item goes on and' },
+        ],
+        [
+          { mcid: 6, y: 700, text: 'ends here.' },
+          { mcid: 7, y: 600, text: 'The paragraph after the list.' },
+        ],
+      );
+      const lbody = wrap(doc, 'LBody', [el(doc, 'Span', [[p1, 2]]), el(doc, 'Span', [[p2, 5], [p3, 6]])]);
+      const list = wrap(doc, 'L', [wrap(doc, 'LI', [lbody])]);
+      const earlier = el(doc, 'P', [[p1, 0]]);
+      const lead = el(doc, 'P', [[p1, 1]]);
+      const story = wrap(doc, 'Sect', [earlier, lead, list, el(doc, 'P', [[p3, 7]])]);
+      const f1 = wrap(doc, 'Sect', [el(doc, 'Figure', [[p2, 3]])]);
+      const f2 = wrap(doc, 'Sect', [el(doc, 'Table', [[p2, 4]])]);
+      finish(doc, [story, f1, f2]);
+      applyAll(doc);
+      expect(kidsOf(doc, story).slice(0, 5)).toEqual([earlier, lead, f1, f2, list].map((x) => x.objectNumber));
+      const flagged = findFloatInterruptions(doc);
+      expect(flagged.map((f) => f.misplacedRef.objectNumber).sort()).toEqual([f1, f2].map((x) => x.objectNumber).sort());
+      expect(flagged.every((f) => f.anchor === null && f.reviewReason === 'list-runs-past-page')).toBe(true);
     });
 
     it('unchanged: any other lead-in still takes the float before the list', async () => {
