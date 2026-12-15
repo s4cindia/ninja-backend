@@ -76,7 +76,23 @@ function boxIn(P: (x: number, y: number) => [number, number], bx: Box): Box {
 }
 
 interface FrameItem extends GridTextItem { x0: number; x1: number; y: number; top: number }
-interface Rule { y: number; x0: number; x1: number }
+/** A horizontal rule in the table's frame: its y and its x extent. */
+export interface Rule { y: number; x0: number; x1: number }
+
+/**
+ * A rule is often drawn in pieces (one per column): merges pieces on the same
+ * line (within 1 pt) that touch or nearly touch (within 4 pt) into one rule.
+ * Pure: the input is not changed. Output is ordered by y, then x0.
+ */
+export function mergeCollinearRules(rules: readonly Rule[]): Rule[] {
+  const pieces = [...rules].sort((p, q) => p.y - q.y || p.x0 - q.x0);
+  const merged: Rule[] = [];
+  for (const sg of pieces) {
+    const m = merged.find((r) => Math.abs(r.y - sg.y) <= 1 && sg.x0 <= r.x1 + 4 && sg.x1 >= r.x0 - 4);
+    if (m) { m.x0 = Math.min(m.x0, sg.x0); m.x1 = Math.max(m.x1, sg.x1); } else merged.push({ ...sg });
+  }
+  return merged;
+}
 
 const centerIn = (it: FrameItem, b: Box, tol = 2): boolean => {
   const cx = (it.x0 + it.x1) / 2;
@@ -117,13 +133,7 @@ function frameOf(geom: PageGridGeometry, bbox: Box): { rot: GridRotation; items:
     const fb = boxIn(P, bx);
     if (fb[3] - fb[1] <= 2.5 && fb[2] - fb[0] > 8) pieces.push({ y: (fb[1] + fb[3]) / 2, x0: fb[0], x1: fb[2] });
   }
-  // A rule is often drawn in pieces (one per column): merge collinear pieces that touch.
-  pieces.sort((p, q) => p.y - q.y || p.x0 - q.x0);
-  const rules: Rule[] = [];
-  for (const sg of pieces) {
-    const m = rules.find((r) => Math.abs(r.y - sg.y) <= 1 && sg.x0 <= r.x1 + 4 && sg.x1 >= r.x0 - 4);
-    if (m) { m.x0 = Math.min(m.x0, sg.x0); m.x1 = Math.max(m.x1, sg.x1); } else rules.push({ ...sg });
-  }
+  const rules = mergeCollinearRules(pieces);
   return { rot, items, rules, fills: geom.fills.map((f) => boxIn(P, f)), b: boxIn(P, bbox) };
 }
 

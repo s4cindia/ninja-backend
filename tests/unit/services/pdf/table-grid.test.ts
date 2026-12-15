@@ -14,7 +14,7 @@ import { findStructTables, tableStructElementId, TABLE_STRUCT_NO_HEADERS_CODE } 
 import { getTableAttribute } from '../../../../src/services/pdf/table-attributes';
 import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
-import { planTableGrid, type PageGridGeometry, type TableGridPlan } from '../../../../src/services/pdf/tables/table-grid-plan';
+import { mergeCollinearRules, planTableGrid, type PageGridGeometry, type TableGridPlan } from '../../../../src/services/pdf/tables/table-grid-plan';
 import { planGridSplit, type FontMetrics } from '../../../../src/services/pdf/tables/table-grid-split';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
@@ -374,6 +374,24 @@ describe('planTableGrid (pure)', () => {
   it('declines a partial-width rule in the body (row span)', () => {
     const g = grid([], [...rules(RULES), [200, 274.75, 360, 275.25]]);
     expect(planTableGrid(g, [40, 258, 360, 334], new Set([0]))).toEqual({ mode: 'decline', reason: 'row-span-rule' });
+  });
+});
+
+describe('mergeCollinearRules (pure)', () => {
+  it('joins pieces of one rule that touch, keeps separate lines and far-apart pieces apart, and leaves its input unchanged', () => {
+    const input = [
+      { y: 100.4, x0: 140, x1: 240 }, // same line as the next one (within 1 pt), touching
+      { y: 100, x0: 40, x1: 138 },
+      { y: 100, x0: 300, x1: 360 }, // same line, but 60 pt away: a separate rule
+      { y: 102, x0: 40, x1: 360 }, // 2 pt lower: a separate line
+    ];
+    const copy = input.map((r) => ({ ...r }));
+    expect(mergeCollinearRules(input)).toEqual([
+      { y: 100, x0: 40, x1: 240 },
+      { y: 100, x0: 300, x1: 360 },
+      { y: 102, x0: 40, x1: 360 },
+    ]);
+    expect(input).toEqual(copy);
   });
 });
 
