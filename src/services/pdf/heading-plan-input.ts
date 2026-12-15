@@ -80,6 +80,19 @@ async function readPages(parsed: ParsedPDF): Promise<{ blocks: TextBlock[]; body
  * the first Contents page has none (an untagged source), every Contents page
  * is read from its text-layer geometry instead (QC T5). The choice is made
  * once, so a tagged Contents never runs on into a following untagged page.
+ *
+ * extractTocRowCandidates deliberately sweeps the Contents page's own title
+ * text into its first row as a leading prefix (see that function's own test
+ * file, "sweeps the page heading's own MCID into the FIRST row only") --
+ * safe for fixTocStructure's MCID-suffix matching, but titleText itself gets
+ * used here verbatim, so the heading text leaked into the plan's first
+ * Contents row (QC, confirmed real: a "Contents"-titled Contents page whose
+ * first listed row came through as "Contents List of Figures and Tables"
+ * instead of "List of Figures and Tables"), making that row never match
+ * anything later in the document. Stripped below as an EXACT leading match
+ * of the already-detected title (`first.text`) only -- not a fuzzy or
+ * case-insensitive strip, so a row that doesn't start with exactly that
+ * text is left alone rather than guessed at.
  */
 function readContents(parsed: ParsedPDF, blocks: TextBlock[], runsByPage: Map<number, TocLayoutRun[]>): { rows: string[]; lastPage: number; fromLayout: boolean } {
   const first = blocks.find((b) => b.page <= CONTENTS_SCAN_PAGES && CONTENTS_HEADING.test(b.text));
@@ -100,6 +113,9 @@ function readContents(parsed: ParsedPDF, blocks: TextBlock[], runsByPage: Map<nu
       logger.debug(`[HeadingPlan] Contents on page ${page} has no marked-content rows; reading it from text-layer geometry`);
     }
     if (fromLayout) found = extractTocRowsFromLayout(runsByPage.get(page) ?? [], (t) => CONTENTS_HEADING.test(t));
+    if (page === first.page && found.length > 0 && found[0].startsWith(first.text)) {
+      found[0] = found[0].slice(first.text.length).trimStart();
+    }
     if (page > first.page && found.length < MIN_ROWS_PER_CONTENTS_PAGE) break;
     rows.push(...found);
     lastPage = page;
