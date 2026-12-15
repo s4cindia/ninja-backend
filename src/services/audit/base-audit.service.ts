@@ -6,6 +6,7 @@
  */
 
 import { logger } from '../../lib/logger';
+import type { TableGridData } from '../pdf/tables/table-grid-plan';
 
 /**
  * Severity levels for accessibility issues
@@ -109,6 +110,12 @@ export interface AuditIssue {
    * the annotation's text sits in the page's marked content, so the fixer
    * can move the Link element there (see links/link-placement.ts).
    */
+  /**
+   * Populated by PdfTableStructValidator for TABLE-STRUCT-NO-HEADERS on a
+   * one-cell table: the grid planned from the page's rules and header
+   * (tables/table-grid-plan.ts), or why it declined.
+   */
+  tableGridData?: TableGridData;
   linkPlacementData?:
     | { mode: 'whole-mcid'; mcids: number[]; chars?: number[]; spanFingerprints?: Array<string | null> }
     | { mode: 'splice'; fragments: Array<{ text: string; mcid: number; ordinal: number; occurrences: number }> }

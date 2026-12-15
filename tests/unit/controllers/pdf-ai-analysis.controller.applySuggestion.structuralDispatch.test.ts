@@ -258,7 +258,6 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
     expect(res.json).toHaveBeenCalled();
   });
 
-  // QC Theme C3: same publisher-outline decline as the bulk apply path.
   it.each([
     ['table-header-fix', 'fixSimpleTableHeaders'],
     ['table-header-fix-column', 'fixSimpleTableColumnHeaders'],
@@ -276,6 +275,7 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
     }));
   });
 
+  // QC Theme C3: same publisher-outline decline as the bulk apply path.
   it("declines bookmark-generate on a publisher's own outline as not-applicable, without generating", async () => {
     vi.mocked(pdfStructureWriterService.isPublisherOutline).mockReturnValueOnce(true);
     vi.mocked(pdfStructureWriterService.generateBookmarksFromHeadings).mockClear();

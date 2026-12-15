@@ -210,6 +210,17 @@ describe('header fixers on a THead / TBody table: guard and fixer read the same 
     expect(cells.map(role)).toEqual(['/TH', '/TH', '/TD', '/TD']);
   });
 
+  it.each([
+    ['no rows', []],
+    ['rows with no cells', [0, 0]],
+  ] as const)('a table with %s is left to the column fixer\'s own errors, not declined as no-data-cells', async (_label, shape) => {
+    const { doc } = await buildTable([...shape]);
+    expect(pdfStructureWriterService.headerFixLeavesNoDataCells(doc, 'table_p1_0', 'column')).toBe(false);
+    const [r] = pdfStructureWriterService.fixSimpleTableColumnHeaders(doc, [issue()]);
+    expect(r.success).toBe(false);
+    expect(r.error).not.toBe(NO_DATA_CELLS_ERROR);
+  });
+
   it('a RoleMap-mapped data cell the column fix would not rename is not counted as promoted', async () => {
     // The column fix renames a row's first cell only when its own tag is
     // TD; a custom tag mapped to TD stays a data cell, so the guard must

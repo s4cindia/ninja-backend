@@ -40,6 +40,7 @@ import {
   TABLE_STRUCT_SUMMARY_MISSING_CODE,
   TABLE_STRUCT_TRAILING_NOTE_CODE,
 } from '../table-struct-check';
+import { isOneCellTable, planTableGrids } from '../tables/table-grid-audit';
 
 /**
  * Layout-path codes that already own a table's header/structure fix.
@@ -58,6 +59,17 @@ const HEADER_OWNING_CODES = new Set([
   'TABLE-ACCESSIBILITY',
   'TABLE-INACCESSIBLE',
 ]);
+/**
+ * Header-owning codes whose own fix declines on a one-cell table (the whole
+ * table tagged as one TD -- pdf-structure-writer.service.ts isOneCellTable)
+ * and leaves it manual. They do not own a one-cell table's header defect:
+ * TABLE-STRUCT-NO-HEADERS is raised anyway so the grid rebuild
+ * (tables/table-grid-writer.ts) can fix it. Both issues are reported for
+ * such a table until it is rebuilt (accepted double report; follow-up).
+ */
+const ONE_CELL_NOT_OWNING_CODES = new Set(['MATTERHORN-15-002', 'TABLE-ACCESSIBILITY']);
+const HEADER_OWNING_CODES_ONE_CELL = new Set([...HEADER_OWNING_CODES].filter((c) => !ONE_CELL_NOT_OWNING_CODES.has(c)));
+
 /** Layout-path codes that already own a table's summary fix (or mark it a layout table). */
 const SUMMARY_OWNING_CODES = new Set([
   'TABLE-MISSING-SUMMARY',
@@ -97,7 +109,16 @@ class PdfTableStructValidator {
       return !!codes && [...codes].some((c) => owning.has(c));
     };
 
+    // One-cell tables (every row in one TD) give the header fixer nothing to promote: plan
+    // their real grid from the page (tables/table-grid-plan.ts) for the grid fixer.
+    const headerOwners = (t: (typeof tables)[number]): Set<string> => (isOneCellTable(t) ? HEADER_OWNING_CODES_ONE_CELL : HEADER_OWNING_CODES);
+    const gridCandidates = tables.filter((t) => isOneCellTable(t) && !ownedBy(t.legacyId, headerOwners(t)));
+    const grids = gridCandidates.length > 0 && parsedPdf.pdfjsDoc
+      ? await planTableGrids(parsedPdf.pdfLibDoc, parsedPdf.pdfjsDoc, gridCandidates)
+      : new Map();
+
     let noHeaders = 0;
+    let gridPlans = 0;
     let noSummary = 0;
     let trailingNote = 0;
     for (const t of tables) {
@@ -107,16 +128,22 @@ class PdfTableStructValidator {
       const page = t.pageNumber ?? undefined;
       const label = t.caption ? `"${t.caption.slice(0, 60)}"` : `on page ${page ?? '?'}`;
 
-      if (t.thCount === 0 && !ownedBy(t.legacyId, HEADER_OWNING_CODES)) {
+      if (t.thCount === 0 && !ownedBy(t.legacyId, headerOwners(t))) {
         noHeaders++;
-        issues.push(this.issue({
+        const issue = this.issue({
           code: TABLE_STRUCT_NO_HEADERS_CODE,
           severity: 'serious',
           message: `Table ${label} (${element}) has no header cells: every cell is TD, so assistive technology cannot announce what each cell means`,
           suggestion: 'Tag the header row (and the header column, when rows are labelled) as TH with a Scope attribute.',
           element,
           page,
-        }));
+        });
+        const grid = grids.get(t.ref.objectNumber);
+        if (grid) {
+          issue.tableGridData = grid;
+          if (grid.mode === 'grid') gridPlans++;
+        }
+        issues.push(issue);
       }
       if (!t.summary && !ownedBy(t.legacyId, SUMMARY_OWNING_CODES)) {
         noSummary++;
@@ -143,7 +170,7 @@ class PdfTableStructValidator {
     }
 
     logger.info(
-      `[PdfTableStructValidator] ${tables.length} table(s): ${noHeaders} without header cells, ${noSummary} without a Summary attribute, ${trailingNote} with a trailing source-note row`,
+      `[PdfTableStructValidator] ${tables.length} table(s): ${noHeaders} without header cells (${gridPlans} with a planned grid), ${noSummary} without a Summary attribute, ${trailingNote} with a trailing source-note row`,
     );
     return { issues, metadata: { totalTables: tables.length, tablesWithoutHeaders: noHeaders, tablesWithoutSummary: noSummary, tablesWithTrailingNote: trailingNote } };
   }

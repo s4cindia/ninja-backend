@@ -549,6 +549,9 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'table-struct-header-fix') {
         const r = applyTableStructHeaders(doc, elementId);
         modification = { success: r.success, description: r.after, error: r.error };
+      } else if (suggestionType === 'table-struct-grid-fix') {
+        const r = pdfStructureWriterService.applyTableGrid(doc, originalIssue);
+        modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'table-struct-trailing-note-move') {
         const r = applyTrailingSourceNoteMove(doc, elementId);
         modification = { success: r.success, description: r.after, error: r.error };

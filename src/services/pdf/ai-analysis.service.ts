@@ -6215,6 +6215,17 @@ markdown code fences. Your response must start with "{" and contain nothing else
           applyMode: autoMode,
         };
       case 'header-guidance':
+        if (issue.tableGridData?.mode === 'grid') {
+          const g = issue.tableGridData;
+          return {
+            suggestionType: 'table-struct-grid-fix',
+            guidance: `The table will be rebuilt as ${g.rows.length} rows x ${g.columnStarts.length} columns, with the first row as column headers (TH, Scope Column).`,
+            confidence: 0.85,
+            rationale: 'Rule-based: rows from full-width ruling lines, columns from the bold or shaded header row; every line of text sits inside one cell',
+            model: 'rule-based',
+            applyMode: autoMode,
+          };
+        }
         return {
           suggestionType: 'table-struct-header-fix',
           guidance: 'This table has no header cells, and its layout does not show which row or column holds the labels. Tag the header cells as TH with a Scope attribute in Acrobat Pro.',
@@ -8771,7 +8782,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix']);
+    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix']);
 
     let applied = 0;
     let failed = 0;
@@ -9002,6 +9013,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-struct-header-fix') {
           const r = applyTableStructHeaders(doc, elementId);
+          modification = { success: r.success, description: r.after, error: r.error };
+        } else if (suggestionType === 'table-struct-grid-fix') {
+          const r = pdfStructureWriterService.applyTableGrid(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'table-struct-summary-fix') {
           const r = applyTableStructSummary(doc, elementId, value);
