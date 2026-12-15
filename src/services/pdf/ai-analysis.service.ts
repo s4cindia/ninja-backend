@@ -4264,10 +4264,17 @@ class AiAnalysisService {
       //
       // There's still no real rowSpan/colSpan detection anywhere in this
       // codebase (a known, pre-existing, unaddressed limitation).
+      //
+      // A pageReassigned (borrowed) layout table describes another page's
+      // content, so its columnCount says nothing about this table's width:
+      // the column limit is skipped for it, and canFixSimpleTableHeaders
+      // below decides on the tagged table alone (it applies the same
+      // SIMPLE_TABLE_MAX_COLUMNS limit to the tagged header row). Orientation
+      // and findRegularHeaderRowIndex already ignore a borrowed table.
       if (
         parsed.isTagged &&
         TABLE_HEADER_AUTO_FIX_CODES.has(code) &&
-        table.columnCount <= SIMPLE_TABLE_MAX_COLUMNS
+        (table.pageReassigned || table.columnCount <= SIMPLE_TABLE_MAX_COLUMNS)
       ) {
         // summaries-to-pdf-headers-as-guidance is intentionally treated as
         // automatic for header fixes (matches this mode's own pre-existing
@@ -4319,7 +4326,9 @@ class AiAnalysisService {
             suggestionType: 'table-header-fix',
             guidance: `A header row will be promoted to TH with scope="Column" in the PDF structure tree.`,
             confidence: 0.85,
-            rationale: `PDF is tagged — simple table (${table.columnCount} columns) has a regular-shaped row that can be renamed TD→TH algorithmically`,
+            rationale: table.pageReassigned
+              ? 'PDF is tagged — the tagged table is simple and has a regular-shaped row that can be renamed TD→TH algorithmically'
+              : `PDF is tagged — simple table (${table.columnCount} columns) has a regular-shaped row that can be renamed TD→TH algorithmically`,
             model: 'rule-based',
             applyMode: headerApplyMode,
           };
