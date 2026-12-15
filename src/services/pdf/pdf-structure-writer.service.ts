@@ -37,8 +37,6 @@ import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service'
 import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
 import { resolveTableRetagTarget, detectTableRetagPlan, type TableRetagTarget } from './table-prose-list-retag';
-
-export { NO_DATA_CELLS_ERROR };
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
@@ -96,6 +94,8 @@ import { baseEncodingTable } from './font-encodings';
 import type { ParsedPDF } from './pdf-parser.service';
 import { pdfParserService } from './pdf-parser.service';
 import { classifyDegenerateRoleMapEntry } from './validators/pdf-rolemap-integrity.validator';
+import { applyTableGrid as applyTableGridToDoc } from './tables/table-grid-writer';
+import type { TableStructFixOutcome } from './table-struct-check';
 import { GENERIC_TITLE_RE } from './validators/pdf-bookmark.validator';
 import {
   findUrlOperatorRun,
@@ -110,6 +110,8 @@ import {
   type UrlSubstringSplice,
   type UrlOperatorRun,
 } from './pdf-link-completeness-writer';
+
+export { NO_DATA_CELLS_ERROR };
 
 // ─── Public Types ─────────────────────────────────────────────────────────────
 
@@ -6606,6 +6608,24 @@ export class PdfStructureWriterService {
       `extendParentTree: no /ParentTree leaf node's /Limits covers page key ${pageKey} -- ` +
       `cannot determine where a brand-new entry would go (real, separate work).`
     );
+  }
+
+  /**
+   * TABLE-STRUCT-NO-HEADERS on a one-cell table with a planned grid
+   * (AuditIssue.tableGridData): rebuilds it as TR/TH/TD by splitting its
+   * existing marked content per cell -- see tables/table-grid-writer.ts.
+   * New MCIDs come from allocateNextMcidForPage (the page's ParentTree
+   * array length, cross-checked against the content stream); when it
+   * throws, the table is declined unchanged.
+   */
+  applyTableGrid(doc: PDFDocument, issue: AuditIssue): TableStructFixOutcome {
+    return applyTableGridToDoc(doc, issue, {
+      nextMcid: (d, pageNumber) => this.allocateNextMcidForPage(d, pageNumber),
+      extendParentTree: (d, pageNumber, entries) => this.extendParentTree(d, pageNumber, entries),
+      pageParentArray: (d, pageNumber) => this.resolveParentTreePageArray(d, pageNumber),
+      snapshotParentTree: (d) => this.snapshotParentTreeNumbers(d),
+      isReachableFromRoot: (d, ref) => this.isReachableFromRoot(d, ref),
+    });
   }
 
   extendParentTree(doc: PDFDocument, pageNumber: number, entries: Array<{ mcid: number; structElementRef: PDFRef }>): void {
