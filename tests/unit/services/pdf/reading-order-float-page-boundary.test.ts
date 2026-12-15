@@ -125,6 +125,34 @@ describe('reading-order float lands at a paragraph boundary on its own page', ()
     expect(findFloatInterruptions(doc)).toEqual([]);
   });
 
+  it('a citation split across inline fragments is not a boundary: falls through to before the interrupted paragraph', async () => {
+    const { doc, refs: [p1, p2] } = await pages(
+      [
+        { mcid: 0, y: 600, text: 'As Figure 1.1 shows' },
+        { mcid: 1, y: 600, text: 'the trend goes on.' },
+        { mcid: 2, y: 300, text: 'Paragraph B ends here.' },
+        { mcid: 3, y: 80, text: 'The host paragraph starts and' },
+        { mcid: 4, y: 700, text: 'chart body' },
+        { mcid: 5, y: 650, text: 'Figure 1.1 A caption' },
+      ],
+      [
+        { mcid: 6, y: 700, text: 'runs on past the page break.' },
+        { mcid: 7, y: 500, text: 'The next paragraph.' },
+      ],
+    );
+    const span1 = el(doc, 'Span', [[p1, 0]]);
+    const span2 = el(doc, 'Span', [[p1, 1]]);
+    const paraB = el(doc, 'P', [[p1, 2]]);
+    const host = el(doc, 'P', [[p1, 3], [p2, 6]]);
+    const story = wrap(doc, 'Sect', [span1, span2, paraB, host, el(doc, 'P', [[p2, 7]])]);
+    const float = wrap(doc, 'Sect', [el(doc, 'Figure', [[p1, 4]]), el(doc, 'Caption', [[p1, 5]])]);
+    finish(doc, [story, float]);
+    const [r] = findFloatInterruptions(doc);
+    expect(r.misplacedRef.objectNumber).toBe(float.objectNumber);
+    expect(r.anchor?.mode).toBe('before-interrupted-host');
+    expect(r.anchor?.afterRef.objectNumber).toBe(paraB.objectNumber);
+  });
+
   it('a different number is not a citation ("Figure 11" does not cite "Figure 1.1")', async () => {
     const { doc, paraB } = await build({ citeA: 'Figure 11' });
     const [r] = findFloatInterruptions(doc);

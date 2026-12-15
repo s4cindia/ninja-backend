@@ -712,7 +712,15 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
         if (r.last[0] < page) break;
         if (r.last[0] !== page || comparePositions(r.last, target.first) >= 0) continue;
         if (citesLabel(elementText(children[i].dict), label)) {
-          return { afterRef: children[i].ref, spliceParent: containerRef, mode: 'after-citing-paragraph' };
+          // Only at a real paragraph boundary: not between two fragments of
+          // one inline run (isInlineOnlySplit), and not mid-sentence.
+          // Otherwise fall through to rule 2.
+          const after = children[i + 1];
+          const roleOf = (d: PDFDict) => nameStr(d.get(PDFName.of('S')));
+          if (!isInlineOnlySplit(roleOf(children[i].dict), roleOf(after.dict)) && !isMidSentenceGap(children[i].dict, after.dict)) {
+            return { afterRef: children[i].ref, spliceParent: containerRef, mode: 'after-citing-paragraph' };
+          }
+          break;
         }
       }
     }
