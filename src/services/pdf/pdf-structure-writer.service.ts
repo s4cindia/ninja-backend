@@ -1265,6 +1265,13 @@ export class PdfStructureWriterService {
       }
 
       if (contentEntries.length > 0) {
+        // Its bare MCIDs name content on the element's page, which it may
+        // only inherit from the table being retired: write that page on the
+        // element itself before it moves (QC D-24 review).
+        if (!(child.get(PDFName.of('Pg')) instanceof PDFRef)) {
+          const page = this.effectivePage(doc, child);
+          if (page) child.set(PDFName.of('Pg'), page);
+        }
         child.set(PDFName.of('K'), contentEntries.length === 1 ? contentEntries[0] : doc.context.obj(contentEntries));
         this.renameElement(doc, entry, 'P');
         this.insertIntoKidsAfter(doc, rehome.parentRef, rehome.afterRef, entry);
@@ -7997,21 +8004,27 @@ export class PdfStructureWriterService {
   }
 
   /** Whether a /K entry is MCID `mcid` on `pageRef` (bare number on the owner's /Pg, or an MCR). */
+  /**
+   * An element's page: its own /Pg, else the nearest ancestor's via /P
+   * (PDF 32000 14.7.4.2), else the only page of a one-page document, else null.
+   */
+  private effectivePage(doc: PDFDocument, element: PDFDict): PDFRef | null {
+    let node: PDFDict | undefined = element;
+    for (let depth = 0; node && depth < 64; depth++) {
+      const pg = node.get(PDFName.of('Pg'));
+      if (pg instanceof PDFRef) return pg;
+      const parent: PDFObject | undefined = node.get(PDFName.of('P'));
+      const next: PDFObject | undefined = parent instanceof PDFRef ? doc.context.lookup(parent) : undefined;
+      node = next instanceof PDFDict ? next : undefined;
+    }
+    return doc.getPageCount() === 1 ? doc.getPage(0).ref : null;
+  }
+
   private kEntryIsMcidOnPage(doc: PDFDocument, owner: PDFDict, entry: PDFObject, mcid: number, pageRef: PDFRef): boolean {
     // An entry without its own /Pg is on the owner's page: its /Pg, else the
     // nearest ancestor's (PDF 32000 14.7.4.2). No page found = no match
     // (unless the document has one page), never "any page".
-    const ownerPage = (): PDFRef | null => {
-      let node: PDFDict | undefined = owner;
-      for (let depth = 0; node && depth < 64; depth++) {
-        const pg = node.get(PDFName.of('Pg'));
-        if (pg instanceof PDFRef) return pg;
-        const parent: PDFObject | undefined = node.get(PDFName.of('P'));
-        const next: PDFObject | undefined = parent instanceof PDFRef ? doc.context.lookup(parent) : undefined;
-        node = next instanceof PDFDict ? next : undefined;
-      }
-      return doc.getPageCount() === 1 ? doc.getPage(0).ref : null;
-    };
+    const ownerPage = (): PDFRef | null => this.effectivePage(doc, owner);
     const onPage = (pg: PDFObject | undefined): boolean => {
       const page = pg instanceof PDFRef ? pg : ownerPage();
       return page !== null && page.objectNumber === pageRef.objectNumber;
@@ -8063,8 +8076,14 @@ export class PdfStructureWriterService {
   private applyOwnerEdit(doc: PDFDocument, edit: { ref: PDFRef; remaining: PDFObject[]; remove: boolean }): void {
     const owner = doc.context.lookup(edit.ref);
     if (!(owner instanceof PDFDict)) return;
-    if (edit.remaining.length === 0) owner.delete(PDFName.of('K'));
-    else owner.set(PDFName.of('K'), edit.remaining.length === 1 ? edit.remaining[0] : doc.context.obj(edit.remaining));
+    // `remaining` was planned before any edit ran. An earlier edit may since
+    // have unlinked one of these children (an emptied child owner): keep
+    // only references still in the owner's current /K, so none is restored
+    // (QC D-24 review).
+    const current = new Set(this.kEntries(doc, owner).filter((e): e is PDFRef => e instanceof PDFRef).map(r => r.objectNumber));
+    const remaining = edit.remaining.filter(o => !(o instanceof PDFRef) || current.has(o.objectNumber));
+    if (remaining.length === 0) owner.delete(PDFName.of('K'));
+    else owner.set(PDFName.of('K'), remaining.length === 1 ? remaining[0] : doc.context.obj(remaining));
     if (edit.remove) {
       // Unlink from the parent whatever its /K shape (inline array, indirect
       // array or a single ref), and clear the role only once no parent

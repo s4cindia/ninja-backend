@@ -21,7 +21,7 @@ import os from 'os';
 import path from 'path';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, PDFNull, PDFString, StandardFonts } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
-import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { decodePageContent, writePageContent, findMcidContentSpan } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { insertMarkedContentSpans } from '../../../../src/services/pdf/table-content-tagger';
 import { countNestedMcidSequences } from '../../../../src/services/pdf/nested-marked-content';
 import { isNestedMcidDecline } from '../../../../src/services/pdf/table-nested-mcid-decline';
@@ -876,6 +876,71 @@ describe('D-24 review, round 3', () => {
     expect(r.error).toMatch(/the marked content of MCID 0 also paints an image or graphics outside the cell's text/);
     expect(decodePageContent(doc, 1)).toBe(before);
     expect(structSnapshot(doc)).toBe(structBefore);
+  });
+});
+
+describe('D-24 review, round 4', () => {
+  it('ends an MCID\'s span at its EMC operator, not at "EMC" in a string, hex string or comment', () => {
+    const c = '/P <</MCID 0>> BDC BT (EMC) Tj <454D43> Tj ET % EMC\nBT (x) Tj ET EMC';
+    const span = findMcidContentSpan(c, 0)!;
+    expect(c.slice(span.end)).toBe('EMC');
+    const nestedC = '/P <</MCID 0>> BDC /Span <</MCID 1>> BDC (a) Tj EMC (b) Tj EMC';
+    expect(findMcidContentSpan(nestedC, 0)!.end).toBe(nestedC.lastIndexOf('EMC'));
+  });
+
+  it('a cell\'s sequence holding the text "EMC" in a literal string, then text outside the cell, is not reused whole', async () => {
+    // MCID 0: Alpha, then "EMC", then a line outside the table; MCID 1: Beta.
+    const lines = [twoCells[0], { text: 'EMC', x: 50, y: 300 }, { text: 'Not a cell', x: 50, y: 200 }, twoCells[1]];
+    const { doc } = await buildEnclosedDoc({ lines, groups: [[0, 1, 2], [3]], owner: 'outside-p' });
+    const content = decodePageContent(doc, 1)!;
+    expect(content).toContain('<454D43>');
+    writePageContent(doc, 1, content.replace('<454D43>', '(EMC)'));
+    const [r] = build(doc);
+    expect(r.error).toBeUndefined();
+    expect(r.success).toBe(true);
+    // The text after "(EMC)" is outside the cell: it stays with the old owner, flagged for review.
+    expect(r.manualReview).toBeDefined();
+    expect(nested(doc)).toBe(0);
+  });
+
+  it.each([
+    ['child first', 'child-first'],
+    ['parent first', 'parent-first'],
+  ] as const)('reusing MCIDs from a parent and its emptied child (%s) leaves no link to the removed child', async (_label, order) => {
+    // The /P outside the table owns one MCID directly and one through a child /Span.
+    const built = await buildEnclosedDoc({ lines: twoCells, groups: [[0], [1]], owner: 'outside-p' });
+    const { doc, outsideP } = built;
+    const pageRef = doc.getPage(0).ref;
+    const childMcid = order === 'child-first' ? 0 : 1;
+    const parentMcid = 1 - childMcid;
+    const span = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Span'), P: outsideP, Pg: pageRef, K: PDFNumber.of(childMcid) } as never));
+    lookup(doc, outsideP).set(PDFName.of('K'), doc.context.obj(order === 'child-first' ? [span, PDFNumber.of(parentMcid)] : [PDFNumber.of(parentMcid), span]));
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+    const nums = (root.get(PDFName.of('ParentTree')) as PDFDict).get(PDFName.of('Nums')) as PDFArray;
+    const arr = nums.get(1) as PDFArray;
+    arr.set(childMcid, span);
+    const [r] = build(doc);
+    expect(r.success).toBe(true);
+    const k = lookup(doc, outsideP).get(PDFName.of('K'));
+    const refs = (k instanceof PDFArray ? k.asArray() : k === undefined ? [] : [k]).filter((e): e is PDFRef => e instanceof PDFRef);
+    expect(refs.map(x => x.objectNumber)).not.toContain(span.objectNumber);
+    // Every element still in the tree has a role.
+    for (const [, owners] of mcidOwners(doc)) for (const o of owners) expect(lookup(doc, o).get(PDFName.of('S'))).toBeDefined();
+    expect(nested(doc)).toBe(0);
+  });
+
+  it('a retired table\'s element that keeps leftover text takes its inherited page with it when rehomed', async () => {
+    const lines = [...twoCells, { text: 'Not a cell', x: 50, y: 300 }];
+    const { doc, boxTd } = await buildEnclosedDoc({ lines, groups: [[0, 2]], owner: 'box-td', pages: 2 });
+    // The TD has no /Pg of its own; it inherits page 1 from the old Table. /Document has none.
+    lookup(doc, boxTd).delete(PDFName.of('Pg'));
+    const [r] = build(doc);
+    expect(r.success).toBe(true);
+    const leftoverOwner = mcidOwners(doc).get(2)!;
+    expect(leftoverOwner).toHaveLength(1);
+    expect(leftoverOwner[0].objectNumber).toBe(boxTd.objectNumber);
+    const pg = lookup(doc, boxTd).get(PDFName.of('Pg'));
+    expect(pg instanceof PDFRef && pg.objectNumber).toBe(doc.getPage(0).ref.objectNumber);
   });
 });
 
