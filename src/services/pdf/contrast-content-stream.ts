@@ -1219,6 +1219,17 @@ export function fillColorStateOpsAt(content: string, beforePos: number): string 
   return parts.length > 0 ? parts.join(' ') : '0 g';
 }
 
+/**
+ * Start offset of every text-show operator (Tj, TJ, ', ") in `content`, in
+ * stream order -- the same order, one for one, as pdfjs's showText
+ * operators for this stream (textShowFillColors in contrast-solid-background).
+ */
+export function textShowOpStarts(content: string): number[] {
+  return tokenize(content)
+    .filter((t) => t.t === 'op' && (t.v === 'Tj' || t.v === 'TJ' || t.v === "'" || t.v === '"'))
+    .map((t) => t.start);
+}
+
 /** The fill-colour operator kind in effect at `beforePos`: 'g' | 'rg' | 'k' | 'sc' | 'scn' | 'cs' | null (never set). */
 export function fillColorOpKindAt(content: string, beforePos: number): string | null {
   const state = walkFillColorState(content, beforePos);

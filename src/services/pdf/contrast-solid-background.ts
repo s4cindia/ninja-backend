@@ -50,34 +50,69 @@ interface Subpath { box: Box; isRect: boolean }
 /** A solid background: its colour (unit RGB), and whether a fill set it (false: the bare white page). */
 export interface SolidBackground { rgb: [number, number, number]; fromFill: boolean }
 
+const near = (a: number, b: number): boolean => Math.abs(a - b) < 0.01;
+
 /**
- * Each subpath of a constructPath in page space, and whether it is an
- * axis-aligned rectangle (every point on a corner of its own box). Null when
- * the path data is not in the expected form.
+ * True when `pts` (one subpath, in order) is exactly an axis-aligned
+ * rectangle: four distinct points, one on each corner of `box`, each joined
+ * to the next (and the last to the first) by a horizontal or vertical edge.
+ * A closing point repeating the first is ignored. A triangle, a shape with
+ * extra vertices, or a "bow tie" through the four corners is not.
+ */
+function isAxisAlignedRect(pts: Array<[number, number]>, box: Box): boolean {
+  const ring = pts.length > 1 && near(pts[0][0], pts[pts.length - 1][0]) && near(pts[0][1], pts[pts.length - 1][1])
+    ? pts.slice(0, -1)
+    : pts;
+  if (ring.length !== 4) return false;
+  const corners = new Set<string>();
+  for (const [x, y] of ring) {
+    const cx = near(x, box[0]) ? 0 : near(x, box[2]) ? 1 : -1;
+    const cy = near(y, box[1]) ? 0 : near(y, box[3]) ? 1 : -1;
+    if (cx < 0 || cy < 0) return false;
+    corners.add(`${cx}${cy}`);
+  }
+  if (corners.size !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    const [x0, y0] = ring[i];
+    const [x1, y1] = ring[(i + 1) % 4];
+    if (!near(x0, x1) && !near(y0, y1)) return false; // a diagonal edge
+  }
+  return true;
+}
+
+/**
+ * Each subpath of a constructPath in page space, and whether it is exactly
+ * an axis-aligned rectangle (isAxisAlignedRect; a subpath with a curve never
+ * is). Null when the path data is not in the expected form.
  */
 function subpathsOf(ctm: Mat, args: unknown[] | null): Subpath[] | null {
   const data = (args?.[1] as unknown[] | undefined)?.[0] as ArrayLike<number> | null | undefined;
   if (!data || typeof data.length !== 'number' || data.length === 0) return null;
   const out: Subpath[] = [];
   let pts: Array<[number, number]> = [];
+  let curved = false;
   const flush = (): void => {
     if (pts.length >= 2) {
-      const xs = pts.map((p) => p[0]);
-      const ys = pts.map((p) => p[1]);
-      const box: Box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-      const onCorner = (p: [number, number]): boolean =>
-        (Math.abs(p[0] - box[0]) < 0.01 || Math.abs(p[0] - box[2]) < 0.01) && (Math.abs(p[1] - box[1]) < 0.01 || Math.abs(p[1] - box[3]) < 0.01);
-      out.push({ box, isRect: pts.every(onCorner) });
+      // A loop, not Math.min(...xs): a spread over a very long path can
+      // exceed the engine's argument limit.
+      const box: Box = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const [x, y] of pts) {
+        if (x < box[0]) box[0] = x;
+        if (y < box[1]) box[1] = y;
+        if (x > box[2]) box[2] = x;
+        if (y > box[3]) box[3] = y;
+      }
+      out.push({ box, isRect: !curved && isAxisAlignedRect(pts, box) });
     }
     pts = [];
+    curved = false;
   };
   for (let k = 0; k < data.length;) {
     const op = data[k];
     const n = DRAW_ARGS[op];
     if (n === undefined || k + n >= data.length) return null;
     if (op === DRAW_MOVE_TO) flush();
-    // Curves (op 2/3) put control points in pts too; they are never on all
-    // four corners of a real curve's box, so a curved shape is never "isRect".
+    if (op === 2 || op === 3) curved = true;
     for (let j = 0; j < n; j += 2) pts.push(apply(ctm, data[k + 1 + j], data[k + 2 + j]));
     k += 1 + n;
   }
@@ -106,6 +141,13 @@ export function glyphCoreBox(bb: { x: number; y: number; width: number; height: 
  * stroke wider than 1 pt) makes it unknown. Untouched, the background is the
  * white page. Any transparency on the page (ca/CA < 1, a non-Normal blend
  * mode, a soft mask, a transparency group) returns null outright.
+ *
+ * Clipping: a fill painted under a clip that does not wholly contain `core`
+ * (any clip path that is not one rectangle containing it, or a Form XObject
+ * whose /BBox does not) makes the background unknown if the fill touches
+ * `core`, since its un-clipped extent no longer says what is under the
+ * text. A clip that contains `core` (a page-sized clip, say) cannot change
+ * what is painted there, so it is ignored.
  */
 export function solidBackgroundFromOperatorList(
   ops: PageOperatorList,
@@ -114,8 +156,14 @@ export function solidBackgroundFromOperatorList(
   let ctm: Mat = [1, 0, 0, 1, 0, 0];
   let fill: string | null = '#000000';
   let lineWidth = 1;
-  const stack: Array<{ ctm: Mat; fill: string | null; lineWidth: number }> = [];
-  const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill, lineWidth } = g); };
+  // True while a clip that may cut into `core` is in effect.
+  let clipped = false;
+  let pendingClip = false;
+  const stack: Array<{ ctm: Mat; fill: string | null; lineWidth: number; clipped: boolean }> = [];
+  const push = (): void => { stack.push({ ctm, fill, lineWidth, clipped }); };
+  const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill, lineWidth, clipped } = g); };
+  const clipContainsCore = (subpaths: Subpath[] | null): boolean =>
+    subpaths !== null && subpaths.length === 1 && subpaths[0].isRect && contains(subpaths[0].box, core);
   // The page itself (white) until a fill covers the text.
   let bg: [number, number, number] | null = [1, 1, 1];
   let fromFill = false;
@@ -129,10 +177,28 @@ export function solidBackgroundFromOperatorList(
     const fn = ops.fnArray[i];
     const a = ops.argsArray[i] as unknown[] | null;
     switch (fn) {
-      case OPS.save: stack.push({ ctm, fill, lineWidth }); break;
+      case OPS.save: push(); break;
       case OPS.restore: pop(); break;
       case OPS.transform: { const m = asMat(a); if (m) ctm = mul(ctm, m); break; }
-      case OPS.paintFormXObjectBegin: { stack.push({ ctm, fill, lineWidth }); const m = asMat(a?.[0]); if (m) ctm = mul(ctm, m); break; }
+      case OPS.paintFormXObjectBegin: {
+        push();
+        const m = asMat(a?.[0]);
+        if (m) ctm = mul(ctm, m);
+        // The form's /BBox clips everything it paints.
+        const bb = a?.[1] as ArrayLike<number> | null | undefined;
+        if (bb && bb.length >= 4) {
+          const ps = [apply(ctm, bb[0], bb[1]), apply(ctm, bb[2], bb[1]), apply(ctm, bb[2], bb[3]), apply(ctm, bb[0], bb[3])];
+          const box: Box = [Infinity, Infinity, -Infinity, -Infinity];
+          for (const [x, y] of ps) { box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], y); }
+          if (!clipContainsCore([{ box, isRect: isAxisAlignedRect(ps, box) }])) clipped = true;
+        }
+        break;
+      }
+      case OPS.clip:
+      case OPS.eoClip:
+        // The clip path is the next constructPath (painted with endPath or not).
+        pendingClip = true;
+        break;
       case OPS.paintFormXObjectEnd: pop(); break;
       case OPS.setLineWidth: lineWidth = typeof a?.[0] === 'number' ? (a[0] as number) : lineWidth; break;
       case OPS.setFillRGBColor: fill = typeof a?.[0] === 'string' ? (a[0] as string) : null; break;
@@ -154,6 +220,10 @@ export function solidBackgroundFromOperatorList(
         return null;
       case OPS.constructPath: {
         const paintOp = a?.[0];
+        if (pendingClip) {
+          pendingClip = false;
+          if (!clipContainsCore(subpathsOf(ctm, a))) clipped = true;
+        }
         if (paintOp === OPS.endPath) break;
         const isFill = paintOp === OPS.fill || paintOp === OPS.eoFill || paintOp === OPS.fillStroke || paintOp === OPS.eoFillStroke
           || paintOp === OPS.closeFillStroke || paintOp === OPS.closeEOFillStroke;
@@ -180,7 +250,7 @@ export function solidBackgroundFromOperatorList(
           const touching = subpaths.filter((s) => overlaps(s.box, core));
           if (touching.length === 0) break;
           const rgb = fill ? hexToUnit(fill) : null;
-          bg = touching.length === 1 && touching[0].isRect && contains(touching[0].box, core) && rgb ? rgb : null;
+          bg = !clipped && touching.length === 1 && touching[0].isRect && contains(touching[0].box, core) && rgb ? rgb : null;
           fromFill = true;
         }
         break;
@@ -202,6 +272,35 @@ export function solidBackgroundFromOperatorList(
     }
   }
   return bg ? { rgb: bg, fromFill } : null;
+}
+
+const SHOW_TEXT_OPS = new Set<number>([OPS.showText, OPS.showSpacedText, OPS.nextLineShowText, OPS.nextLineSetSpacingShowText]);
+
+/**
+ * The fill colour pdfjs paints each text-show operator of the page's own
+ * content stream with (Form XObject content excluded), in stream order: one
+ * entry per Tj, TJ, ' and ", as unit RGB, or null where the fill is not a
+ * single known colour (a pattern). This is the colour as rendered: pdfjs has
+ * already converted CMYK, Separation, DeviceN, ICC and Indexed colours with
+ * the page's own resources.
+ */
+export function textShowFillColors(ops: PageOperatorList): Array<[number, number, number] | null> {
+  const out: Array<[number, number, number] | null> = [];
+  let fill: string | null = '#000000';
+  let formDepth = 0;
+  const stack: Array<string | null> = [];
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i];
+    const a = ops.argsArray[i] as unknown[] | null;
+    if (fn === OPS.save) stack.push(fill);
+    else if (fn === OPS.restore) { if (stack.length) fill = stack.pop() ?? null; }
+    else if (fn === OPS.paintFormXObjectBegin) { stack.push(fill); formDepth++; }
+    else if (fn === OPS.paintFormXObjectEnd) { if (stack.length) fill = stack.pop() ?? null; formDepth = Math.max(0, formDepth - 1); }
+    else if (fn === OPS.setFillRGBColor) fill = typeof a?.[0] === 'string' ? (a[0] as string) : null;
+    else if (fn === OPS.setFillColorN || fn === OPS.setFillTransparent) fill = null;
+    else if (SHOW_TEXT_OPS.has(fn) && formDepth === 0) out.push(fill ? hexToUnit(fill) : null);
+  }
+  return out;
 }
 
 /** One page's pdfjs operator list (the parts this module reads). */
@@ -250,7 +349,12 @@ export function findSolidBackgroundInOperatorList(
   return solidBackgroundFromOperatorList(ops, glyphCoreBox(boundingBox));
 }
 
+/** Bound on pdfjsRenderedFillRgb's cache; the oldest entry goes first. */
+export const RENDERED_FILL_CACHE_MAX = 256;
 const renderedFillCache = new Map<string, [number, number, number] | null>();
+
+/** For tests: the number of colour operators currently cached by pdfjsRenderedFillRgb. */
+export const renderedFillCacheSize = (): number => renderedFillCache.size;
 
 /**
  * The RGB pdfjs renders for a device fill-colour operator (`g`, `rg` or `k`
@@ -278,8 +382,13 @@ export async function pdfjsRenderedFillRgb(colorOp: string): Promise<[number, nu
         }
       }
     }
-  } catch {
+  } catch (err) {
+    logger.debug(`[ContrastSolidBackground] rendered colour of "${colorOp}" failed (treated as unknown): ${err instanceof Error ? err.message : String(err)}`);
     result = null;
+  }
+  if (renderedFillCache.size >= RENDERED_FILL_CACHE_MAX) {
+    const oldest = renderedFillCache.keys().next().value;
+    if (oldest !== undefined) renderedFillCache.delete(oldest);
   }
   renderedFillCache.set(colorOp, result);
   return result;

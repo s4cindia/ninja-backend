@@ -188,6 +188,40 @@ describe('contrast writer: operator-list cache', () => {
   });
 });
 
+describe('contrast writer: the false-positive decision uses the colour pdfjs renders', () => {
+  it('does not decline Separation text whose naive CMYK estimate passes but whose rendered colour fails', async () => {
+    const { doc, font } = await pageWithFont();
+    addSeparationBlack(doc, 'CS0');
+    // An 80% Separation Black: the naive (1 - k) estimate is #333333, which
+    // would pass against the band; pdfjs renders it much lighter, and fails.
+    const original = headerContent(font).replace('0 0 0 0 k', '/CS0 cs 0.8 scn');
+    writePageContent(doc, 1, original);
+
+    const result = await pdfContrastWriterService.fixColorContrast(doc, issueFor(60, 600, 26, '#595b61', '#a7a9ac'));
+
+    expect(isContrastDetectionFalsePositive(result.error)).toBe(false);
+    expect(decodePageContent(doc, 1)).not.toBe(original);
+  });
+
+  it('re-reads the operator list when the run itself was recoloured since it was cached', async () => {
+    const { doc, font } = await pageWithFont();
+    // One run only, so no sibling run joins in.
+    writePageContent(doc, 1, headerContent(font).replace(/120 0 Td\n\(Beta\) Tj\n120 0 Td\n\(Gamma\) Tj\n/, ''));
+    expect(decodePageContent(doc, 1)).not.toContain('Beta');
+    vi.mocked(operatorListOf).mockClear();
+    const issue = issueFor(60, 600, 26, '#ffffff', '#a7a9ac');
+
+    const first = await pdfContrastWriterService.fixColorContrast(doc, issue);
+    expect(first.success).toBe(true);
+    // The same issue again: the run is now dark. A stale cached read would
+    // still see white and "fix" it again; the fresh read sees it passes.
+    const second = await pdfContrastWriterService.fixColorContrast(doc, issue);
+
+    expect(isContrastDetectionFalsePositive(second.error)).toBe(true);
+    expect(vi.mocked(operatorListOf)).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('fillColorStateOpsAt', () => {
   it('returns the op that set the colour, verbatim, in its own colour space', () => {
     const c = '0 0 0 0.4 k 0 0 10 10 re f BT 0 0 0 0 k (a) Tj (b) Tj ET';

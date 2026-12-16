@@ -68,9 +68,9 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFNumber, PDFSt
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
-import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
+import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
 import { computeCompliantColor, contrastRatioOfHex } from './color-contrast-correction';
-import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, type PageOperatorList } from './contrast-solid-background';
+import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, textShowFillColors, type PageOperatorList } from './contrast-solid-background';
 import { verifyContrastInRegion, verifyBackplateContrast } from './color-contrast-verification';
 import { computeBackplateRect, spliceBackplate, findPrecedingBackplate } from './pdf-contrast-backplate';
 import { BUSY_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
@@ -167,6 +167,10 @@ const DETECTION_MISMATCH_THRESHOLD = 30 / 255;
 // differently from pdfjs.
 const SOLID_FILL_RATIO_MARGIN = 0.1;
 
+// fixOnSolidFill's rendered check: how much closer to the fix colour the
+// flagged text's sample must get after the write (unit RGB distance).
+const SAMPLE_MOVE_MIN = 4 / 255;
+
 /**
  * Prefix of the reason recorded when text the audit flagged already meets
  * the required ratio against the solid fill it sits on, by the fill colours
@@ -181,13 +185,17 @@ export const isContrastDetectionFalsePositive = (reason: string | undefined): bo
 
 /**
  * Per-page pdfjs operator lists for the solid-fill check, cached for the
- * life of one PDFDocument (one apply round loads its own). Valid across the
- * round because contrast fixes change only text colours (the splice guard
+ * life of one PDFDocument (one apply round loads its own), with the page
+ * content they were read from. For backgrounds an entry stays valid across
+ * the round: contrast fixes change only text colours (the splice guard
  * rejects anything else) and other fixers only add marked-content or
  * structure, never fills; the one exception, a backplate this writer
- * draws, drops the page's entry.
+ * draws, drops the page's entry. For a text run's own colour the entry is
+ * used only while that run's colour state is unchanged since it was read
+ * (renderedTextColor re-reads otherwise).
  */
-const pageOperatorListCache = new WeakMap<PDFDocument, Map<number, PageOperatorList | null>>();
+interface PageOperatorEntry { ops: PageOperatorList | null; content: string | null }
+const pageOperatorListCache = new WeakMap<PDFDocument, Map<number, PageOperatorEntry>>();
 
 /**
  * Pure string splice implementing the class doc comment's apply+restore
@@ -946,20 +954,6 @@ export class PdfContrastWriterService {
    * principle (see this file's header comment) -- the caller already
    * treats a null verification result as "could not verify."
    */
-  /** The page's pdfjs operator list, cached per document (pageOperatorListCache). */
-  private async pageOperatorList(doc: PDFDocument, pageNumber: number): Promise<PageOperatorList | null> {
-    let byPage = pageOperatorListCache.get(doc);
-    if (!byPage) {
-      byPage = new Map();
-      pageOperatorListCache.set(doc, byPage);
-    }
-    if (byPage.has(pageNumber)) return byPage.get(pageNumber) ?? null;
-    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
-    const ops = buffer ? await operatorListOf(buffer) : null;
-    byPage.set(pageNumber, ops);
-    return ops;
-  }
-
   private async extractSinglePageBuffer(doc: PDFDocument, pageNumber: number): Promise<Buffer | null> {
     // copyPages reads `doc.context` -- see docLocks's own doc comment for
     // why that has to be serialized against writeContentLocked's writes on
@@ -978,6 +972,57 @@ export class PdfContrastWriterService {
         return null;
       }
     });
+  }
+
+  /** The page's pdfjs operator list and the content it was read from, cached per document (pageOperatorListCache). */
+  private async pageOperatorEntry(doc: PDFDocument, pageNumber: number, refresh = false): Promise<PageOperatorEntry> {
+    let byPage = pageOperatorListCache.get(doc);
+    if (!byPage) {
+      byPage = new Map();
+      pageOperatorListCache.set(doc, byPage);
+    }
+    const cached = byPage.get(pageNumber);
+    if (cached && !refresh) return cached;
+    const content = decodePageContent(doc, pageNumber);
+    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+    const entry: PageOperatorEntry = { ops: buffer ? await operatorListOf(buffer) : null, content };
+    byPage.set(pageNumber, entry);
+    return entry;
+  }
+
+  /**
+   * The colour pdfjs actually renders the run in [runStart, runEnd) of
+   * `content` with, read from the page's operator list (textShowFillColors):
+   * exact for every colour space, using the page's own resources. Null when
+   * it cannot be read reliably -- the run shows no text, the stream's and
+   * pdfjs's text-show counts differ, the run's shows are not all one colour,
+   * or a fill is a pattern. Uses the cached operator list while the run's
+   * colour state is unchanged since it was read; re-reads it otherwise.
+   */
+  private async renderedTextColor(
+    doc: PDFDocument, pageNumber: number, content: string, runStart: number, runEnd: number,
+  ): Promise<[number, number, number] | null> {
+    const shows = textShowOpStarts(content);
+    const inRun = shows.map((pos, i) => ({ pos, i })).filter(({ pos }) => pos >= runStart && pos < runEnd);
+    if (inRun.length === 0) return null;
+    const stateUnchanged = (entry: PageOperatorEntry): boolean => {
+      if (entry.content === null) return false;
+      const then = textShowOpStarts(entry.content);
+      return then.length === shows.length
+        && inRun.every(({ pos, i }) => fillColorStateOpsAt(entry.content!, then[i]) === fillColorStateOpsAt(content, pos));
+    };
+    let entry = await this.pageOperatorEntry(doc, pageNumber);
+    if (!stateUnchanged(entry)) entry = await this.pageOperatorEntry(doc, pageNumber, true);
+    if (!entry.ops || !stateUnchanged(entry)) return null;
+    const colors = textShowFillColors(entry.ops);
+    if (colors.length !== shows.length) return null;
+    const first = colors[inRun[0].i];
+    if (!first) return null;
+    const same = inRun.every(({ i }) => {
+      const c = colors[i];
+      return c !== null && Math.max(Math.abs(c[0] - first[0]), Math.abs(c[1] - first[1]), Math.abs(c[2] - first[2])) <= 1 / 255;
+    });
+    return same ? first : null;
   }
 
   /**
@@ -999,6 +1044,7 @@ export class PdfContrastWriterService {
     cd: NonNullable<AuditIssue['contrastData']>,
     before: string,
     fillRgb: [number, number, number],
+    renderedTextRgb: [number, number, number] | null,
     textRgb: [number, number, number] | null,
     originalOpKind: string | null,
     applyColorOp: (colorOp: string) => Promise<string | null>,
@@ -1010,9 +1056,12 @@ export class PdfContrastWriterService {
 
     // Judged on fill colours, the text may already pass (the pixel sample
     // read small text lighter than it is): a detection false positive.
-    // Nothing changes, and it is not reported as fixed.
-    if (textRgb) {
-      const currentRatio = contrastRatioOfHex(textHex, fillHex);
+    // Nothing changes, and it is not reported as fixed. Only on the colour
+    // pdfjs really renders the run with (renderedTextRgb): an estimate from
+    // the content stream (a naive CMYK conversion, say) could wrongly clear
+    // real failing text, so without it the normal fix path runs.
+    if (renderedTextRgb) {
+      const currentRatio = contrastRatioOfHex(unitRgbToHex(renderedTextRgb), fillHex);
       if (currentRatio >= cd.requiredRatio + SOLID_FILL_RATIO_MARGIN) {
         return {
           issueId,
@@ -1020,7 +1069,7 @@ export class PdfContrastWriterService {
           declined: true,
           before,
           after: 'unchanged',
-          error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER}: text ${textHex} on solid fill ${fillHex} is ` +
+          error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER}: text ${unitRgbToHex(renderedTextRgb)} on solid fill ${fillHex} is ` +
             `${currentRatio.toFixed(2)}:1 by fill colours (required ${cd.requiredRatio}:1; audit measured ${cd.foreground} on ${cd.background})`,
         };
       }
@@ -1033,21 +1082,35 @@ export class PdfContrastWriterService {
       formatFillColorOp(extreme, 'rg'),
     ])];
 
+    // The flagged text's sampled colour before the write: the rendered check
+    // below asks whether it MOVED toward the fix colour, which holds even
+    // when the fix colour is close to the original (a mid-tone moderate fix)
+    // and anti-aliasing keeps either sample off its exact colour.
+    const sampleText = async (): Promise<{ rgb: [number, number, number]; foreground: string; ratio: number } | null> => {
+      const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+      const sample = buffer
+        ? await verifyContrastInRegion(buffer, 1, boundingBox, cd.requiredRatio, fillHex, backplateExclusionRects)
+        : null;
+      return sample ? { rgb: hexToUnitRgb(sample.foreground), foreground: sample.foreground, ratio: sample.ratio } : null;
+    };
+    let beforeSample: Awaited<ReturnType<typeof sampleText>> | undefined;
+
     for (const colorOp of candidates) {
       const rendered = await pdfjsRenderedFillRgb(colorOp);
       if (!rendered) continue;
       const ratio = contrastRatioOfHex(unitRgbToHex(rendered), fillHex);
       if (ratio < cd.requiredRatio + SOLID_FILL_RATIO_MARGIN) continue;
 
+      if (beforeSample === undefined) beforeSample = await sampleText();
       const guardError = await applyColorOp(colorOp);
       if (guardError) return { issueId, success: false, before, after: 'unknown', error: guardError };
 
-      const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
-      const sample = buffer
-        ? await verifyContrastInRegion(buffer, 1, boundingBox, cd.requiredRatio, fillHex, backplateExclusionRects)
-        : null;
-      const sampled = sample ? hexToUnitRgb(sample.foreground) : null;
-      if (!sampled || colorDistance(sampled, rendered) >= colorDistance(sampled, originalText)) {
+      const sample = await sampleText();
+      const sampled = sample?.rgb ?? null;
+      const moved = sampled !== null && (beforeSample
+        ? colorDistance(sampled, rendered) + SAMPLE_MOVE_MIN < colorDistance(beforeSample.rgb, rendered)
+        : colorDistance(sampled, rendered) < colorDistance(sampled, originalText));
+      if (!moved) {
         await this.writeContentLocked(doc, pageNumber, content);
         return {
           issueId,
@@ -1055,7 +1118,7 @@ export class PdfContrastWriterService {
           before,
           after: 'unknown',
           error: `Wrote ${colorOp} for text on a solid fill (${fillHex}), but the flagged text did not render in that colour ` +
-            `(sampled ${sample?.foreground ?? 'nothing'}) -- the located run may not be the flagged text; reverted`,
+            `(sampled ${sample?.foreground ?? 'nothing'}, before ${beforeSample?.foreground ?? 'nothing'}) -- the located run may not be the flagged text; reverted`,
         };
       }
       logger.info(
@@ -1143,15 +1206,18 @@ export class PdfContrastWriterService {
     const ownBackplate = enclosingForSolid
       ? findPrecedingBackplate(content, enclosingForSolid.btStart, computeBackplateRect(boundingBox))
       : null;
-    const pageOps = ownBackplate ? null : await this.pageOperatorList(doc, pageNumber);
+    const pageOps = ownBackplate ? null : (await this.pageOperatorEntry(doc, pageNumber)).ops;
     const solid = pageOps ? findSolidBackgroundInOperatorList(pageOps, boundingBox) : null;
     if (solid && solid.fromFill && !solid.rgb.every((v) => v >= 0.98)) {
+      // The run's colour as pdfjs renders it (exact, any colour space), or
+      // null when that cannot be read; only then the content-stream estimate.
+      const renderedText = await this.renderedTextColor(doc, pageNumber, content, match.start, restoreAt);
       const textStatePos = match.internalFillColorOp ? match.internalFillColorOp.end : match.start;
-      const textRgb = match.restoreColorOverride
+      const estimatedText = match.restoreColorOverride
         ?? (await pdfjsRenderedFillRgb(fillColorStateOpsAt(content, textStatePos)))
         ?? (match.internalFillColorOp ? findPrecedingColor(content, match.internalFillColorOp.end, resolve) : originalRgb);
       return this.fixOnSolidFill(issueId, doc, pageNumber, content, boundingBox, cd, before, solid.rgb,
-        textRgb, originalOpKind, applyColorOp, backplateExclusionRects);
+        renderedText, renderedText ?? estimatedText, originalOpKind, applyColorOp, backplateExclusionRects);
     }
     const verify = async (): Promise<{ ratio: number; passes: boolean; uncertain: boolean; variance: number } | null> => {
       // Page-scoped, not doc.save() on the whole shared document -- see
