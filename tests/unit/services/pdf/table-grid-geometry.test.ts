@@ -1,0 +1,74 @@
+/**
+ * extractPageGridGeometry, through the real pdfjs operator list: synthetic
+ * pdf-lib pages only.
+ */
+import { describe, it, expect } from 'vitest';
+import { PDFDocument, PDFName } from 'pdf-lib';
+import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
+import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { extractPageGridGeometry } from '../../../../src/services/pdf/tables/table-grid-geometry';
+import type { Box, PageGridGeometry } from '../../../../src/services/pdf/tables/table-grid-plan';
+
+/** Page geometry for one page of content; `form` is available to the page as /Fm1. */
+async function geometryOf(content: string, form?: string): Promise<PageGridGeometry> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  writePageContent(doc, 1, content);
+  if (form !== undefined) {
+    const formRef = doc.context.register(doc.context.flateStream(form, {
+      Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 612, 792],
+    }));
+    page.node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Fm1: formRef } }));
+  }
+  const parsed = await pdfParserService.parseBuffer(Buffer.from(await doc.save()), 'geometry.pdf');
+  try {
+    const pdfjsPage = await parsed.pdfjsDoc!.getPage(1);
+    try {
+      return await extractPageGridGeometry(pdfjsPage);
+    } finally {
+      pdfjsPage.cleanup();
+    }
+  } finally {
+    await pdfParserService.close(parsed);
+  }
+}
+
+const near = (boxes: Box[], want: Box): boolean => boxes.some((b) => b.every((v, i) => Math.abs(v - want[i]) < 0.01));
+
+describe('extractPageGridGeometry', () => {
+  it('measures each rectangle of a multi-rectangle path separately', async () => {
+    const geom = await geometryOf('0.5 0.5 0.5 rg\n45 700 510 1 re\n45 680 510 1 re\n45 660 510 1 re\nf');
+    expect(near(geom.segs, [45, 700, 555, 701])).toBe(true);
+    expect(near(geom.segs, [45, 680, 555, 681])).toBe(true);
+    expect(near(geom.segs, [45, 660, 555, 661])).toBe(true);
+    // Not one 41 pt tall box read as shading.
+    expect(geom.fills).toHaveLength(0);
+  });
+
+  it('measures each line of a multi-line stroked path separately', async () => {
+    const geom = await geometryOf('0 G 0.5 w\n45 700 m 555 700 l\n45 680 m 555 680 l\nS');
+    expect(near(geom.segs, [45, 700, 555, 700])).toBe(true);
+    expect(near(geom.segs, [45, 680, 555, 680])).toBe(true);
+  });
+
+  it('measures each bar of a multi-rectangle fill separately as a band', async () => {
+    const geom = await geometryOf('0.5 0.5 0.5 rg\n45 700 510 5 re\n45 650 510 5 re\nf');
+    expect(near(geom.bands ?? [], [45, 700, 555, 705])).toBe(true);
+    expect(near(geom.bands ?? [], [45, 650, 555, 655])).toBe(true);
+  });
+
+  it('restores the fill colour on Q, so a dark bar after a white fill inside q...Q is kept', async () => {
+    const geom = await geometryOf('q\n1 1 1 rg\n0 0 612 792 re f\nQ\n45 707 510 5 re f');
+    expect(near(geom.bands ?? [], [45, 707, 555, 712])).toBe(true);
+  });
+
+  it('restores the fill colour after a Form XObject that sets a white fill', async () => {
+    const geom = await geometryOf('/Fm1 Do\n45 707 510 5 re f', '1 1 1 rg\n0 0 10 10 re f');
+    expect(near(geom.bands ?? [], [45, 707, 555, 712])).toBe(true);
+  });
+
+  it('still drops a white bar (page background, not a rule)', async () => {
+    const geom = await geometryOf('1 1 1 rg\n45 707 510 5 re f');
+    expect(near(geom.bands ?? [], [45, 707, 555, 712])).toBe(false);
+  });
+});

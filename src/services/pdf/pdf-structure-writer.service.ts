@@ -6726,7 +6726,8 @@ export class PdfStructureWriterService {
    * (this file's existing read-only page-array lookup, also used directly
    * by external DB-free measurement tooling) rather than its own scan.
    *
-   * Does nothing (logged at debug) for a page with no /ParentTree entry at all, or
+   * Does nothing (logged as a warning, so a later TABLE-CELL-DISCONNECTED
+   * can be traced back here) for a page with no /ParentTree entry at all, or
    * for an mcid with no existing slot: that's a different, pre-existing
    * document shape (no reverse index was ever built for this page, or
    * this specific MCID was never cross-referenced) this method isn't
@@ -6737,7 +6738,7 @@ export class PdfStructureWriterService {
     if (entries.length === 0) return;
     const valueArr = this.resolveParentTreePageArray(doc, pageNumber);
     if (!valueArr) {
-      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree entry; skipped ${entries.length} MCID(s)`);
+      logger.warn(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree entry; skipped ${entries.length} MCID(s)`);
       return;
     }
     const skipped: number[] = [];
@@ -6746,7 +6747,7 @@ export class PdfStructureWriterService {
       valueArr.set(e.mcid, e.structElementRef);
     }
     if (skipped.length > 0) {
-      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree slot for MCID(s) ${skipped.join(', ')}; left as is`);
+      logger.warn(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree slot for MCID(s) ${skipped.join(', ')}; left as is`);
     }
   }
 

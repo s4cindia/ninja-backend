@@ -37,39 +37,82 @@ function isWhite(fill: unknown): boolean {
 
 interface PdfjsTextItem { str?: string; transform?: number[]; width?: number; type?: string; id?: string; fontName?: string }
 
+/** pdfjs 5 path-data op codes (DrawOPS) and the number of coordinates each carries. */
+const DRAW_ARGS: Record<number, number> = { 0: 2, 1: 2, 2: 6, 3: 4, 4: 0 };
+const DRAW_MOVE_TO = 0;
+
+/**
+ * Page-space box of each subpath of a constructPath (a new subpath starts at
+ * every moveTo), so several rules or bars drawn in one path are measured one
+ * by one rather than as one tall box. Curve control points are included, as
+ * pdfjs's own minMax does. Falls back to the path's minMax when the path data
+ * is missing or not in the expected form.
+ */
+function subpathBoxes(ctm: Mat, args: unknown[] | null): Box[] {
+  const data = (args?.[1] as unknown[] | undefined)?.[0] as ArrayLike<number> | null | undefined;
+  const boxes: Box[] = [];
+  let parsed = false;
+  if (data && typeof data.length === 'number' && data.length > 0) {
+    parsed = true;
+    let cur: Box | null = null;
+    let points = 0;
+    const flush = (): void => { if (cur && points >= 2) boxes.push(cur); cur = null; points = 0; };
+    for (let k = 0; k < data.length;) {
+      const op = data[k];
+      const n = DRAW_ARGS[op];
+      // An op's coordinates sit at k+1 .. k+n.
+      if (n === undefined || k + n >= data.length) { parsed = false; break; }
+      if (op === DRAW_MOVE_TO) flush();
+      for (let j = 0; j < n; j += 2) {
+        const [x, y] = apply(ctm, data[k + 1 + j], data[k + 2 + j]);
+        cur = cur ? [Math.min(cur[0], x), Math.min(cur[1], y), Math.max(cur[2], x), Math.max(cur[3], y)] : [x, y, x, y];
+        points++;
+      }
+      k += 1 + n;
+    }
+    if (parsed) flush();
+  }
+  if (parsed) return boxes;
+  const mm = args?.[2] as ArrayLike<number> | null | undefined;
+  if (!mm || mm.length < 4) return [];
+  const p1 = apply(ctm, mm[0], mm[1]);
+  const p2 = apply(ctm, mm[2], mm[3]);
+  return [[Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])]];
+}
+
 export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Promise<PageGridGeometry> {
   const ops = await page.getOperatorList();
   const segs: Box[] = [];
   const fills: Box[] = [];
   const bands: Box[] = [];
   let ctm: Mat = [1, 0, 0, 1, 0, 0];
-  const stack: Mat[] = [];
   let fill: unknown = null;
+  // q/Q and Form XObjects save and restore the fill colour along with the CTM.
+  const stack: Array<{ ctm: Mat; fill: unknown }> = [];
+  const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill } = g); };
   for (let i = 0; i < ops.fnArray.length; i++) {
     const fn = ops.fnArray[i];
     const a = ops.argsArray[i] as unknown[] | null;
     switch (fn) {
-      case OPS.save: stack.push(ctm); break;
-      case OPS.restore: ctm = stack.pop() ?? ctm; break;
+      case OPS.save: stack.push({ ctm, fill }); break;
+      case OPS.restore: pop(); break;
       case OPS.transform: { const m = asMat(a); if (m) ctm = mul(ctm, m); break; }
-      case OPS.paintFormXObjectBegin: { stack.push(ctm); const m = asMat(a?.[0]); if (m) ctm = mul(ctm, m); break; }
-      case OPS.paintFormXObjectEnd: ctm = stack.pop() ?? ctm; break;
+      case OPS.paintFormXObjectBegin: { stack.push({ ctm, fill }); const m = asMat(a?.[0]); if (m) ctm = mul(ctm, m); break; }
+      case OPS.paintFormXObjectEnd: pop(); break;
       case OPS.setFillRGBColor: fill = a?.[0] ?? a; break;
       case OPS.constructPath: {
         const paintOp = a?.[0];
-        const mm = a?.[2] as ArrayLike<number> | undefined;
-        if (!mm || mm.length < 4 || paintOp === OPS.endPath) break;
-        const p1 = apply(ctm, mm[0], mm[1]);
-        const p2 = apply(ctm, mm[2], mm[3]);
-        const box: Box = [Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])];
-        const w = box[2] - box[0];
-        const h = box[3] - box[1];
+        if (paintOp === OPS.endPath) break;
         const isFill = paintOp === OPS.fill || paintOp === OPS.eoFill || paintOp === OPS.fillStroke || paintOp === OPS.eoFillStroke
           || paintOp === OPS.closeFillStroke || paintOp === OPS.closeEOFillStroke;
-        if ((h <= 2.5 && w > 8) || (w <= 2.5 && h > 8)) segs.push(box);
-        else if (isFill && h > 4 && w > 20 && !isWhite(fill)) fills.push(box);
-        // Thick filled bars, for the full-width rule check (hasFullWidthRuleInBbox); the grid planner ignores these.
-        if (isFill && h > 2.5 && w > h && w > 8 && !isWhite(fill)) bands.push(box);
+        for (const box of subpathBoxes(ctm, a)) {
+          const w = box[2] - box[0];
+          const h = box[3] - box[1];
+          if ((h <= 2.5 && w > 8) || (w <= 2.5 && h > 8)) segs.push(box);
+          else if (isFill && h > 4 && w > 20 && !isWhite(fill)) fills.push(box);
+          // Thick filled bars, for the full-width rule check (hasFullWidthRuleInBbox); the grid planner ignores these.
+          if (isFill && h > 2.5 && w > h && w > 8 && !isWhite(fill)) bands.push(box);
+        }
         break;
       }
       default: break;

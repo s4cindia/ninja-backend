@@ -92,18 +92,30 @@ export interface Rule { y: number; x0: number; x1: number }
  */
 export function mergeCollinearRules(rules: readonly Rule[]): Rule[] {
   const pieces = [...rules].sort((p, q) => p.y - q.y || p.x0 - q.x0);
-  const merged: Rule[] = [];
+  const touches = (r: Rule, sg: Rule): boolean => Math.abs(r.y - sg.y) <= 1 && sg.x0 <= r.x1 + 4 && sg.x1 >= r.x0 - 4;
+  let merged: Rule[] = [];
   for (const sg of pieces) {
-    const m = merged.find((r) => Math.abs(r.y - sg.y) <= 1 && sg.x0 <= r.x1 + 4 && sg.x1 >= r.x0 - 4);
-    if (m) { m.x0 = Math.min(m.x0, sg.x0); m.x1 = Math.max(m.x1, sg.x1); } else merged.push({ ...sg });
+    // A piece can bridge rules merged so far (one each side of it): join every
+    // one it touches, and keep joining while the grown rule reaches another.
+    const m: Rule = { ...sg };
+    for (let grew = true; grew;) {
+      grew = false;
+      const rest: Rule[] = [];
+      for (const r of merged) {
+        if (touches(r, m)) { m.y = Math.min(m.y, r.y); m.x0 = Math.min(m.x0, r.x0); m.x1 = Math.max(m.x1, r.x1); grew = true; } else rest.push(r);
+      }
+      merged = rest;
+    }
+    merged.push(m);
   }
-  return merged;
+  return merged.sort((p, q) => p.y - q.y || p.x0 - q.x0);
 }
 
 /**
  * True when a horizontal rule -- possibly drawn as several abutting pieces,
- * merged here via mergeCollinearRules -- spans at least 85% of bbox's
- * width, at a y inside bbox's own range. Candidates are:
+ * merged here via mergeCollinearRules -- covers at least 85% of bbox's
+ * width, at a y inside bbox's own range (each piece clipped to the bbox's
+ * x-range first, so a rule mostly outside the table does not count). Candidates are:
  *  - geom.segs no taller than 2.5 pt (thin stroked or filled rules; a
  *    vertical seg, a column divider, is always taller than that);
  *  - geom.bands no taller than max(6, 8% of the bbox height): a thick
@@ -123,7 +135,8 @@ export function hasFullWidthRuleInBbox(geom: PageGridGeometry, bbox: Box): boole
     const midY = (y0 + y1) / 2;
     if (midY < by0 - 2 || midY > by1 + 2) return;
     if (x1 <= bx0 || x0 >= bx1) return;
-    candidates.push({ y: midY, x0, x1 });
+    // Only the part inside the table's width counts toward the 85% test.
+    candidates.push({ y: midY, x0: Math.max(x0, bx0), x1: Math.min(x1, bx1) });
   };
   for (const s of geom.segs) consider(s, 2.5);
   for (const b of geom.bands ?? []) consider(b, maxBandHeight);
