@@ -90,6 +90,20 @@ describe('extractPageGridGeometry', () => {
     expect(near(geom.bands ?? [], [45, 707, 555, 712])).toBe(true);
     expect(near(geom.bands ?? [], [45, 650, 555, 655])).toBe(true);
   });
+  it('measures each subpath under a non-identity CTM (translate and scale)', async () => {
+    // Scale 2 then translate (10, 20): each 255 x 0.5 bar becomes 510 x 1 in page space.
+    const geom = await geometryOf('q 1 0 0 1 10 20 cm 2 0 0 2 0 0 cm\n0.5 0.5 0.5 rg\n20 340 255 0.5 re\n20 330 255 0.5 re\nf Q');
+    expect(near(geom.segs, [50, 700, 560, 701])).toBe(true);
+    expect(near(geom.segs, [50, 680, 560, 681])).toBe(true);
+    expect(geom.fills).toHaveLength(0);
+  });
+
+  it('skips the hole check above 200 subpaths, keeping every bar', async () => {
+    // An outer rectangle plus 200 bars inside it: 201 subpaths, over the cap.
+    const bars = Array.from({ length: 200 }, (_, i) => `45 ${100 + i * 3} 510 1 re`).join('\n');
+    const geom = await geometryOf(`0.5 0.5 0.5 rg\n0 0 612 792 re\n${bars}\nf`);
+    expect(near(geom.segs, [45, 100, 555, 101])).toBe(true);
+  });
 });
 
 describe('subpathBoxes', () => {

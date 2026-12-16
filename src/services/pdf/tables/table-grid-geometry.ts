@@ -37,6 +37,9 @@ function isWhite(fill: unknown): boolean {
 
 interface PdfjsTextItem { str?: string; transform?: number[]; width?: number; type?: string; id?: string; fontName?: string }
 
+/** Above this many subpaths in one path, the hole check is skipped (it is quadratic). */
+const MAX_HOLE_CHECK_SUBPATHS = 200;
+
 /** True when inner lies within outer (0.01 pt tolerance). */
 const containsBox = (outer: Box, inner: Box): boolean =>
   inner[0] >= outer[0] - 0.01 && inner[1] >= outer[1] - 0.01 && inner[2] <= outer[2] + 0.01 && inner[3] <= outer[3] + 0.01;
@@ -117,6 +120,7 @@ export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Prom
         const isStroke = paintOp === OPS.stroke || paintOp === OPS.closeStroke || paintOp === OPS.fillStroke
           || paintOp === OPS.eoFillStroke || paintOp === OPS.closeFillStroke || paintOp === OPS.closeEOFillStroke;
         const boxes = subpathBoxes(ctm, a);
+        const checkHoles = boxes.length <= MAX_HOLE_CHECK_SUBPATHS;
         for (let bi = 0; bi < boxes.length; bi++) {
           const box = boxes[bi];
           const w = box[2] - box[0];
@@ -126,7 +130,10 @@ export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Prom
           // area already painted: never a bar of its own. Only its stroke, if
           // the path is stroked, is drawn as a separate line.
           // (Of two identical subpaths, only the later one is treated as inner.)
-          const inner = isFill && boxes.some((o, oi) => oi !== bi && containsBox(o, box) && (oi < bi || !containsBox(box, o)));
+          // The check is quadratic in the subpath count, so it is skipped for a
+          // path with more than MAX_HOLE_CHECK_SUBPATHS subpaths (a map or chart
+          // drawn as one path, not a table rule).
+          const inner = isFill && checkHoles && boxes.some((o, oi) => oi !== bi && containsBox(o, box) && (oi < bi || !containsBox(box, o)));
           if (inner && !isStroke) continue;
           const thin = (h <= 2.5 && w > 8) || (w <= 2.5 && h > 8);
           if (thin) segs.push(box);
