@@ -412,6 +412,17 @@ describe('mergeCollinearRules (pure)', () => {
       { y: 100.6, x0: 300, x1: 400 },
     ])).toEqual([{ y: 100, x0: 0, x1: 500 }]);
   });
+
+  it('does not let a chain of offset pieces drift the y test', () => {
+    // The bridge (y 1.8) touches only the rule at 0.9; the rule at 0 is 1.8 pt
+    // from the bridge, so it stays separate even though the merged rule's y
+    // becomes 0.9.
+    expect(mergeCollinearRules([
+      { y: 0, x0: 0, x1: 10 },
+      { y: 0.9, x0: 100, x1: 110 },
+      { y: 1.8, x0: 5, x1: 105 },
+    ])).toEqual([{ y: 0, x0: 0, x1: 10 }, { y: 0.9, x0: 5, x1: 110 }]);
+  });
 });
 
 describe('hasFullWidthRuleInBbox (pure)', () => {

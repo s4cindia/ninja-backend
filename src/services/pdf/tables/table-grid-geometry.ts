@@ -37,6 +37,10 @@ function isWhite(fill: unknown): boolean {
 
 interface PdfjsTextItem { str?: string; transform?: number[]; width?: number; type?: string; id?: string; fontName?: string }
 
+/** True when inner lies within outer (0.01 pt tolerance). */
+const containsBox = (outer: Box, inner: Box): boolean =>
+  inner[0] >= outer[0] - 0.01 && inner[1] >= outer[1] - 0.01 && inner[2] <= outer[2] + 0.01 && inner[3] <= outer[3] + 0.01;
+
 /** pdfjs 5 path-data op codes (DrawOPS) and the number of coordinates each carries. */
 const DRAW_ARGS: Record<number, number> = { 0: 2, 1: 2, 2: 6, 3: 4, 4: 0 };
 const DRAW_MOVE_TO = 0;
@@ -46,9 +50,9 @@ const DRAW_MOVE_TO = 0;
  * every moveTo), so several rules or bars drawn in one path are measured one
  * by one rather than as one tall box. Curve control points are included, as
  * pdfjs's own minMax does. Falls back to the path's minMax when the path data
- * is missing or not in the expected form.
+ * is missing or not in the expected form. Exported for tests.
  */
-function subpathBoxes(ctm: Mat, args: unknown[] | null): Box[] {
+export function subpathBoxes(ctm: Mat, args: unknown[] | null): Box[] {
   const data = (args?.[1] as unknown[] | undefined)?.[0] as ArrayLike<number> | null | undefined;
   const boxes: Box[] = [];
   let parsed = false;
@@ -99,17 +103,35 @@ export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Prom
       case OPS.transform: { const m = asMat(a); if (m) ctm = mul(ctm, m); break; }
       case OPS.paintFormXObjectBegin: { stack.push({ ctm, fill }); const m = asMat(a?.[0]); if (m) ctm = mul(ctm, m); break; }
       case OPS.paintFormXObjectEnd: pop(); break;
+      // pdfjs's evaluator turns g, k, rg and sc/scn in a non-pattern colour
+      // space into setFillRGBColor ('#rrggbb'), so this one case covers them.
+      // Pattern fills (setFillColorN with a pattern) and setFillTransparent are
+      // not tracked: the last plain colour stays in effect, so a white pattern
+      // fill is not recognised as white.
       case OPS.setFillRGBColor: fill = a?.[0] ?? a; break;
       case OPS.constructPath: {
         const paintOp = a?.[0];
         if (paintOp === OPS.endPath) break;
         const isFill = paintOp === OPS.fill || paintOp === OPS.eoFill || paintOp === OPS.fillStroke || paintOp === OPS.eoFillStroke
           || paintOp === OPS.closeFillStroke || paintOp === OPS.closeEOFillStroke;
-        for (const box of subpathBoxes(ctm, a)) {
+        const isStroke = paintOp === OPS.stroke || paintOp === OPS.closeStroke || paintOp === OPS.fillStroke
+          || paintOp === OPS.eoFillStroke || paintOp === OPS.closeFillStroke || paintOp === OPS.closeEOFillStroke;
+        const boxes = subpathBoxes(ctm, a);
+        for (let bi = 0; bi < boxes.length; bi++) {
+          const box = boxes[bi];
           const w = box[2] - box[0];
           const h = box[3] - box[1];
-          if ((h <= 2.5 && w > 8) || (w <= 2.5 && h > 8)) segs.push(box);
-          else if (isFill && h > 4 && w > 20 && !isWhite(fill)) fills.push(box);
+          // In a filled path, a subpath inside another subpath of the same path
+          // is a hole (even-odd, or nonzero with opposite winding) or lies in
+          // area already painted: never a bar of its own. Only its stroke, if
+          // the path is stroked, is drawn as a separate line.
+          // (Of two identical subpaths, only the later one is treated as inner.)
+          const inner = isFill && boxes.some((o, oi) => oi !== bi && containsBox(o, box) && (oi < bi || !containsBox(box, o)));
+          if (inner && !isStroke) continue;
+          const thin = (h <= 2.5 && w > 8) || (w <= 2.5 && h > 8);
+          if (thin) segs.push(box);
+          if (inner) continue;
+          if (!thin && isFill && h > 4 && w > 20 && !isWhite(fill)) fills.push(box);
           // Thick filled bars, for the full-width rule check (hasFullWidthRuleInBbox); the grid planner ignores these.
           if (isFill && h > 2.5 && w > h && w > 8 && !isWhite(fill)) bands.push(box);
         }

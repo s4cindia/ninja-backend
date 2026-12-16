@@ -6,7 +6,8 @@ import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName } from 'pdf-lib';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
-import { extractPageGridGeometry } from '../../../../src/services/pdf/tables/table-grid-geometry';
+import { extractPageGridGeometry, subpathBoxes } from '../../../../src/services/pdf/tables/table-grid-geometry';
+import { hasFullWidthRuleInBbox } from '../../../../src/services/pdf/tables/table-grid-plan';
 import type { Box, PageGridGeometry } from '../../../../src/services/pdf/tables/table-grid-plan';
 
 /** Page geometry for one page of content; `form` is available to the page as /Fm1. */
@@ -70,5 +71,49 @@ describe('extractPageGridGeometry', () => {
   it('still drops a white bar (page background, not a rule)', async () => {
     const geom = await geometryOf('1 1 1 rg\n45 707 510 5 re f');
     expect(near(geom.bands ?? [], [45, 707, 555, 712])).toBe(false);
+  });
+
+  it('does not read a hole cut in an even-odd fill as a bar or a rule', async () => {
+    const geom = await geometryOf('0.5 0.5 0.5 rg\n0 0 612 792 re\n45 707 510 5 re\n45 650 510 1 re\nf*');
+    expect(near(geom.bands ?? [], [45, 707, 555, 712])).toBe(false);
+    expect(near(geom.segs, [45, 650, 555, 651])).toBe(false);
+    expect(hasFullWidthRuleInBbox(geom, [45, 640, 555, 720])).toBe(false);
+  });
+
+  it('keeps the stroke of an inner subpath when the path is also stroked', async () => {
+    const geom = await geometryOf('0.5 0.5 0.5 rg 0 G\n0 0 612 792 re\n45 650 510 1 re\nB*');
+    expect(near(geom.segs, [45, 650, 555, 651])).toBe(true);
+  });
+
+  it('still reads separate, non-nested bars in one fill path', async () => {
+    const geom = await geometryOf('0.5 0.5 0.5 rg\n45 707 510 5 re\n45 650 510 5 re\nf*');
+    expect(near(geom.bands ?? [], [45, 707, 555, 712])).toBe(true);
+    expect(near(geom.bands ?? [], [45, 650, 555, 655])).toBe(true);
+  });
+});
+
+describe('subpathBoxes', () => {
+  const id: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  const args = (data: ArrayLike<number> | null, minMax: ArrayLike<number> | null): unknown[] => [0, [data], minMax];
+
+  it('falls back to the minMax box when the path data is missing or empty', () => {
+    expect(subpathBoxes(id, args(null, [10, 20, 30, 40]))).toEqual([[10, 20, 30, 40]]);
+    expect(subpathBoxes(id, args(new Float32Array(0), [10, 20, 30, 40]))).toEqual([[10, 20, 30, 40]]);
+  });
+
+  it('falls back to the minMax box for an unknown op or a truncated op', () => {
+    expect(subpathBoxes(id, args([9, 0, 0], [10, 20, 30, 40]))).toEqual([[10, 20, 30, 40]]);
+    // A lineTo with only one coordinate.
+    expect(subpathBoxes(id, args([0, 0, 0, 1, 5], [10, 20, 30, 40]))).toEqual([[10, 20, 30, 40]]);
+  });
+
+  it('returns nothing when the path data is unusable and there is no minMax', () => {
+    expect(subpathBoxes(id, args(null, null))).toEqual([]);
+    expect(subpathBoxes(id, null)).toEqual([]);
+  });
+
+  it('drops a moveTo with no following segment', () => {
+    // moveTo (0,0); moveTo (10,10) lineTo (20,10); moveTo (50,50) with nothing after it.
+    expect(subpathBoxes(id, args([0, 0, 0, 0, 10, 10, 1, 20, 10, 0, 50, 50], null))).toEqual([[10, 10, 20, 10]]);
   });
 });

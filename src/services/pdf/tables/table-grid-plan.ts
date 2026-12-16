@@ -92,17 +92,19 @@ export interface Rule { y: number; x0: number; x1: number }
  */
 export function mergeCollinearRules(rules: readonly Rule[]): Rule[] {
   const pieces = [...rules].sort((p, q) => p.y - q.y || p.x0 - q.x0);
-  const touches = (r: Rule, sg: Rule): boolean => Math.abs(r.y - sg.y) <= 1 && sg.x0 <= r.x1 + 4 && sg.x1 >= r.x0 - 4;
   let merged: Rule[] = [];
   for (const sg of pieces) {
     // A piece can bridge rules merged so far (one each side of it): join every
     // one it touches, and keep joining while the grown rule reaches another.
+    // The y test is always against this piece's own y, not the merged rule's,
+    // so a chain of pieces each slightly offset cannot drift the rule's y.
     const m: Rule = { ...sg };
+    const touches = (r: Rule): boolean => Math.abs(r.y - sg.y) <= 1 && m.x0 <= r.x1 + 4 && m.x1 >= r.x0 - 4;
     for (let grew = true; grew;) {
       grew = false;
       const rest: Rule[] = [];
       for (const r of merged) {
-        if (touches(r, m)) { m.y = Math.min(m.y, r.y); m.x0 = Math.min(m.x0, r.x0); m.x1 = Math.max(m.x1, r.x1); grew = true; } else rest.push(r);
+        if (touches(r)) { m.y = Math.min(m.y, r.y); m.x0 = Math.min(m.x0, r.x0); m.x1 = Math.max(m.x1, r.x1); grew = true; } else rest.push(r);
       }
       merged = rest;
     }

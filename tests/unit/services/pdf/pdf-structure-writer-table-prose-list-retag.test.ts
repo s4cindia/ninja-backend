@@ -536,6 +536,8 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
         return (parentTree.get(PDFName.of('Nums')) as PDFArray).get(1) as PDFArray;
       };
 
+      afterEach(() => { vi.restoreAllMocks(); });
+
       it('repoints an existing slot to the given element, without a warning', async () => {
         const { doc, siblingRef } = await buildDoc({ content: PROSE_CONTENT, mcids: [0, 1], withParentTree: true });
         const warn = vi.spyOn(logger, 'warn');
@@ -545,8 +547,6 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
         expect(arr.size()).toBe(2);
         expect(warn).not.toHaveBeenCalled();
       });
-
-      afterEach(() => { vi.restoreAllMocks(); });
 
       it('leaves the page array unchanged for an out-of-range or negative MCID, still repointing the in-range one, and warns', async () => {
         const { doc, tdRef, siblingRef } = await buildDoc({ content: PROSE_CONTENT, mcids: [0, 1], withParentTree: true });
