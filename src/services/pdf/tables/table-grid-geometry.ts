@@ -64,7 +64,8 @@ export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Prom
         const box: Box = [Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])];
         const w = box[2] - box[0];
         const h = box[3] - box[1];
-        const isFill = paintOp === OPS.fill || paintOp === OPS.eoFill || paintOp === OPS.fillStroke || paintOp === OPS.eoFillStroke;
+        const isFill = paintOp === OPS.fill || paintOp === OPS.eoFill || paintOp === OPS.fillStroke || paintOp === OPS.eoFillStroke
+          || paintOp === OPS.closeFillStroke || paintOp === OPS.closeEOFillStroke;
         if ((h <= 2.5 && w > 8) || (w <= 2.5 && h > 8)) segs.push(box);
         else if (isFill && h > 4 && w > 20 && !isWhite(fill)) fills.push(box);
         // Thick filled bars, for the full-width rule check (hasFullWidthRuleInBbox); the grid planner ignores these.

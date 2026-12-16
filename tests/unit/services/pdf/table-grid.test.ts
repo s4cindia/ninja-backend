@@ -416,6 +416,13 @@ describe('hasFullWidthRuleInBbox (pure)', () => {
     expect(hasFullWidthRuleInBbox(geom([[45, 600, 555, 601]]), bbox)).toBe(false);
   });
 
+  it('counts a rule whose midline is within 2 pt of the bbox edge, but not one just past it', () => {
+    expect(hasFullWidthRuleInBbox(geom([[45, 721.4, 555, 722.4]]), bbox)).toBe(true); // mid 721.9, top edge + 1.9
+    expect(hasFullWidthRuleInBbox(geom([[45, 722.1, 555, 723.1]]), bbox)).toBe(false); // mid 722.6, top edge + 2.6
+    expect(hasFullWidthRuleInBbox(geom([[45, 648.3, 555, 648.9]]), bbox)).toBe(true); // mid 648.6, bottom edge - 1.4
+    expect(hasFullWidthRuleInBbox(geom([[45, 647.0, 555, 647.5]]), bbox)).toBe(false); // mid 647.25, bottom edge - 2.75
+  });
+
   it('counts a thick filled bar up to the band cap, but not a taller shaded band', () => {
     expect(hasFullWidthRuleInBbox(geom([], [[45, 707, 555, 712]]), bbox)).toBe(true); // 5 pt
     expect(hasFullWidthRuleInBbox(geom([], [[45, 706, 555, 712]]), bbox)).toBe(true); // 6 pt, at the cap

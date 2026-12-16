@@ -374,6 +374,16 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
       });
     }
 
+    it('declines when the 5 pt bar is drawn with close-fill-stroke (`re b`), as with `re B`', async () => {
+      const { doc, tdRef } = await buildDoc({ content: `q\n0.5 0.5 0.5 rg\n45 707 510 5 re b\nQ\n${PROSE_CONTENT}` });
+      const { issue, reloaded } = await realFullWidthRuleIssue(doc);
+      expect(issue.fullWidthRuleInBbox).toBe(true);
+
+      const result = pdfStructureWriterService.retagMisdetectedTableAsProse(reloaded, issue);
+      expect(result.success).toBe(false);
+      expect(reloaded.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
+    });
+
     it('does not count a tall (30 pt) shaded band as a rule, so the prose retag still goes ahead', async () => {
       const { doc, tdRef } = await buildDoc({ content: `q\n0.9 0.9 0.9 rg\n45 680 510 30 re f\nQ\n${PROSE_CONTENT}` });
       const { issue, reloaded } = await realFullWidthRuleIssue(doc);
@@ -514,6 +524,44 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
       const validation = await pdfTableCellTreeValidator.validate({ pdfLibDoc: doc } as unknown as ParsedPDF);
       expect(validation.issues.filter((i) => i.code === 'TABLE-ROW-DISCONNECTED')).toHaveLength(0);
       expect(validation.issues.filter((i) => i.code === 'TABLE-CELL-DISCONNECTED')).toHaveLength(0);
+    });
+
+    describe('repointParentTreeEntries (direct)', () => {
+      const repoint = (doc: PDFDocument, entries: Array<{ mcid: number; structElementRef: PDFRef }>): void =>
+        pdfStructureWriterService['repointParentTreeEntries'](doc, 1, entries);
+      const pageArray = (doc: PDFDocument): PDFArray => {
+        const structRoot = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+        const parentTree = doc.context.lookup(structRoot.get(PDFName.of('ParentTree')) as PDFRef, PDFDict);
+        return (parentTree.get(PDFName.of('Nums')) as PDFArray).get(1) as PDFArray;
+      };
+
+      it('repoints an existing slot to the given element', async () => {
+        const { doc, siblingRef } = await buildDoc({ content: PROSE_CONTENT, mcids: [0, 1], withParentTree: true });
+        repoint(doc, [{ mcid: 1, structElementRef: siblingRef }]);
+        const arr = pageArray(doc);
+        expect((arr.get(1) as PDFRef).objectNumber).toBe(siblingRef.objectNumber);
+        expect(arr.size()).toBe(2);
+      });
+
+      it('leaves the page array unchanged for an out-of-range or negative MCID, still repointing the in-range one', async () => {
+        const { doc, tdRef, siblingRef } = await buildDoc({ content: PROSE_CONTENT, mcids: [0, 1], withParentTree: true });
+        repoint(doc, [
+          { mcid: 5, structElementRef: siblingRef },
+          { mcid: -1, structElementRef: siblingRef },
+          { mcid: 0, structElementRef: siblingRef },
+        ]);
+        const arr = pageArray(doc);
+        expect(arr.size()).toBe(2);
+        expect((arr.get(0) as PDFRef).objectNumber).toBe(siblingRef.objectNumber);
+        expect((arr.get(1) as PDFRef).objectNumber).toBe(tdRef.objectNumber);
+      });
+
+      it('does nothing, and builds no ParentTree, when the page has no ParentTree entry', async () => {
+        const { doc, siblingRef } = await buildDoc({ content: PROSE_CONTENT });
+        expect(() => repoint(doc, [{ mcid: 0, structElementRef: siblingRef }])).not.toThrow();
+        const structRoot = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+        expect(structRoot.get(PDFName.of('ParentTree'))).toBeUndefined();
+      });
     });
 
     it('repoints stale /ParentTree slots from the orphaned TD to the new Lbl/LBody elements after a per-item retag', async () => {
