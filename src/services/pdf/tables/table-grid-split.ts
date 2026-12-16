@@ -84,7 +84,7 @@ interface OpenSpan { mcid: number; start: number; level: number; atoms: Atom[]; 
  * page font resource name (no slash) to its widths, or null when unknown.
  */
 export function planGridSplit(content: string, plan: TableGridPlan, metricsFor: (font: string) => FontMetrics | null): GridSplitResult {
-  return walkSplit(content, plan.mcids, { plan, metricsFor });
+  return walkSplit(content, plan.mcids, { plan, metricsFor }, () => null);
 }
 
 /**
@@ -92,14 +92,19 @@ export function planGridSplit(content: string, plan: TableGridPlan, metricsFor: 
  * opened once), with `place` deciding every text-showing operator's cell.
  * Same walk and declines as planGridSplit; no font widths are needed.
  */
-export function planSequenceSplit(content: string, mcids: readonly number[], place: ShowPlacer): GridSplitResult {
-  return walkSplit(content, mcids, { place });
+export function planSequenceSplit(
+  content: string, mcids: readonly number[], place: ShowPlacer,
+  propertyMcid: (name: string) => number | null = () => null,
+): GridSplitResult {
+  return walkSplit(content, mcids, { place }, propertyMcid);
 }
 
 function walkSplit(
   content: string,
   mcids: readonly number[],
   mode: { plan: TableGridPlan; metricsFor: (font: string) => FontMetrics | null } | { place: ShowPlacer },
+  /** MCID a named property list (`/Tag /Name BDC`) carries, or null. */
+  propertyMcid: (name: string) => number | null,
 ): GridSplitResult {
   const targets = new Set(mcids);
   const geometry = 'plan' in mode ? mode : null;
@@ -218,6 +223,16 @@ function walkSplit(
             if (tokens[j].t === 'name' && tokens[j].v === '/MCID' && tokens[j + 1]?.t === 'n') mcid = parseInt(tokens[j + 1].v, 10);
           }
         }
+        if (mcid === null && !props && op === 'BDC') {
+          const nameTok = operands[operands.length - 1];
+          if (nameTok?.t === 'name') {
+            const name = nameTok.v.replace(/^\//, '').replace(/#([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+            mcid = propertyMcid(name);
+          }
+        }
+        // Cutting a sequence that already holds another MCID-bearing one
+        // would wrap that one in a new MCID (nesting); never split it.
+        if (open && mcid !== null) return fail(`the sequence holds another tagged (MCID ${mcid}) marked-content sequence`);
         mc.push({ mcid });
         if (open) {
           if (mc.length - 1 === open.level + 1) open.nested = { start: firstOperand, cells: new Set(), blank: true };

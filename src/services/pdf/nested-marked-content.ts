@@ -24,7 +24,7 @@
 
 import type { PDFDocument } from 'pdf-lib';
 import { decodePageContent } from './pdf-content-stream-io';
-import { markedContentOpenings, effectiveMcid } from './figure-content-tagger';
+import { walkMarkedContent, effectiveMcid } from './figure-content-tagger';
 import { pagePropertyMcids } from './table-content-tagger';
 
 export interface NestedMcidPage {
@@ -44,15 +44,18 @@ export function countNestedMcidSequences(
 ): { nestedCount: number; examples: Array<{ outer: number; inner: number }> } {
   let nestedCount = 0;
   const examples: Array<{ outer: number; inner: number }> = [];
-  for (const { opened, enclosing } of markedContentOpenings(content)) {
+  // Innermost MCID open at each level (or null): O(1) per operator, and
+  // nothing kept per opening, however deep or long the page's nesting is.
+  const innermost: Array<number | null> = [];
+  walkMarkedContent(content, opened => {
+    const outer = innermost.length > 0 ? innermost[innermost.length - 1] : null;
     const inner = effectiveMcid(opened, propertyMcid);
-    if (inner === null) continue;
-    let outer: number | null = null;
-    for (let k = enclosing.length - 1; k >= 0 && outer === null; k--) outer = effectiveMcid(enclosing[k], propertyMcid);
-    if (outer === null) continue;
-    nestedCount++;
-    if (examples.length < MAX_EXAMPLES) examples.push({ outer, inner });
-  }
+    if (inner !== null && outer !== null) {
+      nestedCount++;
+      if (examples.length < MAX_EXAMPLES) examples.push({ outer, inner });
+    }
+    innermost.push(inner ?? outer);
+  }, () => { innermost.pop(); });
   return { nestedCount, examples };
 }
 

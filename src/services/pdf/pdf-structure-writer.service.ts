@@ -36,7 +36,7 @@ import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
 import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
-import { nestedMcidDeclineError, emptyCellDeclineError } from './table-nested-mcid-decline';
+import { nestedMcidDeclineError, emptyCellDeclineError, tableRebuildDeclineError, TABLE_REBUILD_DECLINE_KIND, type TableManualReview } from './table-nested-mcid-decline';
 import { PdfReferenceIndex } from './pdf-reference-index';
 import { resolveTableRetagTarget, detectTableRetagPlan, type TableRetagTarget } from './table-prose-list-retag';
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
@@ -140,6 +140,8 @@ export interface FixResult {
    * resolve on its own -- this one needs a human.
    */
   declined?: boolean;
+  /** Which deliberate decline this is, when a caller must tell it apart without parsing `error` (TABLE_REBUILD_DECLINE_KIND). */
+  declineKind?: string;
   before: string;
   after: string;
   error?: string;
@@ -151,11 +153,7 @@ export interface FixResult {
   manualReview?: TableManualReview;
 }
 
-/** Cell text a table rebuild could not place: page, cell and a short sample of each run. */
-export interface TableManualReview {
-  reason: string;
-  runs: Array<{ page: number; row: number; column: number; sample: string }>;
-}
+export type { TableManualReview };
 
 /**
  * Prefix on every deliberate decline from the link fixers (fixUriLinkFromFragments,
@@ -176,6 +174,27 @@ interface SplitSequencesApplied {
   /** Per entry, the cells' unmatched runs whose nearest match lies in that left-over text. */
   leftoverRunsByEntry: Map<number, Array<{ row: number; column: number; sample: string }>>;
   restore: () => void;
+}
+
+/**
+ * A detected table's extent in native PDF space (bottom-left origin):
+ * the box around its cells' source text, from each item's text matrix
+ * (transform[4..5]) and width/height. Null when no cell has text.
+ */
+export function tableLayoutBBox(table: TableInfo): [number, number, number, number] | null {
+  let box: [number, number, number, number] | null = null;
+  for (const cell of table.cells) {
+    for (const it of cell.sourceItems ?? []) {
+      const x = it.transform?.[4];
+      const y = it.transform?.[5];
+      if (typeof x !== 'number' || typeof y !== 'number') continue;
+      const w = Math.max(0, it.position?.width ?? 0);
+      const h = Math.max(0, it.position?.height || it.font?.size || 0);
+      const b: [number, number, number, number] = [x, y, x + w, y + h];
+      box = box ? [Math.min(box[0], b[0]), Math.min(box[1], b[1]), Math.max(box[2], b[2]), Math.max(box[3], b[3])] : b;
+    }
+  }
+  return box && box.map(v => Math.round(v * 100) / 100) as [number, number, number, number];
 }
 
 export const isLinkFixDeclined = (reason: string | undefined): boolean =>
@@ -3574,6 +3593,7 @@ export class PdfStructureWriterService {
       const validEntries: ValidEntry[] = [];
       let doStacks: Map<number, OpenMarkedContent[]> | null = null;
       let pageProps: Map<string, number | null> | null = null;
+      let pageTreeArray: PDFArray | false | null = null;
       for (const img of pageImages) {
         // The `index` slot is the occurrence ordinal (0-based) of THIS
         // specific invocation among every same-named XObject invocation on
@@ -3610,8 +3630,25 @@ export class PdfStructureWriterService {
         doStacks ??= xObjectInvocationStacks(pageContent);
         pageProps ??= pagePropertyMcids(doc, pageNumber);
         const props = pageProps;
-        const enclosing = innermostMcid(doStacks.get(range.start) ?? markedContentStackAt(pageContent, range.start), name => props.get(name) ?? null);
+        const doStack = doStacks.get(range.start) ?? markedContentStackAt(pageContent, range.start);
+        const enclosing = innermostMcid(doStack, name => props.get(name) ?? null);
         if (enclosing) {
+          // An MCID found only through a named property list (D-24) counts as
+          // already tagged only if a structure element really owns it (its
+          // /ParentTree slot). An orphaned one is not a Figure, and wrapping
+          // it would still nest: decline (manual), so the alt-text suggestion
+          // fails honestly instead of closing as already tagged. (An inline
+          // /MCID keeps the existing Theme E skip unchanged.)
+          const namedOnly = innermostMcid(doStack) === null;
+          pageTreeArray ??= namedOnly ? (this.resolveParentTreePageArray(doc, pageNumber) ?? false) : null;
+          const slot = pageTreeArray && enclosing.mcid < pageTreeArray.size() ? pageTreeArray.get(enclosing.mcid) : undefined;
+          if (namedOnly && (!(slot instanceof PDFRef) || !this.ownsMcidOnPage(doc, slot, enclosing.mcid, pageRef))) {
+            results.push({
+              issueId: img.imageId, success: false, declined: true, before: 'orphaned marked content', after: 'unchanged',
+              error: `Figure declined (manual): "/${xObjectName} Do" on page ${pageNumber} is inside marked content (/${enclosing.tag} MCID ${enclosing.mcid}) that no structure element owns; a new Figure there would nest one MCID inside another, so tag it by hand`,
+            });
+            continue;
+          }
           results.push({
             issueId: img.imageId, success: true, skipped: true, before: 'already tagged',
             after: `unchanged: "/${xObjectName} Do" on page ${pageNumber} is already inside tagged content (/${enclosing.tag} MCID ${enclosing.mcid}) -- no second Figure MCID nested inside it`,
@@ -6438,6 +6475,44 @@ export class PdfStructureWriterService {
    * new leaf, matching this method's own established "locate, don't
    * restructure" scope.
    */
+  /**
+   * resolveParentTreeNumsArray's checks without its writes: runs it, then
+   * puts back every entry it added or changed (QC D-24 review). Throws what
+   * it throws.
+   */
+  private preflightParentTreeShape(doc: PDFDocument, pageNumber: number): void {
+    const page = doc.getPage(pageNumber - 1);
+    const structRoot = this.getStructTreeRoot(doc);
+    const treeBefore = structRoot?.get(PDFName.of('ParentTree'));
+    const treeDict = treeBefore ? doc.context.lookup(treeBefore) : undefined;
+    const numsBefore = treeDict instanceof PDFDict ? treeDict.get(PDFName.of('Nums')) : undefined;
+    const structParentsBefore = page.node.get(PDFName.of('StructParents'));
+    // The max-key leaf whose /Limits the resolver may widen for a new page key.
+    let limits: { arr: PDFArray; hi: PDFObject } | null = null;
+    if (treeDict instanceof PDFDict && treeDict.get(PDFName.of('Kids')) && structParentsBefore === undefined) {
+      try {
+        const { leaf } = this.findParentTreeMaxKeyAndLeaf(doc, treeDict);
+        const limitsRaw = leaf?.get(PDFName.of('Limits'));
+        const arr = limitsRaw instanceof PDFRef ? doc.context.lookup(limitsRaw) : limitsRaw;
+        if (arr instanceof PDFArray && arr.size() === 2) limits = { arr, hi: arr.get(1) };
+      } catch {
+        // The resolver below reports the malformed tree.
+      }
+    }
+    try {
+      this.resolveParentTreeNumsArray(doc, pageNumber);
+    } finally {
+      if (structRoot && treeBefore === undefined) {
+        const created = structRoot.get(PDFName.of('ParentTree'));
+        structRoot.delete(PDFName.of('ParentTree'));
+        if (created instanceof PDFRef) doc.context.delete(created);
+      }
+      if (treeDict instanceof PDFDict && numsBefore === undefined) treeDict.delete(PDFName.of('Nums'));
+      if (structParentsBefore === undefined) page.node.delete(PDFName.of('StructParents'));
+      if (limits) limits.arr.set(1, limits.hi);
+    }
+  }
+
   private resolveParentTreeNumsArray(doc: PDFDocument, pageNumber: number): { numsArr: PDFArray; pageKey: number } {
     const page = doc.getPage(pageNumber - 1);
 
@@ -6978,8 +7053,12 @@ export class PdfStructureWriterService {
       // this page's ONE combined content-stream mutation has committed,
       // remains a narrower accepted residual risk -- see this method's own
       // top-level doc comment).
+      // A dry run: whatever it had to create (a /ParentTree, the page's
+      // /StructParents, a /Nums, a widened /Limits) is undone at once, so a
+      // table declined further down leaves the document as it was. The real
+      // wiring happens in extendParentTree, after insertion.
       try {
-        this.resolveParentTreeNumsArray(doc, pageNumber);
+        this.preflightParentTreeShape(doc, pageNumber);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         for (const ve of validEntries) {
@@ -7008,7 +7087,10 @@ export class PdfStructureWriterService {
         for (const ve of validEntries) {
           const reason = reasons.get(ve.entryIndex);
           if (reason === undefined) continue;
-          results.push({ issueId: ve.e.issue.id, success: false, before, after: 'unchanged', error: errorOf(reason) });
+          results.push({
+            issueId: ve.e.issue.id, success: false, declined: true, declineKind: TABLE_REBUILD_DECLINE_KIND,
+            before, after: 'unchanged', error: errorOf(reason),
+          });
         }
         const kept = validEntries.filter(ve => !reasons.has(ve.entryIndex));
         validEntries.splice(0, validEntries.length, ...kept);
@@ -7043,7 +7125,10 @@ export class PdfStructureWriterService {
       try {
         for (;;) {
           planRequests(pageContent);
-          const attempt = this.splitMultiCellSequences(doc, pageNumber, pageContent, requests, cellPlans);
+          const attempt = this.splitMultiCellSequences(
+            doc, pageNumber, pageContent, requests, cellPlans,
+            new Map(validEntries.map(ve => [ve.entryIndex, ve.targetRef.objectNumber])),
+          );
           if (attempt.declined.size > 0) declineEntries(attempt.declined);
           split = attempt.applied;
           if (split) pageContent = split.content;
@@ -7088,13 +7173,43 @@ export class PdfStructureWriterService {
         return buildingEntries.has(entryIndex) && !enclosed.reuseById.has(r.id ?? '');
       });
 
+      // New MCIDs start at the page's real /ParentTree size (a floor, as
+      // buildFigureFromImage passes), so the one combined ParentTree commit
+      // below appends contiguously. If the content stream already uses an
+      // MCID at or past that size, no contiguous append exists: decline the
+      // page's tables (manual) before anything is changed, so the reuse and
+      // split edits are never left behind by a failed commit (QC D-24).
+      let parentTreePageSize = 0;
+      try {
+        parentTreePageSize = this.getPageParentTreeArraySize(doc, pageNumber);
+      } catch {
+        parentTreePageSize = 0;
+      }
+      if (requestsToInsert.length > 0) {
+        const props = pagePropertyMcids(doc, pageNumber);
+        const contentMax = markedContentOpenings(pageContent)
+          .map(o => effectiveMcid(o.opened, name => props.get(name) ?? null))
+          .reduce<number>((m, v) => (v !== null && v > m ? v : m), -1);
+        if (contentMax >= parentTreePageSize) {
+          if (split) { split.restore(); split = null; }
+          declineEntries(
+            new Map(validEntries.map(ve => [ve.entryIndex, `the page's content uses MCID ${contentMax}, past its ${parentTreePageSize}-entry /ParentTree array, so new MCIDs can't be appended in order`])),
+            tableRebuildDeclineError, 'ParentTree out of step',
+          );
+          continue;
+        }
+      }
+
       // Only NOW does the content stream get rewritten -- every entry
       // reaching this point already has a confirmed-resolvable anchor and
       // parent.
       let inserted: InsertedSpan[];
       try {
-        inserted = insertMarkedContentSpans(doc, pageNumber, requestsToInsert);
+        inserted = insertMarkedContentSpans(doc, pageNumber, requestsToInsert, 'Span', parentTreePageSize);
       } catch (err) {
+        // Nothing was inserted; undo the split too, so a failed table leaves
+        // the page as it was.
+        if (split) { split.restore(); split = null; }
         for (const ve of validEntries) {
           results.push({ issueId: ve.e.issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) });
         }
@@ -7133,7 +7248,14 @@ export class PdfStructureWriterService {
       for (const ve of validEntries) {
         const { entryIndex, e, targetRef, parentRaw } = ve;
         try {
-          const tableObj = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: parentRaw, Pg: pageRef });
+          // /A/BBox (Layout): the detected table's extent, from its cells'
+          // own text in native PDF space -- including text the rebuild could
+          // not place, so the TABLE-TEXT-OUTSIDE-CELLS audit check sees it.
+          const layoutBox = tableLayoutBBox(e.table);
+          const tableObj = doc.context.obj({
+            Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: parentRaw, Pg: pageRef,
+            ...(layoutBox && { A: doc.context.obj({ O: PDFName.of('Layout'), BBox: doc.context.obj(layoutBox), Placement: PDFName.of('Block') }) }),
+          });
           const tableRef = doc.context.register(tableObj as PDFDict);
           pageTableRefsByEntry.set(entryIndex, tableRef);
           this.insertIntoKidsAfter(doc, parentRaw, targetRef, tableRef);
@@ -7374,11 +7496,13 @@ export class PdfStructureWriterService {
     content: string,
     requests: readonly RangeInsertionRequest[],
     cells: ReadonlyArray<{ entryIndex: number; cell: TableCell; coverage: CellCoverageResult }>,
+    anchorByEntry: ReadonlyMap<number, number>,
   ): { declined: Map<number, string>; applied: SplitSequencesApplied | null } {
     const declined = new Map<number, string>();
     const pageRef = doc.getPage(pageNumber - 1).ref;
     type Item = { entryIndex: number; cell: GridCell; key: string; range: { start: number; end: number } };
-    const enclosures = rangeEnclosures(doc, pageNumber, content, requests.map(r => r.range));
+    const props = pagePropertyMcids(doc, pageNumber);
+    const enclosures = rangeEnclosures(doc, pageNumber, content, requests.map(r => r.range), props);
     const byMcid = new Map<number, Item[]>();
     requests.forEach((req, i) => {
       const enc = enclosures[i];
@@ -7398,7 +7522,6 @@ export class PdfStructureWriterService {
     });
     if (candidates.length === 0) return { declined, applied: null };
 
-    const props = pagePropertyMcids(doc, pageNumber);
     const openings = markedContentOpenings(content)
       .map(o => effectiveMcid(o.opened, name => props.get(name) ?? null))
       .filter((m): m is number => m !== null);
@@ -7472,12 +7595,19 @@ export class PdfStructureWriterService {
         if (cut < lastEnd) return { error: 'a cell\'s text starts before the previous cell\'s text ends' };
         return { cell: holder.cell, start: cut };
       };
-      const result = planSequenceSplit(content, [m], place);
+      const result = planSequenceSplit(content, [m], place, name => props.get(name) ?? null);
       if (!result.ok) { declineAll(`the marked content of MCID ${m} cannot be split per cell: ${result.error}`); continue; }
       const sp = result.spans[0];
       const head = /^\/([^\s/<>[\]()%]+)\s*<<\s*\/MCID\s+(\d+)\s*>>\s*BDC/.exec(content.slice(sp.start, sp.start + 200));
       if (!head || Number(head[2]) !== m) {
         declineAll(`the marked content of MCID ${m} cannot be split per cell: its opening carries more than an inline /MCID`);
+        continue;
+      }
+      // Left-over pieces stay with the old owner; if that owner is a table's
+      // own anchor element, the rebuild retires it and the pieces would have
+      // no reachable owner. Decline instead.
+      if (leftovers > 0 && entries.some(e => anchorByEntry.get(e) === slot.objectNumber)) {
+        declineAll(`the marked content of MCID ${m} holds text outside the cells and is owned by the table element the rebuild replaces, so that text would be left without an owner`);
         continue;
       }
       const keyOf = (c: GridCell): string => `${c[0]}:${c[1]}`;
@@ -7628,7 +7758,8 @@ export class PdfStructureWriterService {
     };
     type Enclosed = { id: string; entryIndex: number; cellKey: string; range: { start: number; end: number } };
 
-    const enclosures = rangeEnclosures(doc, pageNumber, content, requests.map(r => r.range));
+    const props = pagePropertyMcids(doc, pageNumber);
+    const enclosures = rangeEnclosures(doc, pageNumber, content, requests.map(r => r.range), props);
     const byMcid = new Map<number, Enclosed[]>();
     requests.forEach((req, i) => {
       const enc = enclosures[i];
@@ -7653,7 +7784,6 @@ export class PdfStructureWriterService {
     });
     if (byMcid.size === 0) return { declined, reuseById: new Map(), ownerEdits: [], pageArray: null };
 
-    const props = pagePropertyMcids(doc, pageNumber);
     const openings = markedContentOpenings(content)
       .map(o => ({ offset: o.offset, mcid: effectiveMcid(o.opened, name => props.get(name) ?? null) }))
       .filter((o): o is { offset: number; mcid: number } => o.mcid !== null);
@@ -7765,6 +7895,9 @@ export class PdfStructureWriterService {
     const resolved = entry instanceof PDFRef ? doc.context.lookup(entry) : entry;
     if (resolved instanceof PDFNumber) return resolved.asNumber() === mcid && onPage(owner.get(PDFName.of('Pg')));
     if (resolved instanceof PDFDict && resolved.get(PDFName.of('S')) === undefined) {
+      // An MCR with /Stm names content in a Form XObject, not the page's own
+      // content stream: never the page MCID, whatever its number.
+      if (resolved.get(PDFName.of('Stm')) !== undefined) return false;
       const m = resolved.get(PDFName.of('MCID'));
       return m instanceof PDFNumber && m.asNumber() === mcid && onPage(resolved.get(PDFName.of('Pg')) ?? owner.get(PDFName.of('Pg')));
     }
@@ -7796,7 +7929,26 @@ export class PdfStructureWriterService {
     if (edit.remaining.length === 0) owner.delete(PDFName.of('K'));
     else owner.set(PDFName.of('K'), edit.remaining.length === 1 ? edit.remaining[0] : doc.context.obj(edit.remaining));
     if (edit.remove) {
-      this.deleteElement(doc, edit.ref);
+      // Unlink from the parent whatever its /K shape (inline array, indirect
+      // array or a single ref), and clear the role only once no parent
+      // reference is left, so nothing points at a non-structure dictionary.
+      const parentRaw = owner.get(PDFName.of('P'));
+      const parent = parentRaw instanceof PDFRef ? doc.context.lookup(parentRaw) : undefined;
+      if (parent instanceof PDFDict) {
+        const kRaw = parent.get(PDFName.of('K'));
+        const kResolved = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+        const isOwner = (o: PDFObject): boolean => o instanceof PDFRef && o.objectNumber === edit.ref.objectNumber;
+        if (kResolved instanceof PDFArray) {
+          const kept = kResolved.asArray().filter(o => !isOwner(o));
+          if (kept.length === 0) parent.delete(PDFName.of('K'));
+          else parent.set(PDFName.of('K'), doc.context.obj(kept));
+        } else if (kRaw && isOwner(kRaw)) {
+          parent.delete(PDFName.of('K'));
+        }
+      }
+      if (this.parentKidsReferenceCount(doc, edit.ref) > 0) return;
+      owner.delete(PDFName.of('K'));
+      owner.delete(PDFName.of('P'));
       owner.delete(PDFName.of('S'));
     }
   }
@@ -7824,9 +7976,18 @@ export class PdfStructureWriterService {
       cursor = Math.max(cursor, r.end);
     }
     if (span.end > cursor) pieces.push(content.slice(cursor, span.end));
-    const rest = pieces.join('\n').replace(/\b(BDC|BMC|EMC)\b/g, ' ');
-    const probeMcid = 2147483647;
-    return extractMcidText(`/Span <</MCID ${probeMcid}>> BDC\n${rest}\nEMC`, probeMcid).trim().length > 0;
+    // Every text-show operator (Tj, TJ, ' and ") counts, from the same
+    // tokenizer the splitter uses; only byte-32 spaces are blank.
+    let operands: Array<{ t: string; v: string }> = [];
+    for (const tk of tokenize(pieces.join('\n'))) {
+      if (tk.t !== 'op') { operands.push(tk); continue; }
+      if (tk.v === 'Tj' || tk.v === 'TJ' || tk.v === "'" || tk.v === '"') {
+        const strings = operands.filter(o => o.t === 's' || o.t === 'h').map(o => o.v);
+        if (strings.some(v => decodePdfStringLiteralBytes(v).some(b => b.byte !== 32))) return true;
+      }
+      operands = [];
+    }
+    return false;
   }
 
   /**

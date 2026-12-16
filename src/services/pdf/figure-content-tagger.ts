@@ -88,12 +88,56 @@ interface ScanHooks {
   onDo?: (nameOffset: number, stack: OpenMarkedContent[]) => void;
   /**
    * Called for every BDC/BMC, with the offset of the operator token, the
-   * sequence it opens, and the stack already open around it (outermost first).
+   * sequence it opens, and the stack already open around it (outermost
+   * first). The stack is the scanner's live one: read it, never keep it.
    */
   onOpen?: (operatorOffset: number, opened: OpenMarkedContent, enclosing: readonly OpenMarkedContent[]) => void;
+  /** Called for every EMC that closes an open sequence. */
+  onClose?: () => void;
   /** Offsets, ascending, at which to snapshot the stack (see markedContentStacksAt). */
   offsets?: readonly number[];
   onOffset?: (offset: number, stack: OpenMarkedContent[]) => void;
+}
+
+/** A PDF name's text with its #xx escapes decoded (`M#43F` -> `MCF`). */
+export function decodePdfNameEscapes(name: string): string {
+  return name.replace(/#([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+/**
+ * The integer value of the property dictionary's own top-level /MCID key, or
+ * null. Text inside strings and nested dictionaries/arrays is skipped, so a
+ * "/MCID 7" inside an /Alt or /ActualText string doesn't count.
+ */
+function topLevelMcid(dict: string): number | null {
+  let depth = 0;
+  let i = 0;
+  while (i < dict.length) {
+    const ch = dict[i];
+    if (ch === '(') {
+      let d = 0;
+      while (i < dict.length) {
+        const c = dict[i];
+        if (c === '\\') { i += 2; continue; }
+        if (c === '(') d++;
+        else if (c === ')' && --d === 0) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (dict.startsWith('<<', i)) { depth++; i += 2; continue; }
+    if (dict.startsWith('>>', i)) { depth--; i += 2; continue; }
+    if (ch === '<') { const close = dict.indexOf('>', i); i = close < 0 ? dict.length : close + 1; continue; }
+    if (ch === '[') { depth++; i++; continue; }
+    if (ch === ']') { depth--; i++; continue; }
+    // A key exactly "/MCID" (the next character ends the name).
+    if (depth === 1 && dict.startsWith('/MCID', i) && /[\s/<>[\]()%{}]/.test(dict[i + 5] ?? ' ')) {
+      const m = /^\/MCID\s+(\d+)(?![\d.])/.exec(dict.slice(i));
+      return m ? Number(m[1]) : null;
+    }
+    i++;
+  }
+  return null;
 }
 
 const PDF_DELIMITERS = new Set(['(', ')', '<', '>', '[', ']', '{', '}', '/', '%']);
@@ -129,7 +173,7 @@ function scanMarkedContent(
   end: number,
   hooks: ScanHooks = {},
 ): OpenMarkedContent[] {
-  const { onDo, onOpen, offsets = [], onOffset } = hooks;
+  const { onDo, onOpen, onClose, offsets = [], onOffset } = hooks;
   const stack: OpenMarkedContent[] = [];
   const operands: string[] = [];
   let lastOperandStart = -1;
@@ -202,16 +246,17 @@ function scanMarkedContent(
     }
     if (token === 'BMC') {
       const opened: OpenMarkedContent = { tag: (operands[operands.length - 1] ?? '').replace(/^\//, ''), mcid: null };
-      onOpen?.(start, opened, stack.slice());
+      onOpen?.(start, opened, stack);
       stack.push(opened);
     } else if (token === 'BDC') {
       const props = operands[operands.length - 1] ?? '';
-      const mcid = props.startsWith('<<') ? /\/MCID\s+(\d+)/.exec(props) : null;
-      const opened: OpenMarkedContent = { tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: mcid ? Number(mcid[1]) : null };
-      if (props.startsWith('/')) opened.property = props.slice(1);
-      onOpen?.(start, opened, stack.slice());
+      const opened: OpenMarkedContent = { tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: props.startsWith('<<') ? topLevelMcid(props) : null };
+      // Decoded (#xx escapes), the same spelling the page's /Properties keys use.
+      if (props.startsWith('/')) opened.property = decodePdfNameEscapes(props.slice(1));
+      onOpen?.(start, opened, stack);
       stack.push(opened);
     } else if (token === 'EMC') {
+      if (stack.length > 0) onClose?.();
       stack.pop();
     } else if (token === 'Do') {
       if (onDo && operands.length > 0 && operands[operands.length - 1].startsWith('/')) {
@@ -255,13 +300,25 @@ export function markedContentStacksAt(content: string, offsets: readonly number[
 
 /**
  * Every marked-content sequence opened on the page, in content order: the
- * offset of its BDC/BMC operator, the sequence, and the stack already open
- * around it (outermost first). One pass.
+ * offset of its BDC/BMC operator and the sequence. One pass.
  */
-export function markedContentOpenings(content: string): Array<{ offset: number; opened: OpenMarkedContent; enclosing: OpenMarkedContent[] }> {
-  const out: Array<{ offset: number; opened: OpenMarkedContent; enclosing: OpenMarkedContent[] }> = [];
-  scanMarkedContent(content, content.length, { onOpen: (offset, opened, enclosing) => out.push({ offset, opened, enclosing: [...enclosing] }) });
+export function markedContentOpenings(content: string): Array<{ offset: number; opened: OpenMarkedContent }> {
+  const out: Array<{ offset: number; opened: OpenMarkedContent }> = [];
+  scanMarkedContent(content, content.length, { onOpen: (offset, opened) => out.push({ offset, opened }) });
   return out;
+}
+
+/**
+ * One streaming pass over the page's marked content: `onOpen` for every
+ * opening (with the live enclosing stack, never to be kept) and `onClose`
+ * for every EMC that closes one. Nothing is retained per opening.
+ */
+export function walkMarkedContent(
+  content: string,
+  onOpen: (opened: OpenMarkedContent, enclosing: readonly OpenMarkedContent[]) => void,
+  onClose: () => void,
+): void {
+  scanMarkedContent(content, content.length, { onOpen: (_offset, opened, enclosing) => onOpen(opened, enclosing), onClose });
 }
 
 /**

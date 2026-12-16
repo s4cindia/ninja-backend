@@ -514,6 +514,15 @@ describe('deterministic link fixes (no value)', () => {
     expect(resolveSuggestionStatus(existing, { suggestionType: 'link-annot-placement-fix', value: undefined }, FP_L, 'apply-to-pdf').status).toBe('pending');
   });
 
+  it.each(['table-from-layout-fix', 'table-struct-grid-fix'])('keeps a %s manual decline terminal on re-analysis while the finding is unchanged (QC D-24)', (type) => {
+    const existing = { status: NOT_APPLICABLE_STATUS, suggestionType: type, value: null, issueFingerprint: FP_L };
+    const r = resolveSuggestionStatus(existing, { suggestionType: type, value: undefined }, FP_L, 'apply-to-pdf');
+    expect(r.status).toBe(NOT_APPLICABLE_STATUS);
+    // A changed finding is actionable again; a failed attempt still resets.
+    expect(resolveSuggestionStatus(existing, { suggestionType: type, value: undefined }, 'fp-other', 'apply-to-pdf').status).toBe('pending');
+    expect(resolveSuggestionStatus({ ...existing, status: 'failed' }, { suggestionType: type, value: undefined }, FP_L, 'apply-to-pdf').status).toBe('pending');
+  });
+
   it('other value-less types still reset', () => {
     const existing = { status: 'failed', suggestionType: 'heading-fix', value: null, issueFingerprint: FP_L };
     expect(resolveSuggestionStatus(existing, { suggestionType: 'heading-fix', value: undefined }, FP_L, 'apply-to-pdf').status).toBe('pending');

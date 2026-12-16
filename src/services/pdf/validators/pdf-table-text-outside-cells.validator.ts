@@ -18,7 +18,7 @@ import { logger } from '../../../lib/logger';
 export const TABLE_TEXT_OUTSIDE_CELLS_CODE = 'TABLE-TEXT-OUTSIDE-CELLS';
 const MAX_SAMPLES_IN_MESSAGE = 8;
 
-interface PdfjsTextItem { str?: string; transform?: number[]; width?: number; height?: number; type?: string; id?: string }
+interface PdfjsTextItem { str?: string; transform?: number[]; width?: number; height?: number; type?: string; id?: string; tag?: string }
 
 /** Positioned text runs of one page with their innermost MCID. */
 export async function readPageTextRuns(pdfjsDoc: pdfjsLib.PDFDocumentProxy, pageNumber: number): Promise<PageTextRun[]> {
@@ -26,20 +26,25 @@ export async function readPageTextRuns(pdfjsDoc: pdfjsLib.PDFDocumentProxy, page
   try {
     const content = await page.getTextContent({ includeMarkedContent: true });
     const runs: PageTextRun[] = [];
-    const stack: Array<number | null> = [];
+    const stack: Array<{ mcid: number | null; artifact: boolean }> = [];
+    let artifactDepth = 0;
     for (const it of content.items as PdfjsTextItem[]) {
       if (it.type === 'beginMarkedContentProps' || it.type === 'beginMarkedContent') {
         const m = it.id ? /_mc(\d+)$/.exec(it.id) : null;
-        stack.push(m ? Number(m[1]) : null);
+        const artifact = it.tag === 'Artifact';
+        if (artifact) artifactDepth++;
+        stack.push({ mcid: m ? Number(m[1]) : null, artifact });
         continue;
       }
-      if (it.type === 'endMarkedContent') { stack.pop(); continue; }
+      if (it.type === 'endMarkedContent') { if (stack.pop()?.artifact) artifactDepth--; continue; }
+      // Text inside an Artifact sequence is not real content, whatever encloses it.
+      if (artifactDepth > 0) continue;
       if (!it.str || !it.transform) continue;
       const [a, b, c, d, e, f] = it.transform;
       if (Math.abs(b) > 0.01 || Math.abs(c) > 0.01) continue; // rotated text: no reliable box
       const h = Math.hypot(c, d) || Math.hypot(a, b);
       let mcid: number | null = null;
-      for (let k = stack.length - 1; k >= 0; k--) if (stack[k] !== null) { mcid = stack[k]; break; }
+      for (let k = stack.length - 1; k >= 0; k--) if (stack[k].mcid !== null) { mcid = stack[k].mcid; break; }
       runs.push({ text: it.str, x0: e, y0: f, x1: e + (it.width ?? 0), y1: f + h, mcid });
     }
     return runs;
@@ -64,7 +69,7 @@ class PdfTableTextOutsideCellsValidator {
         severity: 'moderate',
         code: TABLE_TEXT_OUTSIDE_CELLS_CODE,
         message:
-          `A table on page ${pages.join(', ')} has ${f.runs.length} text run(s) inside its area that belong to a structure ` +
+          `A table (${f.elementId}) on page ${pages.join(', ')} has ${f.runs.length} text run(s) inside its area that belong to a structure ` +
           `element outside the table: ${samples}${f.runs.length > MAX_SAMPLES_IN_MESSAGE ? ', ...' : ''}. Assistive technology ` +
           `reads them outside the table, so the cells they belong to read incomplete. When the outside text is the rest of a ` +
           `sentence, the table's area may have absorbed body text, so check the table's extent.`,

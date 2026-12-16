@@ -13,7 +13,7 @@
  * insertIntoKidsAfter correctly avoided dumping the new Table at the very
  * end of the whole document's reading order).
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, StandardFonts } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { decodePageContent, pageContentMcids } from '../../../../src/services/pdf/pdf-content-stream-io';
@@ -627,28 +627,51 @@ describe('PdfStructureWriterService.buildTableFromLayout', () => {
    * no existing MCIDs), forcing extendParentTree's own contiguity check to
    * reject the final commit.
    */
-  it('never throws uncaught, and flips an already-reported success back to failure, when the final ParentTree commit rejects a contiguity mismatch the shape preflight cannot see', async () => {
-    const { doc, parentRef } = await buildDocWithTrivialBoxAndSiblings([{ text: 'X', x: 50, y: 500 }]);
-
+  /** A /ParentTree whose page-0 array already holds one slot, while the content stream has no MCID markers. */
+  const withStaleSlot = (doc: PDFDocument): PDFArray => {
     const structRootRef = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
     const structRoot = doc.context.lookup(structRootRef) as PDFDict;
-    // A valid array-shaped /ParentTree (passes resolveParentTreeNumsArray's
-    // preflight) whose page-0 entry already has 2 entries -- but the
-    // content stream itself has no <<MCID n>> markers at all, so
-    // insertMarkedContentSpans will allocate starting at MCID 0, not 2,
-    // guaranteeing extendParentTree's contiguity check rejects the commit.
     const staleEntryArray = doc.context.obj([doc.context.register(doc.context.obj({ S: PDFName.of('Span') }))]);
     const numsArr = doc.context.obj([PDFNumber.of(0), staleEntryArray]);
-    const parentTreeRef = doc.context.register(doc.context.obj({ Nums: numsArr }));
-    structRoot.set(PDFName.of('ParentTree'), parentTreeRef);
+    structRoot.set(PDFName.of('ParentTree'), doc.context.register(doc.context.obj({ Nums: numsArr })));
+    return staleEntryArray;
+  };
+
+  it('numbers new MCIDs past the page\'s existing /ParentTree slots, so the commit stays contiguous (QC D-24)', async () => {
+    // Before the floor, insertMarkedContentSpans started at MCID 0 here (the
+    // content has no MCID markers) and the final commit then failed its
+    // contiguity check against the one existing slot.
+    const { doc } = await buildDocWithTrivialBoxAndSiblings([{ text: 'X', x: 50, y: 500 }]);
+    const slots = withStaleSlot(doc);
+    const staleSlot = slots.get(0);
+    const cells: TableCell[] = [cell(0, 0, [buildItem(50, 500, 'X')])];
+    const table = tableInfo({ id: 'table_p1_0', pageNumber: 1, cells, rowCount: 1, columnCount: 1 });
+    const [r] = pdfStructureWriterService.buildTableFromLayout(doc, [{ issue: issueFor('table_p1_0'), table }]);
+    expect(r.success).toBe(true);
+    expect([...pageContentMcids(doc, 1)!]).toEqual([1]);
+    expect(slots.size()).toBe(2);
+    expect(slots.get(0)).toBe(staleSlot);
+  });
+
+  it('never throws uncaught, and flips an already-reported success back to failure, when the final ParentTree commit rejects what the shape preflight cannot see', async () => {
+    const { doc, parentRef } = await buildDocWithTrivialBoxAndSiblings([{ text: 'X', x: 50, y: 500 }]);
+    withStaleSlot(doc);
+    // The commit's own checks (e.g. contiguity) can still reject after
+    // insertion; force that rejection directly.
+    const commit = vi.spyOn(pdfStructureWriterService as unknown as { extendParentTree: (...a: unknown[]) => void }, 'extendParentTree')
+      .mockImplementationOnce(() => { throw new Error('extendParentTree: MCIDs must be appended contiguously'); });
 
     const cells: TableCell[] = [cell(0, 0, [buildItem(50, 500, 'X')])];
     const table = tableInfo({ id: 'table_p1_0', pageNumber: 1, cells, rowCount: 1, columnCount: 1 });
 
     let results: ReturnType<typeof pdfStructureWriterService.buildTableFromLayout> | undefined;
-    expect(() => {
-      results = pdfStructureWriterService.buildTableFromLayout(doc, [{ issue: issueFor('table_p1_0'), table }]);
-    }).not.toThrow();
+    try {
+      expect(() => {
+        results = pdfStructureWriterService.buildTableFromLayout(doc, [{ issue: issueFor('table_p1_0'), table }]);
+      }).not.toThrow();
+    } finally {
+      commit.mockRestore();
+    }
 
     expect(results).toBeDefined();
     expect(results![0].success).toBe(false);

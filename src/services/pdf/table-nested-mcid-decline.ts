@@ -12,6 +12,22 @@
  */
 export const NESTED_MCID_DECLINE_PREFIX = 'Table rebuild declined (manual):';
 
+/** FixResult.declineKind on every decline above: the typed signal the apply paths check first. */
+export const TABLE_REBUILD_DECLINE_KIND = 'table-rebuild-manual';
+
+/** Cell text a table rebuild could not place: page, cell and a short sample of each run. */
+export interface TableManualReview {
+  reason: string;
+  runs: Array<{ page: number; row: number; column: number; sample: string }>;
+}
+
+/** The manual-review instruction stored on the suggestion (its guidance). */
+export const formatTableManualReview = (review: TableManualReview): string =>
+  `Manual review: ${review.reason}.` +
+  (review.runs.length > 0
+    ? ` Runs: ${review.runs.map(r => `"${r.sample}" (page ${r.page}, row ${r.row + 1}, column ${r.column + 1})`).join('; ')}.`
+    : '');
+
 /** The decline's error text, with the specific reason. */
 export const nestedMcidDeclineError = (reason: string): string =>
   `${NESTED_MCID_DECLINE_PREFIX} ${reason}. Building this table would nest marked content (one MCID inside another), so the page is left unchanged for it; tag its rows and cells by hand`;
@@ -24,10 +40,14 @@ export const nestedMcidDeclineError = (reason: string): string =>
 export const emptyCellDeclineError = (reason: string): string =>
   `${NESTED_MCID_DECLINE_PREFIX} ${reason}. Building it would leave that text outside the table, so the page is left unchanged for it; tag its rows and cells by hand`;
 
+/** The same deliberate decline for any other reason the page can't be rebuilt safely. */
+export const tableRebuildDeclineError = (reason: string): string =>
+  `${NESTED_MCID_DECLINE_PREFIX} ${reason}, so the page is left unchanged for it; tag its rows and cells by hand`;
+
 /**
  * True for the declines above. Not a failure: both apply paths end the
  * suggestion not-applicable with this reason (manual), never count it toward
  * the retry cap or mark it failed.
  */
-export const isNestedMcidDecline = (reason: string | undefined): boolean =>
-  reason?.startsWith(NESTED_MCID_DECLINE_PREFIX) ?? false;
+export const isNestedMcidDecline = (reason: string | undefined, declineKind?: string): boolean =>
+  declineKind === TABLE_REBUILD_DECLINE_KIND || (reason?.startsWith(NESTED_MCID_DECLINE_PREFIX) ?? false);

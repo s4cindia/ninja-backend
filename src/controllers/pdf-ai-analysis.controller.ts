@@ -18,7 +18,7 @@ import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
 import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined } from '../services/pdf/pdf-structure-writer.service';
 import { isNoDataCellsDecline } from '../services/pdf/table-header-decline';
-import { isNestedMcidDecline } from '../services/pdf/table-nested-mcid-decline';
+import { isNestedMcidDecline, formatTableManualReview, type TableManualReview } from '../services/pdf/table-nested-mcid-decline';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
 import { pdfContrastWriterService, resolveColorContrastTargets } from '../services/pdf/pdf-contrast-writer.service';
 import { pdfReauditService } from '../services/pdf/pdf-reaudit.service';
@@ -510,6 +510,10 @@ export class PdfAiAnalysisController {
 
       // Apply modification based on suggestionType
       let modification;
+      // QC D-24: a table rebuild's typed decline kind and, on success, the
+      // cell text it left outside the table for manual review.
+      let tableDeclineKind: string | undefined;
+      let tableManualReview: TableManualReview | undefined;
       // QC Theme E, item 7: set when ensureFigureForImages skipped this image
       // because it is already inside tagged content -- a no-op, answered
       // below: the row goes terminal not-applicable, with no PDF save and no failure.
@@ -584,6 +588,8 @@ export class PdfAiAnalysisController {
             const results = pdfStructureWriterService.buildTableFromLayout(doc, [{ issue: originalIssue, table }]);
             const r = results[0];
             modification = { success: r.success, description: r.after, error: r.error };
+            tableDeclineKind = r.declineKind;
+            tableManualReview = r.manualReview;
           }
         } finally {
           if (parsedForTable?.parsedPdf) {
@@ -908,7 +914,7 @@ export class PdfAiAnalysisController {
         return;
       }
 
-      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error))) {
+      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error, tableDeclineKind))) {
         // setAltText/setLinkAltText correctly declined (a real, non-generic
         // existing alt/link-description was found and the guard refused to
         // silently replace it), OR font-tounicode-extend-fix genuinely had no
@@ -983,6 +989,11 @@ export class PdfAiAnalysisController {
           status: 'applied',
           appliedAt: new Date(),
           ...(manualReviewCompleted && { manualReviewCompletedAt: new Date() }),
+          // QC D-24: a rebuilt table whose cell text was partly left outside
+          // it is applied but still needs a person to move that text.
+          ...(tableManualReview && {
+            requiresManualReview: true, manualReviewCompletedAt: null, guidance: formatTableManualReview(tableManualReview),
+          }),
           updatedAt: new Date(),
         },
       });

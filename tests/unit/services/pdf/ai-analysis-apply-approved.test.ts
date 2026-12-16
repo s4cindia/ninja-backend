@@ -198,7 +198,60 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     expect(prisma.aiAnalysis.update).not.toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ status: 'failed' }),
     }));
+    // A round whose only fix declined (manual) is a completed no-op, not a failed round.
+    expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'apply_fixes', status: 'completed', appliedCount: 0, failedCount: 0,
+    }));
     recordFailure.mockRestore();
+  });
+
+  describe('table rebuild outcome (QC D-24)', () => {
+    const setUp = async () => {
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        ...jobRow,
+        output: { ...jobRow.output, auditReport: { issues: [
+          { id: 'layout-1', code: 'MATTERHORN-15-001', element: 'table_p1_0', pageNumber: 1 },
+        ] } },
+      } as any);
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'layout-1', suggestionType: 'table-from-layout-fix', value: null, applyMode: 'apply-to-pdf', failedAttempts: 0 },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      const { pdfComprehensiveParserService } = await import('../../../../src/services/pdf/pdf-comprehensive-parser.service');
+      vi.mocked(pdfComprehensiveParserService.parseBuffer).mockResolvedValue({
+        pages: [{ tables: [{ id: 'table_p1_0', pageNumber: 1, cells: [] }] }],
+        parsedPdf: undefined,
+      } as any);
+    };
+
+    it('recognises the typed decline kind even when the message is reworded: not-applicable, never failed', async () => {
+      await setUp();
+      vi.mocked(pdfStructureWriterService.buildTableFromLayout).mockReturnValueOnce([
+        { issueId: 'layout-1', success: false, declined: true, declineKind: 'table-rebuild-manual', before: 'x', after: 'unchanged', error: 'reworded decline text' },
+      ]);
+      const recordFailure = vi.spyOn(aiAnalysisService, 'recordApplyFailure');
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+      expect(result.failed).toBe(0);
+      expect(recordFailure).not.toHaveBeenCalled();
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: 'reworded decline text' }),
+      }));
+      recordFailure.mockRestore();
+    });
+
+    it('stores a built table\'s manual-review list: applied, requiresManualReview, guidance with the runs', async () => {
+      await setUp();
+      vi.mocked(pdfStructureWriterService.buildTableFromLayout).mockReturnValueOnce([
+        { issueId: 'layout-1', success: true, before: 'x', after: 'Built Table', manualReview: { reason: '1 text run(s) of this table could not be placed in a cell and stay with their original element outside the table; move them into the right cells', runs: [{ page: 1, row: 2, column: 1, sample: 'kg' }] } },
+      ]);
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+      expect(result.applied).toBe(1);
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'layout-1' } },
+        data: expect.objectContaining({ status: 'applied', requiresManualReview: true, manualReviewCompletedAt: null, guidance: 'Manual review: 1 text run(s) of this table could not be placed in a cell and stay with their original element outside the table; move them into the right cells. Runs: "kg" (page 1, row 3, column 2).' }),
+      }));
+    });
   });
 
   it('applies a stored automatic link fix only while its tenant switch is still on', async () => {

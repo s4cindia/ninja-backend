@@ -8,12 +8,15 @@ import { tableStructElementId } from '../../../../src/services/pdf/table-struct-
  * y 500-514), plus elements outside the table, each owning one MCID:
  * extra roles given per test. Runs are given directly (as pdfjs would read them).
  */
-async function buildDoc(outsideRoles: string[], opts: { captionInsideTable?: boolean } = {}) {
+async function buildDoc(outsideRoles: string[], opts: { captionInsideTable?: boolean; layoutBBox?: number[] } = {}) {
   const doc = await PDFDocument.create();
   const page = doc.addPage([500, 600]);
   const reg = (o: Record<string, unknown>) => doc.context.register(doc.context.obj(o as never));
   const docElem = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('Document') });
-  const table = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: docElem, Pg: page.ref });
+  const table = reg({
+    Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: docElem, Pg: page.ref,
+    ...(opts.layoutBBox && { A: { O: PDFName.of('Layout'), BBox: opts.layoutBBox } }),
+  });
   const tr = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('TR'), P: table });
   const td0 = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('TD'), P: tr, Pg: page.ref, K: PDFNumber.of(0) });
   const td1 = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('TD'), P: tr, Pg: page.ref, K: PDFNumber.of(1) });
@@ -73,6 +76,39 @@ describe('table text outside cells (QC D-24)', () => {
       run('Running head', 50, 590, 120, 5), // top band (and outside the area)
     ]]]);
     expect(findTableTextOutsideCells(doc, runs)).toEqual([]);
+  });
+
+  it('widens the area to the table\'s Layout /BBox: a stray run below the matched text is flagged only with it', async () => {
+    const stray = run('kg', 50, 480, 14, 2); // below the matched text's box (y 500-514)
+    const without = await buildDoc(['P']);
+    expect(findTableTextOutsideCells(without.doc, new Map([[1, [...cellRuns, stray]]]))).toEqual([]);
+    const withBox = await buildDoc(['P'], { layoutBBox: [50, 470, 300, 514] });
+    expect(findTableTextOutsideCells(withBox.doc, new Map([[1, [...cellRuns, stray]]]))).toEqual([
+      { tableRef: withBox.table, elementId: tableStructElementId(withBox.table), runs: [{ page: 1, sample: 'kg' }] },
+    ]);
+  });
+
+  it('keeps the exclusions inside the Layout /BBox: a caption there is not flagged', async () => {
+    const { doc } = await buildDoc(['Caption'], { layoutBBox: [50, 470, 300, 514] });
+    expect(findTableTextOutsideCells(doc, new Map([[1, [...cellRuns, run('Rates by year', 60, 480, 100, 2)]]]))).toEqual([]);
+  });
+
+  it('walks a /ParentTree whose /Kids repeat and cycle without blowing up, and still flags', async () => {
+    const { doc, table } = await buildDoc(['P']);
+    const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+    const treeRef = root.get(PDFName.of('ParentTree')) as PDFRef;
+    const leaf = doc.context.lookup(treeRef) as PDFDict;
+    const leafRef = doc.context.register(doc.context.obj({ Nums: leaf.get(PDFName.of('Nums')), Limits: [0, 0] } as never));
+    // A root whose /Kids name the leaf 40 times, plus the root itself (a cycle).
+    const kidsRoot = doc.context.obj({} as never) as PDFDict;
+    const kidsRootRef = doc.context.register(kidsRoot);
+    kidsRoot.set(PDFName.of('Kids'), doc.context.obj([...Array.from({ length: 40 }, () => leafRef), kidsRootRef]));
+    root.set(PDFName.of('ParentTree'), kidsRootRef);
+    const t0 = Date.now();
+    expect(findTableTextOutsideCells(doc, new Map([[1, [...cellRuns, run('kg', 120, 500, 14, 2)]]]))).toEqual([
+      { tableRef: table, elementId: tableStructElementId(table), runs: [{ page: 1, sample: 'kg' }] },
+    ]);
+    expect(Date.now() - t0).toBeLessThan(2000);
   });
 
   it('does not flag anything for a document without tables', async () => {

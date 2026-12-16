@@ -28,7 +28,7 @@
 // twice in this codebase (Seam-C's content-stream.ts, and this file's own
 // pdf-contrast-writer.service.ts).
 
-import { PDFDocument, PDFName, PDFDict, PDFRef } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFNumber, PDFRef } from 'pdf-lib';
 import { locateTextRun, TextRunMatch } from './contrast-content-stream';
 import { decodePageContent, writePageContent, pageContentMcids } from './pdf-content-stream-io';
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
@@ -205,9 +205,8 @@ export function pagePropertyMcids(doc: PDFDocument, pageNumber: number): Map<str
       const value = valueRaw instanceof PDFRef ? doc.context.lookup(valueRaw) : valueRaw;
       const name = key instanceof PDFName ? key.decodeText() : String(key);
       const mcidObj = value instanceof PDFDict ? value.get(PDFName.of('MCID')) : undefined;
-      const asNumber = mcidObj as { asNumber?: () => number } | undefined;
-      const n = asNumber && typeof asNumber.asNumber === 'function' ? asNumber.asNumber() : undefined;
-      propertyMcid.set(name, typeof n === 'number' ? n : null);
+      const mcid = mcidObj instanceof PDFRef ? doc.context.lookup(mcidObj) : mcidObj;
+      propertyMcid.set(name, mcid instanceof PDFNumber ? mcid.asNumber() : null);
     }
   }
   return propertyMcid;
@@ -232,9 +231,11 @@ export interface RangeEnclosure {
  * /Properties. Wrapping a range in a new MCID sequence nests one MCID inside
  * another unless all three are empty/false.
  */
-export function rangeEnclosures(doc: PDFDocument, pageNumber: number, content: string, ranges: readonly ContentRange[]): RangeEnclosure[] {
+export function rangeEnclosures(
+  doc: PDFDocument, pageNumber: number, content: string, ranges: readonly ContentRange[],
+  props: ReadonlyMap<string, number | null> = pagePropertyMcids(doc, pageNumber),
+): RangeEnclosure[] {
   if (ranges.length === 0) return [];
-  const props = pagePropertyMcids(doc, pageNumber);
   let unresolved = false;
   const resolve = (name: string): number | null => {
     if (!props.has(name)) { unresolved = true; return null; }

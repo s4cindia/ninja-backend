@@ -30,8 +30,12 @@ function forEachRef(obj: PDFObject | undefined, onRef: (ref: PDFRef) => void, de
 }
 
 export class PdfReferenceIndex {
-  /** target object number -> object numbers of the indirect objects holding a reference to it. */
-  private holders: Map<number, Set<number>> | null = null;
+  /**
+   * target object number -> the indirect objects holding a reference to it,
+   * keyed by reference string. The holder's own PDFRef is kept, generation
+   * included, so the live re-read finds the same object.
+   */
+  private holders: Map<number, Map<string, PDFRef>> | null = null;
   /** Highest object number indexed so far. */
   private indexedThrough = 0;
 
@@ -41,10 +45,10 @@ export class PdfReferenceIndex {
   countReferences(targets: ReadonlySet<number>): Map<number, number> {
     this.ensureIndexed();
     const counts = new Map<number, number>();
-    const holderNums = new Set<number>();
-    for (const t of targets) for (const h of this.holders!.get(t) ?? []) holderNums.add(h);
-    for (const h of holderNums) {
-      forEachRef(this.doc.context.lookup(PDFRef.of(h)), ref => {
+    const holderRefs = new Map<string, PDFRef>();
+    for (const t of targets) for (const [key, h] of this.holders!.get(t) ?? []) holderRefs.set(key, h);
+    for (const h of holderRefs.values()) {
+      forEachRef(this.doc.context.lookup(h), ref => {
         if (targets.has(ref.objectNumber)) counts.set(ref.objectNumber, (counts.get(ref.objectNumber) ?? 0) + 1);
       });
     }
@@ -59,8 +63,10 @@ export class PdfReferenceIndex {
     }
     const largest = this.doc.context.largestObjectNumber;
     for (let n = this.indexedThrough + 1; n <= largest; n++) {
-      const obj = this.doc.context.lookup(PDFRef.of(n));
-      if (obj !== undefined) this.addHolder(n, obj);
+      // Objects created during the call are generation 0.
+      const ref = PDFRef.of(n);
+      const obj = this.doc.context.lookup(ref);
+      if (obj !== undefined) this.addHolder(ref, obj);
     }
     this.indexedThrough = Math.max(this.indexedThrough, largest);
   }
@@ -69,17 +75,17 @@ export class PdfReferenceIndex {
   buildFullIndex(): void {
     let largest = 0;
     for (const [ref, obj] of this.doc.context.enumerateIndirectObjects()) {
-      this.addHolder(ref.objectNumber, obj);
+      this.addHolder(ref, obj);
       largest = Math.max(largest, ref.objectNumber);
     }
     this.indexedThrough = Math.max(largest, this.doc.context.largestObjectNumber);
   }
 
-  private addHolder(holder: number, obj: PDFObject): void {
+  private addHolder(holder: PDFRef, obj: PDFObject): void {
     forEachRef(obj, ref => {
       let set = this.holders!.get(ref.objectNumber);
-      if (!set) this.holders!.set(ref.objectNumber, (set = new Set()));
-      set.add(holder);
+      if (!set) this.holders!.set(ref.objectNumber, (set = new Map()));
+      set.set(holder.toString(), holder);
     });
   }
 }

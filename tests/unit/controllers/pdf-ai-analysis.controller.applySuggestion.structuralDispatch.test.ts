@@ -302,6 +302,40 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 
+  describe('table-from-layout-fix outcome (QC D-24)', () => {
+    const parsedTable = async () => {
+      const { pdfComprehensiveParserService } = await import('../../../src/services/pdf/pdf-comprehensive-parser.service');
+      vi.mocked(pdfComprehensiveParserService.parseBuffer).mockResolvedValueOnce({
+        pages: [{ tables: [{ id: 'issue-1', pageNumber: 1, cells: [] }] }], parsedPdf: undefined,
+      } as any);
+    };
+
+    it('recognises the typed decline kind even when the message is reworded: not-applicable, never a failed attempt', async () => {
+      vi.mocked(pdfStructureWriterService.buildTableFromLayout).mockReturnValueOnce([
+        { issueId: 'issue-1', success: false, declined: true, declineKind: 'table-rebuild-manual', before: 'x', after: 'unchanged', error: 'reworded decline text' },
+      ]);
+      await parsedTable();
+      const { next } = await run('table-from-layout-fix', null);
+      expect(next).not.toHaveBeenCalled();
+      expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: 'reworded decline text' }),
+      }));
+    });
+
+    it('stores a built table\'s manual-review list: applied, requiresManualReview, guidance with the runs', async () => {
+      vi.mocked(pdfStructureWriterService.buildTableFromLayout).mockReturnValueOnce([
+        { issueId: 'issue-1', success: true, before: 'x', after: 'Built Table', manualReview: { reason: '1 text run(s) of this table could not be placed in a cell and stay with their original element outside the table; move them into the right cells', runs: [{ page: 1, row: 2, column: 1, sample: 'kg' }] } },
+      ]);
+      await parsedTable();
+      const { next } = await run('table-from-layout-fix', null);
+      expect(next).not.toHaveBeenCalled();
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ status: 'applied', requiresManualReview: true, manualReviewCompletedAt: null, guidance: 'Manual review: 1 text run(s) of this table could not be placed in a cell and stay with their original element outside the table; move them into the right cells. Runs: "kg" (page 1, row 3, column 2).' }),
+      }));
+    });
+  });
+
   // QC Theme C3: same publisher-outline decline as the bulk apply path.
   it("declines bookmark-generate on a publisher's own outline as not-applicable, without generating", async () => {
     vi.mocked(pdfStructureWriterService.isPublisherOutline).mockReturnValueOnce(true);

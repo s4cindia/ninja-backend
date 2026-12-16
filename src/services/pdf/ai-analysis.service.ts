@@ -33,7 +33,7 @@ import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
-import { isNestedMcidDecline } from './table-nested-mcid-decline';
+import { isNestedMcidDecline, formatTableManualReview, type TableManualReview } from './table-nested-mcid-decline';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
@@ -346,6 +346,13 @@ export function isLinkAutoSwitchOffDecline(reason: string | undefined | null): b
  * finding is the same instead of being reset to pending every analysis.
  */
 const VALUELESS_SUGGESTION_TYPES = new Set(['link-annot-placement-fix', 'link-missing-annotation-fix']);
+/**
+ * Valueless table rebuilds whose deliberate manual decline (not-applicable)
+ * must stay terminal while the finding is unchanged, so re-analysis doesn't
+ * re-queue a table already left for manual tagging (QC D-24). A failed
+ * attempt still resets, as for other valueless types.
+ */
+const VALUELESS_TABLE_DECLINE_TYPES = new Set(['table-from-layout-fix', 'table-struct-grid-fix']);
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
 /**
@@ -1155,7 +1162,8 @@ export function resolveSuggestionStatus(
     return { status: defaultStatus, appliedButUnresolved: false, findingUnchanged: false, reviewCompleted: false };
   }
 
-  const sameValue = VALUELESS_SUGGESTION_TYPES.has(suggestion.suggestionType)
+  const sameValue = VALUELESS_SUGGESTION_TYPES.has(suggestion.suggestionType) ||
+    (VALUELESS_TABLE_DECLINE_TYPES.has(suggestion.suggestionType) && existing.status === NOT_APPLICABLE_STATUS)
     ? existing.value == null && suggestion.value == null
     : existing.value != null && existing.value === suggestion.value;
   const unchanged =
@@ -8989,6 +8997,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
 
       try {
         let modification;
+        // QC D-24: a table rebuild's typed decline kind and, on success, the
+        // cell text it left outside the table for manual review.
+        let tableDeclineKind: string | undefined;
+        let tableManualReview: TableManualReview | undefined;
 
         if (suggestionType === 'heading-fix') {
           const results = pdfStructureWriterService.fixHeadingHierarchy(doc, [originalIssue]);
@@ -9059,6 +9071,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
           // batching at all -- both real, reportable failures, not silently
           // skipped.
           const r = tableFromLayoutResultById.get(issueId);
+          tableDeclineKind = r?.declineKind;
+          tableManualReview = r?.manualReview;
           modification = r
             ? { success: r.success, description: r.after, error: r.error }
             : { success: false, error: 'table-from-layout-fix result missing from batch (no matching TableInfo resolved)' };
@@ -9532,9 +9546,16 @@ markdown code fences. Your response must start with "{" and contain nothing else
             // re-apply must not clear it; only the next audit's own
             // comparison (resolveSuggestionStatus above) or an explicit
             // human reject does.
-            data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
+            data: {
+              status: 'applied', appliedAt: new Date(), updatedAt: new Date(),
+              // QC D-24: a rebuilt table whose cell text was partly left
+              // outside it is applied but still needs a person to move it.
+              ...(tableManualReview && {
+                requiresManualReview: true, manualReviewCompletedAt: null, guidance: formatTableManualReview(tableManualReview),
+              }),
+            },
           });
-        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error)) {
+        } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error, tableDeclineKind)) {
           // Also a table header fix that declined because it would leave
           // the table with no data cells (table-header-decline.ts): manual.
           // Likewise a table rebuild that declined because it would nest
@@ -9790,7 +9811,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
         cycleNumber,
         action: 'apply_fixes',
         source,
-        status: 'failed',
+        // Nothing applied is a failed round only if something actually
+        // failed: a round whose fixes all declined (manual) or no-op'd is a
+        // completed no-op, not a failure.
+        status: failed > 0 ? 'failed' : 'completed',
         appliedCount: applied,
         failedCount: failed,
         suggestionTypeBreakdown,

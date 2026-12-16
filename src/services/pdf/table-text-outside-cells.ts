@@ -9,9 +9,12 @@
  * every table, is not (inside) a Caption or an Artifact, the run is not in a
  * running-head band at the top or bottom of the page, and its owner's text
  * on the page is not the table's title ("Table 3.1 ..."). The table's area
- * is the box around the text its own elements own on that page.
+ * is the box around the text its own elements own on that page, widened to
+ * the table's Layout /BBox attribute (on the table's own page) when it has
+ * one -- a rebuilt table records its detected extent there, so cell text
+ * the rebuild could not place counts even outside the matched text's box.
  */
-import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObject, PDFRef } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObject, PDFRawStream, PDFRef, decodePDFRawStream } from 'pdf-lib';
 import { buildTableRowContext, findStructTables, resolveRole, tableStructElementId, type Ctx } from './table-struct-check';
 
 /** One positioned text run from a page, in PDF user space (y up). */
@@ -53,8 +56,12 @@ function parentTreeArrays(doc: PDFDocument): Map<number, PDFArray> {
   const tree = root instanceof PDFDict ? lookup(doc, root.get(PDFName.of('ParentTree'))) : undefined;
   if (!(tree instanceof PDFDict)) return out;
   const byKey = new Map<number, PDFArray>();
+  const visited = new Set<PDFDict>();
   const walk = (node: PDFDict, depth: number): void => {
-    if (depth > 32) return;
+    // Each node once: a /Kids array repeating a reference (or a cycle) must
+    // not make the walk exponential.
+    if (depth > 32 || visited.has(node)) return;
+    visited.add(node);
     const nums = lookup(doc, node.get(PDFName.of('Nums')));
     if (nums instanceof PDFArray) {
       for (let i = 0; i + 1 < nums.size(); i += 2) {
@@ -84,6 +91,9 @@ function parentTreeArrays(doc: PDFDocument): Map<number, PDFArray> {
 function tableMembership(doc: PDFDocument, tables: ReadonlyArray<{ dict: PDFDict; ref: PDFRef }>): Map<number, number> {
   const member = new Map<number, number>();
   tables.forEach((t, index) => {
+    // Each element once per table: a cycle or a repeated /K entry can't
+    // make the walk exponential.
+    const seen = new Set<number>([t.ref.objectNumber]);
     const visit = (node: PDFDict, depth: number): void => {
       if (depth > 64) return;
       const k = node.get(PDFName.of('K'));
@@ -92,7 +102,8 @@ function tableMembership(doc: PDFDocument, tables: ReadonlyArray<{ dict: PDFDict
       for (const item of items) {
         if (!(item instanceof PDFRef)) continue;
         const d = doc.context.lookup(item);
-        if (!(d instanceof PDFDict) || !d.get(PDFName.of('S'))) continue;
+        if (!(d instanceof PDFDict) || !d.get(PDFName.of('S')) || seen.has(item.objectNumber)) continue;
+        seen.add(item.objectNumber);
         // Later (deeper) tables overwrite, so a nested table's elements map to it.
         member.set(item.objectNumber, index);
         visit(d, depth + 1);
@@ -102,6 +113,51 @@ function tableMembership(doc: PDFDocument, tables: ReadonlyArray<{ dict: PDFDict
     visit(t.dict, 0);
   });
   return member;
+}
+
+type Box = [number, number, number, number];
+
+/** The table element's Layout /BBox attribute (/A: a dict or an array of them), if any. */
+function layoutBBox(doc: PDFDocument, table: PDFDict): Box | null {
+  const a = lookup(doc, table.get(PDFName.of('A')));
+  const owners = a instanceof PDFArray ? a.asArray().map(x => lookup(doc, x)) : [a];
+  for (const o of owners) {
+    if (!(o instanceof PDFDict)) continue;
+    const owner = o.get(PDFName.of('O'));
+    const bbox = lookup(doc, o.get(PDFName.of('BBox')));
+    if (!(owner instanceof PDFName) || owner.decodeText() !== 'Layout' || !(bbox instanceof PDFArray) || bbox.size() !== 4) continue;
+    const v = bbox.asArray().map(n => (n instanceof PDFNumber ? n.asNumber() : NaN));
+    if (v.some(n => !Number.isFinite(n))) continue;
+    return [Math.min(v[0], v[2]), Math.min(v[1], v[3]), Math.max(v[0], v[2]), Math.max(v[1], v[3])];
+  }
+  return null;
+}
+
+/**
+ * MCIDs used inside the page's Form XObjects that carry their own
+ * /StructParents. pdfjs reports Form marked content with the same id shape
+ * as the page's, so these numbers are ambiguous on this page: runs carrying
+ * them are left out (neither table area nor finding).
+ */
+function formXObjectMcids(doc: PDFDocument, pageNumber: number): Set<number> {
+  const out = new Set<number>();
+  const resources = doc.getPage(pageNumber - 1).node.Resources();
+  const xobjects = resources ? lookup(doc, resources.get(PDFName.of('XObject'))) : undefined;
+  if (!(xobjects instanceof PDFDict)) return out;
+  for (const [, raw] of xobjects.entries()) {
+    const stream = lookup(doc, raw);
+    if (!(stream instanceof PDFRawStream)) continue;
+    const subtype = stream.dict.get(PDFName.of('Subtype'));
+    if (!(subtype instanceof PDFName) || subtype.decodeText() !== 'Form' || stream.dict.get(PDFName.of('StructParents')) === undefined) continue;
+    let text: string;
+    try {
+      text = Buffer.from(decodePDFRawStream(stream).decode()).toString('latin1');
+    } catch {
+      continue;
+    }
+    for (const m of text.matchAll(/\/MCID\s+(\d+)/g)) out.add(Number(m[1]));
+  }
+  return out;
 }
 
 /** Pages whose /ParentTree slots point into some table: the only pages worth reading text from. */
@@ -125,6 +181,7 @@ export function findTableTextOutsideCells(
   const ctx = buildTableRowContext(doc);
   const member = tableMembership(doc, tables);
   const arrays = parentTreeArrays(doc);
+  const layoutBoxes = tables.map(t => ({ page: t.pageNumber, box: layoutBBox(doc, t.dict) }));
 
   // Owner classification, cached per object: table index, 'skip' (Caption or
   // Artifact, or a table element of no known table), or 'outside'.
@@ -153,13 +210,14 @@ export function findTableTextOutsideCells(
   for (const [page, runs] of runsByPage) {
     const arr = arrays.get(page);
     if (!arr) continue;
+    const ambiguous = formXObjectMcids(doc, page);
     const ownerOf = (mcid: number | null): PDFRef | null => {
-      if (mcid === null || mcid < 0 || mcid >= arr.size()) return null;
+      if (mcid === null || mcid < 0 || mcid >= arr.size() || ambiguous.has(mcid)) return null;
       const slot = arr.get(mcid);
       return slot instanceof PDFRef ? slot : null;
     };
     // The area of each table on this page: the box around its own runs.
-    const areas = new Map<number, [number, number, number, number]>();
+    const areas = new Map<number, Box>();
     const outside: Array<{ run: PageTextRun; owner: PDFRef }> = [];
     for (const run of runs) {
       if (!run.text.trim()) continue;
@@ -173,6 +231,11 @@ export function findTableTextOutsideCells(
         outside.push({ run, owner });
       }
     }
+    layoutBoxes.forEach(({ page: p, box }, index) => {
+      if (p !== page || !box) return;
+      const a = areas.get(index);
+      areas.set(index, a ? [Math.min(a[0], box[0]), Math.min(a[1], box[1]), Math.max(a[2], box[2]), Math.max(a[3], box[3])] : box);
+    });
     if (areas.size === 0 || outside.length === 0) continue;
     const height = pageHeights[page - 1] ?? 0;
     const band = height * RUNNING_HEAD_BAND;
