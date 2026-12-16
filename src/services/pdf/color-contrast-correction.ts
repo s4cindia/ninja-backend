@@ -118,6 +118,11 @@ function contrastRatio(a: RgbColor, b: RgbColor): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
+/** WCAG contrast ratio between two '#rrggbb' colours. */
+export function contrastRatioOfHex(aHex: string, bHex: string): number {
+  return contrastRatio(hexToRgb(aHex), hexToRgb(bHex));
+}
+
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }

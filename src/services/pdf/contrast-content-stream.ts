@@ -1138,6 +1138,155 @@ export function findPrecedingColor(
   return null;
 }
 
+/**
+ * The non-stroking colour state at one point of a content stream, as the
+ * operator text that set it: `csOp` is the last `cs` still in effect (for
+ * sc/scn, or a colour space selected with no colour op after it), `colorOp`
+ * the last fill-colour op. Both are verbatim source text (operands through
+ * the operator), so re-emitting them restores the exact original state in
+ * its own colour space: CMYK stays `k`, a Separation stays `cs` + `scn`.
+ */
+interface FillColorState {
+  csOp: string | null;
+  colorOp: string | null;
+  /** Name of the colour space `csOp` selects (without the leading '/'). */
+  csName: string | null;
+}
+
+const PAINT_OPS = new Set(['Tj', 'TJ', "'", '"', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'Do']);
+
+/**
+ * Walks `content` (q/Q-aware, like findPrecedingColor) and calls `onPaint`
+ * for every operator that paints with the fill colour (text shows, path
+ * fills, XObjects), and returns the state in effect at `stopAt`.
+ */
+function walkFillColorState(
+  content: string,
+  stopAt: number,
+  onPaint?: (op: { start: number; end: number }, state: FillColorState) => void
+): FillColorState {
+  const tokens = tokenize(content);
+  let state: FillColorState = { csOp: null, colorOp: null, csName: null };
+  const stack: FillColorState[] = [];
+  let pendingStart: number | null = null;
+  let lastOperand: Token | null = null;
+  for (const tk of tokens) {
+    if (tk.start >= stopAt) break;
+    if (tk.t !== 'op') {
+      if (pendingStart === null) pendingStart = tk.start;
+      lastOperand = tk;
+      continue;
+    }
+    const opText = content.slice(pendingStart ?? tk.start, tk.end).trim().replace(/\s+/g, ' ');
+    if (tk.v === 'q') {
+      stack.push(state);
+    } else if (tk.v === 'Q') {
+      state = stack.pop() ?? state;
+    } else if (tk.v === 'cs') {
+      // Selecting a colour space also resets the colour to that space's initial value.
+      state = { csOp: opText, colorOp: null, csName: lastOperand?.t === 'name' ? lastOperand.v.slice(1) : null };
+    } else if (tk.v === 'g' || tk.v === 'rg' || tk.v === 'k') {
+      // These set the colour space (DeviceGray/RGB/CMYK) as well as the colour.
+      state = { csOp: null, colorOp: opText, csName: null };
+    } else if (tk.v === 'sc' || tk.v === 'scn') {
+      state = { ...state, colorOp: opText };
+    } else if (PAINT_OPS.has(tk.v) && onPaint) {
+      onPaint({ start: tk.start, end: tk.end }, state);
+    }
+    pendingStart = null;
+    lastOperand = null;
+  }
+  return state;
+}
+
+/**
+ * The operator text that re-establishes the fill colour in effect right
+ * before `beforePos`, verbatim and in its own colour space -- e.g.
+ * `0 0 0 0 k`, `/CS0 cs 1 scn`, or `0 g` when no fill colour was ever set
+ * (PDF's initial fill colour is DeviceGray black, PDF32000-1:2008 §8.6.3).
+ *
+ * This is what a contrast fix must restore after the run it recolours: the
+ * ORIGINAL colour state at the restore point, not a colour derived from
+ * before the run. When the run's own span holds the colour op that later
+ * runs of the same text object inherit (a text object that sets its colour
+ * once, at its start), the state before the run is whatever an earlier,
+ * unrelated graphic set -- typically a band fill drawn just before the
+ * text -- and restoring that recolours every later run.
+ */
+export function fillColorStateOpsAt(content: string, beforePos: number): string {
+  const state = walkFillColorState(content, beforePos);
+  const parts = [state.csOp, state.colorOp].filter((p): p is string => p !== null);
+  return parts.length > 0 ? parts.join(' ') : '0 g';
+}
+
+/** The fill-colour operator kind in effect at `beforePos`: 'g' | 'rg' | 'k' | 'sc' | 'scn' | 'cs' | null (never set). */
+export function fillColorOpKindAt(content: string, beforePos: number): string | null {
+  const state = walkFillColorState(content, beforePos);
+  if (state.colorOp) return state.colorOp.split(' ').pop() ?? null;
+  return state.csOp ? 'cs' : null;
+}
+
+/**
+ * The effective fill colour at every paint operator (text show, path fill,
+ * XObject) of `content`, in stream order, as a comparable key: the resolved
+ * RGB when the colour can be resolved (device spaces directly, sc/scn through
+ * `resolveColorSpace`), else the verbatim colour-state text. Colour-op
+ * insertions and replacements never add or remove paint operators, so two
+ * versions of one stream can be compared index by index.
+ */
+export function fillColorKeysAtPaintOps(
+  content: string,
+  resolveColorSpace?: (csName: string, nums: number[]) => [number, number, number] | null
+): Array<{ start: number; key: string }> {
+  const out: Array<{ start: number; key: string }> = [];
+  const keyOf = (state: FillColorState): string => {
+    let rgb: [number, number, number] | null = null;
+    if (!state.csOp && !state.colorOp) {
+      rgb = [0, 0, 0];
+    } else if (state.colorOp) {
+      const parts = state.colorOp.split(' ');
+      const op = parts[parts.length - 1];
+      const nums = parts.slice(0, -1).map(Number);
+      if (!nums.some((n) => Number.isNaN(n))) {
+        if (op === 'g') rgb = deviceComponentsToRgb('gray', nums);
+        else if (op === 'rg') rgb = deviceComponentsToRgb('rgb', nums);
+        else if (op === 'k') rgb = deviceComponentsToRgb('cmyk', nums);
+        else if ((op === 'sc' || op === 'scn') && state.csName && resolveColorSpace) rgb = resolveColorSpace(state.csName, nums);
+      }
+    }
+    if (rgb) return `rgb:${rgb.map((v) => v.toFixed(3)).join(',')}`;
+    return `ops:${[state.csOp, state.colorOp].filter(Boolean).join(' ')}`;
+  };
+  walkFillColorState(content, Infinity, (op, state) => out.push({ start: op.start, key: keyOf(state) }));
+  return out;
+}
+
+/**
+ * Splice guard: true when `after` paints every operator outside
+ * [targetStart, targetEnd) of `before` with the same fill colour as `before`
+ * did. Both are versions of one stream that differ only by inserted or
+ * replaced colour operators; a different paint-operator count means the
+ * splice did something else, so it is rejected too. Pure content-stream
+ * check, no rendering.
+ */
+export function fillColorsUnchangedOutside(
+  before: string,
+  after: string,
+  targetStart: number,
+  targetEnd: number,
+  resolveColorSpace?: (csName: string, nums: number[]) => [number, number, number] | null
+): { ok: true } | { ok: false; changed: number } {
+  const a = fillColorKeysAtPaintOps(before, resolveColorSpace);
+  const b = fillColorKeysAtPaintOps(after, resolveColorSpace);
+  if (a.length !== b.length) return { ok: false, changed: Math.abs(a.length - b.length) };
+  let changed = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].start >= targetStart && a[i].start < targetEnd) continue;
+    if (a[i].key !== b[i].key) changed++;
+  }
+  return changed === 0 ? { ok: true } : { ok: false, changed };
+}
+
 export interface PageContrastTarget {
   id: string;
   x: number;

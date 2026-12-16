@@ -38,7 +38,7 @@ describe('spliceColorFix', () => {
     const opEnd = opStart + '0.6 0.6 0.6 rg'.length;
     const run = { start: content.indexOf('BT') + 'BT'.length, end: content.indexOf('ET') };
 
-    const result = spliceColorFix(content, run, { start: opStart, end: opEnd }, [0, 0, 0], [0.6, 0.6, 0.6]);
+    const result = spliceColorFix(content, run, { start: opStart, end: opEnd }, '0 0 0 rg', '0.6 0.6 0.6 rg');
 
     expect(result).toBe('BT\n0 0 0 rg\n/F1 14 Tf\n<41> Tj\n\n0.6 0.6 0.6 rg\nET');
   });
@@ -47,7 +47,7 @@ describe('spliceColorFix', () => {
     const content = 'BT <41> Tj ET';
     const run = { start: content.indexOf('BT') + 'BT'.length, end: content.indexOf('ET') };
 
-    const result = spliceColorFix(content, run, undefined, [1, 1, 1], [0, 0, 0]);
+    const result = spliceColorFix(content, run, undefined, '1 1 1 rg', '0 0 0 rg');
 
     expect(result).toBe('BT\n1 1 1 rg\n <41> Tj \n0 0 0 rg\nET');
   });
@@ -58,7 +58,7 @@ describe('spliceColorFix', () => {
     const opEnd = opStart + '0.6 0.6 0.6 rg'.length;
     const run = { start: content.indexOf('BT') + 'BT'.length, end: content.indexOf('ET') };
 
-    const result = spliceColorFix(content, run, { start: opStart, end: opEnd }, [0, 0, 0], [0.6, 0.6, 0.6]);
+    const result = spliceColorFix(content, run, { start: opStart, end: opEnd }, '0 0 0 rg', '0.6 0.6 0.6 rg');
 
     expect(result.startsWith('BEFORE BT 0 0 0 rg ')).toBe(true);
     expect(result.endsWith('ET AFTER')).toBe(true);
@@ -84,7 +84,7 @@ ET
     const match = locateTextRun(content, { x: 30, baselineY: 697 }, 15)!;
     expect(match).toBeTruthy();
 
-    const result = spliceColorFix(content, match, match.internalFillColorOp, [0, 0, 0], [1, 0, 0]);
+    const result = spliceColorFix(content, match, match.internalFillColorOp, '0 0 0 rg', '1 0 0 rg');
 
     expect(result).toContain('-20 -3 Td');
     expect(result).not.toMatch(/-20 -3 [\d. ]*rg\s*\nTd/);
@@ -114,7 +114,7 @@ ET
     expect(match).toBeTruthy();
     expect(match.internalFillColorOp).toBeUndefined();
 
-    const result = spliceColorFix(content, match, match.internalFillColorOp, [0, 0, 0], [1, 0.44, 0.15]);
+    const result = spliceColorFix(content, match, match.internalFillColorOp, '0 0 0 rg', '1 0.44 0.15 rg');
 
     // New color lands right where "Table 4.1.2." is actually shown.
     expect(result).toMatch(/30 685 Tm\n0 0 0 rg\n\n\(Table 4\.1\.2\.\) Tj/);
@@ -776,8 +776,11 @@ ET
 
     const finalContent = decodePageContent(doc, 1)!;
     // "749"'s own internal fill op must have changed -- the sibling fix
-    // actually landed, not just a claim in the result message.
-    expect(finalContent).not.toContain('0.15 0.15 0.15 rg');
+    // actually landed, not just a claim in the result message. (The
+    // original op is re-emitted verbatim AFTER "749" as the restore, so
+    // check the op that paints it, not the whole stream.)
+    expect(finalContent).not.toMatch(/0\.15 0\.15 0\.15 rg\s*\(749\) Tj/);
+    expect(finalContent).toMatch(/0\.9882 0\.9882 0\.9882 rg\s*\(749\) Tj/);
   });
 
   // Real-world incident, confirmed live on X3.pdf: a
@@ -1001,17 +1004,16 @@ ET
     expect(result.after).toContain('backplate');
   });
 
-  // Real-world incident, confirmed live on T2.pdf: a tiny
-  // "error" annotation's own original color was a one-off gray, unrelated
-  // to the rest of the page. The original (pre-findPrecedingColor)
-  // restore mechanism used that gray as the restore-after-run value --
-  // but since `rg` isn't graphics-state-scoped, that gray leaked forward
-  // and repainted the next, wholly unrelated run ("becomes", always
-  // black) gray too, registering as a brand-new contrast failure the
-  // original document never had. fixColorContrast must restore whatever
-  // was ACTUALLY ambient before this run (here: nothing precedes it at
-  // all, so pure black by default), never this run's own original color.
-  it('restores the ambient color from before the run (not the fixed run\'s own original color) so a later, unrelated run is unaffected', async () => {
+  // A later run must paint exactly as it did before the fix. Fill colour
+  // persists across BT/ET (PDF32000-1:2008 §9.3), so as written here
+  // "becomes" inherits the gray "error" sets and is gray in the original:
+  // the restore after "error" is that original state, re-emitted verbatim.
+  // (The earlier convention restored the colour from BEFORE the run -- here
+  // the default black -- which silently recoloured "becomes" black. In a
+  // text object that sets its colour once, at its start, the same rule
+  // recoloured every later run to whatever preceded the text object; see
+  // the band-fill tests below.)
+  it('restores the original colour state after the run, verbatim, so a later run paints exactly as before', async () => {
     vi.mocked(verifyContrastInRegion).mockResolvedValue({ ratio: 15, passes: true, foreground: '#000000', background: '#ffffff', uncertain: false });
 
     const src = await PDFDocument.create();
@@ -1042,8 +1044,7 @@ ET
       finalContent.indexOf('(error) Tj') + '(error) Tj'.length,
       finalContent.indexOf('BT\n1 0 0 1 50 130')
     );
-    expect(afterError).toContain('0 0 0 rg');
-    expect(afterError).not.toMatch(/0\.4588/);
+    expect(afterError.trim()).toBe('0.4588 0.4627 0.4824 rg\n\nET');
     // The next run is completely untouched -- no restore/fix op of any
     // kind was ever inserted into or around it.
     expect(finalContent).toContain('BT\n1 0 0 1 50 130 Tm\n(becomes) Tj\nET');
@@ -1088,13 +1089,12 @@ ET
     expect(result.success).toBe(true);
     expect(result.error).toBeUndefined();
 
-    // The restore-after-fix value resolves the scn operands as RGB (ICCBased
-    // /N 3) and is written as plain rg, per this module's own documented
-    // convention of always restoring via rg regardless of the original
-    // operator's colorspace.
+    // The restore re-emits the original colour state verbatim, in its own
+    // colour space (cs + scn), not an rg approximation of it.
     const finalContent = decodePageContent(doc, 1)!;
     const afterRun = finalContent.slice(finalContent.indexOf('Tj') + 'Tj'.length);
-    expect(afterRun).toContain('0.2 0.3 0.4 rg');
+    expect(afterRun).toContain('/CS0 cs 0.2 0.3 0.4 scn');
+    expect(afterRun).not.toMatch(/\brg\b/);
   });
 
   it('fails gracefully when the issue has no contrastData', async () => {

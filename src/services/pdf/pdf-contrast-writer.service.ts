@@ -19,25 +19,32 @@
  *    run's show op), replace that operator's value directly. Otherwise
  *    (color inherited from outside the run) insert a new fill-color op right
  *    before the run's start.
- * 2. **Restore** — insert a fill-color op right after the run's end for
- *    whatever color was ACTUALLY active immediately before the fix point
- *    (`findPrecedingColor`, scanning the whole stream) — NOT the run's own
- *    original/measured color (`contrastData.foreground`), which a real
- *    T2.pdf incident showed can be a local one-off unrelated
- *    content never relied on. Fill-color state persists across positioning
- *    ops, so without this, any sibling run later in the same text object
- *    that inherits color from before ours would pick up our correction too.
- *    This restore undoes that leak regardless of where the color state
- *    actually originated.
+ * 2. **Restore** — right after the run's last show op, re-emit the
+ *    ORIGINAL fill-colour state at that point, verbatim and in its own
+ *    colour space (`fillColorStateOpsAt`: e.g. `0 0 0 0 k`, or `/CS0 cs 1
+ *    scn`). Fill-colour state persists across positioning ops and text
+ *    objects, so every later paint operator then sees exactly the colour it
+ *    saw before the fix. Restoring a colour derived from BEFORE the run is
+ *    wrong whenever the run's own span holds the op later runs inherit (a
+ *    text object that sets its colour once, at its start): that recoloured
+ *    every later run to whatever preceded the text object, typically the
+ *    band fill drawn just before it.
+ *
+ * Every splice passes a guard first (`fillColorsUnchangedOutside`): no paint
+ * operator outside the run may change its effective fill colour, or the
+ * splice is rejected and nothing is written.
  *
  * (Two or more internal fill ops within the run's own span is genuinely
  * ambiguous — Phase B1 already refuses to match in that case.)
  *
- * Always emits plain `rg` (DeviceRGB) regardless of the original color
- * operator's colorspace — the correction target itself comes from sampled
- * *rendered* pixels (PdfContrastValidator), not the literal original
- * operator value, so preserving `k`/`scn`/Separation/ICC would overstate a
- * precision that was never there.
+ * The fix colour is written in the text's own colour space where that space
+ * can express it (`formatFillColorOp`: `k` for CMYK text, `g` for neutral
+ * gray), else `rg`; the extreme escalation is always pure black or white in
+ * `rg`, exact in every viewer.
+ *
+ * Text on a solid, opaque, non-white fill (a table header band, a shaded
+ * cell; `findSolidBackgroundUnder`) is fixed by text colour only, judged on
+ * the fill colours, never with a backplate (`fixOnSolidFill`).
  *
  * Verifies its own work rather than trusting the theoretical WCAG math: a
  * real audit→apply→re-audit round trip showed that for small/thin text,
@@ -61,8 +68,9 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFNumber, PDFSt
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
-import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
-import { computeCompliantColor } from './color-contrast-correction';
+import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
+import { computeCompliantColor, contrastRatioOfHex } from './color-contrast-correction';
+import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, type PageOperatorList } from './contrast-solid-background';
 import { verifyContrastInRegion, verifyBackplateContrast } from './color-contrast-verification';
 import { computeBackplateRect, spliceBackplate, findPrecedingBackplate } from './pdf-contrast-backplate';
 import { BUSY_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
@@ -154,14 +162,41 @@ function colorDistance(a: [number, number, number], b: [number, number, number])
 // segments), not a coincidence -- see findSiblingRuns' own doc comment.
 const DETECTION_MISMATCH_THRESHOLD = 30 / 255;
 
+// Headroom over the required ratio when a fix on a solid fill is judged on
+// fill colours (fixOnSolidFill): other viewers convert CMYK a little
+// differently from pdfjs.
+const SOLID_FILL_RATIO_MARGIN = 0.1;
+
+/**
+ * Prefix of the reason recorded when text the audit flagged already meets
+ * the required ratio against the solid fill it sits on, by the fill colours
+ * themselves: a detection false positive (the pixel sampler read small text
+ * lighter than it is). Nothing is changed; the result is a decline, not a
+ * fix and not a failure, so the apply loop records it as not-applicable and
+ * counts it separately.
+ */
+export const CONTRAST_DETECTION_FALSE_POSITIVE_MARKER = 'Contrast detection false positive, no change';
+export const isContrastDetectionFalsePositive = (reason: string | undefined): boolean =>
+  reason?.startsWith(CONTRAST_DETECTION_FALSE_POSITIVE_MARKER) ?? false;
+
+/**
+ * Per-page pdfjs operator lists for the solid-fill check, cached for the
+ * life of one PDFDocument (one apply round loads its own). Valid across the
+ * round because contrast fixes change only text colours (the splice guard
+ * rejects anything else) and other fixers only add marked-content or
+ * structure, never fills; the one exception, a backplate this writer
+ * draws, drops the page's entry.
+ */
+const pageOperatorListCache = new WeakMap<PDFDocument, Map<number, PageOperatorList | null>>();
+
 /**
  * Pure string splice implementing the class doc comment's apply+restore
  * strategy for one run. `run` is the run's own [start,end) span;
  * `internalOp`, when present, is Phase B1's located fill-color op within
- * that span (undefined when the run has none of its own). `originalColor`
- * is the value to restore right after the run -- NOT necessarily the run's
- * own original color; see fixColorContrast's call site and
- * findPrecedingColor's doc comment for why. Splices are applied
+ * that span (undefined when the run has none of its own). `newColorOp` is
+ * the fix colour as operator text (formatFillColorOp); `restoreOps` is the
+ * operator text re-emitted right after the run -- the original colour state
+ * at that point (fillColorStateOpsAt), verbatim. Splices are applied
  * right-to-left (restore first, then apply) so the apply-side offsets stay
  * valid regardless of the restore insertion's length.
  *
@@ -171,7 +206,7 @@ const DETECTION_MISMATCH_THRESHOLD = 30 / 255;
  * Annex A) -- pdfjs-dist tolerates it silently, which is exactly why a
  * pdfjs-based re-audit didn't catch the spec violation, but a stricter
  * reader or validator could reject or ignore the malformed stream. An
- * explicit restore-color `rg` (this function's original, and current,
+ * explicit restore colour op (this function's original, and current,
  * design) is legal inside BT/ET; the REAL bug this was chasing was never
  * the mechanism, it was the VALUE -- see findPrecedingColor.
  *
@@ -190,24 +225,45 @@ export function spliceColorFix(
   content: string,
   run: { start: number; end: number; lastShowEnd?: number },
   internalOp: { start: number; end: number } | undefined,
-  newColor: [number, number, number],
-  originalColor: [number, number, number]
+  newColorOp: string,
+  restoreOps: string
 ): string {
-  const [nr, ng, nb] = newColor;
-  const [or_, og, ob] = originalColor;
   const restoreAt = run.lastShowEnd ?? run.end;
 
   // Leading/trailing \n on every inserted snippet — unlike an operator-span
   // replacement (which reuses whitespace already surrounding the original
   // token), an insertion lands between two tokens that may not have any
   // separator of their own (e.g. right after `BT`), so it must bring both.
-  let out = content.slice(0, restoreAt) + `\n${or_} ${og} ${ob} rg\n` + content.slice(restoreAt);
+  let out = content.slice(0, restoreAt) + `\n${restoreOps}\n` + content.slice(restoreAt);
 
   out = internalOp
-    ? out.slice(0, internalOp.start) + `${nr} ${ng} ${nb} rg` + out.slice(internalOp.end)
-    : out.slice(0, run.start) + `\n${nr} ${ng} ${nb} rg\n` + out.slice(run.start);
+    ? out.slice(0, internalOp.start) + newColorOp + out.slice(internalOp.end)
+    : out.slice(0, run.start) + `\n${newColorOp}\n` + out.slice(run.start);
 
   return out;
+}
+
+/**
+ * A fill-colour operator for `hex`, in the colour space the original text
+ * used where that space can express it exactly: `k` for CMYK text (K-only
+ * for a neutral colour), `g` for gray text with a neutral fix colour, else
+ * `rg`. Anything else (sc/scn in a Separation, DeviceN, ICC or Indexed
+ * space, or no colour op at all) gets `rg`.
+ */
+export function formatFillColorOp(hex: string, originalOpKind: string | null): string {
+  const [r, g, b] = hexToUnitRgb(hex);
+  const r4 = (n: number): number => Math.round(n * 10000) / 10000;
+  const neutral = Math.abs(r - g) < 1e-4 && Math.abs(g - b) < 1e-4;
+  if (originalOpKind === 'k') {
+    const k = 1 - Math.max(r, g, b);
+    if (k >= 1 - 1e-6) return '0 0 0 1 k';
+    const c = neutral ? 0 : (1 - r - k) / (1 - k);
+    const m = neutral ? 0 : (1 - g - k) / (1 - k);
+    const y = neutral ? 0 : (1 - b - k) / (1 - k);
+    return `${r4(c)} ${r4(m)} ${r4(y)} ${r4(k)} k`;
+  }
+  if (originalOpKind === 'g' && neutral) return `${r4(r)} g`;
+  return `${r4(r)} ${r4(g)} ${r4(b)} rg`;
 }
 
 /**
@@ -890,6 +946,20 @@ export class PdfContrastWriterService {
    * principle (see this file's header comment) -- the caller already
    * treats a null verification result as "could not verify."
    */
+  /** The page's pdfjs operator list, cached per document (pageOperatorListCache). */
+  private async pageOperatorList(doc: PDFDocument, pageNumber: number): Promise<PageOperatorList | null> {
+    let byPage = pageOperatorListCache.get(doc);
+    if (!byPage) {
+      byPage = new Map();
+      pageOperatorListCache.set(doc, byPage);
+    }
+    if (byPage.has(pageNumber)) return byPage.get(pageNumber) ?? null;
+    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+    const ops = buffer ? await operatorListOf(buffer) : null;
+    byPage.set(pageNumber, ops);
+    return ops;
+  }
+
   private async extractSinglePageBuffer(doc: PDFDocument, pageNumber: number): Promise<Buffer | null> {
     // copyPages reads `doc.context` -- see docLocks's own doc comment for
     // why that has to be serialized against writeContentLocked's writes on
@@ -910,6 +980,105 @@ export class PdfContrastWriterService {
     });
   }
 
+  /**
+   * Fixes a run that sits on a solid, opaque, non-white fill
+   * (findSolidBackgroundUnder) by changing its text colour only. Candidates,
+   * in order: the smallest compliant change, then the extreme, both in the
+   * text's own colour space, then pure black or white in rg. A candidate is
+   * accepted on the colour pdfjs actually renders for it against the fill's
+   * colour (exact, not subject to anti-aliasing), plus a rendered check that
+   * the flagged text really changed to it (guards against recolouring the
+   * wrong run). Never a backplate.
+   */
+  private async fixOnSolidFill(
+    issueId: string,
+    doc: PDFDocument,
+    pageNumber: number,
+    content: string,
+    boundingBox: NonNullable<AuditIssue['boundingBox']>,
+    cd: NonNullable<AuditIssue['contrastData']>,
+    before: string,
+    fillRgb: [number, number, number],
+    textRgb: [number, number, number] | null,
+    originalOpKind: string | null,
+    applyColorOp: (colorOp: string) => Promise<string | null>,
+    backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+  ): Promise<FixResult> {
+    const fillHex = unitRgbToHex(fillRgb);
+    const originalText = textRgb ?? hexToUnitRgb(cd.foreground);
+    const textHex = unitRgbToHex(originalText);
+
+    // Judged on fill colours, the text may already pass (the pixel sample
+    // read small text lighter than it is): a detection false positive.
+    // Nothing changes, and it is not reported as fixed.
+    if (textRgb) {
+      const currentRatio = contrastRatioOfHex(textHex, fillHex);
+      if (currentRatio >= cd.requiredRatio + SOLID_FILL_RATIO_MARGIN) {
+        return {
+          issueId,
+          success: false,
+          declined: true,
+          before,
+          after: 'unchanged',
+          error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER}: text ${textHex} on solid fill ${fillHex} is ` +
+            `${currentRatio.toFixed(2)}:1 by fill colours (required ${cd.requiredRatio}:1; audit measured ${cd.foreground} on ${cd.background})`,
+        };
+      }
+    }
+    const moderate = computeCompliantColor(textHex, fillHex, cd.requiredRatio).color;
+    const extreme = computeCompliantColor(textHex, fillHex, EXTREME_TARGET_RATIO).color;
+    const candidates = [...new Set([
+      formatFillColorOp(moderate, originalOpKind),
+      formatFillColorOp(extreme, originalOpKind),
+      formatFillColorOp(extreme, 'rg'),
+    ])];
+
+    for (const colorOp of candidates) {
+      const rendered = await pdfjsRenderedFillRgb(colorOp);
+      if (!rendered) continue;
+      const ratio = contrastRatioOfHex(unitRgbToHex(rendered), fillHex);
+      if (ratio < cd.requiredRatio + SOLID_FILL_RATIO_MARGIN) continue;
+
+      const guardError = await applyColorOp(colorOp);
+      if (guardError) return { issueId, success: false, before, after: 'unknown', error: guardError };
+
+      const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+      const sample = buffer
+        ? await verifyContrastInRegion(buffer, 1, boundingBox, cd.requiredRatio, fillHex, backplateExclusionRects)
+        : null;
+      const sampled = sample ? hexToUnitRgb(sample.foreground) : null;
+      if (!sampled || colorDistance(sampled, rendered) >= colorDistance(sampled, originalText)) {
+        await this.writeContentLocked(doc, pageNumber, content);
+        return {
+          issueId,
+          success: false,
+          before,
+          after: 'unknown',
+          error: `Wrote ${colorOp} for text on a solid fill (${fillHex}), but the flagged text did not render in that colour ` +
+            `(sampled ${sample?.foreground ?? 'nothing'}) -- the located run may not be the flagged text; reverted`,
+        };
+      }
+      logger.info(
+        `[ContrastWriter] fixColorContrast (solid fill ${fillHex}): ${textHex} -> ${colorOp} on page ${pageNumber} ` +
+        `(${ratio.toFixed(2)}:1 by fill colours; sampled ${sample!.ratio}:1)`
+      );
+      return {
+        issueId,
+        success: true,
+        before,
+        after: `${unitRgbToHex(rendered)} (${colorOp}) on solid fill ${fillHex} (${ratio.toFixed(2)}:1 by fill colours, verified)`,
+      };
+    }
+
+    return {
+      issueId,
+      success: false,
+      before,
+      after: 'unknown',
+      error: `No text colour reaches ${cd.requiredRatio}:1 against this solid fill (${fillHex}); left unchanged (no backplate over a fill)`,
+    };
+  }
+
   private async fixOneRun(
     issueId: string,
     doc: PDFDocument,
@@ -925,33 +1094,65 @@ export class PdfContrastWriterService {
       return { issueId, success: false, before, after: 'unknown', error: 'Could not decode page content stream' };
     }
 
-    // The color to restore after this fix is whatever was ACTUALLY active
-    // immediately before it -- not this run's own reported/measured color
-    // (cd.foreground) or even its own true final color
-    // (restoreColorOverride): a real incident on T2.pdf showed
-    // a run's own original color can be a local one-off that later,
-    // unrelated content was never relying on. See findPrecedingColor's own
-    // doc comment for the full reasoning.
-    const fixInsertionPoint = match.internalFillColorOp ? match.internalFillColorOp.start : match.start;
-    const originalRgb = findPrecedingColor(
-      content,
-      fixInsertionPoint,
-      (csName, nums) => resolveSourceColor(doc, pageNumber, csName, nums)
-    );
-    if (!originalRgb) {
-      return {
-        issueId,
-        success: false,
-        before,
-        after: 'unknown',
-        error: 'Could not determine the color to restore after this fix (nearest preceding color op has an untracked colorspace)',
-      };
-    }
+    const resolve = (csName: string, nums: number[]): [number, number, number] | null => resolveSourceColor(doc, pageNumber, csName, nums);
 
-    const applyColor = async (hex: string): Promise<void> => {
-      const rewritten = spliceColorFix(content, match, match.internalFillColorOp, hexToUnitRgb(hex), originalRgb);
+    // Restore, right after the run, the ORIGINAL colour state at that point,
+    // re-emitted verbatim in its own colour space (fillColorStateOpsAt). Not
+    // a colour derived from before the run: when the run's own span holds the
+    // colour op that later runs of the same text object inherit (colour set
+    // once at the start of the text object), the colour before the run is
+    // whatever an earlier graphic set -- a band fill drawn just before the
+    // text -- and restoring it recolours every later run to the band's colour.
+    const restoreAt = match.lastShowEnd ?? match.end;
+    const restoreOps = fillColorStateOpsAt(content, restoreAt);
+
+    // The fix colour is written in the colour space the run's text used.
+    const originalOpKind = match.internalFillColorOp
+      ? content.slice(match.internalFillColorOp.start, match.internalFillColorOp.end).trim().split(/\s+/).pop() ?? null
+      : fillColorOpKindAt(content, match.start);
+
+    // The run's colour before the fix: used for the backplate's own colour
+    // and for the solid-fill path below. Unresolvable (an untracked colour
+    // space) is fine here: the restore above never needs it.
+    const fixInsertionPoint = match.internalFillColorOp ? match.internalFillColorOp.start : match.start;
+    const originalRgb = findPrecedingColor(content, fixInsertionPoint, resolve);
+
+    /**
+     * Splices `colorOp` in and writes the page, unless the splice guard
+     * fails: no paint operator outside this run may change its fill colour.
+     * Returns an error message when the splice is rejected (nothing written).
+     */
+    const applyColorOp = async (colorOp: string): Promise<string | null> => {
+      const rewritten = spliceColorFix(content, match, match.internalFillColorOp, colorOp, restoreOps);
+      const guard = fillColorsUnchangedOutside(content, rewritten, match.start, restoreAt, resolve);
+      if (!guard.ok) {
+        return `Rejected the fix: it would also change the fill colour of ${guard.changed} other painted element(s) outside this text run`;
+      }
       await this.writeContentLocked(doc, pageNumber, rewritten);
+      return null;
     };
+    const applyColor = (hex: string): Promise<string | null> => applyColorOp(formatFillColorOp(hex, originalOpKind));
+
+    // Text on a solid, opaque, non-white fill (a table header band, a shaded
+    // cell): fixed by text colour alone, checked on the fill colours -- never
+    // a backplate, which would paint over the fill.
+    // A backplate this writer drew in an earlier round is a solid fill too,
+    // but it is re-verified by the backplate tier below, not treated as the
+    // page's own fill.
+    const enclosingForSolid = locateEnclosingTextObject(content, match.start);
+    const ownBackplate = enclosingForSolid
+      ? findPrecedingBackplate(content, enclosingForSolid.btStart, computeBackplateRect(boundingBox))
+      : null;
+    const pageOps = ownBackplate ? null : await this.pageOperatorList(doc, pageNumber);
+    const solid = pageOps ? findSolidBackgroundInOperatorList(pageOps, boundingBox) : null;
+    if (solid && solid.fromFill && !solid.rgb.every((v) => v >= 0.98)) {
+      const textStatePos = match.internalFillColorOp ? match.internalFillColorOp.end : match.start;
+      const textRgb = match.restoreColorOverride
+        ?? (await pdfjsRenderedFillRgb(fillColorStateOpsAt(content, textStatePos)))
+        ?? (match.internalFillColorOp ? findPrecedingColor(content, match.internalFillColorOp.end, resolve) : originalRgb);
+      return this.fixOnSolidFill(issueId, doc, pageNumber, content, boundingBox, cd, before, solid.rgb,
+        textRgb, originalOpKind, applyColorOp, backplateExclusionRects);
+    }
     const verify = async (): Promise<{ ratio: number; passes: boolean; uncertain: boolean; variance: number } | null> => {
       // Page-scoped, not doc.save() on the whole shared document -- see
       // extractSinglePageBuffer's own doc comment for why (Phase 2:
@@ -962,7 +1163,8 @@ export class PdfContrastWriterService {
     };
 
     let appliedColor = computeCompliantColor(cd.foreground, cd.background, cd.requiredRatio).color;
-    await applyColor(appliedColor);
+    const guardError = await applyColor(appliedColor);
+    if (guardError) return { issueId, success: false, before, after: 'unknown', error: guardError };
     let verification = await verify();
 
     // `uncertain` gates success here exactly like `!passes` does — an
@@ -990,7 +1192,13 @@ export class PdfContrastWriterService {
         `${verification ? ` (measured ${verification.ratio}:1${verification.uncertain ? ', uncertain background' : ''})` : ''} — escalating to an extreme color for page ${pageNumber}`
       );
       appliedColor = computeCompliantColor(cd.foreground, cd.background, EXTREME_TARGET_RATIO).color;
-      await applyColor(appliedColor);
+      // Pure black/white in rg: exact in every viewer, unlike CMYK 100% K,
+      // which renders as a slightly lighter, warm near-black.
+      const extremeGuardError = await applyColorOp(formatFillColorOp(appliedColor, 'rg'));
+      if (extremeGuardError) {
+        await this.writeContentLocked(doc, pageNumber, content);
+        return { issueId, success: false, before, after: 'unknown', error: extremeGuardError };
+      }
       verification = await verify();
     }
 
@@ -1120,6 +1328,8 @@ export class PdfContrastWriterService {
 
       if (spliced) {
         await this.writeContentLocked(doc, pageNumber, spliced);
+        // A backplate is a new fill: the page's cached operator list is stale.
+        pageOperatorListCache.get(doc)?.delete(pageNumber);
         // NOT verify() -- that calls verifyContrastInRegion with cd.background
         // as a hint, a value that no longer exists anywhere in the sampled
         // region now that the backplate covers it. verifyBackplateContrast

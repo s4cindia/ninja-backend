@@ -50,7 +50,7 @@ import {
 import { fontToUnicodeService } from './font-tounicode.service';
 import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from './pdf-content-stream-io';
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
-import { pdfContrastWriterService, resolveColorContrastTargets } from './pdf-contrast-writer.service';
+import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive } from './pdf-contrast-writer.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
 import { AppError } from '../../utils/app-error';
@@ -308,6 +308,13 @@ const DIAGRAM_OR_CHART_TYPES = new Set(['diagram', ...CHART_TYPES]);
  * not-applicable converges like a job with nothing left.
  */
 export const NOT_APPLICABLE_STATUS = 'not-applicable';
+
+/**
+ * Key, in an apply_fixes event's declinedExistingContentByType, for contrast
+ * issues found to be detection false positives (isContrastDetectionFalsePositive):
+ * counted apart from the color-contrast-fix type's real declines.
+ */
+export const CONTRAST_DETECTION_FALSE_POSITIVE_KEY = 'color-contrast-fix:detection-false-positive';
 
 /**
  * A stored automatic link fix is applied only while its tenant switch is
@@ -9539,6 +9546,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
             // comparison (resolveSuggestionStatus above) or an explicit
             // human reject does.
             data: { status: 'applied', appliedAt: new Date(), updatedAt: new Date() },
+          });
+        } else if (isContrastDetectionFalsePositive(modification.error)) {
+          // Flagged contrast text that already meets the ratio against the
+          // solid fill it sits on, by the fill colours themselves: the audit's
+          // pixel sampling was wrong. Nothing changed; neither applied nor
+          // failed. The reason (with the computed ratio and both colours)
+          // goes in lastErrorReason, and the round counts it under its own
+          // key in declinedExistingContentByType, apart from real declines.
+          declinedExistingContentByType[CONTRAST_DETECTION_FALSE_POSITIVE_KEY] =
+            (declinedExistingContentByType[CONTRAST_DETECTION_FALSE_POSITIVE_KEY] ?? 0) + 1;
+          declinedExistingContentIssueIds.add(issueId);
+          await prisma.aiAnalysis.update({
+            where: { jobId_issueId: { jobId, issueId } },
+            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date() },
           });
         } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error)) {
           // Also a table header fix that declined because it would leave
