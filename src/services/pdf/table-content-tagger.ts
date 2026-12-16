@@ -33,6 +33,8 @@ import { locateTextRun, TextRunMatch } from './contrast-content-stream';
 import { decodePageContent, writePageContent, pageContentMcids } from './pdf-content-stream-io';
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
 import type { TableCell } from './structure-analyzer.service';
+import type { TextItem } from './text-extractor.service';
+import { markedContentStacksAt, markedContentOpenings, effectiveMcid, type OpenMarkedContent } from './figure-content-tagger';
 
 // Same threshold pdf-contrast-writer.service.ts applies fixes at -- below
 // this, locateTextRun's own match isn't reliable enough to act on. Kept as
@@ -70,6 +72,17 @@ export interface CellCoverageResult {
   ranges: ContentRange[];
   matchedItemCount: number;
   totalItemCount: number;
+  /**
+   * The cell's source items with no high-confidence match (their text is not
+   * in `ranges`), each with its nearest low-confidence run, if any: where
+   * the item's text probably is, to tell which leftover text it accounts for.
+   */
+  unmatchedItems: UnmatchedCellItem[];
+}
+
+export interface UnmatchedCellItem {
+  item: TextItem;
+  nearest: ContentRange | null;
 }
 
 function isHighConfidence(match: TextRunMatch | null): match is TextRunMatch {
@@ -139,10 +152,12 @@ export function matchCellRanges(
   const items = cell.sourceItems ?? [];
   const rawRanges: ContentRange[] = [];
   let matchedItemCount = 0;
+  const unmatchedItems: UnmatchedCellItem[] = [];
 
   for (const item of items) {
     const anchor = { x: item.position.x, baselineY: item.transform[5] };
     const match = locateTextRun(content, anchor, tolerancePt);
+    const nearest: ContentRange | null = match ? { start: match.start, end: match.lastShowEnd } : null;
     if (isHighConfidence(match)) {
       matchedItemCount++;
       // lastShowEnd, not end: `end` can extend into trailing graphics-state
@@ -151,6 +166,8 @@ export function matchCellRanges(
       // setup inside this cell's MCID. Same reasoning this codebase's own
       // spliceColorFix already applies for its restore-color insertion.
       rawRanges.push({ start: match.start, end: match.lastShowEnd });
+    } else {
+      unmatchedItems.push({ item, nearest });
     }
   }
 
@@ -162,7 +179,91 @@ export function matchCellRanges(
         ? 'full'
         : 'partial';
 
-  return { status, ranges, matchedItemCount, totalItemCount: items.length };
+  return { status, ranges, matchedItemCount, totalItemCount: items.length, unmatchedItems };
+}
+
+/**
+ * Every named property list on the page's /Resources /Properties, mapped to
+ * the /MCID it carries, or null when it resolves but carries none. A name
+ * missing from the map can't be resolved at all.
+ *
+ * /Resources is an inheritable page-tree attribute -- a page can omit it
+ * locally and rely on a /Pages ancestor's copy. A direct page.node.get()
+ * would miss that. page.node.Resources() (pdf-lib) walks the page tree via
+ * getInheritableAttribute/ascend, matching how a real PDF consumer resolves
+ * it (CodeRabbit finding on PR #550, confirmed real via pdf-lib's own
+ * source).
+ */
+export function pagePropertyMcids(doc: PDFDocument, pageNumber: number): Map<string, number | null> {
+  const page = doc.getPage(pageNumber - 1);
+  const resources = page.node.Resources();
+  const propsRaw = resources instanceof PDFDict ? resources.get(PDFName.of('Properties')) : undefined;
+  const props = propsRaw instanceof PDFRef ? doc.context.lookup(propsRaw) : propsRaw;
+  const propertyMcid = new Map<string, number | null>();
+  if (props instanceof PDFDict) {
+    for (const [key, valueRaw] of props.entries()) {
+      const value = valueRaw instanceof PDFRef ? doc.context.lookup(valueRaw) : valueRaw;
+      const name = key instanceof PDFName ? key.decodeText() : String(key);
+      const mcidObj = value instanceof PDFDict ? value.get(PDFName.of('MCID')) : undefined;
+      const asNumber = mcidObj as { asNumber?: () => number } | undefined;
+      const n = asNumber && typeof asNumber.asNumber === 'function' ? asNumber.asNumber() : undefined;
+      propertyMcid.set(name, typeof n === 'number' ? n : null);
+    }
+  }
+  return propertyMcid;
+}
+
+/** Where one content range sits relative to the page's MCID-bearing marked content. */
+export interface RangeEnclosure {
+  /** MCIDs of the sequences open at the range's start, outermost first. */
+  mcidsAtStart: number[];
+  /** MCIDs of the sequences open at the range's end, outermost first. */
+  mcidsAtEnd: number[];
+  /** An MCID-bearing sequence opens inside the range. */
+  opensMcidInside: boolean;
+  /** A named property list open at the start or end can't be resolved (its MCID is unknown). */
+  unresolvedProperty: boolean;
+}
+
+/**
+ * For each range, which MCID-bearing marked-content sequences enclose it and
+ * whether one opens inside it: one pass for the stacks, one for the openings.
+ * Named-form sequences (`/Tag /Name BDC`) are resolved through the page's
+ * /Properties. Wrapping a range in a new MCID sequence nests one MCID inside
+ * another unless all three are empty/false.
+ */
+export function rangeEnclosures(doc: PDFDocument, pageNumber: number, content: string, ranges: readonly ContentRange[]): RangeEnclosure[] {
+  if (ranges.length === 0) return [];
+  const props = pagePropertyMcids(doc, pageNumber);
+  let unresolved = false;
+  const resolve = (name: string): number | null => {
+    if (!props.has(name)) { unresolved = true; return null; }
+    return props.get(name) ?? null;
+  };
+  const mcidsOf = (stack: readonly OpenMarkedContent[] | undefined): { mcids: number[]; unresolved: boolean } => {
+    unresolved = false;
+    const mcids: number[] = [];
+    for (const entry of stack ?? []) {
+      const m = effectiveMcid(entry, resolve);
+      if (m !== null) mcids.push(m);
+    }
+    return { mcids, unresolved };
+  };
+  const stacks = markedContentStacksAt(content, ranges.flatMap(r => [r.start, r.end]));
+  const mcidOpenings: number[] = [];
+  for (const o of markedContentOpenings(content)) {
+    if (effectiveMcid(o.opened, resolve) !== null) mcidOpenings.push(o.offset);
+  }
+  return ranges.map(r => {
+    const atStart = mcidsOf(stacks.get(r.start));
+    const atEnd = mcidsOf(stacks.get(r.end));
+    return {
+      mcidsAtStart: atStart.mcids,
+      mcidsAtEnd: atEnd.mcids,
+      opensMcidInside: mcidOpenings.some(o => o >= r.start && o < r.end),
+      unresolvedProperty: atStart.unresolved || atEnd.unresolved,
+    };
+  });
 }
 
 /**
@@ -191,30 +292,7 @@ export function matchCellRanges(
  * this codebase's established convention throughout.
  */
 function namedFormMcids(doc: PDFDocument, pageNumber: number, content: string): Set<number> | null {
-  const page = doc.getPage(pageNumber - 1);
-  // /Resources is an inheritable page-tree attribute -- a page can omit it
-  // locally and rely on a /Pages ancestor's copy. A direct page.node.get()
-  // would miss that and wrongly bail below. page.node.Resources() (pdf-lib)
-  // walks the page tree via getInheritableAttribute/ascend, matching how
-  // a real PDF consumer resolves it (CodeRabbit finding on PR #550,
-  // confirmed real via pdf-lib's own source).
-  const resources = page.node.Resources();
-  const propsRaw = resources instanceof PDFDict ? resources.get(PDFName.of('Properties')) : undefined;
-  const props = propsRaw instanceof PDFRef ? doc.context.lookup(propsRaw) : propsRaw;
-
-  // name -> its resolved /MCID value, or null if the property resolves but carries no /MCID.
-  const propertyMcid = new Map<string, number | null>();
-  if (props instanceof PDFDict) {
-    for (const [key, valueRaw] of props.entries()) {
-      const value = valueRaw instanceof PDFRef ? doc.context.lookup(valueRaw) : valueRaw;
-      const name = key instanceof PDFName ? key.decodeText() : String(key);
-      const mcidObj = value instanceof PDFDict ? value.get(PDFName.of('MCID')) : undefined;
-      const asNumber = mcidObj as { asNumber?: () => number } | undefined;
-      const n = asNumber && typeof asNumber.asNumber === 'function' ? asNumber.asNumber() : undefined;
-      propertyMcid.set(name, typeof n === 'number' ? n : null);
-    }
-  }
-
+  const propertyMcid = pagePropertyMcids(doc, pageNumber);
   const tokens = tokenize(content);
   const operands: ReturnType<typeof tokenize> = [];
   const found = new Set<number>();
@@ -373,6 +451,32 @@ export function insertMarkedContentSpans(
     );
   }
   for (const m of namedForm) existingMcids.add(m);
+
+  // Never nest one MCID sequence inside another (QC D-24). In PDF 2.0
+  // (ISO 32000-2) content items are the leaf nodes of the structure tree: a
+  // new MCID sequence opened inside one that already carries an MCID (or
+  // around one) makes one content item contain another, and gives that
+  // content two owning structure elements. Every caller has to settle such a
+  // range itself first (reuse the enclosing MCID, or decline), before any
+  // change: buildTableFromLayout and buildFigureFromImage both do. Checked
+  // here, before the content stream is touched, so a future caller can't
+  // reintroduce it.
+  const enclosures = rangeEnclosures(doc, pageNumber, content, ordered.map(r => r.range));
+  enclosures.forEach((enc, i) => {
+    if (enc.mcidsAtStart.length > 0 || enc.mcidsAtEnd.length > 0 || enc.opensMcidInside || enc.unresolvedProperty) {
+      const { start, end } = ordered[i].range;
+      const where = enc.mcidsAtStart.length > 0
+        ? `inside marked content carrying MCID ${enc.mcidsAtStart[enc.mcidsAtStart.length - 1]}`
+        : enc.mcidsAtEnd.length > 0
+          ? `ending inside marked content carrying MCID ${enc.mcidsAtEnd[enc.mcidsAtEnd.length - 1]}`
+          : enc.opensMcidInside ? 'around marked content that carries an MCID' : 'inside marked content whose property list can\'t be resolved';
+      throw new Error(
+        `insertMarkedContentSpans: range [${start},${end}) on page ${pageNumber} is ${where} -- wrapping it would ` +
+        `nest one MCID sequence inside another; the caller must reuse or decline it.`
+      );
+    }
+  });
+
   const contentDerivedNext = existingMcids.size > 0 ? Math.max(...existingMcids) + 1 : 0;
   // /ParentTree is the real, authoritative record of every MCID slot a page
   // has ever used -- a struct element can occupy a slot without ever

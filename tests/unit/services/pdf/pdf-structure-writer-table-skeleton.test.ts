@@ -308,7 +308,9 @@ describe('PdfStructureWriterService.buildTableFromLayout', () => {
     expect(results[0].after).toContain('1 tagged MCID span(s)');
   });
 
-  it('handles a fully-unresolved cell by producing an empty (untagged) TD rather than crashing', async () => {
+  // QC D-24: a cell built empty reads as blank while its text stays outside
+  // the table, so the table is declined (manual) instead of built.
+  it('declines (manual) a table with a fully-unresolved cell rather than building it empty or crashing', async () => {
     const { doc } = await buildDocWithTrivialBoxAndSiblings([
       { text: 'Elsewhere', x: 50, y: 500 },
     ]);
@@ -319,8 +321,9 @@ describe('PdfStructureWriterService.buildTableFromLayout', () => {
     const table = tableInfo({ id: 'table_p1_0', pageNumber: 1, cells, rowCount: 1, columnCount: 1 });
     const results = pdfStructureWriterService.buildTableFromLayout(doc, [{ issue: issueFor('table_p1_0'), table }]);
 
-    expect(results[0].success).toBe(true);
-    expect(results[0].after).toContain('0 tagged MCID span(s)');
+    expect(results[0].success).toBe(false);
+    expect(results[0].after).toBe('unchanged');
+    expect(results[0].error).toMatch(/^Table rebuild declined \(manual\): cell \(row 0, column 0\) has no text located in the content stream/);
   });
 
   it('inserts the new Table into the trivial box\'s own slot, removing the box entirely', async () => {

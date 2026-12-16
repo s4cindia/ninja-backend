@@ -15,6 +15,10 @@
  * and the whole table declines when any operator does not sit inside one
  * cell, when a nested marked-content sequence (e.g. an /ActualText span)
  * would have to be cut, or when the sequence holds anything but text.
+ *
+ * planSequenceSplit runs the same walk with the caller placing each
+ * text-showing operator instead (buildTableFromLayout, QC D-24: by which
+ * cell's content range holds it), for sequences that are not a planned grid.
  */
 import { tokenize } from '../../zone-extractor/seam-c/content-stream';
 import { decodePdfStringLiteralBytes } from '../pdf-link-completeness-writer';
@@ -53,6 +57,21 @@ export interface SpanSplit {
 
 export type GridSplitResult = { ok: true; spans: SpanSplit[] } | { ok: false; error: string };
 
+/**
+ * Where one text-showing operator goes: its cell (null for blank text, which
+ * joins the piece before it), and optionally where its piece starts when it
+ * begins a new one (default: the operator's first operand). Or an error,
+ * which declines the whole split.
+ */
+export type ShowPlacement = { cell: GridCell | null; start?: number } | { error: string };
+
+/**
+ * Places a text-showing operator for planSequenceSplit: `start`..`end` is
+ * the operator with its operands; `parts` its strings (raw literal or hex
+ * token text) and TJ adjustments.
+ */
+export type ShowPlacer = (op: { start: number; end: number; parts: Array<string | number> }) => ShowPlacement;
+
 const PATH_OPS = new Set(['m', 'l', 'c', 'v', 'y', 'h', 're', 'f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*', 'n', 'W', 'W*', 'Do', 'sh', 'BI', 'd0', 'd1']);
 
 interface TextState { tc: number; tw: number; th: number; tl: number; font: string; size: number; rise: number }
@@ -65,8 +84,26 @@ interface OpenSpan { mcid: number; start: number; level: number; atoms: Atom[]; 
  * page font resource name (no slash) to its widths, or null when unknown.
  */
 export function planGridSplit(content: string, plan: TableGridPlan, metricsFor: (font: string) => FontMetrics | null): GridSplitResult {
-  const targets = new Set(plan.mcids);
-  const { P } = frameMaps(plan.rot);
+  return walkSplit(content, plan.mcids, { plan, metricsFor });
+}
+
+/**
+ * Plans the cuts for each of `mcids` (each an inline `<</MCID n>>` sequence
+ * opened once), with `place` deciding every text-showing operator's cell.
+ * Same walk and declines as planGridSplit; no font widths are needed.
+ */
+export function planSequenceSplit(content: string, mcids: readonly number[], place: ShowPlacer): GridSplitResult {
+  return walkSplit(content, mcids, { place });
+}
+
+function walkSplit(
+  content: string,
+  mcids: readonly number[],
+  mode: { plan: TableGridPlan; metricsFor: (font: string) => FontMetrics | null } | { place: ShowPlacer },
+): GridSplitResult {
+  const targets = new Set(mcids);
+  const geometry = 'plan' in mode ? mode : null;
+  const { P } = frameMaps(geometry ? geometry.plan.rot : 0);
   const tokens = tokenize(content);
   const done = new Map<number, SpanSplit>();
 
@@ -85,6 +122,8 @@ export function planGridSplit(content: string, plan: TableGridPlan, metricsFor: 
 
   /** Places one show: its cell (null for blank text) and advances the text matrix. */
   const show = (parts: Array<string | number>): { cell: GridCell | null } | { error: string } => {
+    if (!geometry) return { cell: null };
+    const { plan, metricsFor } = geometry;
     const metrics = metricsFor(ts.font);
     let x = 0;
     let lo = Infinity;
@@ -160,13 +199,14 @@ export function planGridSplit(content: string, plan: TableGridPlan, metricsFor: 
         if (!open) {
           // Outside the table: only the text matrix matters. A font without widths makes later
           // positions in this line unknown.
-          if (parts.some((p) => typeof p === 'string') && !metricsFor(ts.font)) { known = false; break; }
+          if (!geometry) break;
+          if (parts.some((p) => typeof p === 'string') && !geometry.metricsFor(ts.font)) { known = false; break; }
           show(parts);
           break;
         }
-        const r = show(parts);
+        const r: ShowPlacement = geometry ? show(parts) : (mode as { place: ShowPlacer }).place({ start: firstOperand, end: tk.end, parts });
         if ('error' in r) return fail(r.error);
-        if (mc.length - 1 === open.level) open.atoms.push({ start: firstOperand, cell: r.cell });
+        if (mc.length - 1 === open.level) open.atoms.push({ start: r.start ?? firstOperand, cell: r.cell });
         else if (open.nested && r.cell) { open.nested.cells.add(r.cell.join(',')); open.nested.blank = false; }
         break;
       }
@@ -208,8 +248,8 @@ export function planGridSplit(content: string, plan: TableGridPlan, metricsFor: 
     operands.length = 0;
   }
   if (open) return fail(`MCID ${open.mcid}'s sequence never closes`);
-  for (const m of plan.mcids) if (!done.has(m)) return fail(`MCID ${m} not found in the content`);
-  return { ok: true, spans: plan.mcids.map((m) => done.get(m) as SpanSplit) };
+  for (const m of mcids) if (!done.has(m)) return fail(`MCID ${m} not found in the content`);
+  return { ok: true, spans: mcids.map((m) => done.get(m) as SpanSplit) };
 }
 
 /** Blank atoms join the piece before them (or after, at the start); consecutive same-cell atoms form one piece. */

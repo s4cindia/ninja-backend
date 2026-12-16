@@ -49,6 +49,7 @@ import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../
 import { fontToUnicodeService } from '../../../../src/services/pdf/font-tounicode.service';
 import { logger } from '../../../../src/lib/logger';
 import { NO_DATA_CELLS_ERROR } from '../../../../src/services/pdf/table-header-decline';
+import { nestedMcidDeclineError } from '../../../../src/services/pdf/table-nested-mcid-decline';
 
 const jobRow = { id: 'job-1', output: { fileName: 'doc.pdf', auditReport: { issues: [] } } };
 
@@ -158,6 +159,45 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
         data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: NO_DATA_CELLS_ERROR }),
       }));
     }
+    recordFailure.mockRestore();
+  });
+
+  it('ends a table rebuild that would nest marked content as not-applicable (manual), never failed (QC D-24)', async () => {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      ...jobRow,
+      output: { ...jobRow.output, auditReport: { issues: [
+        { id: 'layout-1', code: 'MATTERHORN-15-001', element: 'table_p1_0', pageNumber: 1 },
+      ] } },
+    } as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'layout-1', suggestionType: 'table-from-layout-fix', value: null, applyMode: 'apply-to-pdf', failedAttempts: 1 },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    const { pdfComprehensiveParserService } = await import('../../../../src/services/pdf/pdf-comprehensive-parser.service');
+    vi.mocked(pdfComprehensiveParserService.parseBuffer).mockResolvedValue({
+      pages: [{ tables: [{ id: 'table_p1_0', pageNumber: 1, cells: [] }] }],
+      parsedPdf: undefined,
+    } as any);
+    const reason = nestedMcidDeclineError('one tagged marked-content sequence (MCID 0) holds the text of several cells');
+    vi.mocked(pdfStructureWriterService.buildTableFromLayout).mockReturnValueOnce([
+      { issueId: 'layout-1', success: false, before: 'nested marked content', after: 'unchanged', error: reason },
+    ]);
+    const recordFailure = vi.spyOn(aiAnalysisService, 'recordApplyFailure');
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+    expect(pdfStructureWriterService.buildTableFromLayout).toHaveBeenCalledTimes(1);
+    expect(result.failed).toBe(0);
+    expect(result.applied).toBe(0);
+    expect(recordFailure).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { jobId_issueId: { jobId: 'job-1', issueId: 'layout-1' } },
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: reason }),
+    }));
+    expect(prisma.aiAnalysis.update).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'failed' }),
+    }));
     recordFailure.mockRestore();
   });
 

@@ -61,6 +61,10 @@ vi.mock('../../../src/services/pdf/pdf-parser.service', () => ({
     close: vi.fn().mockResolvedValue(undefined),
   },
 }));
+// table-from-layout-fix re-parses the PDF to find the layout table (QC D-24 test below).
+vi.mock('../../../src/services/pdf/pdf-comprehensive-parser.service', () => ({
+  pdfComprehensiveParserService: { parseBuffer: vi.fn() },
+}));
 vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   aiAnalysisService: {
     linkAutoSwitchOffReasonNow: vi.fn().mockResolvedValue(null),
@@ -110,6 +114,7 @@ vi.mock('../../../src/services/pdf/pdf-structure-writer.service', () => ({
     generateBookmarksFromHeadings: vi.fn().mockResolvedValue({ generated: 3 }),
     fixSimpleTableHeaders: vi.fn(),
     fixSimpleTableColumnHeaders: vi.fn(),
+    buildTableFromLayout: vi.fn(),
   },
   isLinkFixDeclined: (e: string | undefined) => e?.startsWith('Link fix declined, left as guidance') ?? false,
 }));
@@ -129,6 +134,7 @@ import { fontToUnicodeService } from '../../../src/services/pdf/font-tounicode.s
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
 import { aiAnalysisService } from '../../../src/services/pdf/ai-analysis.service';
 import { NO_DATA_CELLS_ERROR } from '../../../src/services/pdf/table-header-decline';
+import { nestedMcidDeclineError } from '../../../src/services/pdf/table-nested-mcid-decline';
 
 function makeRes(): Response {
   const res: any = {};
@@ -273,6 +279,27 @@ describe('PdfAiAnalysisController.applySuggestion -- structural suggestionType d
     expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: NO_DATA_CELLS_ERROR }),
     }));
+  });
+
+  it('ends a table-from-layout-fix that would nest marked content as not-applicable (manual), never a failed attempt (QC D-24)', async () => {
+    const reason = nestedMcidDeclineError('a cell\'s text is already inside nested tagged marked content');
+    vi.mocked(pdfStructureWriterService.buildTableFromLayout).mockReturnValueOnce([
+      { issueId: 'issue-1', success: false, before: 'nested marked content', after: 'unchanged', error: reason },
+    ]);
+    // run() stores no audit report, so the element id falls back to the issue id.
+    const { pdfComprehensiveParserService } = await import('../../../src/services/pdf/pdf-comprehensive-parser.service');
+    vi.mocked(pdfComprehensiveParserService.parseBuffer).mockResolvedValueOnce({
+      pages: [{ tables: [{ id: 'issue-1', pageNumber: 1, cells: [] }] }], parsedPdf: undefined,
+    } as any);
+    const { res, next } = await run('table-from-layout-fix', null);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(pdfStructureWriterService.buildTableFromLayout).toHaveBeenCalledTimes(1);
+    expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: reason }),
+    }));
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 
   // QC Theme C3: same publisher-outline decline as the bulk apply path.

@@ -74,6 +74,26 @@ export function locateXObjectInvocation(content: string, xObjectName: string, oc
 export interface OpenMarkedContent {
   tag: string;
   mcid: number | null;
+  /**
+   * The property-list name of a `/Tag /Name BDC` sequence (named form), whose
+   * MCID, if any, lives in the page's /Resources /Properties entry, not in
+   * the content stream. Absent for the inline and BMC forms.
+   */
+  property?: string;
+}
+
+/** Hooks for one scanMarkedContent pass. */
+interface ScanHooks {
+  /** Called for every `/Name Do`, with the `/Name` operand's offset and the stack there. */
+  onDo?: (nameOffset: number, stack: OpenMarkedContent[]) => void;
+  /**
+   * Called for every BDC/BMC, with the offset of the operator token, the
+   * sequence it opens, and the stack already open around it (outermost first).
+   */
+  onOpen?: (operatorOffset: number, opened: OpenMarkedContent, enclosing: readonly OpenMarkedContent[]) => void;
+  /** Offsets, ascending, at which to snapshot the stack (see markedContentStacksAt). */
+  offsets?: readonly number[];
+  onOffset?: (offset: number, stack: OpenMarkedContent[]) => void;
 }
 
 const PDF_DELIMITERS = new Set(['(', ')', '<', '>', '[', ']', '{', '}', '/', '%']);
@@ -95,23 +115,34 @@ const PDF_WHITESPACE = new Set([' ', '\t', '\r', '\n', '\f', '\0']);
  * nested Figure MCIDs on pp72 and 74).
  *
  * An MCID is read only from an inline property dictionary; a named property
- * list is reported with `mcid: null`.
+ * list is reported with `mcid: null` and its name in `property` (a caller
+ * with the page's /Properties can resolve it).
  *
- * Scans up to `end` and returns the stack open there. `onDo` is called for
- * every `/Name Do` reached, with the offset of the `/Name` operand (the same
- * offset locateXObjectInvocation reports as `start`) and a snapshot of the
- * stack at that point.
+ * Scans up to `end` and returns the stack open there. `hooks.onDo` is called
+ * for every `/Name Do` reached, with the offset of the `/Name` operand (the
+ * same offset locateXObjectInvocation reports as `start`) and a snapshot of
+ * the stack at that point; `hooks.onOpen` for every sequence opened; and
+ * `hooks.onOffset` once per requested offset, with the stack open there.
  */
 function scanMarkedContent(
   content: string,
   end: number,
-  onDo?: (nameOffset: number, stack: OpenMarkedContent[]) => void,
+  hooks: ScanHooks = {},
 ): OpenMarkedContent[] {
+  const { onDo, onOpen, offsets = [], onOffset } = hooks;
   const stack: OpenMarkedContent[] = [];
   const operands: string[] = [];
   let lastOperandStart = -1;
   const limit = Math.min(end, content.length);
   let i = 0;
+  let nextOffset = 0;
+  // The stack at a requested offset is the one left by every token that
+  // starts before it.
+  const flushOffsets = (upTo: number): void => {
+    while (nextOffset < offsets.length && offsets[nextOffset] <= upTo) {
+      onOffset?.(offsets[nextOffset++], stack.slice());
+    }
+  };
 
   const skipLiteralString = (): void => {
     let depth = 0;
@@ -143,6 +174,7 @@ function scanMarkedContent(
     const ch = content[i];
     if (PDF_WHITESPACE.has(ch)) { i++; continue; }
     const start = i;
+    flushOffsets(start);
     if (ch === '%') {
       while (i < content.length && content[i] !== '\n' && content[i] !== '\r') i++;
       continue;
@@ -169,11 +201,16 @@ function scanMarkedContent(
       continue;
     }
     if (token === 'BMC') {
-      stack.push({ tag: (operands[operands.length - 1] ?? '').replace(/^\//, ''), mcid: null });
+      const opened: OpenMarkedContent = { tag: (operands[operands.length - 1] ?? '').replace(/^\//, ''), mcid: null };
+      onOpen?.(start, opened, stack.slice());
+      stack.push(opened);
     } else if (token === 'BDC') {
       const props = operands[operands.length - 1] ?? '';
       const mcid = props.startsWith('<<') ? /\/MCID\s+(\d+)/.exec(props) : null;
-      stack.push({ tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: mcid ? Number(mcid[1]) : null });
+      const opened: OpenMarkedContent = { tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: mcid ? Number(mcid[1]) : null };
+      if (props.startsWith('/')) opened.property = props.slice(1);
+      onOpen?.(start, opened, stack.slice());
+      stack.push(opened);
     } else if (token === 'EMC') {
       stack.pop();
     } else if (token === 'Do') {
@@ -189,16 +226,42 @@ function scanMarkedContent(
     }
     operands.length = 0;
   }
+  flushOffsets(Number.POSITIVE_INFINITY);
   return stack;
 }
 
 /**
  * The marked-content sequences open at byte `offset` of a page's content
  * stream, outermost first. One scan from the start of the stream -- for many
- * lookups on one page use xObjectInvocationStacks instead.
+ * lookups on one page use markedContentStacksAt or xObjectInvocationStacks
+ * instead.
  */
 export function markedContentStackAt(content: string, offset: number): OpenMarkedContent[] {
   return scanMarkedContent(content, offset);
+}
+
+/**
+ * The marked-content stack open at each of `offsets` (any order), from ONE
+ * pass over the content stream: the stack left by every token that starts
+ * before that offset, outermost first. The same answer markedContentStackAt
+ * gives one offset at a time.
+ */
+export function markedContentStacksAt(content: string, offsets: readonly number[]): Map<number, OpenMarkedContent[]> {
+  const out = new Map<number, OpenMarkedContent[]>();
+  const sorted = [...new Set(offsets)].sort((a, b) => a - b);
+  scanMarkedContent(content, content.length, { offsets: sorted, onOffset: (offset, stack) => out.set(offset, stack) });
+  return out;
+}
+
+/**
+ * Every marked-content sequence opened on the page, in content order: the
+ * offset of its BDC/BMC operator, the sequence, and the stack already open
+ * around it (outermost first). One pass.
+ */
+export function markedContentOpenings(content: string): Array<{ offset: number; opened: OpenMarkedContent; enclosing: OpenMarkedContent[] }> {
+  const out: Array<{ offset: number; opened: OpenMarkedContent; enclosing: OpenMarkedContent[] }> = [];
+  scanMarkedContent(content, content.length, { onOpen: (offset, opened, enclosing) => out.push({ offset, opened, enclosing: [...enclosing] }) });
+  return out;
 }
 
 /**
@@ -210,7 +273,7 @@ export function markedContentStackAt(content: string, offset: number): OpenMarke
  */
 export function xObjectInvocationStacks(content: string): Map<number, OpenMarkedContent[]> {
   const out = new Map<number, OpenMarkedContent[]>();
-  scanMarkedContent(content, content.length, (offset, stack) => out.set(offset, stack));
+  scanMarkedContent(content, content.length, { onDo: (offset, stack) => out.set(offset, stack) });
   return out;
 }
 
@@ -223,12 +286,27 @@ export function xObjectInvocationStacks(content: string): Map<number, OpenMarked
  * Artifact sequences (no MCID) are deliberately not reported: Seam-C marks
  * every image in an untagged source as an artifact, and buildFigureFromImage
  * is how those images get a Figure today.
+ *
+ * A named-form sequence (`/Tag /Name BDC`) carries an MCID only through its
+ * property list; pass `propertyMcid` (e.g. pagePropertyMcids in
+ * table-content-tagger.ts) to resolve it. Without it, named forms read as
+ * carrying no MCID.
  */
-export function innermostMcid(stack: readonly OpenMarkedContent[]): { tag: string; mcid: number } | null {
+export function innermostMcid(
+  stack: readonly OpenMarkedContent[],
+  propertyMcid?: (name: string) => number | null,
+): { tag: string; mcid: number } | null {
   for (let k = stack.length - 1; k >= 0; k--) {
-    const mcid = stack[k].mcid;
+    const mcid = effectiveMcid(stack[k], propertyMcid);
     if (mcid !== null) return { tag: stack[k].tag, mcid };
   }
+  return null;
+}
+
+/** The MCID a sequence carries: inline, or through its named property list when a resolver is given. */
+export function effectiveMcid(entry: OpenMarkedContent, propertyMcid?: (name: string) => number | null): number | null {
+  if (entry.mcid !== null) return entry.mcid;
+  if (entry.property !== undefined && propertyMcid) return propertyMcid(entry.property);
   return null;
 }
 

@@ -1,0 +1,84 @@
+import { describe, it, expect } from 'vitest';
+import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
+import { findTableTextOutsideCells, pagesWithTableContent, type PageTextRun } from '../../../../src/services/pdf/table-text-outside-cells';
+import { tableStructElementId } from '../../../../src/services/pdf/table-struct-check';
+
+/**
+ * Page 1: a 1x2 table (TD MCID 0 at x 50-100, TD MCID 1 at x 250-300, both
+ * y 500-514), plus elements outside the table, each owning one MCID:
+ * extra roles given per test. Runs are given directly (as pdfjs would read them).
+ */
+async function buildDoc(outsideRoles: string[], opts: { captionInsideTable?: boolean } = {}) {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([500, 600]);
+  const reg = (o: Record<string, unknown>) => doc.context.register(doc.context.obj(o as never));
+  const docElem = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('Document') });
+  const table = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: docElem, Pg: page.ref });
+  const tr = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('TR'), P: table });
+  const td0 = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('TD'), P: tr, Pg: page.ref, K: PDFNumber.of(0) });
+  const td1 = reg({ Type: PDFName.of('StructElem'), S: PDFName.of('TD'), P: tr, Pg: page.ref, K: PDFNumber.of(1) });
+  doc.context.lookup(tr, PDFDictType()).set(PDFName.of('K'), doc.context.obj([td0, td1]));
+  doc.context.lookup(table, PDFDictType()).set(PDFName.of('K'), doc.context.obj([tr]));
+  const slots: PDFRef[] = [td0, td1];
+  const docKids: PDFRef[] = [table];
+  const tableKids: PDFRef[] = [tr];
+  outsideRoles.forEach((role, i) => {
+    const parent = role === 'Caption' && opts.captionInsideTable ? table : docElem;
+    const el = reg({ Type: PDFName.of('StructElem'), S: PDFName.of(role), P: parent, Pg: page.ref, K: PDFNumber.of(2 + i) });
+    slots.push(el);
+    (parent === table ? tableKids : docKids).push(el);
+  });
+  doc.context.lookup(table, PDFDictType()).set(PDFName.of('K'), doc.context.obj(tableKids));
+  doc.context.lookup(docElem, PDFDictType()).set(PDFName.of('K'), doc.context.obj(docKids));
+  const parentTree = reg({ Nums: [PDFNumber.of(0), doc.context.obj(slots)] });
+  const root = reg({ Type: PDFName.of('StructTreeRoot'), K: docElem, ParentTree: parentTree, ParentTreeNextKey: PDFNumber.of(1) });
+  doc.context.lookup(docElem, PDFDictType()).set(PDFName.of('P'), root);
+  doc.catalog.set(PDFName.of('StructTreeRoot'), root);
+  page.node.set(PDFName.of('StructParents'), PDFNumber.of(0));
+  return { doc, table };
+}
+
+// pdf-lib's typed lookup needs a class; every struct element here is a PDFDict.
+function PDFDictType() { return PDFDict; }
+
+const run = (text: string, x0: number, y0: number, w: number, mcid: number | null): PageTextRun => ({ text, x0, y0, x1: x0 + w, y1: y0 + 14, mcid });
+const cellRuns = [run('Alpha', 50, 500, 50, 0), run('Beta', 250, 500, 50, 1)];
+
+describe('table text outside cells (QC D-24)', () => {
+  it('flags a stray unit run inside the table area owned by an element outside the table, with page and sample', async () => {
+    const { doc, table } = await buildDoc(['P']);
+    expect(pagesWithTableContent(doc)).toEqual([1]);
+    const runs = new Map([[1, [...cellRuns, run('kg', 120, 500, 14, 2)]]]);
+    expect(findTableTextOutsideCells(doc, runs)).toEqual([
+      { tableRef: table, elementId: tableStructElementId(table), runs: [{ page: 1, sample: 'kg' }] },
+    ]);
+  });
+
+  it('does not flag a caption next to the table, even inside its area', async () => {
+    for (const captionInsideTable of [false, true]) {
+      const { doc } = await buildDoc(['Caption'], { captionInsideTable });
+      const runs = new Map([[1, [...cellRuns, run('Rates by year', 120, 500, 100, 2)]]]);
+      expect(findTableTextOutsideCells(doc, runs)).toEqual([]);
+    }
+  });
+
+  it('does not flag the table title, an Artifact, untagged text, text outside the area, or a running head', async () => {
+    const { doc } = await buildDoc(['P', 'Artifact', 'P', 'P']);
+    const runs = new Map([[1, [
+      ...cellRuns,
+      run('Table 3.1 Rates', 120, 500, 100, 2), // title owned by a P
+      run('draft', 120, 500, 30, 3), // Artifact element
+      run('loose', 130, 500, 30, null), // untagged
+      run('Body text below', 50, 300, 120, 4), // outside the table's area
+      run('Running head', 50, 590, 120, 5), // top band (and outside the area)
+    ]]]);
+    expect(findTableTextOutsideCells(doc, runs)).toEqual([]);
+  });
+
+  it('does not flag anything for a document without tables', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([500, 600]);
+    expect(pagesWithTableContent(doc)).toEqual([]);
+    expect(findTableTextOutsideCells(doc, new Map([[1, [run('x', 10, 10, 5, 0)]]]))).toEqual([]);
+  });
+});
