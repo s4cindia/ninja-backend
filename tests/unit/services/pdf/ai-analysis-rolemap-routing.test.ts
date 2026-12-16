@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, HEADING_PLAN_TRIGGER_TYPES } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehensive-parser.service';
@@ -102,5 +102,37 @@ describe('dispatchIssue: ROLEMAP-*-FLATTENED routing', () => {
     const res = await svc.dispatchIssue(roleMapIssue('ROLEMAP-FOOTNOTE-FLATTENED', 'TFN'), parsed, CONFIG, new Map(), new Map(), new Map());
 
     expect(res?.suggestionType).not.toBe('rolemap-target-fix');
+  });
+});
+
+/**
+ * 'rolemap-target-fix' is the suggestionType BOTH ROLEMAP-HEADING-FLATTENED
+ * and ROLEMAP-CAPTION-FLATTENED dispatch to (above) -- a round whose only
+ * approval is a heading RoleMap retarget still needs the heading plan (and
+ * heading-tag-promote.ts's own per-instance pass) re-applied, same as
+ * 'heading-fix'/'heading-promote-fix'/'heading-multiple-h1-fix'. Exercises
+ * the exact round-end trigger expression from ai-analysis.service.ts
+ * (`HEADING_PLAN_TRIGGER_TYPES.some(...)` over suggestionTypeBreakdown)
+ * rather than the full private round-end method, which would need the
+ * entire round pipeline mocked for no added coverage of this condition.
+ */
+describe('HEADING_PLAN_TRIGGER_TYPES: round-end heading-plan reapply trigger', () => {
+  const triggers = (breakdown: Record<string, { applied: number; failed: number }>): boolean =>
+    HEADING_PLAN_TRIGGER_TYPES.some((t) => (breakdown[t]?.applied ?? 0) > 0);
+
+  it('includes rolemap-target-fix', () => {
+    expect(HEADING_PLAN_TRIGGER_TYPES).toContain('rolemap-target-fix');
+  });
+
+  it('fires for a round whose only approval is a heading RoleMap retarget', () => {
+    expect(triggers({ 'rolemap-target-fix': { applied: 1, failed: 0 } })).toBe(true);
+  });
+
+  it('does not fire for a round with a rolemap-target-fix entry that has zero applied', () => {
+    expect(triggers({ 'rolemap-target-fix': { applied: 0, failed: 1 } })).toBe(false);
+  });
+
+  it('does not fire for a round with no heading-plan-relevant suggestion types applied', () => {
+    expect(triggers({ 'alt-text-fix': { applied: 3, failed: 0 } })).toBe(false);
   });
 });

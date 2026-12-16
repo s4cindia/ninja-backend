@@ -116,6 +116,20 @@ export interface AuditIssue {
    * (tables/table-grid-plan.ts), or why it declined.
    */
   tableGridData?: TableGridData;
+  /**
+   * Populated by PdfTableStructValidator, alongside tableGridData, from the
+   * SAME per-page pdfjs geometry fetch: whether a full-width rule (merged
+   * across drawn segments, tables/table-grid-plan.ts's mergeCollinearRules)
+   * sits inside this one-cell table's own Layout bbox.
+   * table-prose-list-retag.ts's detectTableRetagPlan reads this rather than
+   * re-deriving it from a raw content-stream scan (which has no CTM
+   * tracking and misses a rule drawn in locally-translated coordinates).
+   * Undefined means no validator ever computed it for this issue -- e.g. an
+   * issue reconstructed from an older job's stored audit report, predating
+   * this field -- and must decline rather than guess; only an explicit
+   * `false` lets a retag proceed.
+   */
+  fullWidthRuleInBbox?: boolean;
   linkPlacementData?:
     | { mode: 'whole-mcid'; mcids: number[]; chars?: number[]; spanFingerprints?: Array<string | null> }
     | { mode: 'splice'; fragments: Array<{ text: string; mcid: number; ordinal: number; occurrences: number }> }

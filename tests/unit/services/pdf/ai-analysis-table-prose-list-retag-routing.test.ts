@@ -65,14 +65,18 @@ async function buildOneCellTableDoc(content: string) {
   return { doc, tableRef };
 }
 
+// fullWidthRuleInBbox: false -- these fixtures never draw a page rule, so
+// this is the realistic value a validator would have computed; detection
+// declines on true/undefined (tri-state), so the routing tests below need
+// an explicit false to actually reach table-prose-list-retag's own logic.
 const noHeadersIssue = (objectNumber: number): AuditIssue => ({
   id: 'issue-1', source: 'pdf-table-struct', severity: 'serious', code: 'TABLE-STRUCT-NO-HEADERS',
-  message: 'm', pageNumber: 1, element: `table-struct_r${objectNumber}`,
+  message: 'm', pageNumber: 1, element: `table-struct_r${objectNumber}`, fullWidthRuleInBbox: false,
 } as AuditIssue);
 
 const layoutIssue = (objectNumber: number): AuditIssue => ({
   id: 'issue-2', source: 'pdf-table-layout', severity: 'serious', code: 'MATTERHORN-15-005',
-  message: 'm', pageNumber: 1, element: `table-struct_r${objectNumber}`,
+  message: 'm', pageNumber: 1, element: `table-struct_r${objectNumber}`, fullWidthRuleInBbox: false,
 } as AuditIssue);
 
 describe('dispatchIssue: table-prose-list-retag routing', () => {

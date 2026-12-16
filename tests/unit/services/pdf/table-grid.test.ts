@@ -14,7 +14,7 @@ import { findStructTables, tableStructElementId, TABLE_STRUCT_NO_HEADERS_CODE } 
 import { getTableAttribute } from '../../../../src/services/pdf/table-attributes';
 import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
-import { mergeCollinearRules, planTableGrid, type PageGridGeometry, type TableGridPlan } from '../../../../src/services/pdf/tables/table-grid-plan';
+import { hasFullWidthRuleInBbox, mergeCollinearRules, planTableGrid, type Box, type PageGridGeometry, type TableGridPlan } from '../../../../src/services/pdf/tables/table-grid-plan';
 import { planGridSplit, type FontMetrics } from '../../../../src/services/pdf/tables/table-grid-split';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
@@ -392,6 +392,51 @@ describe('mergeCollinearRules (pure)', () => {
       { y: 102, x0: 40, x1: 360 },
     ]);
     expect(input).toEqual(copy);
+  });
+});
+
+describe('hasFullWidthRuleInBbox (pure)', () => {
+  // bbox 520 wide (85% = 442) and 70 tall (band cap = max(6, 8% of 70) = 6).
+  const bbox: Box = [40, 650, 560, 720];
+  const geom = (segs: Box[], bands: Box[] = []): PageGridGeometry => ({ segs, fills: [], bands, items: [] });
+
+  it('merges abutting thin pieces into one full-width rule', () => {
+    expect(hasFullWidthRuleInBbox(geom([[45, 714, 205, 715], [205, 714, 365, 715], [365, 714, 555, 715]]), bbox)).toBe(true);
+  });
+
+  it('does not count a thin rule spanning under 85% of the bbox width', () => {
+    expect(hasFullWidthRuleInBbox(geom([[45, 714, 445, 715]]), bbox)).toBe(false);
+  });
+
+  it('does not count a vertical divider', () => {
+    expect(hasFullWidthRuleInBbox(geom([[300, 650, 301, 720]]), bbox)).toBe(false);
+  });
+
+  it('does not count a full-width rule outside the bbox', () => {
+    expect(hasFullWidthRuleInBbox(geom([[45, 600, 555, 601]]), bbox)).toBe(false);
+  });
+
+  it('counts a rule whose midline is within 2 pt of the bbox edge, but not one just past it', () => {
+    expect(hasFullWidthRuleInBbox(geom([[45, 721.4, 555, 722.4]]), bbox)).toBe(true); // mid 721.9, top edge + 1.9
+    expect(hasFullWidthRuleInBbox(geom([[45, 722.1, 555, 723.1]]), bbox)).toBe(false); // mid 722.6, top edge + 2.6
+    expect(hasFullWidthRuleInBbox(geom([[45, 648.3, 555, 648.9]]), bbox)).toBe(true); // mid 648.6, bottom edge - 1.4
+    expect(hasFullWidthRuleInBbox(geom([[45, 647.0, 555, 647.5]]), bbox)).toBe(false); // mid 647.25, bottom edge - 2.75
+  });
+
+  it('counts a thick filled bar up to the band cap, but not a taller shaded band', () => {
+    expect(hasFullWidthRuleInBbox(geom([], [[45, 707, 555, 712]]), bbox)).toBe(true); // 5 pt
+    expect(hasFullWidthRuleInBbox(geom([], [[45, 706, 555, 712]]), bbox)).toBe(true); // 6 pt, at the cap
+    expect(hasFullWidthRuleInBbox(geom([], [[45, 680, 555, 710]]), bbox)).toBe(false); // 30 pt band
+  });
+
+  it('scales the band cap with a taller bbox (8% of its height)', () => {
+    const tall: Box = [40, 500, 560, 700]; // cap = 16 pt
+    expect(hasFullWidthRuleInBbox(geom([], [[45, 600, 555, 612]]), tall)).toBe(true); // 12 pt
+    expect(hasFullWidthRuleInBbox(geom([], [[45, 600, 555, 620]]), tall)).toBe(false); // 20 pt
+  });
+
+  it('works on geometry with no bands list at all', () => {
+    expect(hasFullWidthRuleInBbox({ segs: [[45, 714, 555, 715]], fills: [], items: [] }, bbox)).toBe(true);
   });
 });
 
