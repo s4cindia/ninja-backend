@@ -18,7 +18,7 @@ import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
 import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined } from '../services/pdf/pdf-structure-writer.service';
 import { isNoDataCellsDecline } from '../services/pdf/table-header-decline';
-import { isNestedMcidDecline, formatTableManualReview, type TableManualReview } from '../services/pdf/table-nested-mcid-decline';
+import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, type DeclineKind, type TableManualReview } from '../services/pdf/table-nested-mcid-decline';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
 import { pdfContrastWriterService, resolveColorContrastTargets } from '../services/pdf/pdf-contrast-writer.service';
 import { pdfReauditService } from '../services/pdf/pdf-reaudit.service';
@@ -512,7 +512,7 @@ export class PdfAiAnalysisController {
       let modification;
       // QC D-24: a table rebuild's typed decline kind and, on success, the
       // cell text it left outside the table for manual review.
-      let tableDeclineKind: string | undefined;
+      let tableDeclineKind: DeclineKind | undefined;
       let tableManualReview: TableManualReview | undefined;
       // QC Theme E, item 7: set when ensureFigureForImages skipped this image
       // because it is already inside tagged content -- a no-op, answered
@@ -1042,6 +1042,11 @@ export class PdfAiAnalysisController {
       }
       if (existing.manualReviewCompletedAt) {
         throw AppError.badRequest('This suggestion\'s manual review has already been completed');
+      }
+      // Keeping a short alt is an alt-text decision; it must not close a
+      // table rebuild's review of text left outside the cells (QC D-24).
+      if (isTableReviewHandoffType(existing.suggestionType)) {
+        throw AppError.badRequest('This suggestion is a table rebuild review, not a short alt text; keep-short-alt does not apply');
       }
 
       const updated = await prisma.aiAnalysis.update({

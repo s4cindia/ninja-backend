@@ -106,14 +106,20 @@ export function decodePdfNameEscapes(name: string): string {
 
 /**
  * The integer value of the property dictionary's own top-level /MCID key, or
- * null. Text inside strings and nested dictionaries/arrays is skipped, so a
- * "/MCID 7" inside an /Alt or /ActualText string doesn't count.
+ * null. The dictionary is read as key/value pairs, so a `/MCID` that is a
+ * value (`/Custom /MCID /MCID 5`) is not taken for the key, and text inside
+ * strings (literal or hex) and nested dictionaries/arrays never counts.
  */
 function topLevelMcid(dict: string): number | null {
+  // The top-level tokens; a nested dictionary or array is one token.
+  const tokens: string[] = [];
   let depth = 0;
   let i = 0;
+  const DELIM = /[\s/<>[\]()%{}]/;
   while (i < dict.length) {
     const ch = dict[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '%') { while (i < dict.length && dict[i] !== '\n' && dict[i] !== '\r') i++; continue; }
     if (ch === '(') {
       let d = 0;
       while (i < dict.length) {
@@ -123,19 +129,33 @@ function topLevelMcid(dict: string): number | null {
         else if (c === ')' && --d === 0) { i++; break; }
         i++;
       }
+      if (depth === 1) tokens.push('(string)');
       continue;
     }
     if (dict.startsWith('<<', i)) { depth++; i += 2; continue; }
-    if (dict.startsWith('>>', i)) { depth--; i += 2; continue; }
-    if (ch === '<') { const close = dict.indexOf('>', i); i = close < 0 ? dict.length : close + 1; continue; }
-    if (ch === '[') { depth++; i++; continue; }
-    if (ch === ']') { depth--; i++; continue; }
-    // A key exactly "/MCID" (the next character ends the name).
-    if (depth === 1 && dict.startsWith('/MCID', i) && /[\s/<>[\]()%{}]/.test(dict[i + 5] ?? ' ')) {
-      const m = /^\/MCID\s+(\d+)(?![\d.])/.exec(dict.slice(i));
-      return m ? Number(m[1]) : null;
+    if (dict.startsWith('>>', i)) {
+      depth--; i += 2;
+      if (depth === 1) tokens.push('<<dict>>');
+      if (depth <= 0) break;
+      continue;
     }
+    if (ch === '<') {
+      const close = dict.indexOf('>', i);
+      i = close < 0 ? dict.length : close + 1;
+      if (depth === 1) tokens.push('<hex>');
+      continue;
+    }
+    if (ch === '[') { depth++; i++; continue; }
+    if (ch === ']') { depth--; i++; if (depth === 1) tokens.push('[array]'); continue; }
+    const start = i;
     i++;
+    while (i < dict.length && !DELIM.test(dict[i])) i++;
+    if (depth === 1) tokens.push(dict.slice(start, i));
+  }
+  for (let k = 0; k + 1 < tokens.length; k += 2) {
+    if (tokens[k].startsWith('/') && decodePdfNameEscapes(tokens[k].slice(1)) === 'MCID') {
+      return /^\d+$/.test(tokens[k + 1]) ? Number(tokens[k + 1]) : null;
+    }
   }
   return null;
 }
@@ -204,6 +224,9 @@ function scanMarkedContent(
     while (i < content.length) {
       if (content[i] === '(') { skipLiteralString(); continue; }
       if (content.startsWith('<<', i)) { depth++; i += 2; continue; }
+      // A hex string: skipped whole, so its closing '>' is never read as
+      // half of a '>>' (`/ActualText <FEFF>>>` ends the string, then the dict).
+      if (content[i] === '<') { const close = content.indexOf('>', i); i = close < 0 ? content.length : close + 1; continue; }
       if (content.startsWith('>>', i)) { depth--; i += 2; if (depth === 0) break; continue; }
       i++;
     }

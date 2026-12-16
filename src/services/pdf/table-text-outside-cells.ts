@@ -165,11 +165,14 @@ export function pagesWithTableContent(doc: PDFDocument): number[] {
   const tables = findStructTables(doc);
   if (tables.length === 0) return [];
   const member = tableMembership(doc, tables);
-  const pages: number[] = [];
+  const pages = new Set<number>();
   for (const [page, arr] of parentTreeArrays(doc)) {
-    if (arr.asArray().some(s => s instanceof PDFRef && member.has(s.objectNumber))) pages.push(page);
+    if (arr.asArray().some(s => s instanceof PDFRef && member.has(s.objectNumber))) pages.add(page);
   }
-  return pages.sort((a, b) => a - b);
+  // A table with a Layout /BBox has an area even when none of the page's
+  // text belongs to it (all of it owned by elements outside the table).
+  for (const t of tables) if (t.pageNumber !== null && layoutBBox(doc, t.dict)) pages.add(t.pageNumber);
+  return [...pages].sort((a, b) => a - b);
 }
 
 export function findTableTextOutsideCells(

@@ -36,7 +36,7 @@ import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
 import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
-import { nestedMcidDeclineError, emptyCellDeclineError, tableRebuildDeclineError, TABLE_REBUILD_DECLINE_KIND, type TableManualReview } from './table-nested-mcid-decline';
+import { nestedMcidDeclineError, emptyCellDeclineError, tableRebuildDeclineError, TABLE_REBUILD_DECLINE_KIND, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
 import { PdfReferenceIndex } from './pdf-reference-index';
 import { resolveTableRetagTarget, detectTableRetagPlan, type TableRetagTarget } from './table-prose-list-retag';
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
@@ -141,7 +141,7 @@ export interface FixResult {
    */
   declined?: boolean;
   /** Which deliberate decline this is, when a caller must tell it apart without parsing `error` (TABLE_REBUILD_DECLINE_KIND). */
-  declineKind?: string;
+  declineKind?: DeclineKind;
   before: string;
   after: string;
   error?: string;
@@ -6443,39 +6443,6 @@ export class PdfStructureWriterService {
   }
 
   /**
-   * Resolves (creating if wholly absent) the page's /StructParents key and
-   * /StructTreeRoot /ParentTree /Nums array, validating every document-shape
-   * assumption extendParentTree depends on -- WITHOUT touching any specific
-   * entries. Split out from extendParentTree so a caller (buildTableFromLayout)
-   * can preflight "would this page's ParentTree even accept new entries" BEFORE
-   * committing to a content-stream mutation, rather than discovering a shape
-   * problem only after inserting real MCIDs with nowhere to wire them
-   * (CodeRabbit finding on PR #552, confirmed real: the previous preflight only
-   * covered findTargetTable/parent resolution, not ParentTree shape).
-   *
-   * Every failure mode here is a property of the DOCUMENT as it already
-   * stands -- knowable before any entries are considered, unlike the
-   * contiguity checks in extendParentTree itself, which depend on what's
-   * being requested and can only be evaluated once real MCIDs exist (see
-   * extendParentTree's own doc comment for why that residual case is
-   * accepted, not preflighted).
-   *
-   * A page can be missing /StructParents entirely -- not a malformed
-   * document, just a page the original tagging pass never touched at all
-   * (real investigation finding, T3/X7 jobs, 2026-11-20: a wholesale-
-   * untagged page, e.g. a late-inserted plates section, with zero MCIDs
-   * anywhere in its own content stream). This used to throw unconditionally;
-   * now it allocates a brand-new key (1 + the highest key used ANYWHERE in
-   * the /ParentTree, via findParentTreeMaxKeyAndLeaf) and writes it onto the
-   * page. For a hierarchical tree, this also widens the leaf that owned the
-   * OLD max key by exactly 1 (safe: /Limits ranges are non-overlapping and
-   * sorted, so the globally-highest leaf is the only one that can legally
-   * claim the next integer up) so the normal findParentTreeLeafNums lookup
-   * below finds it immediately afterward -- never rebalances or creates a
-   * new leaf, matching this method's own established "locate, don't
-   * restructure" scope.
-   */
-  /**
    * resolveParentTreeNumsArray's checks without its writes: runs it, then
    * puts back every entry it added or changed (QC D-24 review). Throws what
    * it throws.
@@ -6513,6 +6480,39 @@ export class PdfStructureWriterService {
     }
   }
 
+  /**
+   * Resolves (creating if wholly absent) the page's /StructParents key and
+   * /StructTreeRoot /ParentTree /Nums array, validating every document-shape
+   * assumption extendParentTree depends on -- WITHOUT touching any specific
+   * entries. Split out from extendParentTree so a caller (buildTableFromLayout)
+   * can preflight "would this page's ParentTree even accept new entries" BEFORE
+   * committing to a content-stream mutation, rather than discovering a shape
+   * problem only after inserting real MCIDs with nowhere to wire them
+   * (CodeRabbit finding on PR #552, confirmed real: the previous preflight only
+   * covered findTargetTable/parent resolution, not ParentTree shape).
+   *
+   * Every failure mode here is a property of the DOCUMENT as it already
+   * stands -- knowable before any entries are considered, unlike the
+   * contiguity checks in extendParentTree itself, which depend on what's
+   * being requested and can only be evaluated once real MCIDs exist (see
+   * extendParentTree's own doc comment for why that residual case is
+   * accepted, not preflighted).
+   *
+   * A page can be missing /StructParents entirely -- not a malformed
+   * document, just a page the original tagging pass never touched at all
+   * (real investigation finding, T3/X7 jobs, 2026-11-20: a wholesale-
+   * untagged page, e.g. a late-inserted plates section, with zero MCIDs
+   * anywhere in its own content stream). This used to throw unconditionally;
+   * now it allocates a brand-new key (1 + the highest key used ANYWHERE in
+   * the /ParentTree, via findParentTreeMaxKeyAndLeaf) and writes it onto the
+   * page. For a hierarchical tree, this also widens the leaf that owned the
+   * OLD max key by exactly 1 (safe: /Limits ranges are non-overlapping and
+   * sorted, so the globally-highest leaf is the only one that can legally
+   * claim the next integer up) so the normal findParentTreeLeafNums lookup
+   * below finds it immediately afterward -- never rebalances or creates a
+   * new leaf, matching this method's own established "locate, don't
+   * restructure" scope.
+   */
   private resolveParentTreeNumsArray(doc: PDFDocument, pageNumber: number): { numsArr: PDFArray; pageKey: number } {
     const page = doc.getPage(pageNumber - 1);
 
@@ -7096,16 +7096,6 @@ export class PdfStructureWriterService {
         validEntries.splice(0, validEntries.length, ...kept);
       };
 
-      // QC D-24: a cell range already inside tagged marked content is never
-      // wrapped again (that nests one MCID in another, so the text gets two
-      // owners). First, one sequence holding several cells' text is split
-      // into one sequence per cell (splitMultiCellSequences); then every
-      // enclosed range is settled per table before any further change:
-      // reuse the enclosing MCID when it holds just this cell's text,
-      // otherwise decline the table -- see planEnclosedCellRanges. A table
-      // the split served that the planning still declines has the split
-      // undone before it is declined, so a declined table's page is left
-      // as it was.
       // QC D-24: build only when every cell with text has some of it located
       // in the content stream; a cell built empty reads as blank while its
       // text stays outside the table. Declined (manual) instead.
@@ -7120,9 +7110,23 @@ export class PdfStructureWriterService {
         if (validEntries.length === 0) continue;
       }
 
+      // QC D-24: a cell range already inside tagged marked content is never
+      // wrapped again (that nests one MCID in another, so the text gets two
+      // owners). First, one sequence holding several cells' text is split
+      // into one sequence per cell (splitMultiCellSequences); then every
+      // enclosed range is settled per table before any further change:
+      // reuse the enclosing MCID when it holds just this cell's text,
+      // otherwise decline the table -- see planEnclosedCellRanges. A table
+      // the split served that the planning still declines has the split
+      // undone before it is declined, so a declined table's page is left
+      // as it was.
       let planned: ReturnType<PdfStructureWriterService['planEnclosedCellRanges']> | null = null;
       let split: SplitSequencesApplied | null = null;
       try {
+        // Ends: each pass either breaks (no table left, or no table the split
+        // served is declined by the planning) or declines at least one such
+        // table (declineEntries removes it from validEntries), and
+        // validEntries is finite.
         for (;;) {
           planRequests(pageContent);
           const attempt = this.splitMultiCellSequences(
@@ -7564,6 +7568,11 @@ export class PdfStructureWriterService {
         declineAll(`MCID ${m}, which holds several cells, has no /ParentTree owner holding it`);
         continue;
       }
+      const textKey = this.replacementTextKey(doc, slot);
+      if (textKey) {
+        declineAll(`the element holding MCID ${m} carries /${textKey}, which would no longer match its content once the sequence is split per cell`);
+        continue;
+      }
       let lastEnd = -1;
       let lastKey: string | null = null;
       let leftovers = 0;
@@ -7603,10 +7612,11 @@ export class PdfStructureWriterService {
         declineAll(`the marked content of MCID ${m} cannot be split per cell: its opening carries more than an inline /MCID`);
         continue;
       }
-      // Left-over pieces stay with the old owner; if that owner is a table's
-      // own anchor element, the rebuild retires it and the pieces would have
-      // no reachable owner. Decline instead.
-      if (leftovers > 0 && entries.some(e => anchorByEntry.get(e) === slot.objectNumber)) {
+      // Left-over pieces stay with the old owner; if that owner is the anchor
+      // element of any table this call rebuilds on the page (its own, or
+      // another table's in the same batch), the rebuild retires it and the
+      // pieces would have no reachable owner. Decline instead.
+      if (leftovers > 0 && [...anchorByEntry.values()].includes(slot.objectNumber)) {
         declineAll(`the marked content of MCID ${m} holds text outside the cells and is owned by the table element the rebuild replaces, so that text would be left without an owner`);
         continue;
       }
@@ -7626,6 +7636,16 @@ export class PdfStructureWriterService {
     } catch (err) {
       for (const pl of active) for (const x of pl.items) {
         if (!declined.has(x.entryIndex)) declined.set(x.entryIndex, `no MCID can be allocated to split the marked content: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { declined, applied: null };
+    }
+
+    // The allocator sees only inline MCIDs; a named-property sequence may
+    // already carry the numbers the cuts would get. Decline before cutting.
+    const highestInUse = openings.reduce((max, m) => Math.max(max, m), -1);
+    if (highestInUse >= next) {
+      for (const pl of active) for (const x of pl.items) {
+        if (!declined.has(x.entryIndex)) declined.set(x.entryIndex, `the page's content already uses MCID ${highestInUse} (through a named property list), at or past the next free /ParentTree slot ${next}, so the split's new MCIDs would collide`);
       }
       return { declined, applied: null };
     }
@@ -7820,6 +7840,11 @@ export class PdfStructureWriterService {
           decline(entryIndex, `the /ParentTree owner of MCID ${m} does not hold it in its /K`);
           continue;
         }
+        const textKey = this.replacementTextKey(doc, slot);
+        if (textKey && slot.objectNumber !== targetRefByEntry.get(entryIndex)?.objectNumber) {
+          decline(entryIndex, `the element holding MCID ${m} carries /${textKey}, which would no longer match its content once the cell takes that content`);
+          continue;
+        }
         reuses.push({ mcid: m, owner: slot, items });
       } else if (slot === undefined || slot === PDFNull) {
         reuses.push({ mcid: m, owner: null, items });
@@ -7891,7 +7916,24 @@ export class PdfStructureWriterService {
 
   /** Whether a /K entry is MCID `mcid` on `pageRef` (bare number on the owner's /Pg, or an MCR). */
   private kEntryIsMcidOnPage(doc: PDFDocument, owner: PDFDict, entry: PDFObject, mcid: number, pageRef: PDFRef): boolean {
-    const onPage = (pg: PDFObject | undefined): boolean => !(pg instanceof PDFRef) || pg.objectNumber === pageRef.objectNumber;
+    // An entry without its own /Pg is on the owner's page: its /Pg, else the
+    // nearest ancestor's (PDF 32000 14.7.4.2). No page found = no match
+    // (unless the document has one page), never "any page".
+    const ownerPage = (): PDFRef | null => {
+      let node: PDFDict | undefined = owner;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const pg = node.get(PDFName.of('Pg'));
+        if (pg instanceof PDFRef) return pg;
+        const parent: PDFObject | undefined = node.get(PDFName.of('P'));
+        const next: PDFObject | undefined = parent instanceof PDFRef ? doc.context.lookup(parent) : undefined;
+        node = next instanceof PDFDict ? next : undefined;
+      }
+      return doc.getPageCount() === 1 ? doc.getPage(0).ref : null;
+    };
+    const onPage = (pg: PDFObject | undefined): boolean => {
+      const page = pg instanceof PDFRef ? pg : ownerPage();
+      return page !== null && page.objectNumber === pageRef.objectNumber;
+    };
     const resolved = entry instanceof PDFRef ? doc.context.lookup(entry) : entry;
     if (resolved instanceof PDFNumber) return resolved.asNumber() === mcid && onPage(owner.get(PDFName.of('Pg')));
     if (resolved instanceof PDFDict && resolved.get(PDFName.of('S')) === undefined) {
@@ -7902,6 +7944,19 @@ export class PdfStructureWriterService {
       return m instanceof PDFNumber && m.asNumber() === mcid && onPage(resolved.get(PDFName.of('Pg')) ?? owner.get(PDFName.of('Pg')));
     }
     return false;
+  }
+
+  /**
+   * The replacement-text key (/ActualText or /Alt) an element carries, or
+   * null. Such text describes the element's whole original content, so it
+   * can't follow part of that content into a cell: a rebuild that would
+   * take content away from it declines instead (QC D-24 review).
+   */
+  private replacementTextKey(doc: PDFDocument, ref: PDFRef): string | null {
+    const dict = doc.context.lookup(ref);
+    if (!(dict instanceof PDFDict)) return null;
+    for (const key of ['ActualText', 'Alt']) if (dict.get(PDFName.of(key)) !== undefined) return key;
+    return null;
   }
 
   private ownsMcidOnPage(doc: PDFDocument, ownerRef: PDFRef, mcid: number, pageRef: PDFRef): boolean {

@@ -33,7 +33,7 @@ import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
-import { isNestedMcidDecline, formatTableManualReview, type TableManualReview } from './table-nested-mcid-decline';
+import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
@@ -1269,6 +1269,38 @@ export function resolveCarriedManualReviewCompletedAt(
   reviewCompleted: boolean
 ): Date | null {
   return reviewCompleted ? (existing?.manualReviewCompletedAt ?? null) : null;
+}
+
+/**
+ * A pending table review (applied rebuild, review not completed) on the same
+ * finding survives re-analysis: the suggestion generator doesn't recreate
+ * that apply-time work, so its fresh requiresManualReview/guidance would
+ * otherwise clear the handoff without anyone reviewing the PDF. Null when
+ * nothing is carried.
+ */
+export function carriedPendingTableReview(
+  existing: { suggestionType: string; issueFingerprint: string | null; requiresManualReview: boolean | null; manualReviewCompletedAt: Date | null; guidance: string | null } | null,
+  suggestion: { suggestionType: string },
+  issueFingerprint: string | null,
+): { guidance: string | null } | null {
+  if (!existing || !isTableReviewHandoffType(existing.suggestionType)) return null;
+  if (existing.suggestionType !== suggestion.suggestionType || existing.issueFingerprint !== issueFingerprint) return null;
+  if (existing.requiresManualReview !== true || existing.manualReviewCompletedAt !== null) return null;
+  return { guidance: existing.guidance };
+}
+
+/**
+ * The stale-row prune after an analysis pass: rows whose issue is no longer
+ * current, except a pending table review, which outlives the 15-001 issue
+ * its rebuild resolved until a reviewer completes it. (Issue-id reuse by a
+ * later finding is not handled here.)
+ */
+export function staleSuggestionPruneWhere(jobId: string, currentIssueIds: Iterable<string>) {
+  return {
+    jobId,
+    issueId: { notIn: [...currentIssueIds] },
+    NOT: { suggestionType: { in: [...TABLE_REVIEW_HANDOFF_TYPES] }, requiresManualReview: true, manualReviewCompletedAt: null },
+  };
 }
 
 /**
@@ -3492,7 +3524,7 @@ class AiAnalysisService {
           const issueFingerprint = buildIssueFingerprint(issue);
           let existing = await prisma.aiAnalysis.findUnique({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true },
+            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true },
           });
           // Fallback: issue.id can be stale even for THIS issue. An intervening
           // re-audit (e.g. applyAll's internal reauditAndCompare) regenerates every
@@ -3507,7 +3539,7 @@ class AiAnalysisService {
           if (!existing || existing.issueFingerprint !== issueFingerprint) {
             const byFingerprint = await prisma.aiAnalysis.findFirst({
               where: { jobId, issueFingerprint },
-              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true },
+              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true },
               // Stale rows can accumulate under successive old ids sharing this
               // fingerprint across repeated re-audits — take the most recently
               // written one, not an arbitrary one.
@@ -3536,7 +3568,11 @@ class AiAnalysisService {
           // suggestion's, same spirit as appliedAt's own carry-forward.
           const effectiveValue = reviewCompleted ? existing!.value : suggestion.value;
           const effectiveExtendedAlt = reviewCompleted ? existing!.extendedAlt : suggestion.extendedAlt;
-          const effectiveRequiresManualReview = reviewCompleted ? (existing!.requiresManualReview ?? false) : (suggestion.requiresManualReview ?? false);
+          const pendingTableReview = carriedPendingTableReview(existing, suggestion, issueFingerprint);
+          const effectiveRequiresManualReview = pendingTableReview
+            ? true
+            : reviewCompleted ? (existing!.requiresManualReview ?? false) : (suggestion.requiresManualReview ?? false);
+          const effectiveGuidance = pendingTableReview ? pendingTableReview.guidance : suggestion.guidance;
           // Append-only: a round that didn't reject anything must preserve
           // whatever history already exists, never clear it. See
           // AiSuggestionResult.guardRejectedAlt's own doc comment.
@@ -3562,7 +3598,7 @@ class AiAnalysisService {
               suggestionType: suggestion.suggestionType,
               value: effectiveValue,
               extendedAlt: effectiveExtendedAlt,
-              guidance: suggestion.guidance,
+              guidance: effectiveGuidance,
               confidence: suggestion.confidence,
               rationale: suggestion.rationale,
               model: suggestion.model,
@@ -3582,7 +3618,7 @@ class AiAnalysisService {
               suggestionType: suggestion.suggestionType,
               value: effectiveValue,
               extendedAlt: effectiveExtendedAlt,
-              guidance: suggestion.guidance,
+              guidance: effectiveGuidance,
               confidence: suggestion.confidence,
               rationale: suggestion.rationale,
               model: suggestion.model,
@@ -3636,7 +3672,7 @@ class AiAnalysisService {
       // otherwise-successful analysis pass's results; placed inside this
       // try so a failure still reaches the existing finally below.
       await prisma.aiAnalysis.deleteMany({
-        where: { jobId, issueId: { notIn: [...currentIssueIds] } },
+        where: staleSuggestionPruneWhere(jobId, currentIssueIds),
       }).catch((err) => {
         logger.warn(`[AiAnalysis] Failed to prune stale suggestions for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       });
@@ -8999,7 +9035,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         let modification;
         // QC D-24: a table rebuild's typed decline kind and, on success, the
         // cell text it left outside the table for manual review.
-        let tableDeclineKind: string | undefined;
+        let tableDeclineKind: DeclineKind | undefined;
         let tableManualReview: TableManualReview | undefined;
 
         if (suggestionType === 'heading-fix') {

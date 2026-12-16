@@ -709,6 +709,83 @@ describe('D-24 review follow-ups', () => {
   });
 });
 
+describe('D-24 review, round 2', () => {
+  it('reads /MCID as a key, not as the value of another key: <</Custom /MCID /MCID 5>>', () => {
+    expect(countNestedMcidSequences('/P <</Custom /MCID /MCID 5>> BDC /Span <</MCID 4>> BDC EMC EMC').examples).toEqual([{ outer: 5, inner: 4 }]);
+  });
+
+  it('keeps the outer MCID when its property dictionary ends in a hex string: /ActualText <FEFF>>>', () => {
+    expect(countNestedMcidSequences('/P <</MCID 3 /ActualText <FEFF>>> BDC\n/Span <</MCID 4>> BDC EMC EMC').examples).toEqual([{ outer: 3, inner: 4 }]);
+  });
+
+  it('declines a split whose new MCIDs would collide with one a named property list already carries', async () => {
+    const { doc } = await buildEnclosedDoc({ lines: twoCells, groups: [[0, 1]], owner: 'box-td' });
+    // The page's /ParentTree array has one slot (MCID 0); MCID 1 is already used, but only through /MC1.
+    writePageContent(doc, 1, `${decodePageContent(doc, 1)!}\n/Span /MC1 BDC EMC`);
+    doc.getPage(0).node.Resources()!.set(PDFName.of('Properties'), doc.context.obj({ MC1: { MCID: 1 } } as never));
+    const before = decodePageContent(doc, 1);
+    const structBefore = structSnapshot(doc);
+    const [r] = build(doc);
+    expect(r).toMatchObject({ success: false, declined: true });
+    expect(r.error).toMatch(/already uses MCID 1 \(through a named property list\), at or past the next free \/ParentTree slot 1/);
+    expect(decodePageContent(doc, 1)).toBe(before);
+    expect(structSnapshot(doc)).toBe(structBefore);
+  });
+
+  it.each([
+    ['reused (one sequence per cell)', [[0], [1]], 'outside-p', /carries \/ActualText, which would no longer match its content once the cell takes that content/],
+    ['split (one sequence for the table)', [[0, 1]], 'box-td', /carries \/ActualText, which would no longer match its content once the sequence is split per cell/],
+  ] as const)('declines, page unchanged, when the owner of text to be %s carries /ActualText', async (_label, groups, owner, message) => {
+    const built = await buildEnclosedDoc({ lines: twoCells, groups: groups.map(g => [...g]), owner });
+    const { doc } = built;
+    lookup(doc, built.owner).set(PDFName.of('ActualText'), PDFString.of('Alpha and Beta'));
+    const before = decodePageContent(doc, 1);
+    const structBefore = structSnapshot(doc);
+    const [r] = build(doc);
+    expect(r).toMatchObject({ success: false, declined: true });
+    expect(r.error).toMatch(message);
+    expect(decodePageContent(doc, 1)).toBe(before);
+    expect(structSnapshot(doc)).toBe(structBefore);
+    expect(lookup(doc, built.owner).get(PDFName.of('ActualText'))).toBeDefined();
+  });
+
+  it('matches a bare MCID only on the owner\'s inherited page, never on every page', async () => {
+    const doc = await PDFDocument.create();
+    const page1 = doc.addPage([100, 100]);
+    const page2 = doc.addPage([100, 100]);
+    const parent = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), Pg: page2.ref } as never));
+    const owner = doc.context.obj({ S: PDFName.of('P'), P: parent } as never) as PDFDict;
+    const svc = pdfStructureWriterService as unknown as { kEntryIsMcidOnPage(d: PDFDocument, o: PDFDict, e: unknown, m: number, p: PDFRef): boolean };
+    expect(svc.kEntryIsMcidOnPage(doc, owner, PDFNumber.of(0), 0, page2.ref)).toBe(true);
+    expect(svc.kEntryIsMcidOnPage(doc, owner, PDFNumber.of(0), 0, page1.ref)).toBe(false);
+    // An explicit /Pg on an MCR still wins.
+    const mcr = doc.context.obj({ Type: PDFName.of('MCR'), Pg: page1.ref, MCID: PDFNumber.of(0) } as never);
+    expect(svc.kEntryIsMcidOnPage(doc, owner, mcr, 0, page1.ref)).toBe(true);
+    // No page anywhere on a multi-page document: no match.
+    const orphan = doc.context.obj({ S: PDFName.of('P') } as never) as PDFDict;
+    expect(svc.kEntryIsMcidOnPage(doc, orphan, PDFNumber.of(0), 0, page1.ref)).toBe(false);
+  });
+
+  it('declines when text outside the cells sits in a sequence owned by another table rebuilt in the same batch', async () => {
+    const lines = [...twoCells, { text: 'Not a cell', x: 50, y: 300 }, { text: 'Gamma', x: 50, y: 200 }];
+    // Table B's own element (the box) directly owns MCID 0, which holds table A's cells and a stray run.
+    const { doc, documentRef, box } = await buildEnclosedDoc({ lines, groups: [[0, 2]], owner: 'box' });
+    const tableA = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: documentRef, Pg: doc.getPage(0).ref } as never));
+    const docKids = lookup(doc, documentRef).get(PDFName.of('K')) as PDFArray;
+    docKids.push(tableA);
+    const tableAInfo = twoCellTable();
+    const tableBInfo: TableInfo = { ...twoCellTable(), id: 'table_p1_1', rowCount: 1, columnCount: 1, cells: [cellOf(0, 0, [item(50, 200, 'Gamma')])] };
+    const results = pdfStructureWriterService.buildTableFromLayout(
+      doc,
+      [{ issue: issueFor('A'), table: tableAInfo }, { issue: issueFor('B'), table: tableBInfo }],
+      new Map([['issue-A', { dict: lookup(doc, tableA), ref: tableA }], ['issue-B', { dict: lookup(doc, box), ref: box }]]),
+    );
+    const a = results.find(x => x.issueId === 'issue-A')!;
+    expect(a).toMatchObject({ success: false, declined: true });
+    expect(a.error).toMatch(/holds text outside the cells and is owned by the table element the rebuild replaces/);
+  });
+});
+
 describe('marked-content scanner (D-24 review)', () => {
   it('reads only the property list\'s own top-level /MCID, not text inside a string or nested dictionary', () => {
     expect(countNestedMcidSequences('/P <</Alt (see /MCID 9)>> BDC /Span <</MCID 1>> BDC EMC EMC').nestedCount).toBe(0);

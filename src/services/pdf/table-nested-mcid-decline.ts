@@ -13,7 +13,20 @@
 export const NESTED_MCID_DECLINE_PREFIX = 'Table rebuild declined (manual):';
 
 /** FixResult.declineKind on every decline above: the typed signal the apply paths check first. */
-export const TABLE_REBUILD_DECLINE_KIND = 'table-rebuild-manual';
+export const TABLE_REBUILD_DECLINE_KIND = 'table-rebuild-manual' as const;
+
+/** Every FixResult.declineKind value (one so far). */
+export type DeclineKind = typeof TABLE_REBUILD_DECLINE_KIND;
+
+/**
+ * Suggestion types whose applied table rebuild can hand text it left outside
+ * the cells to a reviewer (requiresManualReview + the run list as guidance).
+ */
+export const TABLE_REVIEW_HANDOFF_TYPES: readonly string[] = ['table-from-layout-fix'];
+
+export function isTableReviewHandoffType(suggestionType: string): boolean {
+  return TABLE_REVIEW_HANDOFF_TYPES.includes(suggestionType);
+}
 
 /** Cell text a table rebuild could not place: page, cell and a short sample of each run. */
 export interface TableManualReview {
@@ -49,5 +62,5 @@ export const tableRebuildDeclineError = (reason: string): string =>
  * suggestion not-applicable with this reason (manual), never count it toward
  * the retry cap or mark it failed.
  */
-export const isNestedMcidDecline = (reason: string | undefined, declineKind?: string): boolean =>
+export const isNestedMcidDecline = (reason: string | undefined, declineKind?: DeclineKind): boolean =>
   declineKind === TABLE_REBUILD_DECLINE_KIND || (reason?.startsWith(NESTED_MCID_DECLINE_PREFIX) ?? false);

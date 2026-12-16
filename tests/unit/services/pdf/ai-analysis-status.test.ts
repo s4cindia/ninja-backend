@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
+import { carriedPendingTableReview, staleSuggestionPruneWhere, resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
 
 const FP = 'MATTERHORN-13-001:img_p150_0_Im0';
 
@@ -497,6 +497,31 @@ describe('buildIssueFingerprint', () => {
   it('gives the same contrast issue the same fingerprint on repeat calls', () => {
     const issue = { code: 'COLOR-CONTRAST', element: undefined, pageNumber: 3, boundingBox: box(100, 450) };
     expect(buildIssueFingerprint(issue)).toBe(buildIssueFingerprint({ ...issue }));
+  });
+});
+
+describe('pending table rebuild review across re-analysis (QC D-24)', () => {
+  const row = {
+    suggestionType: 'table-from-layout-fix', issueFingerprint: 'fp-t', requiresManualReview: true,
+    manualReviewCompletedAt: null, guidance: 'Manual review: ... Runs: "kg" (page 1, row 1, column 2).',
+  };
+  it('carries the flag and the run guidance forward while the review is pending and the finding is unchanged', () => {
+    expect(carriedPendingTableReview(row, { suggestionType: 'table-from-layout-fix' }, 'fp-t')).toEqual({ guidance: row.guidance });
+  });
+  it('carries nothing once reviewed, for another finding or type, or without a pending flag', () => {
+    const s = { suggestionType: 'table-from-layout-fix' };
+    expect(carriedPendingTableReview({ ...row, manualReviewCompletedAt: new Date() }, s, 'fp-t')).toBeNull();
+    expect(carriedPendingTableReview(row, s, 'fp-other')).toBeNull();
+    expect(carriedPendingTableReview({ ...row, requiresManualReview: false }, s, 'fp-t')).toBeNull();
+    expect(carriedPendingTableReview({ ...row, suggestionType: 'alt-text' }, { suggestionType: 'alt-text' }, 'fp-t')).toBeNull();
+    expect(carriedPendingTableReview(null, s, 'fp-t')).toBeNull();
+  });
+  it('the stale-row prune spares a pending table review whose issue resolved', () => {
+    expect(staleSuggestionPruneWhere('job-1', new Set(['i-1', 'i-2']))).toEqual({
+      jobId: 'job-1',
+      issueId: { notIn: ['i-1', 'i-2'] },
+      NOT: { suggestionType: { in: ['table-from-layout-fix'] }, requiresManualReview: true, manualReviewCompletedAt: null },
+    });
   });
 });
 

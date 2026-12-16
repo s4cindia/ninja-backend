@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
 import { findTableTextOutsideCells, pagesWithTableContent, type PageTextRun } from '../../../../src/services/pdf/table-text-outside-cells';
 import { tableStructElementId } from '../../../../src/services/pdf/table-struct-check';
 
@@ -109,6 +109,20 @@ describe('table text outside cells (QC D-24)', () => {
       { tableRef: table, elementId: tableStructElementId(table), runs: [{ page: 1, sample: 'kg' }] },
     ]);
     expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it('checks the page of a table with a Layout /BBox even when no slot on it belongs to the table', async () => {
+    for (const layoutBBox of [undefined, [50, 470, 300, 514]]) {
+      const { doc } = await buildDoc(['P'], { layoutBBox });
+      // Every MCID on the page is owned by the outside P: the table owns no slot.
+      const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
+      const nums = (doc.context.lookup(root.get(PDFName.of('ParentTree'))) as PDFDict).get(PDFName.of('Nums')) as PDFArray;
+      const slots = nums.get(1) as PDFArray;
+      const p = slots.get(2);
+      slots.set(0, p);
+      slots.set(1, p);
+      expect(pagesWithTableContent(doc)).toEqual(layoutBBox ? [1] : []);
+    }
   });
 
   it('does not flag anything for a document without tables', async () => {
