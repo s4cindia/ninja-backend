@@ -6726,7 +6726,7 @@ export class PdfStructureWriterService {
    * (this file's existing read-only page-array lookup, also used directly
    * by external DB-free measurement tooling) rather than its own scan.
    *
-   * Silently does nothing for a page with no /ParentTree entry at all, or
+   * Does nothing (logged at debug) for a page with no /ParentTree entry at all, or
    * for an mcid with no existing slot: that's a different, pre-existing
    * document shape (no reverse index was ever built for this page, or
    * this specific MCID was never cross-referenced) this method isn't
@@ -6736,10 +6736,17 @@ export class PdfStructureWriterService {
   private repointParentTreeEntries(doc: PDFDocument, pageNumber: number, entries: Array<{ mcid: number; structElementRef: PDFRef }>): void {
     if (entries.length === 0) return;
     const valueArr = this.resolveParentTreePageArray(doc, pageNumber);
-    if (!valueArr) return;
+    if (!valueArr) {
+      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree entry; skipped ${entries.length} MCID(s)`);
+      return;
+    }
+    const skipped: number[] = [];
     for (const e of entries) {
-      if (e.mcid < 0 || e.mcid >= valueArr.size()) continue;
+      if (e.mcid < 0 || e.mcid >= valueArr.size()) { skipped.push(e.mcid); continue; }
       valueArr.set(e.mcid, e.structElementRef);
+    }
+    if (skipped.length > 0) {
+      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree slot for MCID(s) ${skipped.join(', ')}; left as is`);
     }
   }
 
@@ -14727,6 +14734,14 @@ export class PdfStructureWriterService {
 
     const target: TableRetagTarget | null = resolveTableRetagTarget(doc, tableRef);
     if (!target) return fail('Table is not the simple one-row one-cell shape this fix handles, or its content could not be re-confirmed -- declining rather than guessing');
+
+    // detectTableRetagPlan declines on both of these too; named here so the decline says why.
+    if (issue.fullWidthRuleInBbox === undefined) {
+      return fail('This issue has no stored full-width rule check (an older audit report, or a table with no Layout bbox) -- re-audit before retagging; declining rather than guessing');
+    }
+    if (issue.fullWidthRuleInBbox) {
+      return fail("A full-width rule is drawn inside the table's bbox, so it reads as a real table -- declining rather than retagging it as prose or a list");
+    }
 
     const plan = detectTableRetagPlan(doc, target, issue.fullWidthRuleInBbox);
     if (!plan) return fail('Could not re-confirm a clear prose or list signal for this table -- declining rather than guessing');

@@ -42,6 +42,12 @@ export interface PageGridGeometry {
   segs: Box[];
   /** Non-white filled rectangles, as user-space boxes. */
   fills: Box[];
+  /**
+   * Non-white filled rectangles wider than tall and thicker than a seg
+   * (> 2.5 pt), at any height: candidates for a thick rule
+   * (hasFullWidthRuleInBbox). Optional so hand-built geometry can leave it out.
+   */
+  bands?: Box[];
   items: GridTextItem[];
 }
 
@@ -97,26 +103,30 @@ export function mergeCollinearRules(rules: readonly Rule[]): Rule[] {
 /**
  * True when a horizontal rule -- possibly drawn as several abutting pieces,
  * merged here via mergeCollinearRules -- spans at least 85% of bbox's
- * width, at a y inside bbox's own range. geom.segs already mixes thin
- * horizontal rules with thin vertical ones (column dividers); extractPageGridGeometry's
- * own push condition means a vertical one always has height > 2.5, so
- * filtering on that alone cleanly keeps only the horizontal candidates.
- * Unlike a raw content-stream text scan, geom.segs is already in page
- * space -- extractPageGridGeometry tracks the real CTM (q/Q/cm, including
- * through Form XObjects), so a rule drawn in locally-translated
- * coordinates is seen here even though it would never match that scan.
+ * width, at a y inside bbox's own range. Candidates are:
+ *  - geom.segs no taller than 2.5 pt (thin stroked or filled rules; a
+ *    vertical seg, a column divider, is always taller than that);
+ *  - geom.bands no taller than max(6, 8% of the bbox height): a thick
+ *    filled bar still reads as a rule, while a taller shaded band (a header
+ *    row's background) does not.
+ * Both come from extractPageGridGeometry, which tracks the real CTM (q/Q/cm,
+ * including through Form XObjects), so a rule drawn in locally-translated
+ * coordinates is seen here.
  */
 export function hasFullWidthRuleInBbox(geom: PageGridGeometry, bbox: Box): boolean {
   const [bx0, by0, bx1, by1] = bbox;
   const bboxWidth = bx1 - bx0;
+  const maxBandHeight = Math.max(6, 0.08 * (by1 - by0));
   const candidates: Rule[] = [];
-  for (const [x0, y0, x1, y1] of geom.segs) {
-    if (y1 - y0 > 2.5) continue;
+  const consider = ([x0, y0, x1, y1]: Box, maxHeight: number): void => {
+    if (y1 - y0 > maxHeight) return;
     const midY = (y0 + y1) / 2;
-    if (midY < by0 - 2 || midY > by1 + 2) continue;
-    if (x1 <= bx0 || x0 >= bx1) continue;
+    if (midY < by0 - 2 || midY > by1 + 2) return;
+    if (x1 <= bx0 || x0 >= bx1) return;
     candidates.push({ y: midY, x0, x1 });
-  }
+  };
+  for (const s of geom.segs) consider(s, 2.5);
+  for (const b of geom.bands ?? []) consider(b, maxBandHeight);
   const merged = mergeCollinearRules(candidates);
   return merged.some((r) => r.x1 - r.x0 >= 0.85 * bboxWidth);
 }

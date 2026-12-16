@@ -99,6 +99,8 @@ interface BuildOpts {
    * skipping the check because no ParentTree exists at all.
    */
   withParentTree?: boolean;
+  /** Leaves the /Table without a Layout /BBox attribute. */
+  noBBox?: boolean;
 }
 
 async function buildDoc(opts: BuildOpts) {
@@ -129,7 +131,9 @@ async function buildDoc(opts: BuildOpts) {
 
   const bbox = opts.bbox ?? [40, 650, 560, 720];
   const tableRef = doc.context.register(
-    doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of(opts.tableTag ?? 'Table'), K: tableK, A: doc.context.obj({ O: PDFName.of('Layout'), BBox: bbox }) }),
+    opts.noBBox
+      ? doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of(opts.tableTag ?? 'Table'), K: tableK })
+      : doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of(opts.tableTag ?? 'Table'), K: tableK, A: doc.context.obj({ O: PDFName.of('Layout'), BBox: bbox }) }),
   );
   doc.context.lookup(trRef, PDFDict).set(PDFName.of('P'), tableRef);
   doc.context.lookup(tdRef, PDFDict).set(PDFName.of('P'), trRef);
@@ -273,6 +277,7 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
     const { doc, tableRef, tdRef } = await buildDoc({ content: RULE_CONTENT });
     const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber, true));
     expect(result.success).toBe(false);
+    expect(result.error).toContain('full-width rule');
     expect(doc.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
   });
 
@@ -334,7 +339,50 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
 
     const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, oldJobIssue);
     expect(result.success).toBe(false);
+    expect(result.error).toContain('re-audit');
     expect(doc.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
+  });
+
+  // Issue level: a table with no Layout bbox was never checked for a rule, so the
+  // real validator must leave the flag unset (not false), and the retag declines.
+  it('leaves fullWidthRuleInBbox unset on the real issue when the table has no Layout bbox, and the retag declines', async () => {
+    const { doc, tdRef } = await buildDoc({ content: PROSE_CONTENT, noBBox: true });
+    const { issue, reloaded } = await realFullWidthRuleIssue(doc);
+    expect(issue.fullWidthRuleInBbox).toBeUndefined();
+
+    const result = pdfStructureWriterService.retagMisdetectedTableAsProse(reloaded, issue);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('re-audit');
+    expect(reloaded.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
+  });
+
+  // Filled bars of different thickness across the default bbox (70 pt tall, so the
+  // band cap is max(6, 8% of 70) = 6 pt): 2 pt is a thin rule, 3 pt and 5 pt are
+  // thick rules, all decline; a 30 pt shaded band is background, not a rule.
+  describe('filled-bar thickness, via the real validator', () => {
+    const barContent = (height: number): string => `q\n0.5 0.5 0.5 rg\n45 ${712 - height} 510 ${height} re f\nQ\n${PROSE_CONTENT}`;
+
+    for (const height of [2, 3, 5]) {
+      it(`declines when a ${height} pt full-width filled bar is drawn across the bbox`, async () => {
+        const { doc, tdRef } = await buildDoc({ content: barContent(height) });
+        const { issue, reloaded } = await realFullWidthRuleIssue(doc);
+        expect(issue.fullWidthRuleInBbox).toBe(true);
+
+        const result = pdfStructureWriterService.retagMisdetectedTableAsProse(reloaded, issue);
+        expect(result.success).toBe(false);
+        expect(reloaded.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
+      });
+    }
+
+    it('does not count a tall (30 pt) shaded band as a rule, so the prose retag still goes ahead', async () => {
+      const { doc, tdRef } = await buildDoc({ content: `q\n0.9 0.9 0.9 rg\n45 680 510 30 re f\nQ\n${PROSE_CONTENT}` });
+      const { issue, reloaded } = await realFullWidthRuleIssue(doc);
+      expect(issue.fullWidthRuleInBbox).toBe(false);
+
+      const result = pdfStructureWriterService.retagMisdetectedTableAsProse(reloaded, issue);
+      expect(result.success).toBe(true);
+      expect(reloaded.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/P');
+    });
   });
 
   it('declines a real multi-cell row -- not the simple one-row one-cell shape this fix handles', async () => {
@@ -401,9 +449,14 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
 
   describe('orphaned Table/TR cleanup', () => {
     it('clears the orphaned Table/TR\'s own /K and /P after a /P retag, and the real validator reports nothing', async () => {
-      const { doc, tableRef, trRef } = await buildDoc({ content: PROSE_CONTENT, withParentTree: true });
+      const { doc, tableRef, trRef, tdRef, documentRef } = await buildDoc({ content: PROSE_CONTENT, withParentTree: true });
       const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
       expect(result.success).toBe(true);
+
+      // The reused element's own /P moved to the new parent, not left on the orphaned TR.
+      const movedP = doc.context.lookup(tdRef, PDFDict).get(PDFName.of('P')) as PDFRef;
+      expect(movedP.objectNumber).toBe(documentRef.objectNumber);
+      expect(movedP.objectNumber).not.toBe(trRef.objectNumber);
 
       const tableDict = doc.context.lookup(tableRef, PDFDict);
       const trDict = doc.context.lookup(trRef, PDFDict);
@@ -418,9 +471,17 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
     });
 
     it('clears the orphaned Table/TR\'s own /K and /P after a single-merged /LBody retag, and the real validator reports nothing', async () => {
-      const { doc, tableRef, trRef } = await buildDoc({ content: LIST_CONTENT, withParentTree: true });
+      const { doc, tableRef, trRef, tdRef, documentRef } = await buildDoc({ content: LIST_CONTENT, withParentTree: true });
       const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
       expect(result.success).toBe(true);
+
+      // The reused element (now the LBody) points at the new LI, whose L sits under the old parent.
+      const liRef = doc.context.lookup(tdRef, PDFDict).get(PDFName.of('P')) as PDFRef;
+      expect(liRef.objectNumber).not.toBe(trRef.objectNumber);
+      const liDict = doc.context.lookup(liRef, PDFDict);
+      expect(liDict.get(PDFName.of('S'))?.toString()).toBe('/LI');
+      const lDict = doc.context.lookup(liDict.get(PDFName.of('P')) as PDFRef, PDFDict);
+      expect((lDict.get(PDFName.of('P')) as PDFRef).objectNumber).toBe(documentRef.objectNumber);
 
       const tableDict = doc.context.lookup(tableRef, PDFDict);
       const trDict = doc.context.lookup(trRef, PDFDict);

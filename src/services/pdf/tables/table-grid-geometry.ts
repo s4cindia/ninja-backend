@@ -41,6 +41,7 @@ export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Prom
   const ops = await page.getOperatorList();
   const segs: Box[] = [];
   const fills: Box[] = [];
+  const bands: Box[] = [];
   let ctm: Mat = [1, 0, 0, 1, 0, 0];
   const stack: Mat[] = [];
   let fill: unknown = null;
@@ -66,6 +67,8 @@ export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Prom
         const isFill = paintOp === OPS.fill || paintOp === OPS.eoFill || paintOp === OPS.fillStroke || paintOp === OPS.eoFillStroke;
         if ((h <= 2.5 && w > 8) || (w <= 2.5 && h > 8)) segs.push(box);
         else if (isFill && h > 4 && w > 20 && !isWhite(fill)) fills.push(box);
+        // Thick filled bars, for the full-width rule check (hasFullWidthRuleInBbox); the grid planner ignores these.
+        if (isFill && h > 2.5 && w > h && w > 8 && !isWhite(fill)) bands.push(box);
         break;
       }
       default: break;
@@ -105,5 +108,5 @@ export async function extractPageGridGeometry(page: pdfjsLib.PDFPageProxy): Prom
       chars: str.length,
     });
   }
-  return { segs, fills, items };
+  return { segs, fills, bands, items };
 }

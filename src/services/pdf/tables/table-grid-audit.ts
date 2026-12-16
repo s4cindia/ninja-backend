@@ -51,7 +51,8 @@ export const isOneCellTable = (t: StructTable): boolean => t.thCount === 0 && t.
 /** A one-cell table's planned grid, and whether its bbox holds a full-width rule (table-prose-list-retag.ts). */
 export interface TableGridAuditData {
   grid: TableGridData;
-  hasFullWidthRule: boolean;
+  /** undefined when the table has no Layout bbox to check: never checked, so the retag declines. */
+  hasFullWidthRule: boolean | undefined;
 }
 
 /** Plans each one-cell table's grid; keyed by table object number. Never throws. */
@@ -76,7 +77,7 @@ export async function planTableGrids(
         const bbox = tableLayoutBBox(doc, t.dict);
         const data = planTableGrid(geom, bbox, mcidsUnder(doc, t.dict));
         if (data.mode === 'grid') data.spanFingerprints = mcidSpanFingerprints(content, data.mcids);
-        out.set(t.ref.objectNumber, { grid: data, hasFullWidthRule: bbox !== null && hasFullWidthRuleInBbox(geom, bbox) });
+        out.set(t.ref.objectNumber, { grid: data, hasFullWidthRule: bbox === null ? undefined : hasFullWidthRuleInBbox(geom, bbox) });
       }
     } catch (err) {
       logger.warn(`[TableGrid] page ${pageNumber}: grid planning failed: ${err instanceof Error ? err.message : String(err)}`);
