@@ -94,6 +94,33 @@ export function mergeCollinearRules(rules: readonly Rule[]): Rule[] {
   return merged;
 }
 
+/**
+ * True when a horizontal rule -- possibly drawn as several abutting pieces,
+ * merged here via mergeCollinearRules -- spans at least 85% of bbox's
+ * width, at a y inside bbox's own range. geom.segs already mixes thin
+ * horizontal rules with thin vertical ones (column dividers); extractPageGridGeometry's
+ * own push condition means a vertical one always has height > 2.5, so
+ * filtering on that alone cleanly keeps only the horizontal candidates.
+ * Unlike a raw content-stream text scan, geom.segs is already in page
+ * space -- extractPageGridGeometry tracks the real CTM (q/Q/cm, including
+ * through Form XObjects), so a rule drawn in locally-translated
+ * coordinates is seen here even though it would never match that scan.
+ */
+export function hasFullWidthRuleInBbox(geom: PageGridGeometry, bbox: Box): boolean {
+  const [bx0, by0, bx1, by1] = bbox;
+  const bboxWidth = bx1 - bx0;
+  const candidates: Rule[] = [];
+  for (const [x0, y0, x1, y1] of geom.segs) {
+    if (y1 - y0 > 2.5) continue;
+    const midY = (y0 + y1) / 2;
+    if (midY < by0 - 2 || midY > by1 + 2) continue;
+    if (x1 <= bx0 || x0 >= bx1) continue;
+    candidates.push({ y: midY, x0, x1 });
+  }
+  const merged = mergeCollinearRules(candidates);
+  return merged.some((r) => r.x1 - r.x0 >= 0.85 * bboxWidth);
+}
+
 const centerIn = (it: FrameItem, b: Box, tol = 2): boolean => {
   const cx = (it.x0 + it.x1) / 2;
   return cx >= b[0] - tol && cx <= b[2] + tol && it.y >= b[1] - tol && it.y <= b[3] + tol;

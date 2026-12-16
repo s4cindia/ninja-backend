@@ -9,9 +9,18 @@ import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFArray, PDFDict, PDFNumber, PDFRef } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { pdfTableCellTreeValidator } from '../../../../src/services/pdf/validators/pdf-table-cell-tree.validator';
+import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
+import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
+import { TABLE_STRUCT_NO_HEADERS_CODE } from '../../../../src/services/pdf/table-struct-check';
+import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
-function retagIssue(objectNumber: number): AuditIssue {
+// fullWidthRuleInBbox defaults to false (no rule drawn) -- the realistic
+// value for every fixture below except the rule ones, which pass true
+// explicitly. The real pdfjs-geometry-derived value is only exercised by
+// the real-pipeline tests further down (realFullWidthRuleIssue).
+function retagIssue(objectNumber: number, fullWidthRuleInBbox = false): AuditIssue {
   return {
     id: 'issue-1',
     source: 'pdf-table-struct',
@@ -20,6 +29,7 @@ function retagIssue(objectNumber: number): AuditIssue {
     message: 'test',
     element: `table-struct_r${objectNumber}`,
     pageNumber: 1,
+    fullWidthRuleInBbox,
   } as AuditIssue;
 }
 
@@ -58,6 +68,20 @@ const LIST_MCID_AMBIGUOUS_CONTENT =
   '/P <</MCID 1 >>BDC\n1 0 0 1 50 686 Tm\n(2.) Tj\nEMC\n' +
   '/P <</MCID 2 >>BDC\n1 0 0 1 65 686 Tm\n(Only the second item has any body text at all.) Tj\nEMC\n';
 
+// Same two-marker, two-body shape as LIST_MCID_ISOLATED_CONTENT, but with
+// an extra MCID (2) in the middle whose BDC/EMC span shows no text at all.
+// detectMcidIsolatedListItems's own entries filter drops empty-text MCIDs
+// before computing marker positions, so mcid 2 never lands in any item's
+// markerMcid/bodyMcids -- it would be left with no new owner at all if the
+// retag went ahead. The whole multi-item retag must decline instead of
+// silently dropping it.
+const LIST_MCID_WITH_UNCOVERED_GAP_CONTENT =
+  '/P <</MCID 0 >>BDC\n1 0 0 1 50 700 Tm\n(1.) Tj\nEMC\n' +
+  '/P <</MCID 1 >>BDC\n1 0 0 1 65 700 Tm\n(First item body text that is long enough for testing purposes.) Tj\nEMC\n' +
+  '/P <</MCID 2 >>BDC\nEMC\n' +
+  '/P <</MCID 3 >>BDC\n1 0 0 1 50 672 Tm\n(2.) Tj\nEMC\n' +
+  '/P <</MCID 4 >>BDC\n1 0 0 1 65 672 Tm\n(Second item body text for testing as well right here.) Tj\nEMC\n';
+
 interface BuildOpts {
   content: string;
   bbox?: [number, number, number, number];
@@ -65,6 +89,16 @@ interface BuildOpts {
   twoRowTable?: boolean;
   tableTag?: string;
   mcids?: number[];
+  /**
+   * Builds a /ParentTree with page key 0 whose Nums value array has one
+   * slot per `mcids` entry (default [0]), each pre-pointed at the TD --
+   * the realistic pre-retag state for a document whose ParentTree was
+   * built when the table was first tagged. Lets a test confirm stale
+   * slots get repointed (or, for the P/single-LBody cases, stay correctly
+   * pointed at the same, now-repurposed object) rather than silently
+   * skipping the check because no ParentTree exists at all.
+   */
+  withParentTree?: boolean;
 }
 
 async function buildDoc(opts: BuildOpts) {
@@ -81,7 +115,11 @@ async function buildDoc(opts: BuildOpts) {
     const td2Ref = doc.context.register(doc.context.obj({ S: PDFName.of('TD'), Pg: page.ref, K: PDFNumber.of(99) }));
     trK = doc.context.obj([tdRef, td2Ref]);
   }
-  const trRef = doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: trK }));
+  // /Type /StructElem matches the confirmed real-document shape (see
+  // pdf-table-cell-tree.validator.test.ts's own buildDoc) -- that
+  // validator's /TR enumeration pass requires it on a dict to consider it
+  // a candidate at all, which the orphan-cleanup tests below rely on.
+  const trRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('TR'), K: trK }));
 
   let tableK: unknown = trRef;
   if (opts.twoRowTable) {
@@ -91,7 +129,7 @@ async function buildDoc(opts: BuildOpts) {
 
   const bbox = opts.bbox ?? [40, 650, 560, 720];
   const tableRef = doc.context.register(
-    doc.context.obj({ S: PDFName.of(opts.tableTag ?? 'Table'), K: tableK, A: doc.context.obj({ O: PDFName.of('Layout'), BBox: bbox }) }),
+    doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of(opts.tableTag ?? 'Table'), K: tableK, A: doc.context.obj({ O: PDFName.of('Layout'), BBox: bbox }) }),
   );
   doc.context.lookup(trRef, PDFDict).set(PDFName.of('P'), tableRef);
   doc.context.lookup(tdRef, PDFDict).set(PDFName.of('P'), trRef);
@@ -105,8 +143,32 @@ async function buildDoc(opts: BuildOpts) {
 
   const structTreeRootRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: documentRef }));
   doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+  doc.catalog.set(PDFName.of('MarkInfo'), doc.context.obj({ Marked: true }));
+
+  if (opts.withParentTree) {
+    const mcids = opts.mcids ?? [0];
+    const pageArr = doc.context.obj(mcids.map(() => tdRef));
+    const parentTreeRef = doc.context.register(doc.context.obj({ Nums: doc.context.obj([PDFNumber.of(0), pageArr]) }));
+    doc.context.lookup(structTreeRootRef, PDFDict).set(PDFName.of('ParentTree'), parentTreeRef);
+  }
 
   return { doc, tableRef, trRef, tdRef, documentRef, siblingRef };
+}
+
+/**
+ * Real end-to-end round trip (mirrors table-grid.test.ts's own
+ * noHeadersIssue pattern): saves doc, reparses via pdfParserService, runs
+ * the real PdfTableStructValidator to get a genuine, pdfjs-geometry-
+ * derived issue.fullWidthRuleInBbox -- not a hand-set flag.
+ */
+async function realFullWidthRuleIssue(doc: PDFDocument): Promise<{ issue: AuditIssue; reloaded: PDFDocument }> {
+  const bytes = Buffer.from(await doc.save());
+  const parsed = await pdfParserService.parseBuffer(bytes, 'retag-geometry.pdf');
+  const { issues } = await pdfTableStructValidator.validate(parsed);
+  const issue = issues.find((i) => i.code === TABLE_STRUCT_NO_HEADERS_CODE);
+  expect(issue).toBeDefined();
+  const reloaded = await PDFDocument.load(bytes);
+  return { issue: issue as AuditIssue, reloaded };
 }
 
 describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
@@ -209,7 +271,68 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
 
   it('declines when a full-width rule is drawn across the table\'s layout bbox', async () => {
     const { doc, tableRef, tdRef } = await buildDoc({ content: RULE_CONTENT });
-    const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
+    const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber, true));
+    expect(result.success).toBe(false);
+    expect(doc.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
+  });
+
+  // Bug 1 (found live on #1068's Q1 run, p77/p457): the real rule is drawn
+  // in LOCALLY TRANSLATED coordinates (q/cm/Q), as several abutting pieces
+  // (e.g. interrupted by a column divider crossing it twice). A raw
+  // content-stream scan has no CTM tracking and would never see this at
+  // all -- this is a genuine end-to-end test of hasFullWidthRuleInBbox
+  // (table-grid-plan.ts) against pdfjs's own CTM-resolved geometry, via
+  // the real validator, not a hand-set issue flag.
+  it('declines when a full-width rule is drawn via q/cm/Q translated local coordinates, as abutting pieces (p77/p457-style)', async () => {
+    const ruleContent =
+      'q 1 0 0 1 45 714 cm 0 0 m 160 0 l S Q\n' +
+      'q 1 0 0 1 205 714 cm 0 0 m 160 0 l S Q\n' +
+      'q 1 0 0 1 365 714 cm 0 0 m 190 0 l S Q\n' +
+      PROSE_CONTENT;
+    const { doc, tdRef } = await buildDoc({ content: ruleContent, withParentTree: true });
+
+    const { issue, reloaded } = await realFullWidthRuleIssue(doc);
+    expect(issue.fullWidthRuleInBbox).toBe(true);
+
+    const result = pdfStructureWriterService.retagMisdetectedTableAsProse(reloaded, issue);
+    expect(result.success).toBe(false);
+    expect(reloaded.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
+  });
+
+  // Same blind spot, inside a Form XObject invoked via Do -- pdfjs's own
+  // operator-list CTM tracking descends into Form XObject matrices too
+  // (table-grid-geometry.ts's own doc comment), which a raw string scan
+  // over the page's own content stream could never do at all.
+  it('declines when a full-width rule is drawn inside a Form XObject invoked via Do', async () => {
+    const { doc, tdRef } = await buildDoc({ content: PROSE_CONTENT, withParentTree: true });
+    const formRef = doc.context.register(
+      doc.context.stream('0 0 m 510 0 l S', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 510, 1] } as never),
+    );
+    doc.getPage(0).node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Fm1: formRef } }));
+    writePageContent(doc, 1, `q 1 0 0 1 45 714 cm /Fm1 Do Q\n${PROSE_CONTENT}`);
+
+    const { issue, reloaded } = await realFullWidthRuleIssue(doc);
+    expect(issue.fullWidthRuleInBbox).toBe(true);
+
+    const result = pdfStructureWriterService.retagMisdetectedTableAsProse(reloaded, issue);
+    expect(result.success).toBe(false);
+    expect(reloaded.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
+  });
+
+  it('declines without crashing when the issue has no fullWidthRuleInBbox at all -- an older job\'s stored issue, from before this field existed', async () => {
+    const { doc, tableRef, tdRef } = await buildDoc({ content: PROSE_CONTENT });
+    const oldJobIssue = {
+      id: 'issue-1',
+      source: 'pdf-table-struct',
+      severity: 'serious',
+      code: 'TABLE-STRUCT-NO-HEADERS',
+      message: 'test',
+      element: `table-struct_r${tableRef.objectNumber}`,
+      pageNumber: 1,
+    } as AuditIssue;
+    expect(oldJobIssue.fullWidthRuleInBbox).toBeUndefined();
+
+    const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, oldJobIssue);
     expect(result.success).toBe(false);
     expect(doc.context.lookup(tdRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/TD');
   });
@@ -262,5 +385,108 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
     expect(first.success).toBe(true);
     const second = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
     expect(second.success).toBe(false);
+  });
+
+  it('declines the whole per-item retag when one MCID has no text and so would be left covered by no new Lbl/LBody at all', async () => {
+    const { doc, tableRef, tdRef } = await buildDoc({ content: LIST_MCID_WITH_UNCOVERED_GAP_CONTENT, mcids: [0, 1, 2, 3, 4] });
+    const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
+    expect(result.success).toBe(false);
+    // No mutation at all -- the TD is still the TD, still carrying every
+    // original MCID, so nothing is left half-migrated or orphaned.
+    const tdDict = doc.context.lookup(tdRef, PDFDict);
+    expect(tdDict.get(PDFName.of('S'))?.toString()).toBe('/TD');
+    const k = tdDict.get(PDFName.of('K')) as PDFArray;
+    expect(k.asArray().map((n) => (n as PDFNumber).asNumber())).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  describe('orphaned Table/TR cleanup', () => {
+    it('clears the orphaned Table/TR\'s own /K and /P after a /P retag, and the real validator reports nothing', async () => {
+      const { doc, tableRef, trRef } = await buildDoc({ content: PROSE_CONTENT, withParentTree: true });
+      const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
+      expect(result.success).toBe(true);
+
+      const tableDict = doc.context.lookup(tableRef, PDFDict);
+      const trDict = doc.context.lookup(trRef, PDFDict);
+      expect(tableDict.get(PDFName.of('K'))).toBeUndefined();
+      expect(tableDict.get(PDFName.of('P'))).toBeUndefined();
+      expect(trDict.get(PDFName.of('K'))).toBeUndefined();
+      expect(trDict.get(PDFName.of('P'))).toBeUndefined();
+
+      const validation = await pdfTableCellTreeValidator.validate({ pdfLibDoc: doc } as unknown as ParsedPDF);
+      expect(validation.issues.filter((i) => i.code === 'TABLE-ROW-DISCONNECTED')).toHaveLength(0);
+      expect(validation.issues.filter((i) => i.code === 'TABLE-CELL-DISCONNECTED')).toHaveLength(0);
+    });
+
+    it('clears the orphaned Table/TR\'s own /K and /P after a single-merged /LBody retag, and the real validator reports nothing', async () => {
+      const { doc, tableRef, trRef } = await buildDoc({ content: LIST_CONTENT, withParentTree: true });
+      const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
+      expect(result.success).toBe(true);
+
+      const tableDict = doc.context.lookup(tableRef, PDFDict);
+      const trDict = doc.context.lookup(trRef, PDFDict);
+      expect(tableDict.get(PDFName.of('K'))).toBeUndefined();
+      expect(tableDict.get(PDFName.of('P'))).toBeUndefined();
+      expect(trDict.get(PDFName.of('K'))).toBeUndefined();
+      expect(trDict.get(PDFName.of('P'))).toBeUndefined();
+
+      const validation = await pdfTableCellTreeValidator.validate({ pdfLibDoc: doc } as unknown as ParsedPDF);
+      expect(validation.issues.filter((i) => i.code === 'TABLE-ROW-DISCONNECTED')).toHaveLength(0);
+      expect(validation.issues.filter((i) => i.code === 'TABLE-CELL-DISCONNECTED')).toHaveLength(0);
+    });
+
+    it('clears the orphaned Table/TR\'s own /K and /P after a per-item retag, and the real validator reports nothing', async () => {
+      const { doc, tableRef, trRef } = await buildDoc({
+        content: LIST_MCID_ISOLATED_CONTENT,
+        mcids: [0, 1, 2, 3],
+        withParentTree: true,
+      });
+      const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
+      expect(result.success).toBe(true);
+
+      const tableDict = doc.context.lookup(tableRef, PDFDict);
+      const trDict = doc.context.lookup(trRef, PDFDict);
+      expect(tableDict.get(PDFName.of('K'))).toBeUndefined();
+      expect(tableDict.get(PDFName.of('P'))).toBeUndefined();
+      expect(trDict.get(PDFName.of('K'))).toBeUndefined();
+      expect(trDict.get(PDFName.of('P'))).toBeUndefined();
+
+      const validation = await pdfTableCellTreeValidator.validate({ pdfLibDoc: doc } as unknown as ParsedPDF);
+      expect(validation.issues.filter((i) => i.code === 'TABLE-ROW-DISCONNECTED')).toHaveLength(0);
+      expect(validation.issues.filter((i) => i.code === 'TABLE-CELL-DISCONNECTED')).toHaveLength(0);
+    });
+
+    it('repoints stale /ParentTree slots from the orphaned TD to the new Lbl/LBody elements after a per-item retag', async () => {
+      const { doc, tableRef, tdRef, documentRef } = await buildDoc({
+        content: LIST_MCID_ISOLATED_CONTENT,
+        mcids: [0, 1, 2, 3],
+        withParentTree: true,
+      });
+
+      const result = pdfStructureWriterService.retagMisdetectedTableAsProse(doc, retagIssue(tableRef.objectNumber));
+      expect(result.success).toBe(true);
+
+      // Locate the new /L > /LI > (/Lbl, /LBody) tree the same way the
+      // existing "isolated MCID" success test does.
+      const docK = doc.context.lookup(documentRef, PDFDict).get(PDFName.of('K')) as PDFArray;
+      const lRef = docK.asArray()[1] as PDFRef;
+      const liRefs = (doc.context.lookup(lRef, PDFDict).get(PDFName.of('K')) as PDFArray).asArray() as PDFRef[];
+      const firstLiKids = (doc.context.lookup(liRefs[0], PDFDict).get(PDFName.of('K')) as PDFArray).asArray() as PDFRef[];
+      const secondLiKids = (doc.context.lookup(liRefs[1], PDFDict).get(PDFName.of('K')) as PDFArray).asArray() as PDFRef[];
+      const expectedRefByMcid = [firstLiKids[0], firstLiKids[1], secondLiKids[0], secondLiKids[1]];
+
+      const structRootRef = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
+      const structRoot = doc.context.lookup(structRootRef, PDFDict);
+      const parentTree = doc.context.lookup(structRoot.get(PDFName.of('ParentTree')) as PDFRef, PDFDict);
+      const nums = parentTree.get(PDFName.of('Nums')) as PDFArray;
+      const pageArrRaw = nums.get(1);
+      const pageArr = pageArrRaw instanceof PDFRef ? doc.context.lookup(pageArrRaw, PDFArray) : (pageArrRaw as PDFArray);
+
+      for (let mcid = 0; mcid < 4; mcid++) {
+        const slot = pageArr.get(mcid);
+        const slotRef = slot instanceof PDFRef ? slot : undefined;
+        expect(slotRef?.objectNumber).not.toBe(tdRef.objectNumber);
+        expect(slotRef?.objectNumber).toBe(expectedRefByMcid[mcid].objectNumber);
+      }
+    });
   });
 });

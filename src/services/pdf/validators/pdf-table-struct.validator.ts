@@ -138,10 +138,11 @@ class PdfTableStructValidator {
           element,
           page,
         });
-        const grid = grids.get(t.ref.objectNumber);
-        if (grid) {
-          issue.tableGridData = grid;
-          if (grid.mode === 'grid') gridPlans++;
+        const planned = grids.get(t.ref.objectNumber);
+        if (planned) {
+          issue.tableGridData = planned.grid;
+          issue.fullWidthRuleInBbox = planned.hasFullWidthRule;
+          if (planned.grid.mode === 'grid') gridPlans++;
         }
         issues.push(issue);
       }
