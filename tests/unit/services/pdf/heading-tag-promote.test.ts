@@ -279,8 +279,8 @@ describe('reapplyHeadingPlanAndPromotions (ordering regression)', () => {
   // (never heading-tag-promote.ts's own detection) can turn it into a real
   // heading. "Figures" and "Tables" are /H1A, same raw tag, with nothing
   // else between them and "List of Figures and Tables" -- the exact
-  // Karsaklian shape (see heading-tag-promote.ts's own top-of-file doc
-  // comment).
+  // real-data shape this module's ordering requirement was found against
+  // (see heading-tag-promote.ts's own top-of-file doc comment).
   //
   // Run heading-tag promotion BEFORE the plan (the bug this locks in
   // against): "List of Figures and Tables" is still /P, so both "Figures"
