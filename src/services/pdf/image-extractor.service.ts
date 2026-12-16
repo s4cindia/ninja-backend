@@ -1334,40 +1334,39 @@ class ImageExtractorService {
 
           if (colorSpaceInfo?.kind === 'cmyk') {
             try {
-              // Plain sharp(...).raw() silently auto-converts a CMYK JPEG
-              // down to 3-channel RGB on its own -- confirmed empirically
-              // against real CMYK images (both sharp-encoded and genuine
-              // Adobe-tool-authored ones): info.channels comes back 3, not
-              // 4, with NO Adobe-marker/inversion awareness applied, which
-              // is the actual mechanism behind the dark/near-black
-              // rendering this branch exists to fix. .toColourspace('cmyk')
-              // forces the real 4-channel ink samples through instead (no
-              // .greyscale() here, unlike the separation branch above --
-              // that would collapse 3 of the 4 channels). info.channels is
-              // still checked, not assumed, for the same reason the
-              // separation branch checks it: sharp's own decode isn't
-              // governed by the PDF's declared /ColorSpace.
-              const { data: raw, info } = await sharp(Buffer.from(data)).toColourspace('cmyk').raw().toBuffer({ resolveWithObject: true });
-              if (info.channels === 4) {
-                let samples: Uint8Array = raw;
-                if (hasAdobeApp14Marker(data)) {
-                  // Adobe-tool CMYK JPEGs store inverted samples (0 == full
-                  // ink) -- un-invert before handing to convertSamplesToRgb,
-                  // whose 'cmyk' case assumes the standard, non-inverted
-                  // convention.
-                  samples = new Uint8Array(raw.length);
-                  for (let k = 0; k < raw.length; k++) samples[k] = 255 - raw[k];
-                }
-                const rgbSamples = convertSamplesToRgb(samples, colorSpaceInfo, info.width * info.height, invertSeparationTint);
-                if (rgbSamples) {
-                  const converted = await sharp(Buffer.from(rgbSamples), {
-                    raw: { width: info.width, height: info.height, channels: 3 },
-                  })
-                    .resize(maxSize, maxSize, { fit: 'inside' })
-                    .png()
-                    .toBuffer();
-                  return converted.toString('base64');
-                }
+              // info.channels/space come from the file's own header, before
+              // any .toColourspace() pipeline op takes effect -- confirmed
+              // empirically (an RGB JPEG forced through .toColourspace
+              // ('cmyk') still reports channels:3/space:srgb here) -- so
+              // this check isn't fooled by the pipeline call below, same
+              // reasoning as the separation branch above: sharp's own
+              // decode isn't governed by the PDF's declared /ColorSpace.
+              const { channels } = await sharp(Buffer.from(data)).metadata();
+              if (channels === 4) {
+                // D-11b: deliberately stays in ONE continuous sharp pipeline
+                // end to end, never dropping to a raw buffer and trying to
+                // re-tag it as CMYK -- sharp has no public API for that (a
+                // raw 4-channel buffer is always read back as RGBA,
+                // confirmed empirically). The old code did exactly that:
+                // extract raw samples, manually un-invert bytes, then run
+                // convertSamplesToRgb's naive, uncalibrated formula
+                // (R=255*(1-C)*(1-K) etc) -- exact only for achromatic ink,
+                // a real measurable colour cast on anything chromatic (see
+                // D-11b design note). Staying in-pipeline means
+                // toColourspace('srgb') honours whatever ICC profile the
+                // JPEG itself carries, or libvips's own default CMYK
+                // handling when none is embedded, instead of that naive
+                // math. .negate() is the pipeline-native equivalent of the
+                // old manual "255 - raw[k]" byte-flip for Adobe-tool-
+                // authored CMYK JPEGs, which store samples inverted.
+                let pipeline = sharp(Buffer.from(data)).toColourspace('cmyk');
+                if (hasAdobeApp14Marker(data)) pipeline = pipeline.negate({ alpha: false });
+                const converted = await pipeline
+                  .toColourspace('srgb')
+                  .resize(maxSize, maxSize, { fit: 'inside' })
+                  .png()
+                  .toBuffer();
+                return converted.toString('base64');
               }
             } catch (err) {
               console.warn('Failed to decode CMYK JPEG, using raw bytes:', err);
