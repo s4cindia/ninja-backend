@@ -28,8 +28,8 @@ import { PDFArray, PDFDict, PDFName, PDFRef, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
 import { getHeadingPlan } from './heading-plan-store';
-import { applyHeadingPlan, rebuildOutlineFromHeadings } from './heading-plan-writer';
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
+import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
@@ -9810,26 +9810,14 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // order this round's own fixes landed in.
     if (HEADING_PLAN_TRIGGER_TYPES.some((t) => (suggestionTypeBreakdown[t]?.applied ?? 0) > 0)) {
       const plan = await getHeadingPlan(jobId, fileName);
-      let sourceLifted = 0;
-      if (plan) {
-        await applyHeadingPlan(doc, plan, fileName).then((r) => { sourceLifted = r.headingsLiftedFromParagraph; }).catch((err) => {
-          logger.warn(`[AiAnalysis] applyHeadingPlan failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
-        });
-      }
-      // QC Theme C3: Ninja's own outline follows the corrected headings.
-      await rebuildOutlineFromHeadings(doc, plan, fileName).catch((err) => {
-        logger.warn(`[AiAnalysis] outline rebuild failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`);
+      // Re-applies the job's heading plan, then heading-tag promotion
+      // (heading-tag-promote.ts), then rebuilds the outline and runs the
+      // final-pass backstop lift, in that order -- see
+      // reapplyHeadingPlanAndPromotions's own doc comment for why heading-tag
+      // promotion specifically must come after the plan, not before.
+      const { sourceLifted, backstopLifted } = await reapplyHeadingPlanAndPromotions(doc, plan, fileName, {
+        onError: (step, err) => logger.warn(`[AiAnalysis] ${step} failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`),
       });
-      // Final-pass backstop (2026-12-10 follow-up to #1002): applyHeadingPlan's
-      // own inline lift (above) should already close every heading a /P->H
-      // opener promotion just created inside an illegal /P parent -- this
-      // should land at ~0 when that source fix is doing its job. Runs
-      // unconditionally, not just on what turns out to be the job's last
-      // round, since a round loop can't know in advance which round that
-      // is; harmless to run every round, and it's specifically what closes
-      // the gap on whichever round actually IS last (no later round's own
-      // heading-in-paragraph-fix lift to catch it otherwise).
-      const backstopLifted = pdfStructureWriterService.liftAllHeadingsFromParagraphs(doc);
       if (sourceLifted > 0 || backstopLifted > 0) {
         logger.info(
           `[AiAnalysis] heading-in-paragraph lift after heading plan for job ${jobId}: ${sourceLifted} lifted at the source (applyHeadingPlan), ` +
