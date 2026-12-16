@@ -13,12 +13,18 @@
  * fix. That asymmetry is why every check here errs toward "leave it a
  * Table" rather than toward finding a reason to retag.
  *
- * The rule/geometry parsing below only recognizes two concrete drawing
- * shapes -- an axis-aligned filled/stroked rectangle (`re`) and a single
- * straight stroked line segment (`m`/`l`/`S`) -- not curves or multi-segment
- * polylines. A rule drawn some other way will not be detected as a rule by
- * this function; that is a known limitation, not a claim of complete
- * geometry analysis.
+ * The full-width-rule check itself is NOT done here: a raw content-stream
+ * text scan has no graphics-state tracking, so it misses a rule drawn in
+ * locally-translated coordinates (`q`/`cm`/`Q`, or inside a Form XObject) --
+ * a real, confirmed case (QC Q1 p77/p457). hasFullWidthRule is instead
+ * precomputed once per page from pdfjs's own CTM-resolved geometry
+ * (tables/table-grid-plan.ts's hasFullWidthRuleInBbox, built on
+ * mergeCollinearRules, #1069) by PdfTableStructValidator and carried on the
+ * AuditIssue (base-audit.service.ts's fullWidthRuleInBbox, alongside the
+ * existing tableGridData), the same once-per-page pdfjs fetch that already
+ * plans the table's grid. undefined (no validator ever computed it -- e.g.
+ * an issue reconstructed from an older job's stored audit report) declines
+ * the same as `true`; only an explicit `false` lets detection proceed.
  */
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
 import { decodePageContent, extractMcidText, findMcidContentSpan } from './pdf-content-stream-io';
@@ -129,68 +135,6 @@ export function resolveTableRetagTarget(doc: PDFDocument, tableRef: PDFRef): Tab
 }
 
 const NUM = String.raw`[+-]?\d*\.?\d+(?:[eE][+-]?\d+)?`;
-const PAINT_LOOKAHEAD = 120;
-
-function isPaintedShortly(content: string, afterIdx: number): boolean {
-  const window = content.slice(afterIdx, afterIdx + PAINT_LOOKAHEAD);
-  return /(^|\s)(f\*|f|S|s|B\*|B|b\*|b)(\s|$)/.test(window);
-}
-
-/**
- * True when the page's content stream draws a horizontal rule (a wide,
- * thin filled/stroked rectangle, or a long near-horizontal stroked line)
- * whose x-range overlaps the bbox and whose y sits inside it. Scans the
- * WHOLE page, not just the table's own MCIDs -- decorative rules are
- * usually unmarked vector content, not wrapped in the cell's marked
- * content. See this module's own doc comment for what shapes are (and are
- * not) recognized.
- */
-export function hasFullWidthRuleInBBox(pageContent: string, bbox: BBox): boolean {
-  const bboxWidth = bbox.xRight - bbox.xLeft;
-  const bboxHeight = bbox.yTop - bbox.yBottom;
-
-  const reRe = new RegExp(String.raw`(${NUM})\s+(${NUM})\s+(${NUM})\s+(${NUM})\s+re\b`, 'g');
-  let m: RegExpExecArray | null;
-  while ((m = reRe.exec(pageContent)) !== null) {
-    const x = parseFloat(m[1]);
-    const y = parseFloat(m[2]);
-    const w = parseFloat(m[3]);
-    const h = parseFloat(m[4]);
-    if (!isPaintedShortly(pageContent, m.index + m[0].length)) continue;
-    const absW = Math.abs(w);
-    const absH = Math.abs(h);
-    const rectXLeft = Math.min(x, x + w);
-    const rectXRight = Math.max(x, x + w);
-    const rectYBottom = Math.min(y, y + h);
-    const rectYTop = Math.max(y, y + h);
-    const overlapsX = rectXLeft < bbox.xRight && rectXRight > bbox.xLeft;
-    const overlapsY = rectYBottom < bbox.yTop && rectYTop > bbox.yBottom;
-    if (!overlapsX || !overlapsY) continue;
-    const wideEnough = absW >= 0.85 * bboxWidth;
-    const thinEnough = absH <= Math.max(6, 0.08 * bboxHeight);
-    if (wideEnough && thinEnough) return true;
-  }
-
-  const lineRe = new RegExp(String.raw`(${NUM})\s+(${NUM})\s+m\s+(${NUM})\s+(${NUM})\s+l\b`, 'g');
-  while ((m = lineRe.exec(pageContent)) !== null) {
-    const x1 = parseFloat(m[1]);
-    const y1 = parseFloat(m[2]);
-    const x2 = parseFloat(m[3]);
-    const y2 = parseFloat(m[4]);
-    if (!/(^|\s)(S|s)(\s|$)/.test(pageContent.slice(m.index + m[0].length, m.index + m[0].length + PAINT_LOOKAHEAD))) continue;
-    const dy = Math.abs(y2 - y1);
-    if (dy > Math.max(2, 0.02 * bboxHeight)) continue;
-    const dx = Math.abs(x2 - x1);
-    const lineXLeft = Math.min(x1, x2);
-    const lineXRight = Math.max(x1, x2);
-    const lineY = (y1 + y2) / 2;
-    const overlapsX = lineXLeft < bbox.xRight && lineXRight > bbox.xLeft;
-    const withinY = lineY >= bbox.yBottom - 2 && lineY <= bbox.yTop + 2;
-    if (overlapsX && withinY && dx >= 0.85 * bboxWidth) return true;
-  }
-
-  return false;
-}
 
 function collapseEscapes(s: string): string {
   return s.replace(/\\([nr])|\\(.)/g, (_match, nr, other) => (nr ? ' ' : (other as string)));
@@ -363,16 +307,22 @@ function looksLikeSentenceProse(text: string): boolean {
  * The detection half of the fix: given a target already resolved by
  * resolveTableRetagTarget, decides P, L, or decline (null). See this
  * module's own doc comment for the conservative philosophy.
+ *
+ * hasFullWidthRule is AuditIssue.fullWidthRuleInBbox, precomputed once per
+ * page from pdfjs's own CTM-resolved geometry -- not derived here. `true`
+ * declines (a real rule rules out prose/a list); `undefined` ALSO declines
+ * (nothing ever computed it for this issue, e.g. an older job's stored
+ * audit report predating this field -- decline rather than guess); only an
+ * explicit `false` lets detection proceed.
  */
-export function detectTableRetagPlan(doc: PDFDocument, target: TableRetagTarget): TableRetagPlan | null {
+export function detectTableRetagPlan(doc: PDFDocument, target: TableRetagTarget, hasFullWidthRule: boolean | undefined): TableRetagPlan | null {
+  if (hasFullWidthRule !== false) return null;
+
   const pageContent = decodePageContent(doc, target.pageNumber);
   if (!pageContent) return null;
 
   const bbox = readLayoutBBox(doc, target.tableDict);
   if (!bbox) return null;
-
-  const hasRule = hasFullWidthRuleInBBox(pageContent, bbox);
-  if (hasRule) return null;
 
   // Checked before the line-based column heuristic below: splitting a
   // marker into its own MCID away from its body necessarily gives them
@@ -384,6 +334,21 @@ export function detectTableRetagPlan(doc: PDFDocument, target: TableRetagTarget)
   const mcidItems = detectMcidIsolatedListItems(pageContent, target.mcids);
   if (mcidItems === 'ambiguous') return null; // markers present but structure unclear -- decline, never fall through to prose
   if (mcidItems) {
+    // detectMcidIsolatedListItems's own entries filter drops any MCID with
+    // no text before computing marker positions, so such an MCID never
+    // lands in any item's markerMcid/bodyMcids. The fixer abandons the
+    // original TD once there's more than one item (no single item to
+    // repurpose it into), so an uncovered MCID would be left with no new
+    // owner in the struct tree at all -- worse than the orphan-Table/TR
+    // case, a silently dropped MCID->structure mapping. Decline the whole
+    // retag rather than partition around the gap.
+    const covered = new Set<number>();
+    for (const item of mcidItems) {
+      covered.add(item.markerMcid);
+      for (const bodyMcid of item.bodyMcids) covered.add(bodyMcid);
+    }
+    if (target.mcids.some((mcid) => !covered.has(mcid))) return null;
+
     return {
       kind: 'L',
       reason: `${mcidItems.length} list item(s), each marker isolated in its own MCID, no full-width rule`,

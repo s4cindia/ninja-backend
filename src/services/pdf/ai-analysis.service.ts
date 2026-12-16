@@ -4142,7 +4142,7 @@ class AiAnalysisService {
       const objNum = doc ? parseTableStructElementId(issue.element) : null;
       const tableRef = objNum !== null ? PDFRef.of(objNum) : null;
       const target = doc && tableRef ? resolveTableRetagTarget(doc, tableRef) : null;
-      const plan = doc && target ? detectTableRetagPlan(doc, target) : null;
+      const plan = doc && target ? detectTableRetagPlan(doc, target, issue.fullWidthRuleInBbox) : null;
       if (plan) {
         return {
           suggestionType: plan.kind === 'L' ? 'table-struct-list-retag' : 'table-struct-prose-retag',
@@ -4355,7 +4355,7 @@ class AiAnalysisService {
       const objNum = doc ? parseTableStructElementId(issue.element) : null;
       const tableRef = objNum !== null ? PDFRef.of(objNum) : null;
       const target = doc && tableRef ? resolveTableRetagTarget(doc, tableRef) : null;
-      const plan = doc && target ? detectTableRetagPlan(doc, target) : null;
+      const plan = doc && target ? detectTableRetagPlan(doc, target, issue.fullWidthRuleInBbox) : null;
       if (plan) {
         return {
           suggestionType: plan.kind === 'L' ? 'table-struct-list-retag' : 'table-struct-prose-retag',

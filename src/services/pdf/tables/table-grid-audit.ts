@@ -10,7 +10,7 @@ import { decodePageContent, mcidSpanFingerprints } from '../pdf-content-stream-i
 import { attributeDicts } from '../table-attributes';
 import type { StructTable } from '../table-struct-check';
 import { extractPageGridGeometry } from './table-grid-geometry';
-import { planTableGrid, type Box, type TableGridData } from './table-grid-plan';
+import { hasFullWidthRuleInBbox, planTableGrid, type Box, type TableGridData } from './table-grid-plan';
 
 const look = (doc: PDFDocument, o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
 
@@ -48,13 +48,20 @@ export function mcidsUnder(doc: PDFDocument, dict: PDFDict, out = new Set<number
 /** A table the grid rule applies to: no TH, and every row in one cell. */
 export const isOneCellTable = (t: StructTable): boolean => t.thCount === 0 && t.rows.length === 1 && t.rows[0].length === 1;
 
+/** A one-cell table's planned grid, and whether its bbox holds a full-width rule (table-prose-list-retag.ts). */
+export interface TableGridAuditData {
+  grid: TableGridData;
+  /** undefined when the table has no Layout bbox to check: never checked, so the retag declines. */
+  hasFullWidthRule: boolean | undefined;
+}
+
 /** Plans each one-cell table's grid; keyed by table object number. Never throws. */
 export async function planTableGrids(
   doc: PDFDocument,
   pdfjsDoc: pdfjsLib.PDFDocumentProxy,
   tables: StructTable[],
-): Promise<Map<number, TableGridData>> {
-  const out = new Map<number, TableGridData>();
+): Promise<Map<number, TableGridAuditData>> {
+  const out = new Map<number, TableGridAuditData>();
   const byPage = new Map<number, StructTable[]>();
   for (const t of tables) {
     if (!isOneCellTable(t) || t.pageNumber === null) continue;
@@ -67,9 +74,10 @@ export async function planTableGrids(
       const geom = await extractPageGridGeometry(page);
       const content = decodePageContent(doc, pageNumber) ?? '';
       for (const t of list) {
-        const data = planTableGrid(geom, tableLayoutBBox(doc, t.dict), mcidsUnder(doc, t.dict));
+        const bbox = tableLayoutBBox(doc, t.dict);
+        const data = planTableGrid(geom, bbox, mcidsUnder(doc, t.dict));
         if (data.mode === 'grid') data.spanFingerprints = mcidSpanFingerprints(content, data.mcids);
-        out.set(t.ref.objectNumber, data);
+        out.set(t.ref.objectNumber, { grid: data, hasFullWidthRule: bbox === null ? undefined : hasFullWidthRuleInBbox(geom, bbox) });
       }
     } catch (err) {
       logger.warn(`[TableGrid] page ${pageNumber}: grid planning failed: ${err instanceof Error ? err.message : String(err)}`);

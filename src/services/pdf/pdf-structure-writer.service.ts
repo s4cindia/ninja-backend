@@ -6714,6 +6714,43 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * Overwrites EXISTING page `pageNumber` /ParentTree slots in place, for
+   * MCIDs that were already tagged (pointing at some other struct
+   * element) and are being reassigned to a new owner -- e.g.
+   * retagMisdetectedTableAsProse's per-item branch, where brand-new /Lbl
+   * and /LBody elements take over MCIDs that used to belong to the
+   * now-orphaned /TD. Deliberately NOT extendParentTree: every mcid here
+   * already has a valid slot (0 <= mcid < the page's array size), so this
+   * is a plain in-place replace -- no contiguity check, no new page key,
+   * no /ParentTreeNextKey involvement. Reuses resolveParentTreePageArray
+   * (this file's existing read-only page-array lookup, also used directly
+   * by external DB-free measurement tooling) rather than its own scan.
+   *
+   * Does nothing (logged at debug) for a page with no /ParentTree entry at all, or
+   * for an mcid with no existing slot: that's a different, pre-existing
+   * document shape (no reverse index was ever built for this page, or
+   * this specific MCID was never cross-referenced) this method isn't
+   * trying to retrofit -- matching this file's "locate, don't restructure"
+   * convention rather than guessing at a tree shape nothing confirms.
+   */
+  private repointParentTreeEntries(doc: PDFDocument, pageNumber: number, entries: Array<{ mcid: number; structElementRef: PDFRef }>): void {
+    if (entries.length === 0) return;
+    const valueArr = this.resolveParentTreePageArray(doc, pageNumber);
+    if (!valueArr) {
+      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree entry; skipped ${entries.length} MCID(s)`);
+      return;
+    }
+    const skipped: number[] = [];
+    for (const e of entries) {
+      if (e.mcid < 0 || e.mcid >= valueArr.size()) { skipped.push(e.mcid); continue; }
+      valueArr.set(e.mcid, e.structElementRef);
+    }
+    if (skipped.length > 0) {
+      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree slot for MCID(s) ${skipped.join(', ')}; left as is`);
+    }
+  }
+
+  /**
    * Builds a real Table/TR/TH/TD struct-tree skeleton for MATTERHORN-15-001
    * cases -- genuinely tabular LAYOUT content with no existing tagging of
    * its own (structure-analyzer.service.ts's TableInfo/TableCell, carrying
@@ -14698,7 +14735,15 @@ export class PdfStructureWriterService {
     const target: TableRetagTarget | null = resolveTableRetagTarget(doc, tableRef);
     if (!target) return fail('Table is not the simple one-row one-cell shape this fix handles, or its content could not be re-confirmed -- declining rather than guessing');
 
-    const plan = detectTableRetagPlan(doc, target);
+    // detectTableRetagPlan declines on both of these too; named here so the decline says why.
+    if (issue.fullWidthRuleInBbox === undefined) {
+      return fail('This issue has no stored full-width rule check (an older audit report, or a table with no Layout bbox) -- re-audit before retagging; declining rather than guessing');
+    }
+    if (issue.fullWidthRuleInBbox) {
+      return fail("A full-width rule is drawn inside the table's bbox, so it reads as a real table -- declining rather than retagging it as prose or a list");
+    }
+
+    const plan = detectTableRetagPlan(doc, target, issue.fullWidthRuleInBbox);
     if (!plan) return fail('Could not re-confirm a clear prose or list signal for this table -- declining rather than guessing');
 
     const parentDict = doc.context.lookup(parentRef);
@@ -14724,6 +14769,28 @@ export class PdfStructureWriterService {
 
     const { tdRef, tdDict } = target;
 
+    // Bug fix (found live on #1068 via a QC run): none of the three
+    // branches below used to clear the OLD /Table's and /TR's own /K
+    // (and /P) once the content moved out from under them. replaceInParentKids
+    // correctly removes top-down reachability TO the Table, but the
+    // orphaned Table/TR's own downward /K pointer still resolved to the
+    // relocated, now-live content ('P'/single-LBody: the SAME tdRef,
+    // repurposed in place; per-item: the untouched original TD, still a
+    // valid TD-shaped dict) -- so pdf-table-cell-tree.validator.ts's
+    // TABLE-ROW-DISCONNECTED check (which resolves a disconnected /TR's
+    // own /K to confirm it's worth reporting) fired on every retag.
+    // Clearing both /K and /P on the orphans (per decision, not just /K)
+    // means nothing in the tree reaches them in either direction.
+    const clearOrphanTableAndTr = (): void => {
+      const trDict = doc.context.lookup(target.trRef);
+      if (trDict instanceof PDFDict) {
+        trDict.delete(PDFName.of('K'));
+        trDict.delete(PDFName.of('P'));
+      }
+      target.tableDict.delete(PDFName.of('K'));
+      target.tableDict.delete(PDFName.of('P'));
+    };
+
     if (plan.kind === 'P') {
       tdDict.set(PDFName.of('S'), PDFName.of('P'));
       tdDict.delete(PDFName.of('A'));
@@ -14731,6 +14798,7 @@ export class PdfStructureWriterService {
       if (!replaceInParentKids([tdRef])) {
         return fail("The table is no longer a child of its recorded parent's /K -- may already be fixed, or the document changed");
       }
+      clearOrphanTableAndTr();
       return {
         issueId: issue.id,
         success: true,
@@ -14757,6 +14825,7 @@ export class PdfStructureWriterService {
       if (!replaceInParentKids([lRef])) {
         return fail("The table is no longer a child of its recorded parent's /K -- may already be fixed, or the document changed");
       }
+      clearOrphanTableAndTr();
 
       return {
         issueId: issue.id,
@@ -14776,6 +14845,14 @@ export class PdfStructureWriterService {
     const lRef = doc.context.register(lDict);
 
     const liRefs: PDFRef[] = [];
+    // Repoint entries for any MCID the page's /ParentTree already cross-
+    // referenced against the now-orphaned TD -- each new Lbl/LBody takes
+    // over exactly the MCIDs it was given, so the tree's own bottom-up
+    // index must point at them instead, or pdf-table-cell-tree.validator.ts's
+    // TABLE-CELL-DISCONNECTED check (a separate ParentTree-driven walk,
+    // not the /Table//TR-K-clearing above) would newly flag the orphaned
+    // TD once it's unreachable top-down.
+    const parentTreeRepoints: Array<{ mcid: number; structElementRef: PDFRef }> = [];
     for (const item of plan.items) {
       const lblDict = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Lbl'), Pg: tdPg, K: PDFNumber.of(item.markerMcid) }) as PDFDict;
       const lblRef = doc.context.register(lblDict);
@@ -14789,12 +14866,16 @@ export class PdfStructureWriterService {
       lblDict.set(PDFName.of('P'), liRef);
       lBodyDict.set(PDFName.of('P'), liRef);
       liRefs.push(liRef);
+      parentTreeRepoints.push({ mcid: item.markerMcid, structElementRef: lblRef });
+      for (const bodyMcid of item.bodyMcids) parentTreeRepoints.push({ mcid: bodyMcid, structElementRef: lBodyRef });
     }
     lDict.set(PDFName.of('K'), liRefs.length === 1 ? liRefs[0] : doc.context.obj(liRefs as unknown as PDFObject[]));
 
     if (!replaceInParentKids([lRef])) {
       return fail("The table is no longer a child of its recorded parent's /K -- may already be fixed, or the document changed");
     }
+    clearOrphanTableAndTr();
+    this.repointParentTreeEntries(doc, target.pageNumber, parentTreeRepoints);
 
     return {
       issueId: issue.id,
