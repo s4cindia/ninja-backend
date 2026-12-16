@@ -454,6 +454,16 @@ export class PdfStructureWriterService {
    * for keeping structure-tree-walking helpers isolated per-feature over
    * cross-module coupling.
    */
+  /** An element's standard role: its /S, followed through the RoleMap (a few hops at most). */
+  private resolvedRole(doc: PDFDocument, ref: PDFRef, roleMap: ReadonlyMap<string, string>): string | null {
+    const dict = doc.context.lookup(ref);
+    const s = dict instanceof PDFDict ? dict.get(PDFName.of('S')) : undefined;
+    if (!(s instanceof PDFName)) return null;
+    let role = s.decodeText();
+    for (let hop = 0; hop < 8 && roleMap.has(role); hop++) role = roleMap.get(role)!;
+    return role;
+  }
+
   private buildRoleMap(doc: PDFDocument, structTreeRoot: PDFDict): Map<string, string> {
     const roleMap = new Map<string, string>();
     const rmRaw = structTreeRoot.get(PDFName.of('RoleMap'));
@@ -3594,6 +3604,7 @@ export class PdfStructureWriterService {
       let doStacks: Map<number, OpenMarkedContent[]> | null = null;
       let pageProps: Map<string, number | null> | null = null;
       let pageTreeArray: PDFArray | false | null = null;
+      let pageRoleMap: Map<string, string> | null = null;
       for (const img of pageImages) {
         // The `index` slot is the occurrence ordinal (0-based) of THIS
         // specific invocation among every same-named XObject invocation on
@@ -3648,6 +3659,21 @@ export class PdfStructureWriterService {
               error: `Figure declined (manual): "/${xObjectName} Do" on page ${pageNumber} is inside marked content (/${enclosing.tag} MCID ${enclosing.mcid}) that no structure element owns; a new Figure there would nest one MCID inside another, so tag it by hand`,
             });
             continue;
+          }
+          // Owned, but by something other than a Figure (e.g. a /P holding
+          // the image): there is no Figure to carry the alt text, and a new
+          // one would still nest. Decline (manual) rather than report it as
+          // an existing Figure.
+          if (namedOnly && slot instanceof PDFRef) {
+            pageRoleMap ??= this.buildRoleMap(doc, structRoot);
+            const ownerRole = this.resolvedRole(doc, slot, pageRoleMap);
+            if (ownerRole !== 'Figure') {
+              results.push({
+                issueId: img.imageId, success: false, declined: true, before: 'tagged as non-figure content', after: 'unchanged',
+                error: `Figure declined (manual): "/${xObjectName} Do" on page ${pageNumber} is inside marked content (MCID ${enclosing.mcid}) owned by a /${ownerRole ?? 'unknown'} element, not a Figure; a new Figure there would nest one MCID inside another, so give the image a Figure with alt text by hand`,
+              });
+              continue;
+            }
           }
           results.push({
             issueId: img.imageId, success: true, skipped: true, before: 'already tagged',
@@ -7068,6 +7094,15 @@ export class PdfStructureWriterService {
           results.push({ issueId: e.issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Positioning anchor has no /P (parent) entry' });
           return;
         }
+        // The new table is spliced in next to the anchor in its parent's /K.
+        // A parent that doesn't list the anchor would make that splice fail
+        // after the reuse edits had already moved MCIDs off their old owners;
+        // reject it here, before anything changes (QC D-24 review).
+        const parentDict = doc.context.lookup(parentRaw);
+        if (!(parentDict instanceof PDFDict) || !this.kContainsChildResolved(doc, parentDict.get(PDFName.of('K')), target.ref)) {
+          results.push({ issueId: e.issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Positioning anchor\'s /P (parent) does not list it in its /K' });
+          return;
+        }
         validEntries.push({ entryIndex, e, targetRef: target.ref, parentRaw });
       });
 
@@ -7220,12 +7255,10 @@ export class PdfStructureWriterService {
       // MCID at or past that size, no contiguous append exists: decline the
       // page's tables (manual) before anything is changed, so the reuse and
       // split edits are never left behind by a failed commit (QC D-24).
-      let parentTreePageSize = 0;
-      try {
-        parentTreePageSize = this.getPageParentTreeArraySize(doc, pageNumber);
-      } catch {
-        parentTreePageSize = 0;
-      }
+      // Read-only: a page with no /StructParents or /ParentTree entry yet
+      // counts as size 0 and gets its mapping only when the rebuild commits
+      // (extendParentTree), so a decline below leaves no metadata behind.
+      const parentTreePageSize = this.resolveParentTreePageArray(doc, pageNumber)?.size() ?? 0;
       if (requestsToInsert.length > 0) {
         const props = pagePropertyMcids(doc, pageNumber);
         const contentMax = markedContentOpenings(pageContent)
@@ -7654,7 +7687,11 @@ export class PdfStructureWriterService {
       // another table's in the same batch), the rebuild retires it and the
       // pieces would have no reachable owner. Decline instead.
       if (leftovers > 0 && [...anchorByEntry.values()].includes(slot.objectNumber)) {
-        declineAll(`the marked content of MCID ${m} holds text outside the cells and is owned by the table element the rebuild replaces, so that text would be left without an owner`);
+        const reason = `the marked content of MCID ${m} holds text outside the cells and is owned by the table element the rebuild replaces, so that text would be left without an owner`;
+        declineAll(reason);
+        // The table whose element owns it declines too: rebuilding it would
+        // retire that element, leaving the sequence's slot on a detached owner.
+        for (const [entry, anchor] of anchorByEntry) if (anchor === slot.objectNumber && !declined.has(entry)) declined.set(entry, reason);
         continue;
       }
       const keyOf = (c: GridCell): string => `${c[0]}:${c[1]}`;
@@ -7870,6 +7907,12 @@ export class PdfStructureWriterService {
         decline(entryIndex, `the marked content of MCID ${m} also holds text outside the cell`);
         continue;
       }
+      // Reusing the MCID gives the cell everything the sequence paints, so
+      // it must paint nothing but the cell's text (no image, path or shading).
+      if (this.paintsOutsideRanges(content, span, items.map(x => x.range))) {
+        decline(entryIndex, `the marked content of MCID ${m} also paints an image or graphics outside the cell's text`);
+        continue;
+      }
       if (!pageArray || m >= pageArray.size()) { decline(entryIndex, `MCID ${m} has no slot in the page's /ParentTree`); continue; }
       const slot = pageArray.get(m);
       if (slot instanceof PDFRef) {
@@ -7877,9 +7920,11 @@ export class PdfStructureWriterService {
           decline(entryIndex, `the /ParentTree owner of MCID ${m} does not hold it in its /K`);
           continue;
         }
+        // Also when the owner is the table being replaced: the rebuild
+        // doesn't carry its /ActualText or /Alt over, so that would be lost.
         const textKey = this.replacementTextKey(doc, slot);
-        if (textKey && slot.objectNumber !== targetRefByEntry.get(entryIndex)?.objectNumber) {
-          decline(entryIndex, `the element holding MCID ${m} carries /${textKey}, which would no longer match its content once the cell takes that content`);
+        if (textKey) {
+          decline(entryIndex, `the element holding MCID ${m} carries /${textKey}, which would be lost or no longer match its content once the cell takes that content`);
           continue;
         }
         reuses.push({ mcid: m, owner: slot, items });
@@ -8060,7 +8105,8 @@ export class PdfStructureWriterService {
    * remainder are dropped first so text in a nested non-MCID sequence (e.g.
    * an /ActualText span) still counts.
    */
-  private showsTextOutsideRanges(content: string, span: { start: number; end: number }, ranges: ReadonlyArray<{ start: number; end: number }>): boolean {
+  /** The parts of `span` outside `ranges`, joined by newlines. */
+  private contentOutsideRanges(content: string, span: { start: number; end: number }, ranges: ReadonlyArray<{ start: number; end: number }>): string {
     const pieces: string[] = [];
     let cursor = span.start;
     for (const r of [...ranges].sort((a, b) => a.start - b.start)) {
@@ -8068,10 +8114,28 @@ export class PdfStructureWriterService {
       cursor = Math.max(cursor, r.end);
     }
     if (span.end > cursor) pieces.push(content.slice(cursor, span.end));
+    return pieces.join('\n');
+  }
+
+  /**
+   * Whether a marked-content sequence paints anything other than text
+   * outside `ranges`: an XObject (Do), an inline image (BI), a shading (sh)
+   * or a stroked/filled path. Clipping (W n) paints nothing.
+   */
+  private paintsOutsideRanges(content: string, span: { start: number; end: number }, ranges: ReadonlyArray<{ start: number; end: number }>): boolean {
+    const PAINT = new Set(['Do', 'BI', 'sh', 'S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
+    for (const tk of tokenize(this.contentOutsideRanges(content, span, ranges))) {
+      if (tk.t === 'op' && PAINT.has(tk.v)) return true;
+    }
+    return false;
+  }
+
+  private showsTextOutsideRanges(content: string, span: { start: number; end: number }, ranges: ReadonlyArray<{ start: number; end: number }>): boolean {
+    const outside = this.contentOutsideRanges(content, span, ranges);
     // Every text-show operator (Tj, TJ, ' and ") counts, from the same
     // tokenizer the splitter uses; only byte-32 spaces are blank.
     let operands: Array<{ t: string; v: string }> = [];
-    for (const tk of tokenize(pieces.join('\n'))) {
+    for (const tk of tokenize(outside)) {
       if (tk.t !== 'op') { operands.push(tk); continue; }
       if (tk.v === 'Tj' || tk.v === 'TJ' || tk.v === "'" || tk.v === '"') {
         const strings = operands.filter(o => o.t === 's' || o.t === 'h').map(o => o.v);

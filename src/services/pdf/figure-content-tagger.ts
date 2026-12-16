@@ -115,10 +115,11 @@ function topLevelMcid(dict: string): number | null {
   const tokens: string[] = [];
   let depth = 0;
   let i = 0;
-  const DELIM = /[\s/<>[\]()%{}]/;
+  // PDF whitespace (NUL, tab, LF, FF, CR, space) and delimiters end a token.
+  const isBoundary = (c: string): boolean => PDF_WHITESPACE.has(c) || PDF_DELIMITERS.has(c);
   while (i < dict.length) {
     const ch = dict[i];
-    if (/\s/.test(ch)) { i++; continue; }
+    if (PDF_WHITESPACE.has(ch)) { i++; continue; }
     if (ch === '%') { while (i < dict.length && dict[i] !== '\n' && dict[i] !== '\r') i++; continue; }
     if (ch === '(') {
       let d = 0;
@@ -149,13 +150,18 @@ function topLevelMcid(dict: string): number | null {
     if (ch === ']') { depth--; i++; if (depth === 1) tokens.push('[array]'); continue; }
     const start = i;
     i++;
-    while (i < dict.length && !DELIM.test(dict[i])) i++;
+    while (i < dict.length && !isBoundary(dict[i])) i++;
     if (depth === 1) tokens.push(dict.slice(start, i));
   }
-  for (let k = 0; k + 1 < tokens.length; k += 2) {
-    if (tokens[k].startsWith('/') && decodePdfNameEscapes(tokens[k].slice(1)) === 'MCID') {
-      return /^\d+$/.test(tokens[k + 1]) ? Number(tokens[k + 1]) : null;
-    }
+  const INT = /^\d+$/;
+  for (let k = 0; k + 1 < tokens.length;) {
+    const key = tokens[k];
+    let value = tokens[k + 1];
+    k += 2;
+    // An indirect reference (`5 0 R`) is one value. /MCID must be a direct
+    // non-negative integer, so a reference or a negative number is no MCID.
+    if (INT.test(value) && INT.test(tokens[k] ?? '') && tokens[k + 1] === 'R') { value = '<ref>'; k += 2; }
+    if (key.startsWith('/') && decodePdfNameEscapes(key.slice(1)) === 'MCID') return INT.test(value) ? Number(value) : null;
   }
   return null;
 }
@@ -223,6 +229,8 @@ function scanMarkedContent(
     let depth = 0;
     while (i < content.length) {
       if (content[i] === '(') { skipLiteralString(); continue; }
+      // A comment runs to the end of the line; a '<' or '>' in it is not syntax.
+      if (content[i] === '%') { while (i < content.length && content[i] !== '\n' && content[i] !== '\r') i++; continue; }
       if (content.startsWith('<<', i)) { depth++; i += 2; continue; }
       // A hex string: skipped whole, so its closing '>' is never read as
       // half of a '>>' (`/ActualText <FEFF>>>` ends the string, then the dict).

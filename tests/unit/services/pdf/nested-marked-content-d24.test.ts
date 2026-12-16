@@ -566,9 +566,10 @@ describe('insertMarkedContentSpans nesting guard (D-24)', () => {
 
 describe('buildFigureFromImage: image inside a named-property MCID (D-24)', () => {
   it.each([
-    ['owned by a Figure (its /ParentTree slot): skipped as already tagged', true],
-    ['owned by no structure element: declined (manual), not reported as already tagged', false],
-  ])('an image whose named-property MCID is %s, never nested', async (_label, owned) => {
+    ['owned by a Figure (its /ParentTree slot): skipped as already tagged', 'Figure'],
+    ['owned by a /P, not a Figure: declined (manual), not reported as an existing Figure', 'P'],
+    ['owned by no structure element: declined (manual), not reported as already tagged', null],
+  ] as const)('an image whose named-property MCID is %s, never nested', async (_label, ownerRole) => {
     const src = await PDFDocument.create();
     const page = src.addPage([400, 600]);
     page.drawText('Nearby paragraph text', { x: 50, y: 500, size: 14 });
@@ -582,14 +583,14 @@ describe('buildFigureFromImage: image inside a named-property MCID (D-24)', () =
     // The image's own Figure, through a named property list carrying the MCID.
     writePageContent(doc, 1, content.replace(m[0], `/Figure /MCF BDC /${xObjectName} Do EMC`));
     doc.getPage(0).node.Resources()!.set(PDFName.of('Properties'), doc.context.obj({ MCF: { MCID: 90 } } as never));
-    if (owned) {
-      // A Figure element holding MCID 90, in the page's /ParentTree slot 90.
+    if (ownerRole) {
+      // An element (a Figure, or a /P holding the image) with MCID 90, in the page's /ParentTree slot 90.
       const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef) as PDFDict;
       const nums = doc.context.lookup((doc.context.lookup(root.get(PDFName.of('ParentTree'))) as PDFDict).get(PDFName.of('Nums'))) as PDFArray;
       const key = (doc.getPage(0).node.get(PDFName.of('StructParents')) as PDFNumber).asNumber();
       const idx = nums.asArray().findIndex((v, i) => i % 2 === 0 && (v as PDFNumber).asNumber() === key);
       const arr = doc.context.lookup(nums.get(idx + 1)) as PDFArray;
-      const figure = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), Pg: doc.getPage(0).ref, K: PDFNumber.of(90) } as never));
+      const figure = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of(ownerRole), Pg: doc.getPage(0).ref, K: PDFNumber.of(90) } as never));
       while (arr.size() < 90) arr.push(PDFNull);
       arr.push(figure);
     }
@@ -604,10 +605,13 @@ describe('buildFigureFromImage: image inside a named-property MCID (D-24)', () =
       const results = await pdfStructureWriterService.buildFigureFromImage(doc, parsedPdf, [
         { imageId: `img_p1_0_${xObjectName}`, pageNumber: 1, position: { x: 50, y: 100, width: 100, height: 80 } },
       ]);
-      if (owned) {
+      if (ownerRole === 'Figure') {
         expect(results[0].success).toBe(true);
         expect(results[0].skipped).toBe(true);
         expect(results[0].after).toMatch(/already inside tagged content \(\/Figure MCID 90\)/);
+      } else if (ownerRole === 'P') {
+        expect(results[0]).toMatchObject({ success: false, declined: true });
+        expect(results[0].error).toMatch(/^Figure declined \(manual\): .* \(MCID 90\) owned by a \/P element, not a Figure/);
       } else {
         expect(results[0]).toMatchObject({ success: false, declined: true });
         expect(results[0].error).toMatch(/^Figure declined \(manual\): .* inside marked content \(\/Figure MCID 90\) that no structure element owns/);
@@ -733,7 +737,8 @@ describe('D-24 review, round 2', () => {
   });
 
   it.each([
-    ['reused (one sequence per cell)', [[0], [1]], 'outside-p', /carries \/ActualText, which would no longer match its content once the cell takes that content/],
+    ['reused (one sequence per cell)', [[0], [1]], 'outside-p', /carries \/ActualText, which would be lost or no longer match its content once the cell takes that content/],
+    ['reused from the table being replaced (it owns one sequence per cell)', [[0], [1]], 'box', /carries \/ActualText, which would be lost or no longer match its content once the cell takes that content/],
     ['split (one sequence for the table)', [[0, 1]], 'box-td', /carries \/ActualText, which would no longer match its content once the sequence is split per cell/],
   ] as const)('declines, page unchanged, when the owner of text to be %s carries /ActualText', async (_label, groups, owner, message) => {
     const built = await buildEnclosedDoc({ lines: twoCells, groups: groups.map(g => [...g]), owner });
@@ -783,6 +788,94 @@ describe('D-24 review, round 2', () => {
     const a = results.find(x => x.issueId === 'issue-A')!;
     expect(a).toMatchObject({ success: false, declined: true });
     expect(a.error).toMatch(/holds text outside the cells and is owned by the table element the rebuild replaces/);
+    // B, whose element owns that text, declines too: retiring it would leave MCID 0 on a detached owner.
+    const b = results.find(x => x.issueId === 'issue-B')!;
+    expect(b).toMatchObject({ success: false, declined: true });
+    expect(parentTreeSlot(doc, 0)?.objectNumber).toBe(box.objectNumber);
+    expect(mcidOwners(doc).get(0)?.map(r => r.objectNumber)).toEqual([box.objectNumber]);
+  });
+});
+
+describe('D-24 review, round 3', () => {
+  it('reads an MCID whose dictionary separates tokens with a NUL byte', () => {
+    expect(countNestedMcidSequences('/P <</Flag\x00true /MCID 5>> BDC /Span <</MCID 4>> BDC EMC EMC').examples).toEqual([{ outer: 5, inner: 4 }]);
+  });
+
+  it('a comment ending in "<" inside a property dictionary does not swallow the closing >>', () => {
+    expect(countNestedMcidSequences('/P <</MCID 3 % note <\n>> BDC /Span <</MCID 4>> BDC EMC EMC').examples).toEqual([{ outer: 3, inner: 4 }]);
+  });
+
+  it.each([
+    ['an escaped parenthesis inside a string', '/P <</Alt (a\\) /MCID 9) /MCID 2>> BDC', 2],
+    ['"<<" inside a string', '/P <</Alt (<< /MCID 9) /MCID 2>> BDC', 2],
+    ['a comment holding /MCID', '/P <</Lang (en) % /MCID 9\n/MCID 2>> BDC', 2],
+    ['an indirect /MCID (not a direct integer)', '/P <</MCID 5 0 R /Lang (en)>> BDC', null],
+    ['an indirect value before /MCID', '/P <</X 5 0 R /MCID 2>> BDC', 2],
+    ['a negative /MCID', '/P <</MCID -1>> BDC', null],
+  ] as const)('scanner edge case: %s', (_label, open, outer) => {
+    const r = countNestedMcidSequences(`${open} /Span <</MCID 4>> BDC EMC EMC`);
+    expect(r.examples).toEqual(outer === null ? [] : [{ outer, inner: 4 }]);
+  });
+
+  it('a decline leaves no /StructParents or /ParentTree entry behind, when the page had none and content already uses an MCID', async () => {
+    // Neither cell is tagged; an MCID sequence outside the cells has no /ParentTree slot (the page has no mapping).
+    const lines = [...twoCells, { text: 'Not a cell', x: 50, y: 300 }];
+    const { doc } = await buildEnclosedDoc({ lines, groups: [[2]], owner: 'outside-p' });
+    doc.getPage(0).node.delete(PDFName.of('StructParents'));
+    const structBefore = structSnapshot(doc);
+    const before = decodePageContent(doc, 1);
+    const [r] = build(doc);
+    expect(r).toMatchObject({ success: false, declined: true });
+    expect(doc.getPage(0).node.get(PDFName.of('StructParents'))).toBeUndefined();
+    expect(structSnapshot(doc)).toBe(structBefore);
+    expect(decodePageContent(doc, 1)).toBe(before);
+  });
+
+  it('allocates new MCIDs from the same scan as the preflight: "/MCID 99" inside an /ActualText string is not an MCID', async () => {
+    // Alpha is tagged (MCID 0, the only slot); Beta needs a new MCID, which must be 1.
+    const { doc, outsideP } = await buildEnclosedDoc({ lines: twoCells, groups: [[0]], owner: 'outside-p' });
+    writePageContent(doc, 1, `${decodePageContent(doc, 1)!}\n/Span <</ActualText (see /MCID 99)>> BDC EMC`);
+    const [r] = build(doc);
+    expect(r.success).toBe(true);
+    expect(nested(doc)).toBe(0);
+    expect(decodePageContent(doc, 1)).toMatch(/<<\s*\/MCID 1\s*>>/);
+    expect(decodePageContent(doc, 1)).not.toMatch(/\/MCID 100/);
+    const owners = mcidOwners(doc);
+    for (const m of [0, 1]) expect(owners.get(m)).toHaveLength(1);
+    expect(parentTreeSlot(doc, 1)).toBeDefined();
+    expect(parentTreeSlot(doc, 0)?.objectNumber).not.toBe(outsideP.objectNumber);
+  });
+
+  it('declines before any change when the table\'s parent does not list it in /K', async () => {
+    const { doc, documentRef, box } = await buildEnclosedDoc({ lines: twoCells, groups: [[0], [1]], owner: 'outside-p' });
+    const kids = lookup(doc, documentRef).get(PDFName.of('K')) as PDFArray;
+    kids.remove(kids.asArray().findIndex(r => r instanceof PDFRef && r.objectNumber === box.objectNumber));
+    const before = decodePageContent(doc, 1);
+    const structBefore = structSnapshot(doc);
+    const [r] = pdfStructureWriterService.buildTableFromLayout(
+      doc, [{ issue: issueFor('table_p1_0'), table: twoCellTable() }], new Map([['issue-table_p1_0', { dict: lookup(doc, box), ref: box }]]),
+    );
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/does not list it in its \/K/);
+    expect(decodePageContent(doc, 1)).toBe(before);
+    expect(structSnapshot(doc)).toBe(structBefore);
+  });
+
+  it.each([
+    ['an image (Do)', 'q 10 0 0 10 0 0 cm /Im0 Do Q'],
+    ['a stroked path', '0 0 m 10 10 l S'],
+  ])('declines reuse of a cell\'s MCID whose sequence also paints %s, page unchanged', async (_label, paint) => {
+    const { doc } = await buildEnclosedDoc({ lines: twoCells, groups: [[0], [1]], owner: 'outside-p' });
+    const content = decodePageContent(doc, 1)!;
+    const at = content.indexOf('EMC');
+    writePageContent(doc, 1, `${content.slice(0, at)}${paint}\n${content.slice(at)}`);
+    const before = decodePageContent(doc, 1);
+    const structBefore = structSnapshot(doc);
+    const [r] = build(doc);
+    expect(r).toMatchObject({ success: false, declined: true });
+    expect(r.error).toMatch(/the marked content of MCID 0 also paints an image or graphics outside the cell's text/);
+    expect(decodePageContent(doc, 1)).toBe(before);
+    expect(structSnapshot(doc)).toBe(structBefore);
   });
 });
 

@@ -30,7 +30,7 @@
 
 import { PDFDocument, PDFName, PDFDict, PDFNumber, PDFRef } from 'pdf-lib';
 import { locateTextRun, TextRunMatch } from './contrast-content-stream';
-import { decodePageContent, writePageContent, pageContentMcids } from './pdf-content-stream-io';
+import { decodePageContent, writePageContent } from './pdf-content-stream-io';
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
 import type { TableCell } from './structure-analyzer.service';
 import type { TextItem } from './text-extractor.service';
@@ -443,7 +443,12 @@ export function insertMarkedContentSpans(
     }
   }
 
-  const existingMcids = pageContentMcids(doc, pageNumber) ?? new Set<number>();
+  // The page's inline MCIDs, read by the same marked-content scanner the
+  // callers' preflights use (only a property list's own top-level /MCID
+  // counts, not "/MCID 99" inside an /ActualText string), so the allocation
+  // here and those checks agree (QC D-24 review).
+  const existingMcids = new Set<number>();
+  for (const o of markedContentOpenings(content)) if (o.opened.mcid !== null) existingMcids.add(o.opened.mcid);
   const namedForm = namedFormMcids(doc, pageNumber, content);
   if (namedForm === null) {
     throw new Error(
