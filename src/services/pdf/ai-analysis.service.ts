@@ -695,8 +695,15 @@ const DISPLAY_DOC_TITLE_CODES = new Set(['MATTERHORN-07-001', 'MATTERHORN-07-002
 // finding F-01: set once after the audit and never revisited in later rounds.
 const DOCUMENT_TITLE_CODES = new Set(['WCAG-2.4.2']);
 // Suggestion types that change heading levels: a round applying any of them
-// ends by re-applying the job's heading plan (QC Theme C2).
-const HEADING_PLAN_TRIGGER_TYPES = ['heading-fix', 'heading-promote-fix', 'heading-multiple-h1-fix'];
+// ends by re-applying the job's heading plan (QC Theme C2). Includes
+// 'rolemap-target-fix' (ROLEMAP-HEADING-FLATTENED's retarget, shared with
+// ROLEMAP-CAPTION-FLATTENED under the same suggestionType) -- a round whose
+// only approval is a heading RoleMap retarget still needs heading-tag-
+// promote.ts's own per-instance pass to reach any OTHER heading-like
+// custom tag in the document; re-running on a caption-only round is a
+// harmless no-op (nothing for applyHeadingPlan or heading-tag promotion to
+// do), not worth splitting the shared suggestionType over.
+export const HEADING_PLAN_TRIGGER_TYPES = ['heading-fix', 'heading-promote-fix', 'heading-multiple-h1-fix', 'rolemap-target-fix'];
 // pdf-font-tounicode.validator.ts's own real finding: a simple font
 // (Type1/TrueType/MMType1/Type3) actually used on some page carries no
 // /ToUnicode CMap at all -- Matterhorn CP10-001. One document-level issue

@@ -83,6 +83,11 @@ export interface HeadingTagInstance {
   mcid: number;
   rawTag: string;
   text: string;
+  /** True, untruncated character count -- `text` is heading-style-
+   *  classifier.ts's own display sample, capped at 120 chars, which a
+   *  paragraph well over MAX_HEADING_CANDIDATE_CHARS (150) can still fit
+   *  under. The length check below must use this, not `text.length`. */
+  charCount: number;
   fontSize: number;
   bold: boolean;
 }
@@ -125,7 +130,7 @@ export function evaluateHeadingTagInstance(
   bodyIsBold: boolean,
   preceding: PrecedingHeading | null,
 ): HeadingTagPromotionDecision {
-  if (instance.text.length === 0 || instance.text.length > MAX_HEADING_CANDIDATE_CHARS) {
+  if (instance.charCount === 0 || instance.charCount > MAX_HEADING_CANDIDATE_CHARS) {
     return { accept: false, reason: 'text-too-long', instance };
   }
 
@@ -144,16 +149,31 @@ export function evaluateHeadingTagInstance(
   return { accept: true, level, instance };
 }
 
-/** Raw (pre-RoleMap) /S tag for every leaf struct element that carries a
- *  /K (MCID or MCID array) and a /Pg, keyed by "pageNumber:mcid" -- the one
- *  piece of information pdfjs's own resolved struct tree
- *  (collectHeadingStyleData's source) throws away. Separate, minimal walk
- *  rather than extending pdf-rolemap-integrity.validator.ts's own
+/** Raw (pre-RoleMap) /S tag AND reading-order index for every leaf struct
+ *  element that carries a /K (MCID or MCID array) and a /Pg, keyed by
+ *  "pageNumber:mcid".
+ *
+ *  The raw tag is the one piece of information pdfjs's own resolved struct
+ *  tree (collectHeadingStyleData's source) throws away. Separate, minimal
+ *  walk rather than extending pdf-rolemap-integrity.validator.ts's own
  *  countTagUsage, which only aggregates counts and never records WHERE a
- *  given use lives. */
-function collectRawTagsByPageMcid(parsedPdf: ParsedPDF): Map<string, string> {
+ *  given use lives.
+ *
+ *  The reading-order index is this same walk's own pre-order traversal
+ *  sequence over /K -- the struct tree's authoritative reading order,
+ *  which "nearest preceding heading" (a reading-order rule) must follow.
+ *  (page, MCID) numeric order is only a proxy for that, and the two can
+ *  disagree: a struct tree can reference MCIDs out of ascending numeric
+ *  order when content is logically reordered for reading flow while MCIDs
+ *  stay in whatever order the content stream happened to emit them in. */
+interface StructLeafInfo {
+  rawTag: string;
+  orderIndex: number;
+}
+
+function collectStructLeavesByPageMcid(parsedPdf: ParsedPDF): Map<string, StructLeafInfo> {
   const doc = parsedPdf.pdfLibDoc;
-  const out = new Map<string, string>();
+  const out = new Map<string, StructLeafInfo>();
   const structTreeRootRef = doc.catalog.get(PDFName.of('StructTreeRoot'));
   if (!structTreeRootRef) return out;
   const structTreeRoot = doc.context.lookup(structTreeRootRef);
@@ -162,6 +182,7 @@ function collectRawTagsByPageMcid(parsedPdf: ParsedPDF): Map<string, string> {
   const pageNumberByRef = new Map<string, number>();
   doc.getPages().forEach((p, i) => pageNumberByRef.set(p.ref.toString(), i + 1));
 
+  let orderCounter = 0;
   const visited = new Set<string>();
   const walk = (node: unknown, inheritedPage: number | null, depth: number): void => {
     if (depth > 200) return;
@@ -193,7 +214,7 @@ function collectRawTagsByPageMcid(parsedPdf: ParsedPDF): Map<string, string> {
             if (k instanceof PDFNumber) mcids.push(k.asNumber());
           }
         }
-        for (const mcid of mcids) out.set(`${pg}:${mcid}`, rawType);
+        for (const mcid of mcids) out.set(`${pg}:${mcid}`, { rawTag: rawType, orderIndex: orderCounter++ });
       }
       if (kids) walk(kids, pg, depth + 1);
     }
@@ -205,13 +226,20 @@ function collectRawTagsByPageMcid(parsedPdf: ParsedPDF): Map<string, string> {
 
 /** Majority vote across non-candidate body-sized text: is the document's
  *  OWN body text generally bold? If so, boldness on a candidate is not
- *  evidence of anything -- it's just how this document sets body text. */
+ *  evidence of anything -- it's just how this document sets body text.
+ *  excludeKeys ("pageNumber:mcid") removes the heading-tag candidates
+ *  themselves from the sample -- a document where every instance of some
+ *  custom tag happens to be bold would otherwise vote its own evidence
+ *  into the body-wide baseline it's being tested against. */
 function isBodyGenerallyBold(
   allCandidates: HeadingStyleCandidate[],
   bodyMedianFontSize: number,
   boldLookup: (pageNumber: number, mcid: number) => boolean,
+  excludeKeys: Set<string>,
 ): boolean {
-  const bodySample = allCandidates.filter((c) => c.mcid >= 0 && Math.abs(c.fontSize - bodyMedianFontSize) <= 0.3);
+  const bodySample = allCandidates.filter(
+    (c) => c.mcid >= 0 && Math.abs(c.fontSize - bodyMedianFontSize) <= 0.3 && !excludeKeys.has(`${c.pageNumber}:${c.mcid}`),
+  );
   if (bodySample.length === 0) return false;
   const boldCount = bodySample.filter((c) => boldLookup(c.pageNumber, c.mcid)).length;
   return boldCount * 2 > bodySample.length;
@@ -262,8 +290,17 @@ export async function collectHeadingTagPromotions(parsedPdf: ParsedPDF): Promise
   const data = await collectHeadingStyleData(parsedPdf);
   if (data.allCandidates.length === 0) return empty;
 
-  const rawTagsByPageMcid = collectRawTagsByPageMcid(parsedPdf);
-  if (rawTagsByPageMcid.size === 0) return empty;
+  const structLeaves = collectStructLeavesByPageMcid(parsedPdf);
+  if (structLeaves.size === 0) return empty;
+
+  const headingTagCandidates = data.allCandidates
+    .filter((c) => c.mcid >= 0)
+    .map((c) => ({ candidate: c, rawTag: structLeaves.get(`${c.pageNumber}:${c.mcid}`)?.rawTag }))
+    .filter((x): x is { candidate: HeadingStyleCandidate; rawTag: string } => !!x.rawTag && isHeadingLikeTag(x.rawTag) && x.rawTag.toUpperCase() !== 'P');
+
+  // No heading-like custom tags at all: skip the font/bold scan entirely --
+  // there's nothing downstream it would be evidence for.
+  if (headingTagCandidates.length === 0) return { decisions: [], bodyMedianFontSize: data.bodyMedianFontSize, bodyIsBold: false };
 
   const contentCache = new Map<number, string | null>();
   const traitsCache = new Map<number, (name: string) => { bold: boolean }>();
@@ -278,16 +315,17 @@ export async function collectHeadingTagPromotions(parsedPdf: ParsedPDF): Promise
     return v;
   };
 
-  const bodyIsBold = isBodyGenerallyBold(data.allCandidates, data.bodyMedianFontSize, boldLookup);
+  const headingTagKeys = new Set(headingTagCandidates.map(({ candidate }) => `${candidate.pageNumber}:${candidate.mcid}`));
+  const bodyIsBold = isBodyGenerallyBold(data.allCandidates, data.bodyMedianFontSize, boldLookup, headingTagKeys);
 
-  const headingTagCandidates = data.allCandidates
-    .filter((c) => c.mcid >= 0)
-    .map((c) => ({ candidate: c, rawTag: rawTagsByPageMcid.get(`${c.pageNumber}:${c.mcid}`) }))
-    .filter((x): x is { candidate: HeadingStyleCandidate; rawTag: string } => !!x.rawTag && isHeadingLikeTag(x.rawTag) && x.rawTag.toUpperCase() !== 'P');
-
-  if (headingTagCandidates.length === 0) return { decisions: [], bodyMedianFontSize: data.bodyMedianFontSize, bodyIsBold };
-
-  const orderKey = (pageNumber: number, mcid: number): number => pageNumber * 1_000_000 + mcid;
+  const orderKey = (pageNumber: number, mcid: number): number => {
+    const info = structLeaves.get(`${pageNumber}:${mcid}`);
+    // Falls back to (page, MCID) only for identity, offset well past any
+    // real reading-order index -- should only be reachable if a heading or
+    // candidate's own (page, MCID) is somehow missing from the struct-tree
+    // walk, never as the primary ordering.
+    return info ? info.orderIndex : Number.MAX_SAFE_INTEGER - (pageNumber * 1_000_000 + mcid);
+  };
 
   type Slot =
     | { kind: 'heading'; key: number; level: number }
@@ -317,6 +355,7 @@ export async function collectHeadingTagPromotions(parsedPdf: ParsedPDF): Promise
       mcid: slot.candidate.mcid,
       rawTag: slot.rawTag,
       text: slot.candidate.textSample,
+      charCount: slot.candidate.charCount,
       fontSize: slot.candidate.fontSize,
       bold: boldLookup(slot.candidate.pageNumber, slot.candidate.mcid),
     };

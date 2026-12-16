@@ -44,7 +44,8 @@ describe('isHeadingLikeTag', () => {
 });
 
 function instance(overrides: Partial<HeadingTagInstance> = {}): HeadingTagInstance {
-  return { pageNumber: 1, mcid: 0, rawTag: 'H1A', text: 'Subsection', fontSize: 14, bold: true, ...overrides };
+  const text = overrides.text ?? 'Subsection';
+  return { pageNumber: 1, mcid: 0, rawTag: 'H1A', text, charCount: text.length, fontSize: 14, bold: true, ...overrides };
 }
 
 function preceding(level: number, rawTag: string | null = null): PrecedingHeading {
@@ -122,6 +123,21 @@ describe('evaluateHeadingTagInstance (pure decision core)', () => {
     const decision = evaluateHeadingTagInstance(instance({ text: longText, fontSize: 20, bold: true }), 10.5, false, preceding(1));
     expect(decision).toMatchObject({ accept: false, reason: 'text-too-long' });
   });
+
+  it('declines based on the TRUE character count, not the (possibly truncated) display sample', () => {
+    // heading-style-classifier.ts's own textSample is capped at 120 chars,
+    // well under MAX_HEADING_CANDIDATE_CHARS (150) -- a candidate whose
+    // real paragraph is 300 chars long would otherwise always look short
+    // enough via text.length alone. Only charCount (the real, untruncated
+    // length) can catch this.
+    const decision = evaluateHeadingTagInstance(
+      instance({ text: 'x'.repeat(100), charCount: 300, fontSize: 20, bold: true }),
+      10.5,
+      false,
+      preceding(1),
+    );
+    expect(decision).toMatchObject({ accept: false, reason: 'text-too-long' });
+  });
 });
 
 // Full-pipeline fixture: a flat sibling list of struct elements directly
@@ -129,7 +145,15 @@ describe('evaluateHeadingTagInstance (pure decision core)', () => {
 // heading" is a document-order rule (see heading-tag-promote.ts's own
 // header comment), so no real parent/child struct nesting is needed to
 // exercise it, only the right reading order.
-interface Row { text: string; y: number; size: number; bold: boolean; tag: string }
+// mcid defaults to the row's own position when omitted (every existing
+// test's behavior, unchanged); an explicit override lets a test put a row
+// EARLIER in struct-tree /K reading order (determined by row position,
+// below) while giving it a HIGHER numeric MCID than a row that follows it
+// -- the exact mismatch collectHeadingTagPromotions' reading-order fix is
+// for. When used, the full row set's mcid values (explicit or defaulted)
+// must form a dense permutation of 0..rows.length-1 (one slot per
+// /ParentTree entry).
+interface Row { text: string; y: number; size: number; bold: boolean; tag: string; mcid?: number }
 
 async function buildDoc(rows: Row[]): Promise<ParsedPDF> {
   const src = await PDFDocument.create();
@@ -145,7 +169,7 @@ async function buildDoc(rows: Row[]): Promise<ParsedPDF> {
   let i = 0;
   const wrapped = original.replace(/BT\n([\s\S]*?)\nET/g, (_match, inner) => {
     const row = rows[i];
-    const mcid = i;
+    const mcid = row.mcid ?? i;
     i++;
     return `/${row.tag} <</MCID ${mcid}>>BDC\nBT\n${inner}\nET\nEMC`;
   });
@@ -163,8 +187,13 @@ async function buildDoc(rows: Row[]): Promise<ParsedPDF> {
   // built, hence the nextRef()/assign() two-step rather than a single obj()
   // + register().
   const documentRef = doc.context.nextRef();
+  // kidRefs[idx] is row idx's own struct leaf, in ROW ORDER -- this array's
+  // POSITION order is the struct tree's own /K reading order; a row's
+  // `mcid` override (used for its own /K MCID value below) can disagree
+  // with that position order on purpose, see Row's own comment above.
   const kidRefs = rows.map((row, idx) => {
-    const dict = doc.context.obj({ S: PDFName.of(row.tag), Pg: pageRef, K: PDFNumber.of(idx), P: documentRef });
+    const mcid = row.mcid ?? idx;
+    const dict = doc.context.obj({ S: PDFName.of(row.tag), Pg: pageRef, K: PDFNumber.of(mcid), P: documentRef });
     return doc.context.register(dict);
   });
   const structTreeRootRef = doc.context.nextRef();
@@ -181,9 +210,12 @@ async function buildDoc(rows: Row[]): Promise<ParsedPDF> {
   doc.context.assign(documentRef, documentDict);
 
   // /ParentTree: one Nums entry per page (keyed by its /StructParents),
-  // each a dense array of leaf struct-element refs indexed by MCID -- same
-  // shape struct-tree-builder.ts's own ParentTree write uses.
-  const parentTreeArrayRef = doc.context.register(doc.context.obj(kidRefs));
+  // each a dense array of leaf struct-element refs indexed by MCID VALUE
+  // (not row order) -- same shape struct-tree-builder.ts's own ParentTree
+  // write uses.
+  const parentTreeArray: unknown[] = new Array(rows.length);
+  rows.forEach((row, idx) => { parentTreeArray[row.mcid ?? idx] = kidRefs[idx]; });
+  const parentTreeArrayRef = doc.context.register(doc.context.obj(parentTreeArray));
   const parentTreeDict = doc.context.obj({ Nums: doc.context.obj([PDFNumber.of(0), parentTreeArrayRef]) });
   // Every non-standard raw tag used by a row maps to /P -- same real-world
   // shape as H1A/H2A, and needed so a custom tag like "Header" genuinely
@@ -242,6 +274,65 @@ describe('collectHeadingTagPromotions (full pipeline, synthetic fixture)', () =>
       expect(byText.get('Product Strategy')).toMatchObject({ accept: true, level: 3 }); // under Part B (/H2) -> H3 -- SAME raw tag, different (non-sibling) context
 
       expect(byText.get('Routine Note')).toMatchObject({ accept: false, reason: 'no-evidence' });
+    } finally {
+      await pdfParserService.close(parsed).catch(() => undefined);
+    }
+  });
+
+  it('orders candidates by struct-tree reading order, not numeric (page, MCID) order', async () => {
+    const rows: Row[] = [
+      // First in /K reading order (row position 0), but given a HIGHER
+      // numeric MCID than the row right after it -- numeric (page, MCID)
+      // order would process "Figures" BEFORE "Chapter One" and decline it
+      // with no-preceding-heading; /K reading order (this row's actual
+      // position) must process "Chapter One" first.
+      { text: 'Chapter One', y: 740, size: 24, bold: true, tag: 'H1', mcid: 5 },
+      { text: 'Figures', y: 700, size: 14, bold: true, tag: 'H1A', mcid: 2 },
+      { text: 'Body text one for surrounding context here, long enough.', y: 660, size: 10.5, bold: false, tag: 'P', mcid: 0 },
+      { text: 'Body text two for surrounding context here, long enough.', y: 620, size: 10.5, bold: false, tag: 'P', mcid: 1 },
+      { text: 'Body text three for surrounding context, long enough too.', y: 580, size: 10.5, bold: false, tag: 'P', mcid: 3 },
+      { text: 'Body text four for surrounding context, long enough too.', y: 540, size: 10.5, bold: false, tag: 'P', mcid: 4 },
+      { text: 'Body text five for surrounding context, long enough too.', y: 500, size: 10.5, bold: false, tag: 'P', mcid: 6 },
+    ];
+    const parsed = await buildDoc(rows);
+    try {
+      const result = await collectHeadingTagPromotions(parsed);
+      const byText = new Map(result.decisions.map((d) => [d.instance.text, d]));
+      expect(byText.get('Figures')).toMatchObject({ accept: true, level: 2 });
+    } finally {
+      await pdfParserService.close(parsed).catch(() => undefined);
+    }
+  });
+
+  it('excludes the heading-tag candidates themselves from the body-weight sample used to decide if body text is generally bold', async () => {
+    const rows: Row[] = [
+      { text: 'Chapter One', y: 740, size: 24, bold: true, tag: 'H1' },
+      // Six same-size, bold custom-tagged candidates: if these were
+      // counted into the body-weight sample (the bug), they would outvote
+      // the five real (not bold) body paragraphs below and wrongly
+      // conclude the document's OWN body text is generally bold --
+      // discarding boldness as evidence for every one of them
+      // (weightEvidence requires !bodyIsBold).
+      { text: 'Aside One', y: 700, size: 10.5, bold: true, tag: 'H1A' },
+      { text: 'Aside Two', y: 670, size: 10.5, bold: true, tag: 'H1A' },
+      { text: 'Aside Three', y: 640, size: 10.5, bold: true, tag: 'H1A' },
+      { text: 'Aside Four', y: 610, size: 10.5, bold: true, tag: 'H1A' },
+      { text: 'Aside Five', y: 580, size: 10.5, bold: true, tag: 'H1A' },
+      { text: 'Aside Six', y: 550, size: 10.5, bold: true, tag: 'H1A' },
+      { text: 'Body text one for surrounding context here, long enough.', y: 520, size: 10.5, bold: false, tag: 'P' },
+      { text: 'Body text two for surrounding context here, long enough.', y: 490, size: 10.5, bold: false, tag: 'P' },
+      { text: 'Body text three for surrounding context, long enough too.', y: 460, size: 10.5, bold: false, tag: 'P' },
+      { text: 'Body text four for surrounding context, long enough too.', y: 430, size: 10.5, bold: false, tag: 'P' },
+      { text: 'Body text five for surrounding context, long enough too.', y: 400, size: 10.5, bold: false, tag: 'P' },
+    ];
+    const parsed = await buildDoc(rows);
+    try {
+      const result = await collectHeadingTagPromotions(parsed);
+      expect(result.bodyIsBold).toBe(false);
+      const byText = new Map(result.decisions.map((d) => [d.instance.text, d]));
+      // Same size as body (no size evidence) -- only passes via weight
+      // evidence, which requires bodyIsBold to be correctly false.
+      expect(byText.get('Aside One')).toMatchObject({ accept: true, level: 2 });
     } finally {
       await pdfParserService.close(parsed).catch(() => undefined);
     }
