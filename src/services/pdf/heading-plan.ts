@@ -642,8 +642,18 @@ export function looksLikeChapterTier(
  * here -- that's the caller's decision (a candidate CHAPTER TIER needs
  * enough matches to be usable; a front-matter TOP-UP doesn't, one real match
  * is still worth keeping).
+ *
+ * `seen` is a block-index set the caller may share across more than one
+ * call (resolveOutlineOpeners does, across the chapter tier and the
+ * depth-0 front-matter top-up): a body block already claimed as an opener
+ * by one call is never claimed again by another. Defaults to a fresh set
+ * for a lone call.
  */
-function matchOutlineTierToBody(input: PlanInput, entries: Array<{ page: number; key: string }>): OpenerResult | null {
+function matchOutlineTierToBody(
+  input: PlanInput,
+  entries: Array<{ page: number; key: string }>,
+  seen: Set<number> = new Set(),
+): OpenerResult | null {
   if (!(input.bodyFontSize > 0) || entries.length === 0) return null;
   const minSize = input.bodyFontSize * HEADING_MIN_RATIO;
   const byPage = new Map<number, Array<{ b: TextBlock; i: number }>>();
@@ -653,7 +663,6 @@ function matchOutlineTierToBody(input: PlanInput, entries: Array<{ page: number;
   });
   const openers: OpenerResult['openers'] = [];
   const labels: OpenerResult['labels'] = [];
-  const seen = new Set<number>();
   for (const entry of entries) {
     if (!entry.key || entry.key.length < 3) continue;
     const entryVariants = keyVariants(entry.key);
@@ -730,10 +739,14 @@ function resolveOutlineOpeners(input: PlanInput): { result: OpenerResult; depth:
   for (const depth of depths) {
     const candidate = byDepth.get(depth)!;
     if (!looksLikeChapterTier(candidate, pageCount).passes) continue;
-    const chapterOpeners = matchOutlineTierToBody(input, candidate);
+    // One shared seen-set: the chapter tier matches first and so has first
+    // claim on a block, the depth-0 top-up second -- a block already a
+    // chapter opener never also becomes a front-matter opener.
+    const seen = new Set<number>();
+    const chapterOpeners = matchOutlineTierToBody(input, candidate, seen);
     if (!chapterOpeners || chapterOpeners.openers.length < MIN_OUTLINE_OPENERS) continue;
 
-    const frontMatter = matchOutlineTierToBody(input, depth0);
+    const frontMatter = matchOutlineTierToBody(input, depth0, seen);
     const result: OpenerResult = frontMatter
       ? {
           openers: [...frontMatter.openers, ...chapterOpeners.openers].sort((a, b) => a.page - b.page),
@@ -968,7 +981,10 @@ export interface DepthOverflowCheck {
  */
 export function checkDepthOverflow(plan: HeadingPlan, levelCounts: Map<number, number>): DepthOverflowCheck {
   const depths = (plan.outlineEntries ?? []).map((e) => e.depth);
-  const maxOutlineDepth = depths.length > 0 ? Math.max(...depths) - (plan.chapterTierDepth ?? 0) : -1;
+  // A loop, not Math.max(...depths): a large outline (tens of thousands of
+  // bookmarks) can exceed the engine's call-argument-count limit via spread.
+  const rawMaxDepth = depths.reduce((max, d) => Math.max(max, d), -1);
+  const maxOutlineDepth = depths.length > 0 ? rawMaxDepth - (plan.chapterTierDepth ?? 0) : -1;
   const usedLevels = [...levelCounts.entries()].filter(([, count]) => count > 0).map(([level]) => level);
   const maxLevelUsed = usedLevels.length > 0 ? Math.max(...usedLevels) : 0;
   if (maxOutlineDepth < 0) {

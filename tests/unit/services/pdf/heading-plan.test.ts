@@ -595,6 +595,27 @@ describe("buildHeadingPlan: (b) the publisher's outline -- chapter-tier depth se
     expect(plannedLevel(plan, { page: 1, text: 'Front Matter Title', fontSize: 20 })).toEqual({ kind: 'opener', level: CHAPTER_LEVEL });
   });
 
+  it('claims a body block for at most one opener, even when a depth-0 bookmark and the chosen deeper-tier bookmark both resolve to it', () => {
+    const outlineTop = frontMatterTitles.map((title, i) => ({ title, page: frontMatterPages[i] }));
+    const outlineEntries: OutlineTreeEntry[] = [
+      ...buildOutlineTree(),
+      // A stray top-level bookmark the publisher also pointed straight at
+      // chapter 1's own page and title -- the same body block chapter 1's
+      // own depth-1 bookmark already resolves to.
+      { page: chapterPage(0), depth: 0, key: headingKey(chapterTitle(0)), y: null },
+    ];
+    const blocks = buildBlocks();
+    const plan = buildHeadingPlan(input({ blocks, outlineTop, outlineEntries, pageCount: PAGE_COUNT }));
+
+    expect(plan.source).toBe('outline');
+    expect(plan.chapterTierDepth).toBe(1);
+    // 20 real chapters plus the 2 visible front-matter entries -- the stray
+    // depth-0 duplicate of chapter 1 must not add a second opener for the
+    // same page.
+    expect(plan.openers).toHaveLength(chapterCount + 2);
+    expect(plan.openers.filter((o) => o.page === chapterPage(0))).toHaveLength(1);
+  });
+
   it("falls back to today's unguarded depth-0 result when neither depth 0 nor any deeper depth passes the chapter-tier test, rather than discarding the outline source entirely", () => {
     // Depth 0: 3 bookmarks, all in the first 10% of a 200-page book --
     // looksLikeChapterTier fails it (edge-clustered, and too close together
