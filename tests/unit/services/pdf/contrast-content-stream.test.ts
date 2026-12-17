@@ -26,6 +26,17 @@ Q
 `;
 
 describe('locateTextRun', () => {
+  it('reports the distance to the match and to the runner-up run', () => {
+    const match = locateTextRun(twoLineStream, { x: 50, baselineY: 148 });
+    expect(match!.distance).toBeCloseTo(2);
+    // The other line (30 pt away) is outside the default 12 pt tolerance.
+    expect(match!.runnerUpDistance).toBeUndefined();
+
+    const wide = locateTextRun(twoLineStream, { x: 50, baselineY: 148 }, 40);
+    expect(wide!.distance).toBeCloseTo(2);
+    expect(wide!.runnerUpDistance).toBeCloseTo(28);
+  });
+
   it('matches an exact anchor with the highest confidence tier', () => {
     const match = locateTextRun(twoLineStream, { x: 50, baselineY: 150 });
     expect(match).toBeTruthy();

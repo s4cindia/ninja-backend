@@ -119,6 +119,112 @@ describe('matchCellRanges', () => {
     expect(result.totalItemCount).toBe(0);
     expect(result.ranges).toEqual([]);
   });
+
+  // A formula set glyph by glyph: each glyph has its own positioning op, so
+  // each is its own run, and neighbouring runs start a few points apart --
+  // here across two adjacent cells.
+  const glyphRunStream = `BT
+/F1 10 Tf
+1 0 0 1 100 200 Tm
+<28> Tj
+3 0 Td
+<4D> Tj
+3 0 Td
+<4B> Tj
+ET
+`;
+
+  it('matches glyph runs a few points apart when each item sits exactly on its own run', () => {
+    // The 4 pt ambiguity margin alone would reject both items.
+    expect(locateTextRun(glyphRunStream, { x: 100, baselineY: 200 })?.ambiguous).toBe(true);
+    expect(locateTextRun(glyphRunStream, { x: 103, baselineY: 200 })?.ambiguous).toBe(true);
+
+    const left = matchCellRanges(glyphRunStream, buildCell([buildItem(100, 200, '(')]));
+    const right = matchCellRanges(glyphRunStream, buildCell([buildItem(103, 200, 'M'), buildItem(106, 200, 'K')]));
+
+    expect(left.status).toBe('full');
+    expect(right.status).toBe('full');
+    expect(left.ranges).toHaveLength(1);
+    expect(glyphRunStream.slice(left.ranges[0].start, left.ranges[0].end)).toContain('<28>');
+    expect(glyphRunStream.slice(left.ranges[0].start, left.ranges[0].end)).not.toContain('<4D>');
+    const rightText = right.ranges.map(r => glyphRunStream.slice(r.start, r.end)).join('|');
+    expect(rightText).toContain('<4D>');
+    expect(rightText).toContain('<4B>');
+    expect(rightText).not.toContain('<28>');
+  });
+
+  it('matches overlapping glyph runs under a point apart when the item is exactly on one', () => {
+    const stream = `BT
+/F1 10 Tf
+1 0 0 1 100 200 Tm
+<41> Tj
+0.84 0 Td
+<79> Tj
+ET
+`;
+    const result = matchCellRanges(stream, buildCell([buildItem(100.84, 200, 'y')]));
+
+    expect(result.status).toBe('full');
+    const text = stream.slice(result.ranges[0].start, result.ranges[0].end);
+    expect(text).toContain('<79>');
+    expect(text).not.toContain('<41>');
+  });
+
+  it('matches an item exactly on a run with more than one fill color', () => {
+    const stream = `BT
+/F1 10 Tf
+1 0 0 1 100 200 Tm
+0 0 0 rg
+<61> Tj
+1 0 0 rg
+<62> Tj
+ET
+`;
+    expect(locateTextRun(stream, { x: 100, baselineY: 200 })?.confidence).toBe(0);
+
+    const result = matchCellRanges(stream, buildCell([buildItem(100, 200, 'ab')]));
+
+    expect(result.status).toBe('full');
+  });
+
+  it('keeps two runs anchored on the same point unresolved', () => {
+    const stream = `BT
+/F1 10 Tf
+1 0 0 1 100 200 Tm
+<61> Tj
+ET
+BT
+/F1 10 Tf
+1 0 0 1 100 200 Tm
+<62> Tj
+ET
+`;
+    const result = matchCellRanges(stream, buildCell([buildItem(100, 200, 'a')]));
+
+    expect(result.status).toBe('unresolved');
+  });
+
+  it('keeps a runner-up under half a point further away unresolved', () => {
+    const stream = `BT
+/F1 10 Tf
+1 0 0 1 100 200 Tm
+<61> Tj
+0.4 0 Td
+<62> Tj
+ET
+`;
+    const result = matchCellRanges(stream, buildCell([buildItem(100, 200, 'a')]));
+
+    expect(result.status).toBe('unresolved');
+  });
+
+  it('applies the usual rule to an item just off its run anchor', () => {
+    // 0.3 pt off: not an exact-anchor match, and the run 3 pt away keeps it ambiguous.
+    const result = matchCellRanges(glyphRunStream, buildCell([buildItem(100.3, 200, '(')]));
+
+    expect(result.status).toBe('unresolved');
+    expect(result.unmatchedItems).toHaveLength(1);
+  });
 });
 
 async function realPdfWithLines(lines: Array<{ text: string; x: number; y: number }>): Promise<PDFDocument> {
