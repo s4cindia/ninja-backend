@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
+import { carriedPendingTableReview, staleSuggestionPruneWhere, resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
 
 const FP = 'MATTERHORN-13-001:img_p150_0_Im0';
 
@@ -500,6 +500,31 @@ describe('buildIssueFingerprint', () => {
   });
 });
 
+describe('pending table rebuild review across re-analysis (QC D-24)', () => {
+  const row = {
+    suggestionType: 'table-from-layout-fix', issueFingerprint: 'fp-t', requiresManualReview: true,
+    manualReviewCompletedAt: null, guidance: 'Manual review: ... Runs: "kg" (page 1, row 1, column 2).',
+  };
+  it('carries the flag and the run guidance forward while the review is pending and the finding is unchanged', () => {
+    expect(carriedPendingTableReview(row, { suggestionType: 'table-from-layout-fix' }, 'fp-t')).toEqual({ guidance: row.guidance });
+  });
+  it('carries nothing once reviewed, for another finding or type, or without a pending flag', () => {
+    const s = { suggestionType: 'table-from-layout-fix' };
+    expect(carriedPendingTableReview({ ...row, manualReviewCompletedAt: new Date() }, s, 'fp-t')).toBeNull();
+    expect(carriedPendingTableReview(row, s, 'fp-other')).toBeNull();
+    expect(carriedPendingTableReview({ ...row, requiresManualReview: false }, s, 'fp-t')).toBeNull();
+    expect(carriedPendingTableReview({ ...row, suggestionType: 'alt-text' }, { suggestionType: 'alt-text' }, 'fp-t')).toBeNull();
+    expect(carriedPendingTableReview(null, s, 'fp-t')).toBeNull();
+  });
+  it('the stale-row prune spares a pending table review whose issue resolved', () => {
+    expect(staleSuggestionPruneWhere('job-1', new Set(['i-1', 'i-2']))).toEqual({
+      jobId: 'job-1',
+      issueId: { notIn: ['i-1', 'i-2'] },
+      NOT: { suggestionType: { in: ['table-from-layout-fix'] }, requiresManualReview: true, manualReviewCompletedAt: null },
+    });
+  });
+});
+
 describe('deterministic link fixes (no value)', () => {
   const FP_L = 'fp-link';
   it('keeps a decline terminal while the finding is unchanged, though neither side has a value', () => {
@@ -512,6 +537,15 @@ describe('deterministic link fixes (no value)', () => {
   it('a decline recorded without its fingerprint (switch turned off) is re-derived', () => {
     const existing = { status: NOT_APPLICABLE_STATUS, suggestionType: 'link-annot-placement-fix', value: null, issueFingerprint: null };
     expect(resolveSuggestionStatus(existing, { suggestionType: 'link-annot-placement-fix', value: undefined }, FP_L, 'apply-to-pdf').status).toBe('pending');
+  });
+
+  it.each(['table-from-layout-fix', 'table-struct-grid-fix'])('keeps a %s manual decline terminal on re-analysis while the finding is unchanged (QC D-24)', (type) => {
+    const existing = { status: NOT_APPLICABLE_STATUS, suggestionType: type, value: null, issueFingerprint: FP_L };
+    const r = resolveSuggestionStatus(existing, { suggestionType: type, value: undefined }, FP_L, 'apply-to-pdf');
+    expect(r.status).toBe(NOT_APPLICABLE_STATUS);
+    // A changed finding is actionable again; a failed attempt still resets.
+    expect(resolveSuggestionStatus(existing, { suggestionType: type, value: undefined }, 'fp-other', 'apply-to-pdf').status).toBe('pending');
+    expect(resolveSuggestionStatus({ ...existing, status: 'failed' }, { suggestionType: type, value: undefined }, FP_L, 'apply-to-pdf').status).toBe('pending');
   });
 
   it('other value-less types still reset', () => {

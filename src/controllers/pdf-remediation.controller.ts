@@ -1972,7 +1972,7 @@ export class PdfRemediationController {
       // as appliedButUnresolved above.
       const unresolvedManualReviewRows = await prisma.aiAnalysis.findMany({
         where: { jobId, requiresManualReview: true, manualReviewCompletedAt: null },
-        select: { issueId: true, suggestionType: true, issueFingerprint: true, value: true, extendedAlt: true },
+        select: { issueId: true, suggestionType: true, issueFingerprint: true, value: true, extendedAlt: true, guidance: true },
       });
       const unresolvedManualReviewItems = unresolvedManualReviewRows.map((row) => {
         const matchedIssue = row.issueFingerprint ? issueByFingerprint.get(row.issueFingerprint) : undefined;
@@ -1982,6 +1982,8 @@ export class PdfRemediationController {
           issueFingerprint: row.issueFingerprint,
           value: row.value,
           extendedAlt: row.extendedAlt,
+          // QC D-24: a rebuilt table's cell text left outside it (page, cell, sample).
+          guidance: row.guidance,
           code: matchedIssue?.code ?? null,
           pageNumber: matchedIssue?.pageNumber ?? null,
           element: matchedIssue?.element ?? null,
