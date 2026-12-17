@@ -61,6 +61,21 @@ export interface TextRunMatch {
    */
   lastShowEnd: number;
   /**
+   * Distance (PDF points) from the target to this run's anchor. Set on
+   * position matches (locateTextRun, and locateTextRunsForPage's direct
+   * matches); absent from sibling and ordinal-pairing matches. Not read by
+   * the contrast writer; table-content-tagger.ts's matchCellRanges
+   * uses it with `runnerUpDistance` to accept a run the target sits exactly
+   * on (see its exact-anchor rule).
+   */
+  distance?: number;
+  /**
+   * Distance (PDF points) from the target to the next-closest run's anchor
+   * within the tolerance; undefined when there is none, or when `distance`
+   * is undefined.
+   */
+  runnerUpDistance?: number;
+  /**
    * The run's TRUE final rendered color (parsed from its LAST internal fill
    * op), present whenever the run has one or more internal fill ops at all
    * -- set by locateTextRunsForPage's multi-segment matching, always
@@ -657,6 +672,8 @@ function locateTextRunFromUnits(
     ambiguous,
     internalFillColorOp: fillOps.length === 1 ? fillOps[0] : undefined,
     lastShowEnd: best.lastShowEnd!,
+    distance: best.dist,
+    runnerUpDistance: runnerUp?.dist,
   };
 }
 

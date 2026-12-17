@@ -85,8 +85,40 @@ export interface UnmatchedCellItem {
   nearest: ContentRange | null;
 }
 
+// Exact-anchor rule (see isExactAnchor). An item this close to a run's
+// anchor is that run's own first glyph; a different run would need its
+// anchor within the same quarter point.
+const EXACT_ANCHOR_MAX_PT = 0.25;
+// How much further than the match the next-closest run must start, so two
+// runs anchored on (nearly) the same point stay ambiguous.
+const EXACT_ANCHOR_MIN_GAP_PT = 0.5;
+
+/**
+ * True when the item sits exactly on the matched run's anchor and no other
+ * run starts at nearly the same point.
+ *
+ * locateTextRun's ambiguity margin (4 pt) was built for contrast fixes,
+ * where a target's position is a rendered box and a near neighbour is a
+ * real doubt. Formulas, symbols and units are often set one glyph (or short
+ * group) at a time, each with its own positioning operator, so every
+ * glyph's run has a neighbour 1-4 pt away -- often in the next cell. The
+ * item is still exactly on its own run (distance 0), yet the margin marks
+ * it ambiguous and drops it below the 0.8 floor, which leaves whole cells
+ * unmatched and declines the table. This rule accepts those matches.
+ *
+ * It ignores locateTextRun's mixed-color flag too: that flag guards which
+ * color op a contrast fix overwrites, and this module never touches color
+ * (see matchCellRanges' own doc comment).
+ */
+function isExactAnchor(match: TextRunMatch): boolean {
+  const { distance, runnerUpDistance } = match;
+  if (distance === undefined || distance > EXACT_ANCHOR_MAX_PT) return false;
+  return runnerUpDistance === undefined || runnerUpDistance >= distance + EXACT_ANCHOR_MIN_GAP_PT;
+}
+
 function isHighConfidence(match: TextRunMatch | null): match is TextRunMatch {
-  return !!match && !match.ambiguous && match.confidence >= MIN_APPLY_CONFIDENCE;
+  if (!match) return false;
+  return (!match.ambiguous && match.confidence >= MIN_APPLY_CONFIDENCE) || isExactAnchor(match);
 }
 
 /**
@@ -139,10 +171,10 @@ export function mergeRanges(ranges: ContentRange[]): ContentRange[] {
  * about WHICH color to overwrite. That reasoning doesn't apply to tagging
  * (this module never touches color), so a multi-colored cell (e.g. styled
  * math notation) can be scored lower confidence than its position match
- * alone would warrant. Accepted rather than forking locateTextRun's
- * confidence logic -- reuse over reimplementation, per this slice's own
- * scope; revisit if live validation (Slice 2d) shows this meaningfully
- * hurts the match rate.
+ * alone would warrant. Its 4 pt ambiguity margin has the same effect on
+ * glyph-by-glyph runs. Both are bypassed only for an item sitting exactly
+ * on its run's anchor (isExactAnchor); otherwise the scoring is reused
+ * as is.
  */
 export function matchCellRanges(
   content: string,
