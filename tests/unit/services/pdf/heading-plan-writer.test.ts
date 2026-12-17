@@ -560,6 +560,34 @@ describe('rankStyleLevels: a matching source-outline entry overrides the style g
   });
 });
 
+describe('rankStyleLevels: chapterTierDepth (a deeper outline level chosen as the chapter tier)', () => {
+  const st = (size: number): HeadingStyle => ({ size, bold: true, caps: false, family: 'Sans' });
+  const e = (page: number, key: string, style: HeadingStyle) => ({ page, key, style });
+  const oe = (page: number, key: string, depth: number): OutlineTreeEntry => ({ page, key, depth, y: null });
+
+  it('reads a matched entry\'s depth relative to the chapter tier, not from the raw top of the tree', () => {
+    // 'section' sits one outline level below the CHAPTER tier itself
+    // (depth 2, chapterTierDepth 1) -- real chapters are openers (depth 1),
+    // so 'section' should land one level below the chapter (H2), not
+    // chapterLevel + its raw depth (which would wrongly skip straight to H3).
+    const entries = [e(5, 'section', st(16))];
+    const outline = [oe(5, 'section', 2)];
+    expect(rankStyleLevels([1], entries, 1, outline, 1)).toEqual([2]);
+    // Without the chapterTierDepth adjustment (default 0, today's existing
+    // documents), the same raw depth is read literally: chapterLevel + 2 = H3.
+    expect(rankStyleLevels([1], entries, 1, outline)).toEqual([3]);
+  });
+
+  it('floors a zone matched at or above the chapter tier\'s own depth to chapterLevel + 1, never chapterLevel itself', () => {
+    // 'frontMatter' matches a depth-0 entry while the chapter tier is depth
+    // 1 (relative depth -1): still H2, never H1 -- a matched zone that
+    // isn't itself an opener can never claim the opener's own level.
+    const entries = [e(5, 'frontMatter', st(16))];
+    const outline = [oe(5, 'frontMatter', 0)];
+    expect(rankStyleLevels([1], entries, 1, outline, 1)).toEqual([2]);
+  });
+});
+
 describe('fontForMcid', () => {
   it('takes the first Tf inside the marked content', () => {
     expect(fontForMcid('/F1 10 Tf /H2 <</MCID 3>> BDC BT /F7 12 Tf (x) Tj ET EMC', 3)).toBe('F7');

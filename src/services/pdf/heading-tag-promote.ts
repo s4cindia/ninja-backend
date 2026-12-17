@@ -47,8 +47,9 @@ import {
 import { decodePageContent } from './pdf-content-stream-io';
 import { pageFontTraits } from './pdf-font-traits';
 import { applyHeadingPlan, rebuildOutlineFromHeadings, fontForMcid } from './heading-plan-writer';
-import type { HeadingPlan } from './heading-plan';
+import { evaluateHeadingPlanPlausibility, type HeadingPlan, type HeadingPlanPlausibilityResult } from './heading-plan';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
+import { structureAnalyzerService } from './structure-analyzer.service';
 import type { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 
@@ -384,6 +385,21 @@ export interface ReapplyHeadingPlanResult {
   sourceLifted: number;
   backstopLifted: number;
   promoted: number;
+  /** Both plausibility checks (heading-plan.ts), evaluated against heading
+   *  counts read from freshParsed -- the parse taken once, right after
+   *  applyHeadingPlan, from the pdf-lib doc's state at that point. The code
+   *  below reads freshParsed again further down, AFTER this round's own
+   *  heading-tag-promotion loop runs, but that loop mutates `doc` directly
+   *  (pdfStructureWriterService.fixHeadingPromoteFix), never freshParsed's
+   *  own already-parsed struct tree -- so despite sitting later in program
+   *  order, this still reflects counts from BEFORE this round's promotions
+   *  land. A handful of counts can be slightly stale as a result, but
+   *  promotions are typically single digits and never enough to flip
+   *  either check's own, much larger thresholds. Null when there's no plan
+   *  to evaluate (plan was null) or the re-parse for promotion failed.
+   *  Neither check changes anything this function does -- see
+   *  evaluateHeadingPlanPlausibility's own doc comment. */
+  plausibility: HeadingPlanPlausibilityResult | null;
 }
 
 export interface ReapplyHeadingPlanOptions {
@@ -419,6 +435,7 @@ export async function reapplyHeadingPlanAndPromotions(
   }
 
   let promoted = 0;
+  let plausibility: HeadingPlanPlausibilityResult | null = null;
   try {
     const freshParsed = await pdfParserService.parseBuffer(Buffer.from(await doc.save()), fileName);
     try {
@@ -436,6 +453,33 @@ export async function reapplyHeadingPlanAndPromotions(
         const result = pdfStructureWriterService.fixHeadingPromoteFix(doc, tagIssue, decision.level);
         if (result.success) promoted++;
       }
+
+      if (plan) {
+        // getHeadingsOnly's own structure-tree walk, not collectHeadingStyleData
+        // -- see pdf-heading-plan-plausibility.validator.ts's own comment on
+        // this same switch: collectHeadingStyleData's pdfjs-struct-tree walk
+        // found zero existing headings on a real corpus title getHeadingsOnly
+        // correctly read over two thousand from, which would make both
+        // plausibility checks below never fire no matter how implausible the
+        // real structure actually is.
+        //
+        // Real tags only (isFromTags): getHeadingsOnly's own font-size/bold
+        // heuristic fallback (isFromTags: false) invented a plausible-looking
+        // multi-thousand-heading census on that same real document purely
+        // from running text, before it had any real tagged structure at all
+        // -- not reliable enough to judge plausibility against. No real tags
+        // means nothing trustworthy to evaluate, so plausibility stays null
+        // (not evaluated) rather than being computed from the heuristic.
+        const { headings } = await structureAnalyzerService.getHeadingsOnly(freshParsed);
+        const levelCounts = new Map<number, number>();
+        for (const h of headings) {
+          if (!h.isFromTags) continue;
+          levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+        }
+        if (levelCounts.size > 0) {
+          plausibility = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
+        }
+      }
     } finally {
       await pdfParserService.close(freshParsed).catch(() => undefined);
     }
@@ -446,5 +490,5 @@ export async function reapplyHeadingPlanAndPromotions(
   await rebuildOutlineFromHeadings(doc, plan, fileName).catch((err) => options.onError?.('outline rebuild', err));
 
   const backstopLifted = pdfStructureWriterService.liftAllHeadingsFromParagraphs(doc);
-  return { sourceLifted, backstopLifted, promoted };
+  return { sourceLifted, backstopLifted, promoted, plausibility };
 }

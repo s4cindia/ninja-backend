@@ -25,7 +25,22 @@ vi.mock('../../../../src/services/storage/file-storage.service', () => ({
 
 import prisma from '../../../../src/lib/prisma';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
-import { getHeadingPlan } from '../../../../src/services/pdf/heading-plan-store';
+import { getHeadingPlan, peekHeadingPlan } from '../../../../src/services/pdf/heading-plan-store';
+import { HEADING_PLAN_VERSION, type HeadingPlan } from '../../../../src/services/pdf/heading-plan';
+
+function fakeStoredPlan(): HeadingPlan {
+  return {
+    version: HEADING_PLAN_VERSION,
+    source: 'outline',
+    chapterLevel: 1,
+    bodyFontSize: 10,
+    openerFontSize: 20,
+    openers: [{ page: 3, key: 'chapterone' }],
+    labels: [],
+    sourceHeadings: [],
+    sizeLevels: [],
+  };
+}
 
 /** Untagged: four chapter titles at the top of their pages, body text below. */
 async function originalPdf(): Promise<Buffer> {
@@ -83,5 +98,40 @@ describe('getHeadingPlan', () => {
     // null means the outline is kept, so a DB failure never fails an apply.
     vi.mocked(prisma.job.findUnique).mockRejectedValueOnce(new Error('connection reset'));
     await expect(getHeadingPlan('job-4', 'book.pdf')).resolves.toBeNull();
+  });
+});
+
+describe('peekHeadingPlan', () => {
+  beforeEach(() => {
+    store.headingPlan = null;
+    vi.mocked(fileStorageService.getFile).mockReset();
+  });
+
+  it("returns the stored plan when there is one, without ever building one", async () => {
+    store.headingPlan = fakeStoredPlan();
+
+    const plan = await peekHeadingPlan('job-10');
+
+    expect(plan).toEqual(fakeStoredPlan());
+    expect(fileStorageService.getFile).not.toHaveBeenCalled();
+  });
+
+  it('returns null, without building one, when no plan is stored yet', async () => {
+    store.headingPlan = null;
+
+    expect(await peekHeadingPlan('job-11')).toBeNull();
+    expect(fileStorageService.getFile).not.toHaveBeenCalled();
+  });
+
+  it("returns null for a stored value that doesn't look like a heading plan", async () => {
+    store.headingPlan = { unrelated: 'shape' };
+
+    expect(await peekHeadingPlan('job-12')).toBeNull();
+  });
+
+  it('returns null, without throwing, when the lookup fails', async () => {
+    vi.mocked(prisma.job.findUnique).mockRejectedValueOnce(new Error('connection reset'));
+
+    await expect(peekHeadingPlan('job-13')).resolves.toBeNull();
   });
 });

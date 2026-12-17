@@ -9888,13 +9888,24 @@ markdown code fences. Your response must start with "{" and contain nothing else
       // final-pass backstop lift, in that order -- see
       // reapplyHeadingPlanAndPromotions's own doc comment for why heading-tag
       // promotion specifically must come after the plan, not before.
-      const { sourceLifted, backstopLifted } = await reapplyHeadingPlanAndPromotions(doc, plan, fileName, {
+      const { sourceLifted, backstopLifted, plausibility } = await reapplyHeadingPlanAndPromotions(doc, plan, fileName, {
         onError: (step, err) => logger.warn(`[AiAnalysis] ${step} failed for job ${jobId}: ${err instanceof Error ? err.message : String(err)}`),
       });
       if (sourceLifted > 0 || backstopLifted > 0) {
         logger.info(
           `[AiAnalysis] heading-in-paragraph lift after heading plan for job ${jobId}: ${sourceLifted} lifted at the source (applyHeadingPlan), ` +
             `${backstopLifted} lifted by the final backstop pass`,
+        );
+      }
+      // Manual-review flag, not a fix: neither plausibility check changes
+      // what was applied. Logged for now -- durable, operator-visible
+      // persistence (a new AiAnalysis suggestion row vs. a
+      // RemediationCycleEvent column vs. something else) is a schema
+      // decision left to a follow-up, not made unilaterally here.
+      if (plausibility?.anyFired) {
+        logger.warn(
+          `[AiAnalysis] heading plan plausibility check(s) fired for job ${jobId} -- needs manual review: ` +
+            `depthOverflow=${JSON.stringify(plausibility.depthOverflow)}, headingVolume=${JSON.stringify(plausibility.headingVolume)}`,
         );
       }
     }
