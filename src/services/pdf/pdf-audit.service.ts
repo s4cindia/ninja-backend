@@ -31,6 +31,8 @@ import { pdfFigureStructTreeValidator } from './validators/pdf-figure-structtree
 import { pdfFigureCaptionTreeValidator } from './validators/pdf-figure-caption-tree.validator';
 import { pdfInlineFigureTreeValidator } from './validators/pdf-inline-figure-tree.validator';
 import { pdfMcidPageMismatchValidator } from './validators/pdf-mcid-page-mismatch.validator';
+import { pdfNestedMarkedContentValidator } from './validators/pdf-nested-marked-content.validator';
+import { pdfTableTextOutsideCellsValidator } from './validators/pdf-table-text-outside-cells.validator';
 import { pdfRoleMapIntegrityValidator } from './validators/pdf-rolemap-integrity.validator';
 import { pdfHeaderFooterContentValidator } from './validators/pdf-header-footer-content.validator';
 import { pdfReadingOrderFloatValidator } from './validators/pdf-reading-order-float.validator';
@@ -550,6 +552,40 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
             logger.error(`[PdfAudit] PdfMcidPageMismatchValidator failed:`, error);
             result.validatorErrors.push({ validator: 'PdfMcidPageMismatchValidator', error: errorMessage });
+          }
+        }
+
+        // 1f-b. Nested MCID marked content (QC D-24): an MCID-bearing
+        // sequence opened inside another, so its content has two owning
+        // structure elements. Detect-only; see nested-marked-content.ts.
+        if (willRunStructure) {
+          try {
+            logger.info(`[PdfAudit] Running PdfNestedMarkedContentValidator...`);
+            const nestedResult = await pdfNestedMarkedContentValidator.validate(parsedPdf);
+            result.structureIssues.push(...nestedResult.issues);
+            result.issues.push(...nestedResult.issues);
+            logger.info(`[PdfAudit] PdfNestedMarkedContentValidator found ${nestedResult.issues.length} issue(s)`);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfNestedMarkedContentValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfNestedMarkedContentValidator', error: errorMessage });
+          }
+        }
+
+        // 1f-c. Table text outside cells (QC D-24): text inside a tagged
+        // table's area owned by an element outside the table, e.g. cell text
+        // a rebuild could not locate. Moderate, manual review.
+        if (willRunStructure) {
+          try {
+            logger.info(`[PdfAudit] Running PdfTableTextOutsideCellsValidator...`);
+            const outsideResult = await pdfTableTextOutsideCellsValidator.validate(parsedPdf);
+            result.structureIssues.push(...outsideResult.issues);
+            result.issues.push(...outsideResult.issues);
+            logger.info(`[PdfAudit] PdfTableTextOutsideCellsValidator found ${outsideResult.issues.length} issue(s)`);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfTableTextOutsideCellsValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfTableTextOutsideCellsValidator', error: errorMessage });
           }
         }
 

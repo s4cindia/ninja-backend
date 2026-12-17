@@ -74,6 +74,96 @@ export function locateXObjectInvocation(content: string, xObjectName: string, oc
 export interface OpenMarkedContent {
   tag: string;
   mcid: number | null;
+  /**
+   * The property-list name of a `/Tag /Name BDC` sequence (named form), whose
+   * MCID, if any, lives in the page's /Resources /Properties entry, not in
+   * the content stream. Absent for the inline and BMC forms.
+   */
+  property?: string;
+}
+
+/** Hooks for one scanMarkedContent pass. */
+interface ScanHooks {
+  /** Called for every `/Name Do`, with the `/Name` operand's offset and the stack there. */
+  onDo?: (nameOffset: number, stack: OpenMarkedContent[]) => void;
+  /**
+   * Called for every BDC/BMC, with the offset of the operator token, the
+   * sequence it opens, and the stack already open around it (outermost
+   * first). The stack is the scanner's live one: read it, never keep it.
+   */
+  onOpen?: (operatorOffset: number, opened: OpenMarkedContent, enclosing: readonly OpenMarkedContent[]) => void;
+  /** Called for every EMC that closes an open sequence. */
+  onClose?: () => void;
+  /** Offsets, ascending, at which to snapshot the stack (see markedContentStacksAt). */
+  offsets?: readonly number[];
+  onOffset?: (offset: number, stack: OpenMarkedContent[]) => void;
+}
+
+/** A PDF name's text with its #xx escapes decoded (`M#43F` -> `MCF`). */
+export function decodePdfNameEscapes(name: string): string {
+  return name.replace(/#([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+/**
+ * The integer value of the property dictionary's own top-level /MCID key, or
+ * null. The dictionary is read as key/value pairs, so a `/MCID` that is a
+ * value (`/Custom /MCID /MCID 5`) is not taken for the key, and text inside
+ * strings (literal or hex) and nested dictionaries/arrays never counts.
+ */
+function topLevelMcid(dict: string): number | null {
+  // The top-level tokens; a nested dictionary or array is one token.
+  const tokens: string[] = [];
+  let depth = 0;
+  let i = 0;
+  // PDF whitespace (NUL, tab, LF, FF, CR, space) and delimiters end a token.
+  const isBoundary = (c: string): boolean => PDF_WHITESPACE.has(c) || PDF_DELIMITERS.has(c);
+  while (i < dict.length) {
+    const ch = dict[i];
+    if (PDF_WHITESPACE.has(ch)) { i++; continue; }
+    if (ch === '%') { while (i < dict.length && dict[i] !== '\n' && dict[i] !== '\r') i++; continue; }
+    if (ch === '(') {
+      let d = 0;
+      while (i < dict.length) {
+        const c = dict[i];
+        if (c === '\\') { i += 2; continue; }
+        if (c === '(') d++;
+        else if (c === ')' && --d === 0) { i++; break; }
+        i++;
+      }
+      if (depth === 1) tokens.push('(string)');
+      continue;
+    }
+    if (dict.startsWith('<<', i)) { depth++; i += 2; continue; }
+    if (dict.startsWith('>>', i)) {
+      depth--; i += 2;
+      if (depth === 1) tokens.push('<<dict>>');
+      if (depth <= 0) break;
+      continue;
+    }
+    if (ch === '<') {
+      const close = dict.indexOf('>', i);
+      i = close < 0 ? dict.length : close + 1;
+      if (depth === 1) tokens.push('<hex>');
+      continue;
+    }
+    if (ch === '[') { depth++; i++; continue; }
+    if (ch === ']') { depth--; i++; if (depth === 1) tokens.push('[array]'); continue; }
+    const start = i;
+    i++;
+    while (i < dict.length && !isBoundary(dict[i])) i++;
+    if (depth === 1) tokens.push(dict.slice(start, i));
+  }
+  const INT = /^\d+$/;
+  for (let k = 0; k + 1 < tokens.length;) {
+    const key = tokens[k];
+    let value = tokens[k + 1];
+    k += 2;
+    // An indirect reference (`5 0 R`) is one value. /MCID must be a direct
+    // non-negative integer, so a reference or a negative number is no MCID.
+    if (INT.test(value) && INT.test(tokens[k] ?? '') && tokens[k + 1] === 'R') { value = '<ref>'; k += 2; }
+    if (key.startsWith('/') && decodePdfNameEscapes(key.slice(1)) === 'MCID') return INT.test(value) ? Number(value) : null;
+  }
+  return null;
 }
 
 const PDF_DELIMITERS = new Set(['(', ')', '<', '>', '[', ']', '{', '}', '/', '%']);
@@ -95,23 +185,34 @@ const PDF_WHITESPACE = new Set([' ', '\t', '\r', '\n', '\f', '\0']);
  * nested Figure MCIDs on pp72 and 74).
  *
  * An MCID is read only from an inline property dictionary; a named property
- * list is reported with `mcid: null`.
+ * list is reported with `mcid: null` and its name in `property` (a caller
+ * with the page's /Properties can resolve it).
  *
- * Scans up to `end` and returns the stack open there. `onDo` is called for
- * every `/Name Do` reached, with the offset of the `/Name` operand (the same
- * offset locateXObjectInvocation reports as `start`) and a snapshot of the
- * stack at that point.
+ * Scans up to `end` and returns the stack open there. `hooks.onDo` is called
+ * for every `/Name Do` reached, with the offset of the `/Name` operand (the
+ * same offset locateXObjectInvocation reports as `start`) and a snapshot of
+ * the stack at that point; `hooks.onOpen` for every sequence opened; and
+ * `hooks.onOffset` once per requested offset, with the stack open there.
  */
 function scanMarkedContent(
   content: string,
   end: number,
-  onDo?: (nameOffset: number, stack: OpenMarkedContent[]) => void,
+  hooks: ScanHooks = {},
 ): OpenMarkedContent[] {
+  const { onDo, onOpen, onClose, offsets = [], onOffset } = hooks;
   const stack: OpenMarkedContent[] = [];
   const operands: string[] = [];
   let lastOperandStart = -1;
   const limit = Math.min(end, content.length);
   let i = 0;
+  let nextOffset = 0;
+  // The stack at a requested offset is the one left by every token that
+  // starts before it.
+  const flushOffsets = (upTo: number): void => {
+    while (nextOffset < offsets.length && offsets[nextOffset] <= upTo) {
+      onOffset?.(offsets[nextOffset++], stack.slice());
+    }
+  };
 
   const skipLiteralString = (): void => {
     let depth = 0;
@@ -128,7 +229,12 @@ function scanMarkedContent(
     let depth = 0;
     while (i < content.length) {
       if (content[i] === '(') { skipLiteralString(); continue; }
+      // A comment runs to the end of the line; a '<' or '>' in it is not syntax.
+      if (content[i] === '%') { while (i < content.length && content[i] !== '\n' && content[i] !== '\r') i++; continue; }
       if (content.startsWith('<<', i)) { depth++; i += 2; continue; }
+      // A hex string: skipped whole, so its closing '>' is never read as
+      // half of a '>>' (`/ActualText <FEFF>>>` ends the string, then the dict).
+      if (content[i] === '<') { const close = content.indexOf('>', i); i = close < 0 ? content.length : close + 1; continue; }
       if (content.startsWith('>>', i)) { depth--; i += 2; if (depth === 0) break; continue; }
       i++;
     }
@@ -143,6 +249,7 @@ function scanMarkedContent(
     const ch = content[i];
     if (PDF_WHITESPACE.has(ch)) { i++; continue; }
     const start = i;
+    flushOffsets(start);
     if (ch === '%') {
       while (i < content.length && content[i] !== '\n' && content[i] !== '\r') i++;
       continue;
@@ -169,12 +276,18 @@ function scanMarkedContent(
       continue;
     }
     if (token === 'BMC') {
-      stack.push({ tag: (operands[operands.length - 1] ?? '').replace(/^\//, ''), mcid: null });
+      const opened: OpenMarkedContent = { tag: (operands[operands.length - 1] ?? '').replace(/^\//, ''), mcid: null };
+      onOpen?.(start, opened, stack);
+      stack.push(opened);
     } else if (token === 'BDC') {
       const props = operands[operands.length - 1] ?? '';
-      const mcid = props.startsWith('<<') ? /\/MCID\s+(\d+)/.exec(props) : null;
-      stack.push({ tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: mcid ? Number(mcid[1]) : null });
+      const opened: OpenMarkedContent = { tag: (operands[operands.length - 2] ?? '').replace(/^\//, ''), mcid: props.startsWith('<<') ? topLevelMcid(props) : null };
+      // Decoded (#xx escapes), the same spelling the page's /Properties keys use.
+      if (props.startsWith('/')) opened.property = decodePdfNameEscapes(props.slice(1));
+      onOpen?.(start, opened, stack);
+      stack.push(opened);
     } else if (token === 'EMC') {
+      if (stack.length > 0) onClose?.();
       stack.pop();
     } else if (token === 'Do') {
       if (onDo && operands.length > 0 && operands[operands.length - 1].startsWith('/')) {
@@ -189,16 +302,54 @@ function scanMarkedContent(
     }
     operands.length = 0;
   }
+  flushOffsets(Number.POSITIVE_INFINITY);
   return stack;
 }
 
 /**
  * The marked-content sequences open at byte `offset` of a page's content
  * stream, outermost first. One scan from the start of the stream -- for many
- * lookups on one page use xObjectInvocationStacks instead.
+ * lookups on one page use markedContentStacksAt or xObjectInvocationStacks
+ * instead.
  */
 export function markedContentStackAt(content: string, offset: number): OpenMarkedContent[] {
   return scanMarkedContent(content, offset);
+}
+
+/**
+ * The marked-content stack open at each of `offsets` (any order), from ONE
+ * pass over the content stream: the stack left by every token that starts
+ * before that offset, outermost first. The same answer markedContentStackAt
+ * gives one offset at a time.
+ */
+export function markedContentStacksAt(content: string, offsets: readonly number[]): Map<number, OpenMarkedContent[]> {
+  const out = new Map<number, OpenMarkedContent[]>();
+  const sorted = [...new Set(offsets)].sort((a, b) => a - b);
+  scanMarkedContent(content, content.length, { offsets: sorted, onOffset: (offset, stack) => out.set(offset, stack) });
+  return out;
+}
+
+/**
+ * Every marked-content sequence opened on the page, in content order: the
+ * offset of its BDC/BMC operator and the sequence. One pass.
+ */
+export function markedContentOpenings(content: string): Array<{ offset: number; opened: OpenMarkedContent }> {
+  const out: Array<{ offset: number; opened: OpenMarkedContent }> = [];
+  scanMarkedContent(content, content.length, { onOpen: (offset, opened) => out.push({ offset, opened }) });
+  return out;
+}
+
+/**
+ * One streaming pass over the page's marked content: `onOpen` for every
+ * opening (with the live enclosing stack, never to be kept) and `onClose`
+ * for every EMC that closes one. Nothing is retained per opening.
+ */
+export function walkMarkedContent(
+  content: string,
+  onOpen: (opened: OpenMarkedContent, enclosing: readonly OpenMarkedContent[]) => void,
+  onClose: () => void,
+): void {
+  scanMarkedContent(content, content.length, { onOpen: (_offset, opened, enclosing) => onOpen(opened, enclosing), onClose });
 }
 
 /**
@@ -210,7 +361,7 @@ export function markedContentStackAt(content: string, offset: number): OpenMarke
  */
 export function xObjectInvocationStacks(content: string): Map<number, OpenMarkedContent[]> {
   const out = new Map<number, OpenMarkedContent[]>();
-  scanMarkedContent(content, content.length, (offset, stack) => out.set(offset, stack));
+  scanMarkedContent(content, content.length, { onDo: (offset, stack) => out.set(offset, stack) });
   return out;
 }
 
@@ -223,12 +374,27 @@ export function xObjectInvocationStacks(content: string): Map<number, OpenMarked
  * Artifact sequences (no MCID) are deliberately not reported: Seam-C marks
  * every image in an untagged source as an artifact, and buildFigureFromImage
  * is how those images get a Figure today.
+ *
+ * A named-form sequence (`/Tag /Name BDC`) carries an MCID only through its
+ * property list; pass `propertyMcid` (e.g. pagePropertyMcids in
+ * table-content-tagger.ts) to resolve it. Without it, named forms read as
+ * carrying no MCID.
  */
-export function innermostMcid(stack: readonly OpenMarkedContent[]): { tag: string; mcid: number } | null {
+export function innermostMcid(
+  stack: readonly OpenMarkedContent[],
+  propertyMcid?: (name: string) => number | null,
+): { tag: string; mcid: number } | null {
   for (let k = stack.length - 1; k >= 0; k--) {
-    const mcid = stack[k].mcid;
+    const mcid = effectiveMcid(stack[k], propertyMcid);
     if (mcid !== null) return { tag: stack[k].tag, mcid };
   }
+  return null;
+}
+
+/** The MCID a sequence carries: inline, or through its named property list when a resolver is given. */
+export function effectiveMcid(entry: OpenMarkedContent, propertyMcid?: (name: string) => number | null): number | null {
+  if (entry.mcid !== null) return entry.mcid;
+  if (entry.property !== undefined && propertyMcid) return propertyMcid(entry.property);
   return null;
 }
 

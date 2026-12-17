@@ -40,7 +40,7 @@ describe('markedContentStackAt / enclosingMcidAt', () => {
     const off = at(c, '/Im0 Do');
     expect(markedContentStackAt(c, off)).toEqual([
       { tag: 'Figure', mcid: 7 },
-      { tag: 'PlacedGraphic', mcid: null },
+      { tag: 'PlacedGraphic', mcid: null, property: 'MC0' },
     ]);
     expect(enclosingMcidAt(c, off)).toEqual({ tag: 'Figure', mcid: 7 });
   });

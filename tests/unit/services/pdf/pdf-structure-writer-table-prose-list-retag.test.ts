@@ -5,9 +5,10 @@
  * own doc comment for the conservative detection philosophy (every check
  * defaults to "decline" the moment a signal is unclear).
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { PDFDocument, PDFName, PDFArray, PDFDict, PDFNumber, PDFRef } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { logger } from '../../../../src/lib/logger';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { pdfTableCellTreeValidator } from '../../../../src/services/pdf/validators/pdf-table-cell-tree.validator';
 import { pdfTableStructValidator } from '../../../../src/services/pdf/validators/pdf-table-struct.validator';
@@ -535,30 +536,39 @@ describe('PdfStructureWriterService.retagMisdetectedTableAsProse', () => {
         return (parentTree.get(PDFName.of('Nums')) as PDFArray).get(1) as PDFArray;
       };
 
-      it('repoints an existing slot to the given element', async () => {
+      afterEach(() => { vi.restoreAllMocks(); });
+
+      it('repoints an existing slot to the given element, without a warning', async () => {
         const { doc, siblingRef } = await buildDoc({ content: PROSE_CONTENT, mcids: [0, 1], withParentTree: true });
+        const warn = vi.spyOn(logger, 'warn');
         repoint(doc, [{ mcid: 1, structElementRef: siblingRef }]);
         const arr = pageArray(doc);
         expect((arr.get(1) as PDFRef).objectNumber).toBe(siblingRef.objectNumber);
         expect(arr.size()).toBe(2);
+        expect(warn).not.toHaveBeenCalled();
       });
 
-      it('leaves the page array unchanged for an out-of-range or negative MCID, still repointing the in-range one', async () => {
+      it('leaves the page array unchanged for an out-of-range or negative MCID, still repointing the in-range one, and warns', async () => {
         const { doc, tdRef, siblingRef } = await buildDoc({ content: PROSE_CONTENT, mcids: [0, 1], withParentTree: true });
+        const warn = vi.spyOn(logger, 'warn');
         repoint(doc, [
           { mcid: 5, structElementRef: siblingRef },
           { mcid: -1, structElementRef: siblingRef },
           { mcid: 0, structElementRef: siblingRef },
         ]);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toContain('MCID(s) 5, -1');
         const arr = pageArray(doc);
         expect(arr.size()).toBe(2);
         expect((arr.get(0) as PDFRef).objectNumber).toBe(siblingRef.objectNumber);
         expect((arr.get(1) as PDFRef).objectNumber).toBe(tdRef.objectNumber);
       });
 
-      it('does nothing, and builds no ParentTree, when the page has no ParentTree entry', async () => {
+      it('does nothing but warn, and builds no ParentTree, when the page has no ParentTree entry', async () => {
         const { doc, siblingRef } = await buildDoc({ content: PROSE_CONTENT });
+        const warn = vi.spyOn(logger, 'warn');
         expect(() => repoint(doc, [{ mcid: 0, structElementRef: siblingRef }])).not.toThrow();
+        expect(warn).toHaveBeenCalledTimes(1);
         const structRoot = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
         expect(structRoot.get(PDFName.of('ParentTree'))).toBeUndefined();
       });

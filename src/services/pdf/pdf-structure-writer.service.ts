@@ -36,11 +36,13 @@ import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
 import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
+import { nestedMcidDeclineError, emptyCellDeclineError, tableRebuildDeclineError, TABLE_REBUILD_DECLINE_KIND, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
+import { PdfReferenceIndex } from './pdf-reference-index';
 import { resolveTableRetagTarget, detectTableRetagPlan, type TableRetagTarget } from './table-prose-list-retag';
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
-  mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints,
+  mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan,
 } from './pdf-content-stream-io';
 import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
@@ -77,6 +79,8 @@ import {
 import {
   matchCellRanges,
   insertMarkedContentSpans,
+  pagePropertyMcids,
+  rangeEnclosures,
   type RangeInsertionRequest,
   type InsertedSpan,
   type CellCoverageResult,
@@ -84,7 +88,7 @@ import {
 import type { TableCell, TableInfo } from './structure-analyzer.service';
 import {
   locateXObjectInvocation, findNearestMcidCandidatesForPosition,
-  xObjectInvocationStacks, markedContentStackAt, innermostMcid, type OpenMarkedContent,
+  xObjectInvocationStacks, markedContentStackAt, innermostMcid, markedContentOpenings, effectiveMcid, type OpenMarkedContent,
 } from './figure-content-tagger';
 import { locateTextRun, locateEnclosingTextObject, computeCtmAt, findPrecedingColor, type TextRunMatch } from './contrast-content-stream';
 import { MIN_APPLY_CONFIDENCE, resolveSourceColor } from './pdf-contrast-writer.service';
@@ -95,6 +99,8 @@ import type { ParsedPDF } from './pdf-parser.service';
 import { pdfParserService } from './pdf-parser.service';
 import { classifyDegenerateRoleMapEntry } from './validators/pdf-rolemap-integrity.validator';
 import { applyTableGrid as applyTableGridToDoc } from './tables/table-grid-writer';
+import { planSequenceSplit, type GridCell, type ShowPlacement } from './tables/table-grid-split';
+import { decodePdfStringLiteralBytes } from './pdf-link-completeness-writer';
 import type { TableStructFixOutcome } from './table-struct-check';
 import { GENERIC_TITLE_RE } from './validators/pdf-bookmark.validator';
 import {
@@ -134,10 +140,20 @@ export interface FixResult {
    * resolve on its own -- this one needs a human.
    */
   declined?: boolean;
+  /** Which deliberate decline this is, when a caller must tell it apart without parsing `error` (TABLE_REBUILD_DECLINE_KIND). */
+  declineKind?: DeclineKind;
   before: string;
   after: string;
   error?: string;
+  /**
+   * Set on a success that still needs a person (QC D-24: a rebuilt table
+   * whose cell text was partly not located in the content stream, so those
+   * runs stayed with their original element outside the table).
+   */
+  manualReview?: TableManualReview;
 }
+
+export type { TableManualReview };
 
 /**
  * Prefix on every deliberate decline from the link fixers (fixUriLinkFromFragments,
@@ -147,6 +163,40 @@ export interface FixResult {
  * toward the circuit breaker or the retry cap. Thrown errors never carry it.
  */
 export const LINK_FIX_DECLINED_MARKER = 'Link fix declined, left as guidance';
+/** A split applied by splitMultiCellSequences (QC D-24); `restore` undoes it. */
+interface SplitSequencesApplied {
+  content: string;
+  original: string;
+  entries: Set<number>;
+  newMcidsByEntry: Map<number, number>;
+  /** Entries whose sequences kept text no cell range holds (left with the old owner): operator count. */
+  leftoverByEntry: Map<number, number>;
+  /** Per entry, the cells' unmatched runs whose nearest match lies in that left-over text. */
+  leftoverRunsByEntry: Map<number, Array<{ row: number; column: number; sample: string }>>;
+  restore: () => void;
+}
+
+/**
+ * A detected table's extent in native PDF space (bottom-left origin):
+ * the box around its cells' source text, from each item's text matrix
+ * (transform[4..5]) and width/height. Null when no cell has text.
+ */
+export function tableLayoutBBox(table: TableInfo): [number, number, number, number] | null {
+  let box: [number, number, number, number] | null = null;
+  for (const cell of table.cells) {
+    for (const it of cell.sourceItems ?? []) {
+      const x = it.transform?.[4];
+      const y = it.transform?.[5];
+      if (typeof x !== 'number' || typeof y !== 'number') continue;
+      const w = Math.max(0, it.position?.width ?? 0);
+      const h = Math.max(0, it.position?.height || it.font?.size || 0);
+      const b: [number, number, number, number] = [x, y, x + w, y + h];
+      box = box ? [Math.min(box[0], b[0]), Math.min(box[1], b[1]), Math.max(box[2], b[2]), Math.max(box[3], b[3])] : b;
+    }
+  }
+  return box && box.map(v => Math.round(v * 100) / 100) as [number, number, number, number];
+}
+
 export const isLinkFixDeclined = (reason: string | undefined): boolean =>
   reason?.startsWith(LINK_FIX_DECLINED_MARKER) ?? false;
 
@@ -404,6 +454,16 @@ export class PdfStructureWriterService {
    * for keeping structure-tree-walking helpers isolated per-feature over
    * cross-module coupling.
    */
+  /** An element's standard role: its /S, followed through the RoleMap (a few hops at most). */
+  private resolvedRole(doc: PDFDocument, ref: PDFRef, roleMap: ReadonlyMap<string, string>): string | null {
+    const dict = doc.context.lookup(ref);
+    const s = dict instanceof PDFDict ? dict.get(PDFName.of('S')) : undefined;
+    if (!(s instanceof PDFName)) return null;
+    let role = s.decodeText();
+    for (let hop = 0; hop < 8 && roleMap.has(role); hop++) role = roleMap.get(role)!;
+    return role;
+  }
+
   private buildRoleMap(doc: PDFDocument, structTreeRoot: PDFDict): Map<string, string> {
     const roleMap = new Map<string, string>();
     const rmRaw = structTreeRoot.get(PDFName.of('RoleMap'));
@@ -1205,6 +1265,13 @@ export class PdfStructureWriterService {
       }
 
       if (contentEntries.length > 0) {
+        // Its bare MCIDs name content on the element's page, which it may
+        // only inherit from the table being retired: write that page on the
+        // element itself before it moves (QC D-24 review).
+        if (!(child.get(PDFName.of('Pg')) instanceof PDFRef)) {
+          const page = this.effectivePage(doc, child);
+          if (page) child.set(PDFName.of('Pg'), page);
+        }
         child.set(PDFName.of('K'), contentEntries.length === 1 ? contentEntries[0] : doc.context.obj(contentEntries));
         this.renameElement(doc, entry, 'P');
         this.insertIntoKidsAfter(doc, rehome.parentRef, rehome.afterRef, entry);
@@ -3542,6 +3609,9 @@ export class PdfStructureWriterService {
       };
       const validEntries: ValidEntry[] = [];
       let doStacks: Map<number, OpenMarkedContent[]> | null = null;
+      let pageProps: Map<string, number | null> | null = null;
+      let pageTreeArray: PDFArray | false | null = null;
+      let pageRoleMap: Map<string, string> | null = null;
       for (const img of pageImages) {
         // The `index` slot is the occurrence ordinal (0-based) of THIS
         // specific invocation among every same-named XObject invocation on
@@ -3571,9 +3641,47 @@ export class PdfStructureWriterService {
         // untouched. The page's Do stacks come from one scan, built on first
         // use; the per-offset rescan is only a fallback for a range the
         // tokenizer didn't see as a real Do (e.g. the text sat in a string).
+        // Named-form sequences (`/Tag /Name BDC`) are resolved through the
+        // page's /Properties, the same way insertMarkedContentSpans's own
+        // nesting guard resolves them (D-24) -- so an image this check lets
+        // through is never one that guard then refuses for the whole page.
         doStacks ??= xObjectInvocationStacks(pageContent);
-        const enclosing = innermostMcid(doStacks.get(range.start) ?? markedContentStackAt(pageContent, range.start));
+        pageProps ??= pagePropertyMcids(doc, pageNumber);
+        const props = pageProps;
+        const doStack = doStacks.get(range.start) ?? markedContentStackAt(pageContent, range.start);
+        const enclosing = innermostMcid(doStack, name => props.get(name) ?? null);
         if (enclosing) {
+          // An MCID found only through a named property list (D-24) counts as
+          // already tagged only if a structure element really owns it (its
+          // /ParentTree slot). An orphaned one is not a Figure, and wrapping
+          // it would still nest: decline (manual), so the alt-text suggestion
+          // fails honestly instead of closing as already tagged. (An inline
+          // /MCID keeps the existing Theme E skip unchanged.)
+          const namedOnly = innermostMcid(doStack) === null;
+          pageTreeArray ??= namedOnly ? (this.resolveParentTreePageArray(doc, pageNumber) ?? false) : null;
+          const slot = pageTreeArray && enclosing.mcid < pageTreeArray.size() ? pageTreeArray.get(enclosing.mcid) : undefined;
+          if (namedOnly && (!(slot instanceof PDFRef) || !this.ownsMcidOnPage(doc, slot, enclosing.mcid, pageRef))) {
+            results.push({
+              issueId: img.imageId, success: false, declined: true, before: 'orphaned marked content', after: 'unchanged',
+              error: `Figure declined (manual): "/${xObjectName} Do" on page ${pageNumber} is inside marked content (/${enclosing.tag} MCID ${enclosing.mcid}) that no structure element owns; a new Figure there would nest one MCID inside another, so tag it by hand`,
+            });
+            continue;
+          }
+          // Owned, but by something other than a Figure (e.g. a /P holding
+          // the image): there is no Figure to carry the alt text, and a new
+          // one would still nest. Decline (manual) rather than report it as
+          // an existing Figure.
+          if (namedOnly && slot instanceof PDFRef) {
+            pageRoleMap ??= this.buildRoleMap(doc, structRoot);
+            const ownerRole = this.resolvedRole(doc, slot, pageRoleMap);
+            if (ownerRole !== 'Figure') {
+              results.push({
+                issueId: img.imageId, success: false, declined: true, before: 'tagged as non-figure content', after: 'unchanged',
+                error: `Figure declined (manual): "/${xObjectName} Do" on page ${pageNumber} is inside marked content (MCID ${enclosing.mcid}) owned by a /${ownerRole ?? 'unknown'} element, not a Figure; a new Figure there would nest one MCID inside another, so give the image a Figure with alt text by hand`,
+              });
+              continue;
+            }
+          }
           results.push({
             issueId: img.imageId, success: true, skipped: true, before: 'already tagged',
             after: `unchanged: "/${xObjectName} Do" on page ${pageNumber} is already inside tagged content (/${enclosing.tag} MCID ${enclosing.mcid}) -- no second Figure MCID nested inside it`,
@@ -6368,6 +6476,44 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * resolveParentTreeNumsArray's checks without its writes: runs it, then
+   * puts back every entry it added or changed (QC D-24 review). Throws what
+   * it throws.
+   */
+  private preflightParentTreeShape(doc: PDFDocument, pageNumber: number): void {
+    const page = doc.getPage(pageNumber - 1);
+    const structRoot = this.getStructTreeRoot(doc);
+    const treeBefore = structRoot?.get(PDFName.of('ParentTree'));
+    const treeDict = treeBefore ? doc.context.lookup(treeBefore) : undefined;
+    const numsBefore = treeDict instanceof PDFDict ? treeDict.get(PDFName.of('Nums')) : undefined;
+    const structParentsBefore = page.node.get(PDFName.of('StructParents'));
+    // The max-key leaf whose /Limits the resolver may widen for a new page key.
+    let limits: { arr: PDFArray; hi: PDFObject } | null = null;
+    if (treeDict instanceof PDFDict && treeDict.get(PDFName.of('Kids')) && structParentsBefore === undefined) {
+      try {
+        const { leaf } = this.findParentTreeMaxKeyAndLeaf(doc, treeDict);
+        const limitsRaw = leaf?.get(PDFName.of('Limits'));
+        const arr = limitsRaw instanceof PDFRef ? doc.context.lookup(limitsRaw) : limitsRaw;
+        if (arr instanceof PDFArray && arr.size() === 2) limits = { arr, hi: arr.get(1) };
+      } catch {
+        // The resolver below reports the malformed tree.
+      }
+    }
+    try {
+      this.resolveParentTreeNumsArray(doc, pageNumber);
+    } finally {
+      if (structRoot && treeBefore === undefined) {
+        const created = structRoot.get(PDFName.of('ParentTree'));
+        structRoot.delete(PDFName.of('ParentTree'));
+        if (created instanceof PDFRef) doc.context.delete(created);
+      }
+      if (treeDict instanceof PDFDict && numsBefore === undefined) treeDict.delete(PDFName.of('Nums'));
+      if (structParentsBefore === undefined) page.node.delete(PDFName.of('StructParents'));
+      if (limits) limits.arr.set(1, limits.hi);
+    }
+  }
+
+  /**
    * Resolves (creating if wholly absent) the page's /StructParents key and
    * /StructTreeRoot /ParentTree /Nums array, validating every document-shape
    * assumption extendParentTree depends on -- WITHOUT touching any specific
@@ -6726,7 +6872,8 @@ export class PdfStructureWriterService {
    * (this file's existing read-only page-array lookup, also used directly
    * by external DB-free measurement tooling) rather than its own scan.
    *
-   * Does nothing (logged at debug) for a page with no /ParentTree entry at all, or
+   * Does nothing (logged as a warning, so a later TABLE-CELL-DISCONNECTED
+   * can be traced back here) for a page with no /ParentTree entry at all, or
    * for an mcid with no existing slot: that's a different, pre-existing
    * document shape (no reverse index was ever built for this page, or
    * this specific MCID was never cross-referenced) this method isn't
@@ -6737,7 +6884,7 @@ export class PdfStructureWriterService {
     if (entries.length === 0) return;
     const valueArr = this.resolveParentTreePageArray(doc, pageNumber);
     if (!valueArr) {
-      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree entry; skipped ${entries.length} MCID(s)`);
+      logger.warn(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree entry; skipped ${entries.length} MCID(s)`);
       return;
     }
     const skipped: number[] = [];
@@ -6746,7 +6893,7 @@ export class PdfStructureWriterService {
       valueArr.set(e.mcid, e.structElementRef);
     }
     if (skipped.length > 0) {
-      logger.debug(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree slot for MCID(s) ${skipped.join(', ')}; left as is`);
+      logger.warn(`[StructureWriter] repointParentTreeEntries: page ${pageNumber} has no /ParentTree slot for MCID(s) ${skipped.join(', ')}; left as is`);
     }
   }
 
@@ -6890,6 +7037,9 @@ export class PdfStructureWriterService {
     }
 
     const results: FixResult[] = [];
+    // QC D-24: one reference index for the whole call, built only if some
+    // page needs to remove an emptied owner (see PdfReferenceIndex).
+    const refIndex = new PdfReferenceIndex(doc);
 
     for (const [pageNumber, pageEntries] of byPage) {
       let pageContent: string | null;
@@ -6952,6 +7102,15 @@ export class PdfStructureWriterService {
           results.push({ issueId: e.issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Positioning anchor has no /P (parent) entry' });
           return;
         }
+        // The new table is spliced in next to the anchor in its parent's /K.
+        // A parent that doesn't list the anchor would make that splice fail
+        // after the reuse edits had already moved MCIDs off their old owners;
+        // reject it here, before anything changes (QC D-24 review).
+        const parentDict = doc.context.lookup(parentRaw);
+        if (!(parentDict instanceof PDFDict) || !this.kContainsChildResolved(doc, parentDict.get(PDFName.of('K')), target.ref)) {
+          results.push({ issueId: e.issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Positioning anchor\'s /P (parent) does not list it in its /K' });
+          return;
+        }
         validEntries.push({ entryIndex, e, targetRef: target.ref, parentRaw });
       });
 
@@ -6974,8 +7133,12 @@ export class PdfStructureWriterService {
       // this page's ONE combined content-stream mutation has committed,
       // remains a narrower accepted residual risk -- see this method's own
       // top-level doc comment).
+      // A dry run: whatever it had to create (a /ParentTree, the page's
+      // /StructParents, a /Nums, a widened /Limits) is undone at once, so a
+      // table declined further down leaves the document as it was. The real
+      // wiring happens in extendParentTree, after insertion.
       try {
-        this.resolveParentTreeNumsArray(doc, pageNumber);
+        this.preflightParentTreeShape(doc, pageNumber);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         for (const ve of validEntries) {
@@ -6985,17 +7148,138 @@ export class PdfStructureWriterService {
       }
 
       type CellPlan = { entryIndex: number; cellIndex: number; cell: TableCell; coverage: CellCoverageResult };
-      const cellPlans: CellPlan[] = [];
-      const requests: RangeInsertionRequest[] = [];
-
-      for (const ve of validEntries) {
-        ve.e.table.cells.forEach((cell, cellIndex) => {
-          const coverage = matchCellRanges(pageContent!, cell);
-          cellPlans.push({ entryIndex: ve.entryIndex, cellIndex, cell, coverage });
-          coverage.ranges.forEach((range, rangeIndex) => {
-            requests.push({ range, id: `${ve.entryIndex}:${cellIndex}:${rangeIndex}` });
+      let cellPlans: CellPlan[] = [];
+      let requests: RangeInsertionRequest[] = [];
+      const planRequests = (content: string): void => {
+        cellPlans = [];
+        requests = [];
+        for (const ve of validEntries) {
+          ve.e.table.cells.forEach((cell, cellIndex) => {
+            const coverage = matchCellRanges(content, cell);
+            cellPlans.push({ entryIndex: ve.entryIndex, cellIndex, cell, coverage });
+            coverage.ranges.forEach((range, rangeIndex) => {
+              requests.push({ range, id: `${ve.entryIndex}:${cellIndex}:${rangeIndex}` });
+            });
           });
-        });
+        }
+      };
+      const declineEntries = (reasons: ReadonlyMap<number, string>, errorOf = nestedMcidDeclineError, before = 'nested marked content'): void => {
+        for (const ve of validEntries) {
+          const reason = reasons.get(ve.entryIndex);
+          if (reason === undefined) continue;
+          results.push({
+            issueId: ve.e.issue.id, success: false, declined: true, declineKind: TABLE_REBUILD_DECLINE_KIND,
+            before, after: 'unchanged', error: errorOf(reason),
+          });
+        }
+        const kept = validEntries.filter(ve => !reasons.has(ve.entryIndex));
+        validEntries.splice(0, validEntries.length, ...kept);
+      };
+
+      // QC D-24: build only when every cell with text has some of it located
+      // in the content stream; a cell built empty reads as blank while its
+      // text stays outside the table. Declined (manual) instead.
+      planRequests(pageContent);
+      const emptyCells = new Map<number, string>();
+      for (const cp of cellPlans) {
+        if (emptyCells.has(cp.entryIndex) || cp.coverage.totalItemCount === 0 || cp.coverage.ranges.length > 0) continue;
+        emptyCells.set(cp.entryIndex, `cell (row ${cp.cell.row}, column ${cp.cell.column}) has no text located in the content stream, so it would be built empty`);
+      }
+      if (emptyCells.size > 0) {
+        declineEntries(emptyCells, emptyCellDeclineError, 'cell text not located');
+        if (validEntries.length === 0) continue;
+      }
+
+      // QC D-24: a cell range already inside tagged marked content is never
+      // wrapped again (that nests one MCID in another, so the text gets two
+      // owners). First, one sequence holding several cells' text is split
+      // into one sequence per cell (splitMultiCellSequences); then every
+      // enclosed range is settled per table before any further change:
+      // reuse the enclosing MCID when it holds just this cell's text,
+      // otherwise decline the table -- see planEnclosedCellRanges. A table
+      // the split served that the planning still declines has the split
+      // undone before it is declined, so a declined table's page is left
+      // as it was.
+      let planned: ReturnType<PdfStructureWriterService['planEnclosedCellRanges']> | null = null;
+      let split: SplitSequencesApplied | null = null;
+      try {
+        // Ends: each pass either breaks (no table left, or no table the split
+        // served is declined by the planning) or declines at least one such
+        // table (declineEntries removes it from validEntries), and
+        // validEntries is finite.
+        for (;;) {
+          planRequests(pageContent);
+          const attempt = this.splitMultiCellSequences(
+            doc, pageNumber, pageContent, requests, cellPlans,
+            new Map(validEntries.map(ve => [ve.entryIndex, ve.targetRef.objectNumber])),
+          );
+          if (attempt.declined.size > 0) declineEntries(attempt.declined);
+          split = attempt.applied;
+          if (split) pageContent = split.content;
+          if (validEntries.length === 0) break;
+          planRequests(pageContent);
+          planned = this.planEnclosedCellRanges(
+            doc, pageNumber, pageRef, pageContent, requests,
+            new Map(validEntries.map(ve => [ve.entryIndex, ve.targetRef])),
+            refIndex,
+          );
+          const servedBySplit = split ? [...planned.declined.keys()].filter(e => split!.entries.has(e)) : [];
+          if (servedBySplit.length === 0) break;
+          split!.restore();
+          pageContent = split!.original;
+          split = null;
+          const reasons = planned.declined;
+          declineEntries(new Map(servedBySplit.map(e => [e, reasons.get(e)!])));
+          planned = null;
+        }
+      } catch (err) {
+        if (split) { split.restore(); split = null; }
+        for (const ve of validEntries) {
+          results.push({ issueId: ve.e.issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) });
+        }
+        continue;
+      }
+      if (validEntries.length === 0 || !planned) {
+        if (split) split.restore();
+        continue;
+      }
+      const enclosed = planned;
+      const splitNewMcidsByEntry = split?.newMcidsByEntry ?? new Map<number, number>();
+      const splitLeftoverByEntry = split?.leftoverByEntry ?? new Map<number, number>();
+      const splitLeftoverRuns = split?.leftoverRunsByEntry ?? new Map<number, Array<{ row: number; column: number; sample: string }>>();
+      if (enclosed.declined.size > 0) {
+        declineEntries(enclosed.declined);
+        if (validEntries.length === 0) continue;
+      }
+      const buildingEntries = new Set(validEntries.map(ve => ve.entryIndex));
+      const requestsToInsert = requests.filter(r => {
+        const entryIndex = Number((r.id ?? '').split(':')[0]);
+        return buildingEntries.has(entryIndex) && !enclosed.reuseById.has(r.id ?? '');
+      });
+
+      // New MCIDs start at the page's real /ParentTree size (a floor, as
+      // buildFigureFromImage passes), so the one combined ParentTree commit
+      // below appends contiguously. If the content stream already uses an
+      // MCID at or past that size, no contiguous append exists: decline the
+      // page's tables (manual) before anything is changed, so the reuse and
+      // split edits are never left behind by a failed commit (QC D-24).
+      // Read-only: a page with no /StructParents or /ParentTree entry yet
+      // counts as size 0 and gets its mapping only when the rebuild commits
+      // (extendParentTree), so a decline below leaves no metadata behind.
+      const parentTreePageSize = this.resolveParentTreePageArray(doc, pageNumber)?.size() ?? 0;
+      if (requestsToInsert.length > 0) {
+        const props = pagePropertyMcids(doc, pageNumber);
+        const contentMax = markedContentOpenings(pageContent)
+          .map(o => effectiveMcid(o.opened, name => props.get(name) ?? null))
+          .reduce<number>((m, v) => (v !== null && v > m ? v : m), -1);
+        if (contentMax >= parentTreePageSize) {
+          if (split) { split.restore(); split = null; }
+          declineEntries(
+            new Map(validEntries.map(ve => [ve.entryIndex, `the page's content uses MCID ${contentMax}, past its ${parentTreePageSize}-entry /ParentTree array, so new MCIDs can't be appended in order`])),
+            tableRebuildDeclineError, 'ParentTree out of step',
+          );
+          continue;
+        }
       }
 
       // Only NOW does the content stream get rewritten -- every entry
@@ -7003,14 +7287,20 @@ export class PdfStructureWriterService {
       // parent.
       let inserted: InsertedSpan[];
       try {
-        inserted = insertMarkedContentSpans(doc, pageNumber, requests);
+        inserted = insertMarkedContentSpans(doc, pageNumber, requestsToInsert, 'Span', parentTreePageSize);
       } catch (err) {
+        // Nothing was inserted; undo the split too, so a failed table leaves
+        // the page as it was.
+        if (split) { split.restore(); split = null; }
         for (const ve of validEntries) {
           results.push({ issueId: ve.e.issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) });
         }
         continue;
       }
       const mcidById = new Map(inserted.map(s => [s.id!, s.mcid]));
+      // Each reused MCID leaves its old owner before any box below is
+      // detached or deleted, so the detach never rehomes it.
+      for (const edit of enclosed.ownerEdits) this.applyOwnerEdit(doc, edit);
 
       // Collected across ALL of this page's valid entries and committed to
       // /ParentTree in ONE call below, sorted by MCID -- not once per entry.
@@ -7040,7 +7330,14 @@ export class PdfStructureWriterService {
       for (const ve of validEntries) {
         const { entryIndex, e, targetRef, parentRaw } = ve;
         try {
-          const tableObj = doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: parentRaw, Pg: pageRef });
+          // /A/BBox (Layout): the detected table's extent, from its cells'
+          // own text in native PDF space -- including text the rebuild could
+          // not place, so the TABLE-TEXT-OUTSIDE-CELLS audit check sees it.
+          const layoutBox = tableLayoutBBox(e.table);
+          const tableObj = doc.context.obj({
+            Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: parentRaw, Pg: pageRef,
+            ...(layoutBox && { A: doc.context.obj({ O: PDFName.of('Layout'), BBox: doc.context.obj(layoutBox), Placement: PDFName.of('Block') }) }),
+          });
           const tableRef = doc.context.register(tableObj as PDFDict);
           pageTableRefsByEntry.set(entryIndex, tableRef);
           this.insertIntoKidsAfter(doc, parentRaw, targetRef, tableRef);
@@ -7105,6 +7402,7 @@ export class PdfStructureWriterService {
 
           let cellCount = 0;
           let leafCount = 0;
+          let reusedCount = 0;
 
           for (const rowIdx of [...byRow.keys()].sort((a, b) => a - b)) {
             const trRef = this.createElement(doc, 'TR', tableRef, pageRef);
@@ -7129,8 +7427,24 @@ export class PdfStructureWriterService {
                 const scope = isRowHeaderCell && isColumnHeaderCell ? 'Both' : isRowHeaderCell ? 'Column' : 'Row';
                 this.writeScopeAttribute(doc, cellRef, scope);
               }
+              const reusedInCell = new Set<number>();
               cp.coverage.ranges.forEach((_, rangeIndex) => {
                 const id = `${entryIndex}:${cp.cellIndex}:${rangeIndex}`;
+                const reused = enclosed.reuseById.get(id);
+                if (reused !== undefined) {
+                  // One leaf per reused MCID (several ranges of one cell
+                  // can sit in the same enclosing sequence). Its existing
+                  // /ParentTree slot now points at this leaf.
+                  if (reusedInCell.has(reused)) return;
+                  reusedInCell.add(reused);
+                  const leafRef = this.createElement(doc, 'Span', cellRef, pageRef);
+                  const leafDict = doc.context.lookup(leafRef);
+                  if (leafDict instanceof PDFDict) leafDict.set(PDFName.of('K'), PDFNumber.of(reused));
+                  enclosed.pageArray?.set(reused, leafRef);
+                  leafCount++;
+                  reusedCount++;
+                  return;
+                }
                 const mcid = mcidById.get(id);
                 if (mcid === undefined) return;
                 const spanRef = this.createElement(doc, 'Span', cellRef, pageRef);
@@ -7142,11 +7456,25 @@ export class PdfStructureWriterService {
             }
           }
 
+          const leftover = splitLeftoverByEntry.get(entryIndex) ?? 0;
+          const unmatchedRuns = (splitLeftoverRuns.get(entryIndex) ?? []).map(r => ({ page: pageNumber, ...r }));
+          const manualReview: TableManualReview | undefined = leftover > 0 ? {
+            reason: unmatchedRuns.length > 0
+              ? `${unmatchedRuns.length} text run(s) of this table could not be placed in a cell and stay with their original element outside the table; move them into the right cells`
+              : 'text sharing this table\'s marked content is in no cell and stays with its original element outside the table; check whether it belongs in a cell',
+            runs: unmatchedRuns,
+          } : undefined;
           pageResults.push({
             issueId: e.issue.id,
             success: true,
+            ...(manualReview && { manualReview }),
             before: `Untagged layout table (${e.table.rowCount}x${e.table.columnCount}, ${e.table.cells.length} cells)`,
-            after: `Built Table/${byRow.size} TR/${cellCount} cells, ${leafCount} tagged MCID span(s)`,
+            after: `Built Table/${byRow.size} TR/${cellCount} cells, ${leafCount} tagged MCID span(s)` +
+              (reusedCount > 0 ? ` (${reusedCount} reusing the cell's existing marked content` +
+                ((splitNewMcidsByEntry.get(entryIndex) ?? 0) > 0
+                  ? `, split into one sequence per cell with ${splitNewMcidsByEntry.get(entryIndex)} new MCID(s))`
+                  : ')') : '') +
+              (leftover > 0 ? `; ${leftover} unplaced text operator(s) left with the original element for manual review` : ''),
           });
         } catch (err) {
           pageResults.push({ issueId: e.issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) });
@@ -7212,6 +7540,630 @@ export class PdfStructureWriterService {
     }
 
     return results;
+  }
+
+  /**
+   * QC D-24: splits each marked-content sequence that holds the text of
+   * several cells (Seam-C wraps a whole table in one MCID), or of one cell
+   * plus text no cell range holds, into one sequence per cell, so planEnclosedCellRanges can then reuse each piece for its
+   * cell instead of nesting a new MCID inside the sequence.
+   *
+   * Uses the table grid writer's splitter (planSequenceSplit), placing each
+   * text-showing operator by which cell's content range holds it. At each
+   * change of cell it closes the sequence and opens a new one with the same
+   * tag and a fresh MCID, starting where that cell's range starts:
+   *
+   *   /P <</MCID 4>> BDC  (cell A)  EMC /P <</MCID 9>> BDC  (cell B)  EMC
+   *
+   * Each new MCID goes into the sequence's owner's /K right after the
+   * original and is appended to the page's /ParentTree array, pointing at
+   * that owner; the planning then moves every piece to its cell's leaf.
+   *
+   * Text in the sequence that no cell range holds (cell text the matcher
+   * could not locate) becomes pieces of its own that stay with the old
+   * owner, never nested; the table's result then carries a manual-review
+   * list of its unmatched runs. (A table with a cell none of whose text was
+   * located is declined before this; see buildTableFromLayout.)
+   *
+   * Declines (manual), for every table with a cell in the sequence, when a
+   * single text operator straddles two cells, the sequence holds non-text
+   * content, its opening carries more
+   * than an inline /MCID, it is opened more than once, its /ParentTree owner
+   * does not hold it, or no MCID can be allocated. Nothing changes unless a
+   * split is applied; `applied.restore()` undoes it.
+   */
+  private splitMultiCellSequences(
+    doc: PDFDocument,
+    pageNumber: number,
+    content: string,
+    requests: readonly RangeInsertionRequest[],
+    cells: ReadonlyArray<{ entryIndex: number; cell: TableCell; coverage: CellCoverageResult }>,
+    anchorByEntry: ReadonlyMap<number, number>,
+  ): { declined: Map<number, string>; applied: SplitSequencesApplied | null } {
+    const declined = new Map<number, string>();
+    const pageRef = doc.getPage(pageNumber - 1).ref;
+    type Item = { entryIndex: number; cell: GridCell; key: string; range: { start: number; end: number } };
+    const props = pagePropertyMcids(doc, pageNumber);
+    const enclosures = rangeEnclosures(doc, pageNumber, content, requests.map(r => r.range), props);
+    const byMcid = new Map<number, Item[]>();
+    requests.forEach((req, i) => {
+      const enc = enclosures[i];
+      if (enc.opensMcidInside || enc.unresolvedProperty) return;
+      if (enc.mcidsAtStart.length !== 1 || enc.mcidsAtEnd.length !== 1 || enc.mcidsAtStart[0] !== enc.mcidsAtEnd[0]) return;
+      const [entryPart, cellPart] = (req.id ?? '').split(':');
+      const item: Item = { entryIndex: Number(entryPart), cell: [Number(entryPart), Number(cellPart)], key: `${entryPart}:${cellPart}`, range: req.range };
+      const list = byMcid.get(enc.mcidsAtStart[0]) ?? [];
+      list.push(item);
+      byMcid.set(enc.mcidsAtStart[0], list);
+    });
+    // Several cells in one sequence, or one cell plus text no cell range holds.
+    const candidates = [...byMcid].filter(([m, items]) => {
+      if (new Set(items.map(x => x.key)).size > 1) return true;
+      const span = findMcidContentSpan(content, m);
+      return !!span && this.showsTextOutsideRanges(content, span, items.map(x => x.range));
+    });
+    if (candidates.length === 0) return { declined, applied: null };
+
+    const openings = markedContentOpenings(content)
+      .map(o => effectiveMcid(o.opened, name => props.get(name) ?? null))
+      .filter((m): m is number => m !== null);
+    const pageArray = this.resolveParentTreePageArray(doc, pageNumber);
+    const isBlank = (parts: Array<string | number>): boolean =>
+      parts.every(p => typeof p === 'number' || decodePdfStringLiteralBytes(p).every(b => b.byte === 32));
+    // A cell's range starts right after the operator that positions its
+    // text (or right after BT, for a text object's first run), so a cut
+    // made exactly there would fall inside the cell's range when it is
+    // matched again. Cut before that operator (with its operands) instead.
+    const NUM = '[-+]?(?:\\d+\\.?\\d*|\\.\\d+)';
+    const ANCHORS = [
+      new RegExp(`(?:^|\\s)(BT)$`),
+      new RegExp(`(?:^|\\s)((?:${NUM}\\s+){6}Tm)$`),
+      new RegExp(`(?:^|\\s)((?:${NUM}\\s+){2}T[dD])$`),
+      new RegExp(`(?:^|\\s)(T\\*)$`),
+    ];
+    const anchorStart = (start: number): number => {
+      let i = start;
+      while (i > 0 && /\s/.test(content[i - 1])) i--;
+      const tail = content.slice(Math.max(0, i - 160), i);
+      for (const re of ANCHORS) {
+        const m = re.exec(tail);
+        if (m) return i - m[1].length;
+      }
+      return start;
+    };
+
+    type Planned = { mcid: number; items: Item[]; owner: PDFRef; tag: string; leftovers: number; leftoverOps: Array<{ start: number; end: number }>; cuts: Array<{ offset: number; key: string; entryIndex: number }> };
+    const UNMATCHED: GridCell = [-1, -1];
+    const UNMATCHED_KEY = '-1:-1';
+    const plans: Planned[] = [];
+    for (const [m, items] of candidates) {
+      const entries = [...new Set(items.map(x => x.entryIndex))];
+      const declineAll = (reason: string): void => { for (const e of entries) if (!declined.has(e)) declined.set(e, reason); };
+      const opened = openings.filter(o => o === m).length;
+      if (opened !== 1) { declineAll(`MCID ${m}, which holds several cells, is opened ${opened} times on the page`); continue; }
+      const slot = pageArray && m < pageArray.size() ? pageArray.get(m) : undefined;
+      if (!(slot instanceof PDFRef) || !this.ownsMcidOnPage(doc, slot, m, pageRef)) {
+        declineAll(`MCID ${m}, which holds several cells, has no /ParentTree owner holding it`);
+        continue;
+      }
+      const textKey = this.replacementTextKey(doc, slot);
+      if (textKey) {
+        declineAll(`the element holding MCID ${m} carries /${textKey}, which would no longer match its content once the sequence is split per cell`);
+        continue;
+      }
+      let lastEnd = -1;
+      let lastKey: string | null = null;
+      let leftovers = 0;
+      const leftoverOps: Array<{ start: number; end: number }> = [];
+      const place = (op: { start: number; end: number; parts: Array<string | number> }): ShowPlacement => {
+        const placed = placeOp(op);
+        lastEnd = op.end;
+        if ('cell' in placed && placed.cell) lastKey = `${placed.cell[0]}:${placed.cell[1]}`;
+        return placed;
+      };
+      const placeOp = (op: { start: number; end: number; parts: Array<string | number> }): ShowPlacement => {
+        const hits = items.filter(x => x.range.start < op.end && op.start < x.range.end);
+        const keys = new Set(hits.map(x => x.key));
+        if (keys.size > 1) return { error: 'a single text operator straddles two cells' };
+        if (keys.size === 0) {
+          if (isBlank(op.parts)) return { cell: null };
+          // Text no cell range holds (in practice: cell text the matcher
+          // could not locate). It becomes a piece of its own that stays
+          // with the old owner; the table is reported for manual review.
+          leftovers++;
+          leftoverOps.push({ start: op.start, end: op.end });
+          if (lastKey === UNMATCHED_KEY) return { cell: UNMATCHED };
+          return { cell: UNMATCHED, start: Math.max(op.start, lastEnd) };
+        }
+        const holder = hits.find(x => x.range.start <= op.start && op.end <= x.range.end);
+        if (!holder) return { error: 'a text operator crosses the edge of a cell\'s content' };
+        if (holder.key === lastKey) return { cell: holder.cell };
+        const cut = anchorStart(holder.range.start);
+        if (cut < lastEnd) return { error: 'a cell\'s text starts before the previous cell\'s text ends' };
+        return { cell: holder.cell, start: cut };
+      };
+      const result = planSequenceSplit(content, [m], place, name => props.get(name) ?? null);
+      if (!result.ok) { declineAll(`the marked content of MCID ${m} cannot be split per cell: ${result.error}`); continue; }
+      const sp = result.spans[0];
+      const head = /^\/([^\s/<>[\]()%]+)\s*<<\s*\/MCID\s+(\d+)\s*>>\s*BDC/.exec(content.slice(sp.start, sp.start + 200));
+      if (!head || Number(head[2]) !== m) {
+        declineAll(`the marked content of MCID ${m} cannot be split per cell: its opening carries more than an inline /MCID`);
+        continue;
+      }
+      // Left-over pieces stay with the old owner; if that owner is the anchor
+      // element of any table this call rebuilds on the page (its own, or
+      // another table's in the same batch), the rebuild retires it and the
+      // pieces would have no reachable owner. Decline instead.
+      if (leftovers > 0 && [...anchorByEntry.values()].includes(slot.objectNumber)) {
+        const reason = `the marked content of MCID ${m} holds text outside the cells and is owned by the table element the rebuild replaces, so that text would be left without an owner`;
+        declineAll(reason);
+        // The table whose element owns it declines too: rebuilding it would
+        // retire that element, leaving the sequence's slot on a detached owner.
+        for (const [entry, anchor] of anchorByEntry) if (anchor === slot.objectNumber && !declined.has(entry)) declined.set(entry, reason);
+        continue;
+      }
+      const keyOf = (c: GridCell): string => `${c[0]}:${c[1]}`;
+      plans.push({
+        mcid: m, items, owner: slot, tag: head[1], leftovers, leftoverOps,
+        cuts: sp.cuts.map(c => ({ offset: c.offset, key: keyOf(c.cell), entryIndex: c.cell[0] })),
+      });
+    }
+    // A table declined through one sequence is not split through another.
+    const active = plans.filter(pl => !pl.items.some(x => declined.has(x.entryIndex)));
+    if (active.length === 0 || active.every(pl => pl.cuts.length === 0)) return { declined, applied: null };
+
+    let next: number;
+    try {
+      next = this.allocateNextMcidForPage(doc, pageNumber);
+    } catch (err) {
+      for (const pl of active) for (const x of pl.items) {
+        if (!declined.has(x.entryIndex)) declined.set(x.entryIndex, `no MCID can be allocated to split the marked content: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { declined, applied: null };
+    }
+
+    // The allocator sees only inline MCIDs; a named-property sequence may
+    // already carry the numbers the cuts would get. Decline before cutting.
+    const highestInUse = openings.reduce((max, m) => Math.max(max, m), -1);
+    if (highestInUse >= next) {
+      for (const pl of active) for (const x of pl.items) {
+        if (!declined.has(x.entryIndex)) declined.set(x.entryIndex, `the page's content already uses MCID ${highestInUse} (through a named property list), at or past the next free /ParentTree slot ${next}, so the split's new MCIDs would collide`);
+      }
+      return { declined, applied: null };
+    }
+
+    // New MCIDs in content order (the ParentTree append must be contiguous).
+    const cuts = active.flatMap(pl => pl.cuts.map(c => ({ ...c, plan: pl, mcid: -1 }))).sort((a, b) => a.offset - b.offset);
+    for (const c of cuts) c.mcid = next++;
+
+    const page = doc.getPage(pageNumber - 1);
+    const originalContents = page.node.get(PDFName.of('Contents'));
+    const arraySize = pageArray?.size() ?? 0;
+    const treeSnapshot = this.snapshotParentTreeNumbers(doc);
+    const ownerK = new Map<number, { dict: PDFDict; k: PDFObject | undefined }>();
+    for (const pl of active) {
+      const d = doc.context.lookup(pl.owner);
+      if (d instanceof PDFDict && !ownerK.has(pl.owner.objectNumber)) ownerK.set(pl.owner.objectNumber, { dict: d, k: d.get(PDFName.of('K')) });
+    }
+    const restore = (): void => {
+      if (originalContents !== undefined) page.node.set(PDFName.of('Contents'), originalContents);
+      else writePageContent(doc, pageNumber, content);
+      treeSnapshot?.restore();
+      while (pageArray && pageArray.size() > arraySize) pageArray.remove(pageArray.size() - 1);
+      for (const { dict, k } of ownerK.values()) {
+        if (k !== undefined) dict.set(PDFName.of('K'), k); else dict.delete(PDFName.of('K'));
+      }
+    };
+
+    try {
+      let out = content;
+      for (const c of [...cuts].sort((a, b) => b.offset - a.offset)) {
+        out = `${out.slice(0, c.offset)}\nEMC /${c.plan.tag} <</MCID ${c.mcid}>> BDC\n${out.slice(c.offset)}`;
+      }
+      writePageContent(doc, pageNumber, out);
+      for (const pl of active) {
+        const added = cuts.filter(c => c.plan === pl).map(c => c.mcid);
+        if (added.length > 0) this.insertMcidsAfter(doc, pl.owner, pl.mcid, added, pageRef);
+      }
+      this.extendParentTree(doc, pageNumber, cuts.map(c => ({ mcid: c.mcid, structElementRef: c.plan.owner })));
+      const newMcidsByEntry = new Map<number, number>();
+      for (const c of cuts) if (c.entryIndex >= 0) newMcidsByEntry.set(c.entryIndex, (newMcidsByEntry.get(c.entryIndex) ?? 0) + 1);
+      const leftoverByEntry = new Map<number, number>();
+      for (const pl of active) {
+        if (pl.leftovers === 0) continue;
+        for (const e of new Set(pl.items.map(x => x.entryIndex))) leftoverByEntry.set(e, (leftoverByEntry.get(e) ?? 0) + pl.leftovers);
+      }
+      // List only cell text that is actually in the left-over pieces: an
+      // unmatched item whose nearest run overlaps a left-over operator.
+      const leftoverRunsByEntry = new Map<number, Array<{ row: number; column: number; sample: string }>>();
+      const leftoverOps = active.flatMap(pl => pl.leftoverOps);
+      for (const cp of cells) {
+        if (!leftoverByEntry.has(cp.entryIndex)) continue;
+        for (const u of cp.coverage.unmatchedItems) {
+          const n = u.nearest;
+          if (!n || !leftoverOps.some(op => op.start < n.end && n.start < op.end)) continue;
+          const list = leftoverRunsByEntry.get(cp.entryIndex) ?? [];
+          list.push({ row: cp.cell.row, column: cp.cell.column, sample: u.item.text.trim().slice(0, 40) });
+          leftoverRunsByEntry.set(cp.entryIndex, list);
+        }
+      }
+      return {
+        declined,
+        applied: {
+          content: out, original: content, restore,
+          entries: new Set(active.flatMap(pl => pl.items.map(x => x.entryIndex))),
+          newMcidsByEntry, leftoverByEntry, leftoverRunsByEntry,
+        },
+      };
+    } catch (err) {
+      restore();
+      for (const pl of active) for (const x of pl.items) {
+        if (!declined.has(x.entryIndex)) declined.set(x.entryIndex, `splitting the marked content failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { declined, applied: null };
+    }
+  }
+
+  /** Inserts `added` MCIDs into an owner's /K right after its entry for `mcid`, in the same form (bare number or MCR). */
+  private insertMcidsAfter(doc: PDFDocument, ownerRef: PDFRef, mcid: number, added: number[], pageRef: PDFRef): void {
+    const owner = doc.context.lookup(ownerRef);
+    if (!(owner instanceof PDFDict)) throw new Error(`owner ${ownerRef.objectNumber} is not a dictionary`);
+    const entries = this.kEntries(doc, owner);
+    const at = entries.findIndex(e => this.kEntryIsMcidOnPage(doc, owner, e, mcid, pageRef));
+    if (at < 0) throw new Error(`owner ${ownerRef.objectNumber} does not hold MCID ${mcid}`);
+    const asMcr = !(entries[at] instanceof PDFNumber);
+    const fresh = added.map(n => (asMcr
+      ? doc.context.obj({ Type: PDFName.of('MCR'), Pg: pageRef, MCID: PDFNumber.of(n) })
+      : PDFNumber.of(n)));
+    owner.set(PDFName.of('K'), doc.context.obj([...entries.slice(0, at + 1), ...fresh, ...entries.slice(at + 1)]));
+  }
+
+  /**
+   * QC D-24: settles, before any change, every cell range buildTableFromLayout
+   * would wrap that already sits inside a marked-content sequence carrying an
+   * MCID. Wrapping such a range nests a new MCID inside the old one, so the
+   * text gets two owning structure elements (in a real run: the old one-cell
+   * TD, rehomed to /P, plus the new cell's /Span). In PDF 2.0 content items
+   * are the leaf nodes of the structure tree, which that breaks.
+   *
+   * Per enclosing MCID m:
+   *  - m's sequence holds text of exactly one cell and nothing else: the cell
+   *    REUSES m. Its /ParentTree slot moves to the cell's new leaf and m
+   *    leaves its old owner's /K, so it keeps exactly one owner. An owner
+   *    left with an empty /K is removed from its parent -- only when nothing
+   *    else in the document references it; otherwise the table is declined.
+   *  - m's sequence holds text of several cells, or text outside the cell,
+   *    or the range crosses its boundary, or it is already nested in another
+   *    MCID (or holds one): the table is DECLINED, with the reason. (A
+   *    sequence holding several cells normally reaches this point already
+   *    split by splitMultiCellSequences; one still here could not be split.)
+   *
+   * Request ids are buildTableFromLayout's own `${entryIndex}:${cellIndex}:${rangeIndex}`.
+   */
+  private planEnclosedCellRanges(
+    doc: PDFDocument,
+    pageNumber: number,
+    pageRef: PDFRef,
+    content: string,
+    requests: readonly RangeInsertionRequest[],
+    targetRefByEntry: ReadonlyMap<number, PDFRef>,
+    refIndex: PdfReferenceIndex,
+  ): {
+    declined: Map<number, string>;
+    reuseById: Map<string, number>;
+    ownerEdits: Array<{ ref: PDFRef; remaining: PDFObject[]; remove: boolean }>;
+    pageArray: PDFArray | null;
+  } {
+    const declined = new Map<number, string>();
+    const decline = (entryIndex: number, reason: string): void => {
+      if (!declined.has(entryIndex)) declined.set(entryIndex, reason);
+    };
+    type Enclosed = { id: string; entryIndex: number; cellKey: string; range: { start: number; end: number } };
+
+    const props = pagePropertyMcids(doc, pageNumber);
+    const enclosures = rangeEnclosures(doc, pageNumber, content, requests.map(r => r.range), props);
+    const byMcid = new Map<number, Enclosed[]>();
+    requests.forEach((req, i) => {
+      const enc = enclosures[i];
+      const id = req.id ?? '';
+      const [entryPart, cellPart] = id.split(':');
+      const entryIndex = Number(entryPart);
+      const { mcidsAtStart: atStart, mcidsAtEnd: atEnd } = enc;
+      if (atStart.length === 0 && atEnd.length === 0 && !enc.opensMcidInside && !enc.unresolvedProperty) return;
+      if (enc.unresolvedProperty) {
+        decline(entryIndex, 'a cell sits in marked content whose property list cannot be resolved');
+      } else if (enc.opensMcidInside) {
+        decline(entryIndex, 'a cell\'s text range holds tagged marked content of its own');
+      } else if (atStart.length > 1 || atEnd.length > 1) {
+        decline(entryIndex, 'a cell\'s text is already inside nested tagged marked content');
+      } else if (atStart.length !== 1 || atEnd.length !== 1 || atStart[0] !== atEnd[0]) {
+        decline(entryIndex, 'a cell\'s text crosses the boundary of tagged marked content');
+      } else {
+        const list = byMcid.get(atStart[0]) ?? [];
+        list.push({ id, entryIndex, cellKey: `${entryPart}:${cellPart}`, range: req.range });
+        byMcid.set(atStart[0], list);
+      }
+    });
+    if (byMcid.size === 0) return { declined, reuseById: new Map(), ownerEdits: [], pageArray: null };
+
+    const openings = markedContentOpenings(content)
+      .map(o => ({ offset: o.offset, mcid: effectiveMcid(o.opened, name => props.get(name) ?? null) }))
+      .filter((o): o is { offset: number; mcid: number } => o.mcid !== null);
+    const pageArray = this.resolveParentTreePageArray(doc, pageNumber);
+
+    type Reuse = { mcid: number; owner: PDFRef | null; items: Enclosed[] };
+    const reuses: Reuse[] = [];
+    for (const [m, items] of byMcid) {
+      const entries = [...new Set(items.map(x => x.entryIndex))];
+      if (new Set(items.map(x => x.cellKey)).size > 1) {
+        for (const e of entries) decline(e, `one tagged marked-content sequence (MCID ${m}) holds the text of several cells`);
+        continue;
+      }
+      const entryIndex = items[0].entryIndex;
+      const opened = openings.filter(o => o.mcid === m).length;
+      if (opened !== 1) { decline(entryIndex, `MCID ${m} is opened ${opened} times on the page`); continue; }
+      const span = findMcidContentSpan(content, m);
+      if (!span || items.some(x => x.range.start < span.start || x.range.end > span.end)) {
+        decline(entryIndex, `the marked content of MCID ${m} cannot be located around the cell`);
+        continue;
+      }
+      if (openings.some(o => o.offset >= span.start && o.offset < span.end)) {
+        decline(entryIndex, `the marked content of MCID ${m} already holds tagged marked content of its own`);
+        continue;
+      }
+      if (this.showsTextOutsideRanges(content, span, items.map(x => x.range))) {
+        decline(entryIndex, `the marked content of MCID ${m} also holds text outside the cell`);
+        continue;
+      }
+      // Reusing the MCID gives the cell everything the sequence paints, so
+      // it must paint nothing but the cell's text (no image, path or shading).
+      if (this.paintsOutsideRanges(content, span, items.map(x => x.range))) {
+        decline(entryIndex, `the marked content of MCID ${m} also paints an image or graphics outside the cell's text`);
+        continue;
+      }
+      if (!pageArray || m >= pageArray.size()) { decline(entryIndex, `MCID ${m} has no slot in the page's /ParentTree`); continue; }
+      const slot = pageArray.get(m);
+      if (slot instanceof PDFRef) {
+        if (!this.ownsMcidOnPage(doc, slot, m, pageRef)) {
+          decline(entryIndex, `the /ParentTree owner of MCID ${m} does not hold it in its /K`);
+          continue;
+        }
+        // Also when the owner is the table being replaced: the rebuild
+        // doesn't carry its /ActualText or /Alt over, so that would be lost.
+        const textKey = this.replacementTextKey(doc, slot);
+        if (textKey) {
+          decline(entryIndex, `the element holding MCID ${m} carries /${textKey}, which would be lost or no longer match its content once the cell takes that content`);
+          continue;
+        }
+        reuses.push({ mcid: m, owner: slot, items });
+      } else if (slot === undefined || slot === PDFNull) {
+        reuses.push({ mcid: m, owner: null, items });
+      } else {
+        decline(entryIndex, `MCID ${m}'s /ParentTree slot is not a structure element reference`);
+      }
+    }
+
+    // An owner emptied by the reuse is removed from its parent only when
+    // nothing else references it. A decline here can leave a different owner
+    // no longer emptied, so repeat until nothing new is declined.
+    let ownerEdits: Array<{ ref: PDFRef; remaining: PDFObject[]; remove: boolean }> = [];
+    for (;;) {
+      const active = reuses.filter(r => !declined.has(r.items[0].entryIndex));
+      const targets = new Set(
+        [...targetRefByEntry].filter(([e]) => !declined.has(e)).map(([, ref]) => ref.objectNumber)
+      );
+      const byOwner = new Map<number, { ref: PDFRef; mcids: Set<number>; entries: Set<number> }>();
+      for (const r of active) {
+        if (!r.owner) continue;
+        const o = byOwner.get(r.owner.objectNumber) ?? { ref: r.owner, mcids: new Set<number>(), entries: new Set<number>() };
+        o.mcids.add(r.mcid);
+        o.entries.add(r.items[0].entryIndex);
+        byOwner.set(r.owner.objectNumber, o);
+      }
+      ownerEdits = [];
+      const emptied: Array<{ ref: PDFRef; mcids: Set<number>; entries: Set<number> }> = [];
+      for (const o of byOwner.values()) {
+        const remaining = this.kEntriesWithoutMcids(doc, o.ref, o.mcids, pageRef);
+        const remove = remaining.length === 0 && !targets.has(o.ref.objectNumber);
+        ownerEdits.push({ ref: o.ref, remaining, remove });
+        if (remove) emptied.push(o);
+      }
+      let newlyDeclined = false;
+      if (emptied.length > 0) {
+        const counts = refIndex.countReferences(new Set(emptied.map(o => o.ref.objectNumber)));
+        for (const o of emptied) {
+          const expected = this.parentKidsReferenceCount(doc, o.ref) +
+            [...o.mcids].filter(m => {
+              const s = pageArray?.get(m);
+              return s instanceof PDFRef && s.objectNumber === o.ref.objectNumber;
+            }).length;
+          if ((counts.get(o.ref.objectNumber) ?? 0) > expected) {
+            for (const e of o.entries) {
+              if (!declined.has(e)) newlyDeclined = true;
+              decline(e, `removing the emptied element ${o.ref.objectNumber} would leave other references to it dangling`);
+            }
+          }
+        }
+      }
+      if (!newlyDeclined) break;
+    }
+
+    const reuseById = new Map<string, number>();
+    for (const r of reuses) {
+      if (declined.has(r.items[0].entryIndex)) continue;
+      for (const x of r.items) reuseById.set(x.id, r.mcid);
+    }
+    return { declined, reuseById, ownerEdits, pageArray };
+  }
+
+  /** The entries of an element's /K (a single entry or an array), resolved once. */
+  private kEntries(doc: PDFDocument, dict: PDFDict): PDFObject[] {
+    const kRaw = dict.get(PDFName.of('K'));
+    const resolved = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+    if (resolved instanceof PDFArray) return resolved.asArray();
+    return kRaw === undefined ? [] : [kRaw];
+  }
+
+  /** Whether a /K entry is MCID `mcid` on `pageRef` (bare number on the owner's /Pg, or an MCR). */
+  /**
+   * An element's page: its own /Pg, else the nearest ancestor's via /P
+   * (PDF 32000 14.7.4.2), else the only page of a one-page document, else null.
+   */
+  private effectivePage(doc: PDFDocument, element: PDFDict): PDFRef | null {
+    let node: PDFDict | undefined = element;
+    for (let depth = 0; node && depth < 64; depth++) {
+      const pg = node.get(PDFName.of('Pg'));
+      if (pg instanceof PDFRef) return pg;
+      const parent: PDFObject | undefined = node.get(PDFName.of('P'));
+      const next: PDFObject | undefined = parent instanceof PDFRef ? doc.context.lookup(parent) : undefined;
+      node = next instanceof PDFDict ? next : undefined;
+    }
+    return doc.getPageCount() === 1 ? doc.getPage(0).ref : null;
+  }
+
+  private kEntryIsMcidOnPage(doc: PDFDocument, owner: PDFDict, entry: PDFObject, mcid: number, pageRef: PDFRef): boolean {
+    // An entry without its own /Pg is on the owner's page: its /Pg, else the
+    // nearest ancestor's (PDF 32000 14.7.4.2). No page found = no match
+    // (unless the document has one page), never "any page".
+    const ownerPage = (): PDFRef | null => this.effectivePage(doc, owner);
+    const onPage = (pg: PDFObject | undefined): boolean => {
+      const page = pg instanceof PDFRef ? pg : ownerPage();
+      return page !== null && page.objectNumber === pageRef.objectNumber;
+    };
+    const resolved = entry instanceof PDFRef ? doc.context.lookup(entry) : entry;
+    if (resolved instanceof PDFNumber) return resolved.asNumber() === mcid && onPage(owner.get(PDFName.of('Pg')));
+    if (resolved instanceof PDFDict && resolved.get(PDFName.of('S')) === undefined) {
+      // An MCR with /Stm names content in a Form XObject, not the page's own
+      // content stream: never the page MCID, whatever its number.
+      if (resolved.get(PDFName.of('Stm')) !== undefined) return false;
+      const m = resolved.get(PDFName.of('MCID'));
+      return m instanceof PDFNumber && m.asNumber() === mcid && onPage(resolved.get(PDFName.of('Pg')) ?? owner.get(PDFName.of('Pg')));
+    }
+    return false;
+  }
+
+  /**
+   * The replacement-text key (/ActualText or /Alt) an element carries, or
+   * null. Such text describes the element's whole original content, so it
+   * can't follow part of that content into a cell: a rebuild that would
+   * take content away from it declines instead (QC D-24 review).
+   */
+  private replacementTextKey(doc: PDFDocument, ref: PDFRef): string | null {
+    const dict = doc.context.lookup(ref);
+    if (!(dict instanceof PDFDict)) return null;
+    for (const key of ['ActualText', 'Alt']) if (dict.get(PDFName.of(key)) !== undefined) return key;
+    return null;
+  }
+
+  private ownsMcidOnPage(doc: PDFDocument, ownerRef: PDFRef, mcid: number, pageRef: PDFRef): boolean {
+    const owner = doc.context.lookup(ownerRef);
+    if (!(owner instanceof PDFDict)) return false;
+    return this.kEntries(doc, owner).some(e => this.kEntryIsMcidOnPage(doc, owner, e, mcid, pageRef));
+  }
+
+  /** The owner's /K entries without the given MCIDs on this page. */
+  private kEntriesWithoutMcids(doc: PDFDocument, ownerRef: PDFRef, mcids: ReadonlySet<number>, pageRef: PDFRef): PDFObject[] {
+    const owner = doc.context.lookup(ownerRef);
+    if (!(owner instanceof PDFDict)) return [];
+    return this.kEntries(doc, owner).filter(e => ![...mcids].some(m => this.kEntryIsMcidOnPage(doc, owner, e, m, pageRef)));
+  }
+
+  /**
+   * Applies one owner edit from planEnclosedCellRanges: the owner keeps only
+   * `remaining` in its /K; an emptied owner (`remove`) also leaves its
+   * parent's /K and is neutered (no /P, /S, /K), as
+   * detachDescendantsRecursively neuters a content-free node.
+   */
+  private applyOwnerEdit(doc: PDFDocument, edit: { ref: PDFRef; remaining: PDFObject[]; remove: boolean }): void {
+    const owner = doc.context.lookup(edit.ref);
+    if (!(owner instanceof PDFDict)) return;
+    // `remaining` was planned before any edit ran. An earlier edit may since
+    // have unlinked one of these children (an emptied child owner): keep
+    // only references still in the owner's current /K, so none is restored
+    // (QC D-24 review).
+    const current = new Set(this.kEntries(doc, owner).filter((e): e is PDFRef => e instanceof PDFRef).map(r => r.objectNumber));
+    const remaining = edit.remaining.filter(o => !(o instanceof PDFRef) || current.has(o.objectNumber));
+    if (remaining.length === 0) owner.delete(PDFName.of('K'));
+    else owner.set(PDFName.of('K'), remaining.length === 1 ? remaining[0] : doc.context.obj(remaining));
+    if (edit.remove) {
+      // Unlink from the parent whatever its /K shape (inline array, indirect
+      // array or a single ref), and clear the role only once no parent
+      // reference is left, so nothing points at a non-structure dictionary.
+      const parentRaw = owner.get(PDFName.of('P'));
+      const parent = parentRaw instanceof PDFRef ? doc.context.lookup(parentRaw) : undefined;
+      if (parent instanceof PDFDict) {
+        const kRaw = parent.get(PDFName.of('K'));
+        const kResolved = kRaw instanceof PDFRef ? doc.context.lookup(kRaw) : kRaw;
+        const isOwner = (o: PDFObject): boolean => o instanceof PDFRef && o.objectNumber === edit.ref.objectNumber;
+        if (kResolved instanceof PDFArray) {
+          const kept = kResolved.asArray().filter(o => !isOwner(o));
+          if (kept.length === 0) parent.delete(PDFName.of('K'));
+          else parent.set(PDFName.of('K'), doc.context.obj(kept));
+        } else if (kRaw && isOwner(kRaw)) {
+          parent.delete(PDFName.of('K'));
+        }
+      }
+      if (this.parentKidsReferenceCount(doc, edit.ref) > 0) return;
+      owner.delete(PDFName.of('K'));
+      owner.delete(PDFName.of('P'));
+      owner.delete(PDFName.of('S'));
+    }
+  }
+
+  /** How many times `ref` appears in its own parent's /K. */
+  private parentKidsReferenceCount(doc: PDFDocument, ref: PDFRef): number {
+    const dict = doc.context.lookup(ref);
+    const parentRaw = dict instanceof PDFDict ? dict.get(PDFName.of('P')) : undefined;
+    const parent = parentRaw instanceof PDFRef ? doc.context.lookup(parentRaw) : undefined;
+    if (!(parent instanceof PDFDict)) return 0;
+    return this.kEntries(doc, parent).filter(e => e instanceof PDFRef && e.objectNumber === ref.objectNumber).length;
+  }
+
+  /**
+   * Whether a marked-content sequence's body shows any non-blank text outside
+   * `ranges` (byte ranges inside `span`). Marked-content operators in the
+   * remainder are dropped first so text in a nested non-MCID sequence (e.g.
+   * an /ActualText span) still counts.
+   */
+  /** The parts of `span` outside `ranges`, joined by newlines. */
+  private contentOutsideRanges(content: string, span: { start: number; end: number }, ranges: ReadonlyArray<{ start: number; end: number }>): string {
+    const pieces: string[] = [];
+    let cursor = span.start;
+    for (const r of [...ranges].sort((a, b) => a.start - b.start)) {
+      if (r.start > cursor) pieces.push(content.slice(cursor, r.start));
+      cursor = Math.max(cursor, r.end);
+    }
+    if (span.end > cursor) pieces.push(content.slice(cursor, span.end));
+    return pieces.join('\n');
+  }
+
+  /**
+   * Whether a marked-content sequence paints anything other than text
+   * outside `ranges`: an XObject (Do), an inline image (BI), a shading (sh)
+   * or a stroked/filled path. Clipping (W n) paints nothing.
+   */
+  private paintsOutsideRanges(content: string, span: { start: number; end: number }, ranges: ReadonlyArray<{ start: number; end: number }>): boolean {
+    const PAINT = new Set(['Do', 'BI', 'sh', 'S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
+    for (const tk of tokenize(this.contentOutsideRanges(content, span, ranges))) {
+      if (tk.t === 'op' && PAINT.has(tk.v)) return true;
+    }
+    return false;
+  }
+
+  private showsTextOutsideRanges(content: string, span: { start: number; end: number }, ranges: ReadonlyArray<{ start: number; end: number }>): boolean {
+    const outside = this.contentOutsideRanges(content, span, ranges);
+    // Every text-show operator (Tj, TJ, ' and ") counts, from the same
+    // tokenizer the splitter uses; only byte-32 spaces are blank.
+    let operands: Array<{ t: string; v: string }> = [];
+    for (const tk of tokenize(outside)) {
+      if (tk.t !== 'op') { operands.push(tk); continue; }
+      if (tk.v === 'Tj' || tk.v === 'TJ' || tk.v === "'" || tk.v === '"') {
+        const strings = operands.filter(o => o.t === 's' || o.t === 'h').map(o => o.v);
+        if (strings.some(v => decodePdfStringLiteralBytes(v).some(b => b.byte !== 32))) return true;
+      }
+      operands = [];
+    }
+    return false;
   }
 
   /**

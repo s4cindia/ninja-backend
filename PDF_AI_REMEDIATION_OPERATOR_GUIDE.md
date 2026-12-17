@@ -390,6 +390,24 @@ Opens from the Issues panel's own **Apply Failure Report** button (next to the F
 
 Click a group to expand it and see the plain-English explanation, the exact raw failure reason, and the list of affected issue IDs. A **Copy report** button copies the whole thing as text (e.g. to paste into a support ticket). "Nothing has permanently failed on this job" shows when there's nothing to report.
 
+### 5.8.1 — Table rebuilds left for manual tagging
+
+When Ninja rebuilds a table from its layout (MATTERHORN-15-001), it declines a table it can't rebuild safely instead of guessing. The table's page is left as it was, and the suggestion shows as not applicable with a reason starting **"Table rebuild declined (manual):"**. It isn't a failed fix: it isn't retried and doesn't count against progress. Tag that table's rows and cells by hand in Acrobat Pro (Step 11). The reasons are:
+
+- **A cell's text isn't located in the content stream**, so the cell would be built empty while its text stayed outside the table. Ninja builds a table only when every cell with text has some of it located.
+- **The cell text is already inside tagged marked content Ninja can't reuse or split.** Examples: the text is inside two nested sequences; it crosses a sequence boundary; one text operator holds two cells' text; the sequence is opened more than once; its property list can't be resolved; or the sequence also paints an image or graphics, which the cell would take over too. Wrapping it again would nest one MCID inside another, so the text would have two owners.
+- **The element that owns the text carries /ActualText or /Alt.** That text describes the element's whole original content, so it would no longer match once a cell takes part of it. If the owner is the table being replaced, the text would be lost.
+- **Removing the element emptied by the rebuild would leave other references to it dangling**, or **text outside the cells belongs to a table element the rebuild replaces**, so that text would be left without an owner. When that element is another table in the same run, both tables are declined.
+- **The table's parent element doesn't list it among its children**, so the rebuilt table has nowhere to go in the structure tree.
+- **The page's marked content is out of step with its /ParentTree**: the content already uses an MCID at or past the page's next free slot, so new MCIDs can't be added safely.
+
+A table that **is** rebuilt can still leave some of its text outside the cells: runs the matcher couldn't place (often symbols, units or special glyphs). Those runs stay with their original element, and the suggestion shows as **Manual Review Required**, listing each run's page, row, column and a short sample. Move each run into its cell in Acrobat Pro.
+
+Two audit checks support this:
+
+- **`MARKED-CONTENT-NESTED-MCID`** (serious, one issue per page): marked-content sequences carrying an MCID that sit inside another MCID sequence.
+- **`TABLE-TEXT-OUTSIDE-CELLS`** (moderate, one issue per table): text inside a table's area that belongs to a structure element outside the table. Captions, the table's title, Artifacts and running heads are excluded. If the outside text is the rest of a sentence, the table's area may have absorbed body text, so check the table's extent.
+
 ### 5.9 — The PAC Report modal
 
 Opened from the **PAC Report** toolbar button. Title: "Matterhorn Protocol 1.1 Compliance Report." Up to three tabs:

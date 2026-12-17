@@ -75,6 +75,23 @@ describe('PdfAiAnalysisController.keepShortAlt', () => {
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }));
   });
 
+  it('refuses to close a table rebuild\'s pending review (QC D-24): keep-short-alt is for alt text only', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      jobId: 'job-1',
+      issueId: 'issue-1',
+      status: 'applied',
+      suggestionType: 'table-from-layout-fix',
+      requiresManualReview: true,
+      manualReviewCompletedAt: null,
+    } as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.keepShortAlt(makeReq(), res, next);
+
+    expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+  });
+
   it('declines when the row does not require manual review', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
       jobId: 'job-1',
