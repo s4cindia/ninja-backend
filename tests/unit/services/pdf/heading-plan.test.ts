@@ -595,27 +595,52 @@ describe("buildHeadingPlan: (b) the publisher's outline -- chapter-tier depth se
     expect(plannedLevel(plan, { page: 1, text: 'Front Matter Title', fontSize: 20 })).toEqual({ kind: 'opener', level: CHAPTER_LEVEL });
   });
 
-  it('falls through to the next opener source when depth 0 fails and no deeper depth looks like a chapter tier either', () => {
-    // Only 2 depth-1 entries: below MIN_CHAPTER_TIER_ENTRIES, so depth 1 fails too.
-    const outlineTop = frontMatterTitles.map((title, i) => ({ title, page: frontMatterPages[i] }));
-    const spareDepth1: OutlineTreeEntry[] = [
+  it("falls back to today's unguarded depth-0 result when neither depth 0 nor any deeper depth passes the chapter-tier test, rather than discarding the outline source entirely", () => {
+    // Depth 0: 3 bookmarks, all in the first 10% of a 200-page book --
+    // looksLikeChapterTier fails it (edge-clustered, and too close together
+    // to be real chapters). Each still has its own heading-sized body text,
+    // so plain openersFromOutline (no guard at all, today's behaviour) can
+    // match all 3 of them. Only 2 depth-1 entries: below
+    // MIN_CHAPTER_TIER_ENTRIES, so depth 1 fails too -- there is no tier
+    // anywhere in the tree the guard is willing to use instead.
+    const depth0Titles = ['Alpha', 'Beta', 'Gamma'];
+    const depth0Pages = [1, 2, 3];
+    const outlineTop = depth0Titles.map((title, i) => ({ title, page: depth0Pages[i] }));
+    const outlineEntries: OutlineTreeEntry[] = [
+      ...depth0Titles.map((title, i) => ({ page: depth0Pages[i], depth: 0, key: headingKey(title), y: null })),
       { page: 50, depth: 1, key: headingKey('Only Chapter A'), y: null },
       { page: 100, depth: 1, key: headingKey('Only Chapter B'), y: null },
     ];
-    const outlineEntries = [
-      ...frontMatterTitles.map((title, i) => ({ page: frontMatterPages[i], depth: 0, key: headingKey(title), y: null })),
-      ...spareDepth1,
-    ];
-    const taggedHeadings: TaggedHeading[] = [
-      { page: 50, text: 'Only Chapter A', fontSize: 24, level: 1 },
-      { page: 100, text: 'Only Chapter B', fontSize: 24, level: 1 },
-      { page: 150, text: 'Only Chapter C', fontSize: 24, level: 1 },
-    ];
-    const blocks: TextBlock[] = taggedHeadings.map((h) => ({ page: h.page, text: h.text, size: h.fontSize }));
-    const plan = buildHeadingPlan(input({ blocks, taggedHeadings, outlineTop, outlineEntries, pageCount: PAGE_COUNT }));
+    const blocks: TextBlock[] = depth0Titles.map((title, i) => ({ page: depth0Pages[i], text: title, size: 20 }));
+    const plan = buildHeadingPlan(input({ blocks, outlineTop, outlineEntries, pageCount: PAGE_COUNT }));
+    const unguarded = buildHeadingPlan(input({ blocks, outlineTop }));
 
-    expect(plan.source).toBe('tagged-h1');
+    expect(plan.source).toBe('outline');
     expect(plan.chapterTierDepth).toBe(0);
+    // Byte-identical to what openersFromOutline alone (no tree, no guard at all) would give.
+    expect(plan.openers).toEqual(unguarded.openers);
+    expect(plan.openers).toHaveLength(3);
+  });
+
+  it('still lets the plausibility checks fire on a bad result reached by that fallback -- the guard not stepping in here is not the same as nothing catching it', () => {
+    const depth0Titles = ['Alpha', 'Beta', 'Gamma'];
+    const depth0Pages = [1, 2, 3];
+    const outlineTop = depth0Titles.map((title, i) => ({ title, page: depth0Pages[i] }));
+    const outlineEntries: OutlineTreeEntry[] = [
+      ...depth0Titles.map((title, i) => ({ page: depth0Pages[i], depth: 0, key: headingKey(title), y: null })),
+      { page: 50, depth: 1, key: headingKey('Only Chapter A'), y: null },
+      { page: 100, depth: 1, key: headingKey('Only Chapter B'), y: null },
+    ];
+    const blocks: TextBlock[] = depth0Titles.map((title, i) => ({ page: depth0Pages[i], text: title, size: 20 }));
+    const plan = buildHeadingPlan(input({ blocks, outlineTop, outlineEntries, pageCount: PAGE_COUNT }));
+    expect(plan.source).toBe('outline'); // sanity: this is the same fallback path as above
+
+    // A document that actually tagged 300 headings across these 3 openers
+    // -- the fallback result itself doesn't carry that, but the plausibility
+    // check applied against it at audit/reapply time still catches it.
+    const result = evaluateHeadingPlanPlausibility(plan, new Map([[2, 300]]), plan.openers.length);
+    expect(result.headingVolume.fires).toBe(true);
+    expect(result.anyFired).toBe(true);
   });
 });
 

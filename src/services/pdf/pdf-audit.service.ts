@@ -2051,8 +2051,9 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // peekHeadingPlan, never getHeadingPlan: an audit pass must not take
         // on a full parse-and-build's cost just to feed
         // PdfHeadingPlanPlausibilityValidator -- see that validator's own
-        // header comment.
-        const headingPlan = await peekHeadingPlan(jobId).catch(() => null);
+        // header comment. peekHeadingPlan already catches internally and
+        // never rejects, so no .catch() needed here.
+        const headingPlan = await peekHeadingPlan(jobId);
         const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress, altTextDetectOnly, headingPlan);
         logger.info(`[PdfAudit] Validation complete`);
 

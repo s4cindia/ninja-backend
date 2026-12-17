@@ -384,14 +384,20 @@ export interface ReapplyHeadingPlanResult {
   sourceLifted: number;
   backstopLifted: number;
   promoted: number;
-  /** Both plausibility checks (heading-plan.ts), evaluated against the
-   *  actual heading counts right after applyHeadingPlan -- before this
-   *  round's own heading-tag promotions land, so a handful of counts can be
-   *  slightly stale; promotions are typically single digits and never
-   *  enough to flip either check's own, much larger thresholds. Null when
-   *  there's no plan to evaluate (plan was null) or the re-parse for
-   *  promotion failed. Neither check changes anything this function does --
-   *  see evaluateHeadingPlanPlausibility's own doc comment. */
+  /** Both plausibility checks (heading-plan.ts), evaluated against heading
+   *  counts read from freshParsed -- the parse taken once, right after
+   *  applyHeadingPlan, from the pdf-lib doc's state at that point. The code
+   *  below reads freshParsed again further down, AFTER this round's own
+   *  heading-tag-promotion loop runs, but that loop mutates `doc` directly
+   *  (pdfStructureWriterService.fixHeadingPromoteFix), never freshParsed's
+   *  own already-parsed struct tree -- so despite sitting later in program
+   *  order, this still reflects counts from BEFORE this round's promotions
+   *  land. A handful of counts can be slightly stale as a result, but
+   *  promotions are typically single digits and never enough to flip
+   *  either check's own, much larger thresholds. Null when there's no plan
+   *  to evaluate (plan was null) or the re-parse for promotion failed.
+   *  Neither check changes anything this function does -- see
+   *  evaluateHeadingPlanPlausibility's own doc comment. */
   plausibility: HeadingPlanPlausibilityResult | null;
 }
 

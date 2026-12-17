@@ -701,6 +701,14 @@ function matchOutlineTierToBody(input: PlanInput, entries: Array<{ page: number;
  * the ones that themselves resolve to visible heading text on their page --
  * a bookmark-only entry ("Title Page", "Copyright Page") never becomes a
  * heading.
+ *
+ * When NEITHER depth 0 nor any deeper depth passes the chapter-tier test,
+ * this falls back to today's unguarded openersFromOutline(input) result at
+ * depth 0, byte-identical to main -- the guard only ever changes behaviour
+ * when a deeper tier clearly passes. A bad result reached this way is what
+ * the plausibility checks (checkDepthOverflow/checkHeadingVolume) are for:
+ * they flag it for manual review without this function silently discarding
+ * the outline source and falling through to a different one instead.
  */
 function resolveOutlineOpeners(input: PlanInput): { result: OpenerResult; depth: number } | null {
   const tree = input.outlineEntries;
@@ -734,7 +742,8 @@ function resolveOutlineOpeners(input: PlanInput): { result: OpenerResult; depth:
       : chapterOpeners;
     return { result, depth };
   }
-  return null;
+  const found = openersFromOutline(input);
+  return found ? { result: found, depth: 0 } : null;
 }
 
 /** (c) The source's own H1s; a label heading hands the opener role to the heading after it. */
