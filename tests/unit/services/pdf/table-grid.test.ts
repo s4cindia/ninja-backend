@@ -393,6 +393,36 @@ describe('mergeCollinearRules (pure)', () => {
     ]);
     expect(input).toEqual(copy);
   });
+
+  it('joins every rule a bridging piece touches, even when the bridge sorts last', () => {
+    // The bridge sits 0.5 pt lower, so it sorts after both side pieces.
+    expect(mergeCollinearRules([
+      { y: 700.5, x0: 45, x1: 245 },
+      { y: 700.5, x0: 355, x1: 555 },
+      { y: 701, x0: 245, x1: 355 },
+    ])).toEqual([{ y: 700.5, x0: 45, x1: 555 }]);
+  });
+
+  it('keeps joining while the grown rule reaches another piece', () => {
+    expect(mergeCollinearRules([
+      { y: 100, x0: 0, x1: 100 },
+      { y: 100, x0: 200, x1: 300 },
+      { y: 100, x0: 400, x1: 500 },
+      { y: 100.5, x0: 100, x1: 200 },
+      { y: 100.6, x0: 300, x1: 400 },
+    ])).toEqual([{ y: 100, x0: 0, x1: 500 }]);
+  });
+
+  it('does not let a chain of offset pieces drift the y test', () => {
+    // The bridge (y 1.8) touches only the rule at 0.9; the rule at 0 is 1.8 pt
+    // from the bridge, so it stays separate even though the merged rule's y
+    // becomes 0.9.
+    expect(mergeCollinearRules([
+      { y: 0, x0: 0, x1: 10 },
+      { y: 0.9, x0: 100, x1: 110 },
+      { y: 1.8, x0: 5, x1: 105 },
+    ])).toEqual([{ y: 0, x0: 0, x1: 10 }, { y: 0.9, x0: 5, x1: 110 }]);
+  });
 });
 
 describe('hasFullWidthRuleInBbox (pure)', () => {
@@ -414,6 +444,16 @@ describe('hasFullWidthRuleInBbox (pure)', () => {
 
   it('does not count a full-width rule outside the bbox', () => {
     expect(hasFullWidthRuleInBbox(geom([[45, 600, 555, 601]]), bbox)).toBe(false);
+  });
+
+  it('counts a full-width rule drawn as two pieces and a bridge that sorts last', () => {
+    expect(hasFullWidthRuleInBbox(geom([[45, 700, 245, 701], [355, 700, 555, 701], [245, 700.5, 355, 701.5]]), bbox)).toBe(true);
+  });
+
+  it('measures only the part of a rule inside the bbox width', () => {
+    expect(hasFullWidthRuleInBbox(geom([[0, 714, 1000, 715]]), bbox)).toBe(true); // wider than the table, covers it
+    expect(hasFullWidthRuleInBbox(geom([[500, 714, 1000, 715]]), bbox)).toBe(false); // 500 long, only 60 inside
+    expect(hasFullWidthRuleInBbox(geom([], [[-300, 707, 140, 712]]), bbox)).toBe(false); // band: 440 long, 100 inside
   });
 
   it('counts a rule whose midline is within 2 pt of the bbox edge, but not one just past it', () => {
