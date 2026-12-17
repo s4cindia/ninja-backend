@@ -17,7 +17,7 @@
 
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';
-import { collectHeadingStyleData } from '../heading-style-classifier';
+import { structureAnalyzerService } from '../structure-analyzer.service';
 import { evaluateHeadingPlanPlausibility, type HeadingPlan } from '../heading-plan';
 import { logger } from '../../../lib/logger';
 
@@ -30,9 +30,19 @@ class PdfHeadingPlanPlausibilityValidator {
   async validate(parsedPdf: ParsedPDF, plan: HeadingPlan | null): Promise<HeadingPlanPlausibilityValidationResult> {
     if (!plan) return { issues: [], metadata: { fired: false } };
 
-    const { existingHeadings } = await collectHeadingStyleData(parsedPdf);
+    // getHeadingsOnly's own structure-tree walk, not collectHeadingStyleData:
+    // confirmed on a real corpus title (QC regression tooling, 2026-12-17)
+    // that collectHeadingStyleData's pdfjs-struct-tree walk can find only a
+    // handful of /P candidates and zero existing headings on a document
+    // getHeadingsOnly correctly reads over two thousand headings from --
+    // collectHeadingStyleData is tuned for style-CANDIDATE collection
+    // (bbox/font-map-dependent), not a reliable whole-document heading
+    // census, and silently returning empty counts would make both
+    // plausibility checks below never fire regardless of how implausible
+    // the real structure is.
+    const { headings } = await structureAnalyzerService.getHeadingsOnly(parsedPdf);
     const levelCounts = new Map<number, number>();
-    for (const h of existingHeadings) levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+    for (const h of headings) levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
 
     const result = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
     if (!result.anyFired) return { issues: [], metadata: { fired: false } };

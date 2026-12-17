@@ -3,11 +3,11 @@ import type { HeadingPlan } from '../../../../src/services/pdf/heading-plan';
 import { CHAPTER_LEVEL } from '../../../../src/services/pdf/heading-plan';
 import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 
-vi.mock('../../../../src/services/pdf/heading-style-classifier', () => ({
-  collectHeadingStyleData: vi.fn(),
+vi.mock('../../../../src/services/pdf/structure-analyzer.service', () => ({
+  structureAnalyzerService: { getHeadingsOnly: vi.fn() },
 }));
 
-import { collectHeadingStyleData } from '../../../../src/services/pdf/heading-style-classifier';
+import { structureAnalyzerService } from '../../../../src/services/pdf/structure-analyzer.service';
 import { pdfHeadingPlanPlausibilityValidator } from '../../../../src/services/pdf/validators/pdf-heading-plan-plausibility.validator';
 
 function fakePlan(over: Partial<HeadingPlan> = {}): HeadingPlan {
@@ -26,13 +26,14 @@ function fakePlan(over: Partial<HeadingPlan> = {}): HeadingPlan {
 }
 
 function withExistingHeadings(levels: number[]): void {
-  vi.mocked(collectHeadingStyleData).mockResolvedValue({
-    allCandidates: [],
-    totalCandidateCount: 0,
-    existingHeadingFontSizes: [],
-    existingHeadings: levels.map((level) => ({ pageNumber: 1, level, fontSize: 10, text: 'x' }) as never),
-    bodyMedianFontSize: 10,
-  });
+  vi.mocked(structureAnalyzerService.getHeadingsOnly).mockResolvedValue({
+    headings: levels.map((level) => ({ id: 'x', level, text: 'x', pageNumber: 1 }) as never),
+    hasProperHierarchy: true,
+    hasH1: true,
+    multipleH1: false,
+    skippedLevels: [],
+    issues: [],
+  } as never);
 }
 
 const fakeParsedPdf = {} as ParsedPDF;
@@ -83,5 +84,39 @@ describe('PdfHeadingPlanPlausibilityValidator', () => {
     expect(result.metadata.fired).toBe(true);
     expect(result.issues[0].code).toBe('HEADING-PLAN-IMPLAUSIBLE');
     expect(result.issues[0].message).toContain('headings per chapter opener');
+  });
+
+  it('still fires on a large, deep real-document-shaped census -- getHeadingsOnly, not collectHeadingStyleData, must be what feeds the counts', async () => {
+    // Shape confirmed on a real corpus title (QC regression tooling,
+    // 2026-12-17): thousands of real headings down to H4, 45 chapter
+    // openers, an outline only one level deeper than the chapter tier
+    // (maxAllowedLevel = chapterLevel + 1 = 2) -- collectHeadingStyleData's
+    // struct-tree walk found zero existing headings on that real document,
+    // which would have made this never fire no matter how deep the real
+    // structure actually went.
+    const levels = [
+      ...Array.from({ length: 143 }, () => 1),
+      ...Array.from({ length: 282 }, () => 2),
+      ...Array.from({ length: 471 }, () => 3),
+      ...Array.from({ length: 1211 }, () => 4),
+    ];
+    withExistingHeadings(levels);
+    const plan = fakePlan({
+      chapterTierDepth: 1,
+      openers: Array.from({ length: 45 }, (_, i) => ({ page: i + 1, key: `opener${i}` })),
+      outlineEntries: [
+        { page: 1, depth: 1, key: 'a', y: 0 },
+        { page: 2, depth: 2, key: 'b', y: 0 },
+      ],
+    });
+
+    const result = await pdfHeadingPlanPlausibilityValidator.validate(fakeParsedPdf, plan);
+    expect(result.metadata.fired).toBe(true);
+    expect(result.issues[0].code).toBe('HEADING-PLAN-IMPLAUSIBLE');
+    // headingsPerOpener here (2107/45 ~= 46.8) stays under the volume
+    // threshold -- depth overflow alone is what should fire this case,
+    // same as the real document's own split between the two checks.
+    expect(result.issues[0].message).toContain('H4');
+    expect(result.issues[0].message).not.toContain('headings per chapter opener');
   });
 });

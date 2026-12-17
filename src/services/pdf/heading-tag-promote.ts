@@ -49,6 +49,7 @@ import { pageFontTraits } from './pdf-font-traits';
 import { applyHeadingPlan, rebuildOutlineFromHeadings, fontForMcid } from './heading-plan-writer';
 import { evaluateHeadingPlanPlausibility, type HeadingPlan, type HeadingPlanPlausibilityResult } from './heading-plan';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
+import { structureAnalyzerService } from './structure-analyzer.service';
 import type { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 
@@ -454,9 +455,16 @@ export async function reapplyHeadingPlanAndPromotions(
       }
 
       if (plan) {
-        const { existingHeadings } = await collectHeadingStyleData(freshParsed);
+        // getHeadingsOnly's own structure-tree walk, not collectHeadingStyleData
+        // -- see pdf-heading-plan-plausibility.validator.ts's own comment on
+        // this same switch: collectHeadingStyleData's pdfjs-struct-tree walk
+        // found zero existing headings on a real corpus title getHeadingsOnly
+        // correctly read over two thousand from, which would make both
+        // plausibility checks below never fire no matter how implausible the
+        // real structure actually is.
+        const { headings } = await structureAnalyzerService.getHeadingsOnly(freshParsed);
         const levelCounts = new Map<number, number>();
-        for (const h of existingHeadings) levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+        for (const h of headings) levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
         plausibility = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
       }
     } finally {
