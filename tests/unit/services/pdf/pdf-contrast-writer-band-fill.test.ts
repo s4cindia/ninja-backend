@@ -242,6 +242,29 @@ describe('fillColorStateOpsAt', () => {
   });
 });
 
+describe('restoring sc/scn set in a space g/rg/k selected implicitly', () => {
+  // `0.5 sc` after `0.8 g` is grey 0.5 in DeviceGray. After a fix written
+  // in rg, a bare `0.5 sc` restore would run in DeviceRGB.
+  const c = '0.8 g BT 0.5 sc (a) Tj 20 0 Td (b) Tj ET';
+
+  it('restores the colour space with the colour', () => {
+    expect(fillColorStateOpsAt(c, c.indexOf('(b)'))).toBe('/DeviceGray cs 0.5 sc');
+  });
+
+  it('the splice guard compares the resolved colour, so a bare sc restore after rg is rejected', () => {
+    const a = c.indexOf('(a)');
+    const bare = c.replace('0.5 sc (a) Tj', '1 1 1 rg (a) Tj\n0.5 sc\n');
+    expect(fillColorsUnchangedOutside(c, bare, c.indexOf('0.5 sc'), a + 6)).toEqual({ ok: false, changed: 1 });
+    const complete = c.replace('0.5 sc (a) Tj', '1 1 1 rg (a) Tj\n/DeviceGray cs 0.5 sc\n');
+    expect(fillColorsUnchangedOutside(c, complete, c.indexOf('0.5 sc'), a + 6)).toEqual({ ok: true });
+  });
+
+  it('keys an unresolved colour by its space and components, not the operator text', () => {
+    const keys = fillColorKeysAtPaintOps('/CS0 cs 0.5 scn (a) Tj /CS1 cs 0.5 scn (b) Tj');
+    expect(keys[0].key).not.toBe(keys[1].key);
+  });
+});
+
 describe('fillColorsUnchangedOutside (splice guard)', () => {
   const before = 'BT 0 0 0 0 k (a) Tj (b) Tj ET';
 

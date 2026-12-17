@@ -241,16 +241,22 @@ export function solidBackgroundFromOperatorList(
           }
           break;
         }
+        // Once any part of this path makes the background under the text
+        // unknown, it stays unknown: B/b paint the stroke over the fill, so
+        // the fill colour is not what is under a stroke that covers the text.
+        let strokeCoversCore = false;
         if (isStroke) {
           const scale = Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]));
           const half = (lineWidth * scale) / 2;
-          if (lineWidth * scale > 1 && subpaths.some((s) => overlaps([s.box[0] - half, s.box[1] - half, s.box[2] + half, s.box[3] + half], core))) bg = null;
+          strokeCoversCore = lineWidth * scale > 1
+            && subpaths.some((s) => overlaps([s.box[0] - half, s.box[1] - half, s.box[2] + half, s.box[3] + half], core));
+          if (strokeCoversCore) bg = null;
         }
         if (isFill) {
           const touching = subpaths.filter((s) => overlaps(s.box, core));
           if (touching.length === 0) break;
           const rgb = fill ? hexToUnit(fill) : null;
-          bg = !clipped && touching.length === 1 && touching[0].isRect && contains(touching[0].box, core) && rgb ? rgb : null;
+          bg = !strokeCoversCore && !clipped && touching.length === 1 && touching[0].isRect && contains(touching[0].box, core) && rgb ? rgb : null;
           fromFill = true;
         }
         break;

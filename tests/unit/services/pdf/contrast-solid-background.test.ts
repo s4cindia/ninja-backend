@@ -48,6 +48,19 @@ describe('solidBackgroundFromOperatorList: the fill must be a rectangle', () => 
   });
 });
 
+describe('solidBackgroundFromOperatorList: filled and stroked paths', () => {
+  it('stays unknown when the stroke of a fill-and-stroke path (B) covers the text', async () => {
+    // A white 60 pt stroke painted over the grey fill's edge, across the text.
+    expect(solidBackgroundFromOperatorList(await opsFor('0.5 g 1 G 60 w 0 0 100 100 re B'), CORE)).toBeNull();
+  });
+
+  it('still finds the fill when the stroke of a B path is thin or away from the text', async () => {
+    const bg = solidBackgroundFromOperatorList(await opsFor('0.5 g 0 G 0.5 w 0 0 100 100 re B'), CORE);
+    expect(bg?.fromFill).toBe(true);
+    expect(bg!.rgb[0]).toBeCloseTo(0.5, 1);
+  });
+});
+
 describe('solidBackgroundFromOperatorList: clipping', () => {
   it('is unknown when a clip that does not contain the text is active over the fill', async () => {
     expect(solidBackgroundFromOperatorList(await opsFor('q 0 0 10 10 re W n 0.5 g 0 0 100 100 re f Q'), CORE)).toBeNull();

@@ -1215,7 +1215,17 @@ interface FillColorState {
   colorOp: string | null;
   /** Name of the colour space `csOp` selects (without the leading '/'). */
   csName: string | null;
+  /**
+   * The colour space in effect, whether selected by `cs` (its name) or
+   * implicitly by g/rg/k (DeviceGray/DeviceRGB/DeviceCMYK); DeviceGray
+   * before anything sets one. An sc/scn after g/rg/k has no `cs` of its own
+   * and is interpreted in this space.
+   */
+  space: string;
 }
+
+const DEVICE_SPACE_KIND: Record<string, DeviceColorKind> = { DeviceGray: 'gray', DeviceRGB: 'rgb', DeviceCMYK: 'cmyk' };
+const DEVICE_SPACE_OF_OP: Record<string, string> = { g: 'DeviceGray', rg: 'DeviceRGB', k: 'DeviceCMYK' };
 
 const PAINT_OPS = new Set(['Tj', 'TJ', "'", '"', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'Do']);
 
@@ -1230,7 +1240,7 @@ function walkFillColorState(
   onPaint?: (op: { start: number; end: number }, state: FillColorState) => void
 ): FillColorState {
   const tokens = tokenizeContent(content);
-  let state: FillColorState = { csOp: null, colorOp: null, csName: null };
+  let state: FillColorState = { csOp: null, colorOp: null, csName: null, space: 'DeviceGray' };
   const stack: FillColorState[] = [];
   let pendingStart: number | null = null;
   let lastOperand: Token | null = null;
@@ -1248,10 +1258,11 @@ function walkFillColorState(
       state = stack.pop() ?? state;
     } else if (tk.v === 'cs') {
       // Selecting a colour space also resets the colour to that space's initial value.
-      state = { csOp: opText, colorOp: null, csName: lastOperand?.t === 'name' ? lastOperand.v.slice(1) : null };
+      const csName = lastOperand?.t === 'name' ? lastOperand.v.slice(1) : null;
+      state = { csOp: opText, colorOp: null, csName, space: csName ?? '?' };
     } else if (tk.v === 'g' || tk.v === 'rg' || tk.v === 'k') {
       // These set the colour space (DeviceGray/RGB/CMYK) as well as the colour.
-      state = { csOp: null, colorOp: opText, csName: null };
+      state = { csOp: null, colorOp: opText, csName: null, space: DEVICE_SPACE_OF_OP[tk.v] };
     } else if (tk.v === 'sc' || tk.v === 'scn') {
       state = { ...state, colorOp: opText };
     } else if (PAINT_OPS.has(tk.v) && onPaint) {
@@ -1279,7 +1290,12 @@ function walkFillColorState(
  */
 export function fillColorStateOpsAt(content: string, beforePos: number): string {
   const state = walkFillColorState(content, beforePos);
-  const parts = [state.csOp, state.colorOp].filter((p): p is string => p !== null);
+  // An sc/scn with no `cs` of its own is interpreted in the space g/rg/k
+  // selected implicitly; a fix written in another space changes that, so
+  // the restore names the space explicitly.
+  const scOnly = state.csOp === null && state.colorOp !== null && /\bscn?$/.test(state.colorOp);
+  const csOp = scOnly ? `/${state.space} cs` : state.csOp;
+  const parts = [csOp, state.colorOp].filter((p): p is string => p !== null);
   return parts.length > 0 ? parts.join(' ') : '0 g';
 }
 
@@ -1367,8 +1383,9 @@ export function fillColorOpKindAt(content: string, beforePos: number): string | 
 /**
  * The effective fill colour at every paint operator (text show, path fill,
  * XObject) of `content`, in stream order, as a comparable key: the resolved
- * RGB when the colour can be resolved (device spaces directly, sc/scn through
- * `resolveColorSpace`), else the verbatim colour-state text. Colour-op
+ * RGB when the colour can be resolved (device spaces directly, including
+ * sc/scn in a space g/rg/k selected implicitly; other sc/scn through
+ * `resolveColorSpace`), else the colour space plus its components. Colour-op
  * insertions and replacements never add or remove paint operators, so two
  * versions of one stream can be compared index by index.
  */
@@ -1379,21 +1396,28 @@ export function fillColorKeysAtPaintOps(
   const out: Array<{ start: number; key: string }> = [];
   const keyOf = (state: FillColorState): string => {
     let rgb: [number, number, number] | null = null;
-    if (!state.csOp && !state.colorOp) {
-      rgb = [0, 0, 0];
-    } else if (state.colorOp) {
+    const deviceKind = DEVICE_SPACE_KIND[state.space];
+    let components = 'initial';
+    if (!state.colorOp) {
+      // A colour space's initial colour: black in every device space.
+      if (deviceKind) rgb = [0, 0, 0];
+    } else {
       const parts = state.colorOp.split(' ');
       const op = parts[parts.length - 1];
+      components = parts.slice(0, -1).join(' ');
       const nums = parts.slice(0, -1).map(Number);
       if (!nums.some((n) => Number.isNaN(n))) {
         if (op === 'g') rgb = deviceComponentsToRgb('gray', nums);
         else if (op === 'rg') rgb = deviceComponentsToRgb('rgb', nums);
         else if (op === 'k') rgb = deviceComponentsToRgb('cmyk', nums);
-        else if ((op === 'sc' || op === 'scn') && state.csName && resolveColorSpace) rgb = resolveColorSpace(state.csName, nums);
+        else if (deviceKind) rgb = deviceComponentsToRgb(deviceKind, nums);
+        else if (state.csName && resolveColorSpace) rgb = resolveColorSpace(state.csName, nums);
       }
     }
     if (rgb) return `rgb:${rgb.map((v) => v.toFixed(3)).join(',')}`;
-    return `ops:${[state.csOp, state.colorOp].filter(Boolean).join(' ')}`;
+    // Unresolved: the colour space plus the components, never the operator
+    // text alone -- the same `0.5 sc` means different colours in different spaces.
+    return `space:${state.space}|${components}`;
   };
   walkFillColorState(content, Infinity, (op, state) => out.push({ start: op.start, key: keyOf(state) }));
   return out;
