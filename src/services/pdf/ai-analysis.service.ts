@@ -3258,9 +3258,12 @@ class AiAnalysisService {
       logger.info(`[AiAnalysis] No issues found for job ${jobId}`);
       // Nothing currently exists for this job, so every stored suggestion is
       // stale (see the post-loop pruning comment below for why this matters
-      // at all) -- best-effort/non-fatal, matching the aiAnalysisStats save
-      // pattern later in this function.
-      await prisma.aiAnalysis.deleteMany({ where: { jobId } }).catch((err) => {
+      // at all) -- except a pending table review: an empty audit doesn't
+      // mean a reviewer placed the leftover text (the outside-cells check
+      // skips some of it), so it is kept, as in the post-loop prune.
+      // Best-effort/non-fatal, matching the aiAnalysisStats save pattern
+      // later in this function.
+      await prisma.aiAnalysis.deleteMany({ where: staleSuggestionPruneWhere(jobId, currentIssueIds) }).catch((err) => {
         logger.warn(`[AiAnalysis] Failed to prune stale suggestions for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       });
       return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode };
