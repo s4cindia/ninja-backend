@@ -156,7 +156,7 @@ describe('contrast writer: several runs on a band fill, colour set once at the t
 });
 
 describe('contrast writer: flagged text that already passes on a solid fill', () => {
-  it('records a detection false positive with the ratio and both colours, and changes nothing', async () => {
+  it('holds it for a visual check with the ratio and both colours, and changes nothing', async () => {
     const { doc, font } = await pageWithFont();
     // Dark text on a light band: passes by the fill colours, whatever the
     // pixel sampler reported.
@@ -168,7 +168,7 @@ describe('contrast writer: flagged text that already passes on a solid fill', ()
     expect(result.success).toBe(false);
     expect(result.declined).toBe(true);
     expect(isContrastDetectionFalsePositive(result.error)).toBe(true);
-    expect(result.error).toMatch(/text #[0-9a-f]{6} on solid fill #[0-9a-f]{6} is \d+\.\d\d:1 by fill colours \(required 4\.5:1; audit measured #8a8a8a on #e6e7e8\)/);
+    expect(result.error).toMatch(/^Ninja's colour computation says this passes; audit disagrees\. Check visually\. Text #[0-9a-f]{6} on solid fill #[0-9a-f]{6} is \d+\.\d\d:1 by fill colours \(required 4\.5:1; audit measured #8a8a8a on #e6e7e8\)/);
     expect(decodePageContent(doc, 1)).toBe(original);
   });
 });

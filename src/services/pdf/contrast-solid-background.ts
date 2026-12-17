@@ -38,6 +38,8 @@ const asMat = (a: unknown): Mat | null => {
   return arr && arr.length >= 6 && arr.every((n) => typeof n === 'number') ? (arr.slice(0, 6) as Mat) : null;
 };
 const overlaps = (a: Box, b: Box): boolean => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+const strictlyInside = (outer: Box, inner: Box): boolean =>
+  inner[0] > outer[0] && inner[1] > outer[1] && inner[2] < outer[2] && inner[3] < outer[3];
 const contains = (outer: Box, inner: Box): boolean =>
   inner[0] >= outer[0] - 0.01 && inner[1] >= outer[1] - 0.01 && inner[2] <= outer[2] + 0.01 && inner[3] <= outer[3] + 0.01;
 
@@ -45,7 +47,12 @@ const contains = (outer: Box, inner: Box): boolean =>
 const DRAW_ARGS: Record<number, number> = { 0: 2, 1: 2, 2: 6, 3: 4, 4: 0 };
 const DRAW_MOVE_TO = 0;
 
-interface Subpath { box: Box; isRect: boolean }
+interface Subpath {
+  box: Box;
+  isRect: boolean;
+  /** Whether it has a corner a join is drawn at: three or more points (a curve's control points count). */
+  hasJoins: boolean;
+}
 
 /** A solid background: its colour (unit RGB), and whether a fill set it (false: the bare white page). */
 export interface SolidBackground { rgb: [number, number, number]; fromFill: boolean }
@@ -102,7 +109,7 @@ function subpathsOf(ctm: Mat, args: unknown[] | null): Subpath[] | null {
         if (x > box[2]) box[2] = x;
         if (y > box[3]) box[3] = y;
       }
-      out.push({ box, isRect: !curved && isAxisAlignedRect(pts, box) });
+      out.push({ box, isRect: !curved && isAxisAlignedRect(pts, box), hasJoins: pts.length >= 3 });
     }
     pts = [];
     curved = false;
@@ -125,11 +132,23 @@ function hexToUnit(hex: string): [number, number, number] | null {
   return m ? [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255] : null;
 }
 
-/** The interior of a glyph run, from an audit bounding box (x at the run start, y = pageHeight - baseline, height = font size). */
+/**
+ * The band of a glyph run that a background must cover, from an audit
+ * bounding box (x at the run start, y = pageHeight - baseline, height = font
+ * size): the run's full horizontal extent, so a fill that stops short of the
+ * first or last glyph does not count as under the text, and the x-height
+ * band vertically (descenders and accents are not required to be covered).
+ */
 export function glyphCoreBox(bb: { x: number; y: number; width: number; height: number; pageHeight: number }): Box {
   const baseline = bb.pageHeight - bb.y;
-  return [bb.x + 0.1 * bb.width, baseline + 0.15 * bb.height, bb.x + 0.9 * bb.width, baseline + 0.55 * bb.height];
+  return [bb.x, baseline + 0.15 * bb.height, bb.x + bb.width, baseline + 0.55 * bb.height];
 }
+
+// pdfjs's default miter limit, and the reach of a projecting cap's corner
+// (sqrt 2 half-widths): a stroke can reach at most this many half-widths
+// past its path, with any join and cap.
+const DEFAULT_MITER_LIMIT = 10;
+const SQUARE_CAP_REACH = Math.SQRT2;
 
 /**
  * The colour (unit RGB) of the solid fill a text run sits on, from one page's
@@ -138,7 +157,12 @@ export function glyphCoreBox(bb: { x: number; y: number; width: number; height: 
  * opaque, axis-aligned rectangle fill that fully covers `core` sets the
  * background; anything else that overlaps `core` (an image, a shading, a
  * pattern or unknown fill, a non-rectangular or partly covering fill, a
- * stroke wider than 1 pt) makes it unknown. Untouched, the background is the
+ * stroke that can reach it) makes it unknown. A stroke's reach is bounded
+ * conservatively: the pen transformed by the CTM on each axis, times the
+ * longest a miter join (the current miter limit) or a projecting cap can
+ * extend past the path. Text drawn in a clipping render mode (Tr 4-7) also
+ * makes it unknown: that clip is applied at ET and is not in the operator
+ * list as a clip path. Untouched, the background is the
  * white page. Any transparency on the page (ca/CA < 1, a non-Normal blend
  * mode, a soft mask, a transparency group) returns null outright.
  *
@@ -156,12 +180,14 @@ export function solidBackgroundFromOperatorList(
   let ctm: Mat = [1, 0, 0, 1, 0, 0];
   let fill: string | null = '#000000';
   let lineWidth = 1;
+  let miterLimit = DEFAULT_MITER_LIMIT;
+  let lineJoin = 0;
   // True while a clip that may cut into `core` is in effect.
   let clipped = false;
   let pendingClip = false;
-  const stack: Array<{ ctm: Mat; fill: string | null; lineWidth: number; clipped: boolean }> = [];
-  const push = (): void => { stack.push({ ctm, fill, lineWidth, clipped }); };
-  const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill, lineWidth, clipped } = g); };
+  const stack: Array<{ ctm: Mat; fill: string | null; lineWidth: number; miterLimit: number; lineJoin: number; clipped: boolean }> = [];
+  const push = (): void => { stack.push({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped }); };
+  const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped } = g); };
   const clipContainsCore = (subpaths: Subpath[] | null): boolean =>
     subpaths !== null && subpaths.length === 1 && subpaths[0].isRect && contains(subpaths[0].box, core);
   // The page itself (white) until a fill covers the text.
@@ -190,7 +216,7 @@ export function solidBackgroundFromOperatorList(
           const ps = [apply(ctm, bb[0], bb[1]), apply(ctm, bb[2], bb[1]), apply(ctm, bb[2], bb[3]), apply(ctm, bb[0], bb[3])];
           const box: Box = [Infinity, Infinity, -Infinity, -Infinity];
           for (const [x, y] of ps) { box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], y); }
-          if (!clipContainsCore([{ box, isRect: isAxisAlignedRect(ps, box) }])) clipped = true;
+          if (!clipContainsCore([{ box, isRect: isAxisAlignedRect(ps, box), hasJoins: true }])) clipped = true;
         }
         break;
       }
@@ -201,6 +227,13 @@ export function solidBackgroundFromOperatorList(
         break;
       case OPS.paintFormXObjectEnd: pop(); break;
       case OPS.setLineWidth: lineWidth = typeof a?.[0] === 'number' ? (a[0] as number) : lineWidth; break;
+      case OPS.setMiterLimit: miterLimit = typeof a?.[0] === 'number' ? (a[0] as number) : miterLimit; break;
+      case OPS.setLineJoin: lineJoin = typeof a?.[0] === 'number' ? (a[0] as number) : lineJoin; break;
+      case OPS.setTextRenderingMode:
+        // A clipping render mode clips later painting to the glyphs (at ET,
+        // not as an OPS.clip), so no fill's extent says what is under the text.
+        if (typeof a?.[0] === 'number' && (a[0] as number) >= 4) return null;
+        break;
       case OPS.setFillRGBColor: fill = typeof a?.[0] === 'string' ? (a[0] as string) : null; break;
       case OPS.setFillColorN:
       case OPS.setFillTransparent:
@@ -213,6 +246,8 @@ export function solidBackgroundFromOperatorList(
           if (key === 'BM' && value !== 'source-over') return null;
           if (key === 'SMask' && value) return null;
           if (key === 'LW' && typeof value === 'number') lineWidth = value;
+          if (key === 'ML' && typeof value === 'number') miterLimit = value;
+          if (key === 'LJ' && typeof value === 'number') lineJoin = value;
         }
         break;
       }
@@ -246,19 +281,34 @@ export function solidBackgroundFromOperatorList(
         // the fill colour is not what is under a stroke that covers the text.
         let strokeCoversCore = false;
         if (isStroke) {
-          // Under a uniform CTM (scale plus rotation) the stroke is
-          // lineWidth * scale wide everywhere. Under a non-uniform one its
-          // width depends on direction, so it is bounded by the widest
-          // transformed width and any reach to the text counts as unknown,
-          // however thin it is in the other direction.
-          const xNorm = Math.hypot(ctm[0], ctm[1]);
-          const yNorm = Math.hypot(ctm[2], ctm[3]);
-          const uniform = Math.abs(xNorm - yNorm) <= 1e-6 * Math.max(xNorm, yNorm, 1)
-            && Math.abs(ctm[0] * ctm[2] + ctm[1] * ctm[3]) <= 1e-6 * Math.max(xNorm * yNorm, 1);
-          const width = lineWidth * (uniform ? xNorm : Math.max(xNorm, yNorm));
-          const half = width / 2;
-          strokeCoversCore = (!uniform || width > 1)
-            && subpaths.some((s) => overlaps([s.box[0] - half, s.box[1] - half, s.box[2] + half, s.box[3] + half], core));
+          // The pen (a disc of radius lineWidth/2 in user space) maps to an
+          // ellipse whose page-space half extents are r*|(a,c)| across x and
+          // r*|(b,d)| across y. A projecting cap, a bevel or round join, or a
+          // right-angle miter (all of a rectangle's corners) reaches at most
+          // sqrt 2 times that past the path; a miter join at a sharper corner,
+          // up to the miter limit times. Joins are drawn in user space, so a
+          // page-space rectangle counts as right-angled only under a CTM that
+          // keeps angles (a shear can map a sharp corner to a square one). Any reach to the text, however thin
+          // the stroke, makes the background unknown. (Width 0 is the
+          // thinnest line a renderer draws, about one device pixel: not zero.)
+          const r = Math.max(lineWidth, 0) / 2;
+          const xScale = Math.hypot(ctm[0], ctm[2]);
+          const yScale = Math.hypot(ctm[1], ctm[3]);
+          const colA = Math.hypot(ctm[0], ctm[1]);
+          const colB = Math.hypot(ctm[2], ctm[3]);
+          const keepsAngles = Math.abs(colA - colB) <= 1e-6 * Math.max(colA, colB, 1)
+            && Math.abs(ctm[0] * ctm[2] + ctm[1] * ctm[3]) <= 1e-6 * Math.max(colA * colB, 1);
+          strokeCoversCore = subpaths.some((s) => {
+            const rightAngled = s.isRect && keepsAngles;
+            const reach = r * (lineJoin === 0 && s.hasJoins && !rightAngled ? Math.max(miterLimit, SQUARE_CAP_REACH) : SQUARE_CAP_REACH);
+            const hx = Math.max(reach * xScale, 0.5);
+            const hy = Math.max(reach * yScale, 0.5);
+            if (!overlaps([s.box[0] - hx, s.box[1] - hy, s.box[2] + hx, s.box[3] + hy], core)) return false;
+            // A right-angled rectangle's stroke paints only a band along its
+            // edges: text wholly inside the band's inner edge is not under it.
+            const inner: Box = [s.box[0] + hx, s.box[1] + hy, s.box[2] - hx, s.box[3] - hy];
+            return !(rightAngled && inner[0] < inner[2] && inner[1] < inner[3] && strictlyInside(inner, core));
+          });
           if (strokeCoversCore) bg = null;
         }
         if (isFill) {

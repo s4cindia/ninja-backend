@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -922,7 +922,8 @@ export class PdfAiAnalysisController {
         // because it would leave the table with no data cells (manual), OR a
         // table rebuild declined because it would nest marked content (QC
         // D-24, manual), OR flagged contrast text already meets the ratio
-        // against its solid fill (a detection false positive). Terminal
+        // against its solid fill by Ninja's colours (held for a visual check
+        // on the manual review list, contrastHeldForReviewData). Terminal
         // not-applicable with the reason, same shape as the alreadyTagged
         // branch above (and
         // applyApprovedSuggestions' own bulk path) -- not a failure: no
@@ -934,6 +935,8 @@ export class PdfAiAnalysisController {
           data: {
             status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date(),
             ...(isLinkAutoSwitchOffDecline(modification.error) && { issueFingerprint: null }),
+            // Not closed: held on the manual review list for a visual check.
+            ...(isContrastDetectionFalsePositive(modification.error) && contrastHeldForReviewData(modification.error)),
           },
         });
         res.json({ success: true, data: { ...notApplicable, modification } });

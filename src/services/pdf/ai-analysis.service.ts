@@ -312,10 +312,29 @@ export const NOT_APPLICABLE_STATUS = 'not-applicable';
 
 /**
  * Key, in an apply_fixes event's declinedExistingContentByType, for contrast
- * issues found to be detection false positives (isContrastDetectionFalsePositive):
- * counted apart from the color-contrast-fix type's real declines.
+ * issues whose text passes by Ninja's own colour computation though the audit
+ * flagged it (isContrastDetectionFalsePositive): counted apart from the
+ * color-contrast-fix type's real declines.
  */
 export const CONTRAST_DETECTION_FALSE_POSITIVE_KEY = 'color-contrast-fix:detection-false-positive';
+
+/**
+ * The AiAnalysis fields for a contrast issue held for a visual check
+ * (isContrastDetectionFalsePositive): nothing was changed, and the issue is
+ * not closed. It goes on the manual review list with the reason (the
+ * computed ratio and both colours) until a person completes the review, so a
+ * wrong colour computation cannot make a real failure disappear. Status is
+ * not-applicable so Auto Mode does not re-apply it every round.
+ */
+export function contrastHeldForReviewData(reason: string | undefined) {
+  return {
+    status: NOT_APPLICABLE_STATUS,
+    lastErrorReason: reason,
+    requiresManualReview: true,
+    manualReviewCompletedAt: null,
+    guidance: reason ?? null,
+  };
+}
 
 /**
  * A stored automatic link fix is applied only while its tenant switch is
@@ -1289,15 +1308,16 @@ export function resolveCarriedManualReviewCompletedAt(
  * A pending table review (applied rebuild, review not completed) on the same
  * finding survives re-analysis: the suggestion generator doesn't recreate
  * that apply-time work, so its fresh requiresManualReview/guidance would
- * otherwise clear the handoff without anyone reviewing the PDF. Null when
- * nothing is carried.
+ * otherwise clear the handoff without anyone reviewing the PDF. The same
+ * holds for a contrast issue held for a visual check
+ * (contrastHeldForReviewData). Null when nothing is carried.
  */
 export function carriedPendingTableReview(
   existing: { suggestionType: string; issueFingerprint: string | null; requiresManualReview: boolean | null; manualReviewCompletedAt: Date | null; guidance: string | null } | null,
   suggestion: { suggestionType: string },
   issueFingerprint: string | null,
 ): { guidance: string | null } | null {
-  if (!existing || !isTableReviewHandoffType(existing.suggestionType)) return null;
+  if (!existing || !(isTableReviewHandoffType(existing.suggestionType) || existing.suggestionType === 'color-contrast-fix')) return null;
   if (existing.suggestionType !== suggestion.suggestionType || existing.issueFingerprint !== issueFingerprint) return null;
   if (existing.requiresManualReview !== true || existing.manualReviewCompletedAt !== null) return null;
   return { guidance: existing.guidance };
@@ -9620,7 +9640,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
           declinedExistingContentIssueIds.add(issueId);
           await prisma.aiAnalysis.update({
             where: { jobId_issueId: { jobId, issueId } },
-            data: { status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date() },
+            data: { ...contrastHeldForReviewData(modification.error), updatedAt: new Date() },
           });
         } else if (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error, tableDeclineKind)) {
           // Also a table header fix that declined because it would leave

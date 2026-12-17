@@ -19,6 +19,7 @@ import {
   pdfContrastWriterService,
   isContrastDetectionFalsePositive,
   CONTRAST_FIX_DAMAGE_MARKER,
+  CONTRAST_FIX_UNCHECKED_MARKER,
 } from '../../../../src/services/pdf/pdf-contrast-writer.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import {
@@ -27,6 +28,7 @@ import {
   textRenderModesInRange,
 } from '../../../../src/services/pdf/contrast-content-stream';
 import {
+  measureAgainstSurroundings,
   measureInkAgainstSurroundings,
   verifyContrastInRegion,
 } from '../../../../src/services/pdf/color-contrast-verification';
@@ -36,7 +38,11 @@ import type { AuditIssue } from '../../../../src/services/audit/base-audit.servi
 // text's background: verification passes whatever was written.
 vi.mock('../../../../src/services/pdf/color-contrast-verification', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../../src/services/pdf/color-contrast-verification')>();
-  return { ...actual, verifyContrastInRegion: vi.fn(actual.verifyContrastInRegion) };
+  return {
+    ...actual,
+    verifyContrastInRegion: vi.fn(actual.verifyContrastInRegion),
+    measureAgainstSurroundings: vi.fn(actual.measureAgainstSurroundings),
+  };
 });
 
 const PAGE_W = 500;
@@ -118,7 +124,7 @@ describe('contrast writer: one flagged item drawn as several runs on a solid fil
     expect(keyOfShow(after, 'Po')).toBe(keyOfShow(original, 'Po'));
   });
 
-  it('declines as a detection false positive only when every piece passes', async () => {
+  it('holds the item for a visual check, changing nothing, only when every piece passes', async () => {
     const { doc, font } = await pageWithFont();
     const original = labelOnBand(font, '0 0 0 1 k', '0 0 0 1 k');
     writePageContent(doc, 1, original);
@@ -126,8 +132,36 @@ describe('contrast writer: one flagged item drawn as several runs on a solid fil
     const result = await pdfContrastWriterService.fixColorContrast(doc, issueFor(60, 600, 110, '#0a0a0a', '#b3b3b3'));
 
     expect(isContrastDetectionFalsePositive(result.error)).toBe(true);
-    expect(result.error).toContain('all 3 text runs');
+    expect(result.error).toContain('All 3 text runs');
+    expect(result.error).toMatch(/lowest \d+\.\d\d:1 for text #[0-9a-f]{6}, required 4\.5:1; audit measured #0a0a0a on #b3b3b3/);
     expect(decodePageContent(doc, 1)).toBe(original);
+  });
+
+  it('rolls back the backplate exclusions of the runs it reverts when another run cannot be fixed', async () => {
+    const { doc, font } = await pageWithFont();
+    const original = labelOnBand(font, '0 0 0 0 k');
+    writePageContent(doc, 1, original);
+    const exclusions = [{ x: 1, y: 1, width: 1, height: 1 }];
+    // The last run (fixed first) gets a backplate and registers its area;
+    // the next one cannot be fixed, so the whole item is reverted.
+    const writer = pdfContrastWriterService as unknown as { fixOneRun: (...args: unknown[]) => Promise<unknown> };
+    const spy = vi.spyOn(writer, 'fixOneRun')
+      .mockImplementationOnce(async (...args: unknown[]) => {
+        (args[7] as typeof exclusions).push({ x: 150, y: 595, width: 80, height: 15 });
+        return { issueId: 'contrast-1', success: true, before: 'a', after: 'backplate' };
+      })
+      .mockResolvedValueOnce({ issueId: 'contrast-1', success: false, before: 'a', after: 'unknown', error: 'no colour reaches it' });
+
+    try {
+      const result = await pdfContrastWriterService.fixColorContrast(doc, issueFor(60, 600, 110, '#ffffff', '#b3b3b3'), undefined, exclusions);
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('reverted all of them');
+      expect(decodePageContent(doc, 1)).toBe(original);
+      expect(exclusions).toEqual([{ x: 1, y: 1, width: 1, height: 1 }]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('does not decline text that is not drawn in fill mode (Tr 1, a light stroke)', async () => {
@@ -175,6 +209,26 @@ ET
       expect(decodePageContent(doc, 1)).toBe(original);
     } finally {
       vi.mocked(verifyContrastInRegion).mockReset();
+    }
+  });
+
+  it('reverts the fix when the check after it fails, instead of keeping it unchecked or throwing', async () => {
+    const { doc, font } = await pageWithFont();
+    const original = labelOnBand(font, '0 0 0 0 k').replace(/12 0 Td\r?\n\(ssible\) Tj\r?\n30 0 Td\r?\n\(Consequences\) Tj\r?\n/, '');
+    writePageContent(doc, 1, original);
+    vi.mocked(measureAgainstSurroundings)
+      .mockResolvedValueOnce([{ ratio: 2.1, text: '#ffffff', surroundings: '#b3b3b3' }])
+      .mockRejectedValueOnce(new Error('render worker timed out'));
+
+    try {
+      const result = await pdfContrastWriterService.fixColorContrast(doc, issueFor(60, 600, 12, '#ffffff', '#b3b3b3'));
+
+      expect(result.success).toBe(false);
+      expect(result.error?.startsWith(CONTRAST_FIX_UNCHECKED_MARKER)).toBe(true);
+      expect(result.error).toContain('left for manual review');
+      expect(decodePageContent(doc, 1)).toBe(original);
+    } finally {
+      vi.mocked(measureAgainstSurroundings).mockReset();
     }
   });
 

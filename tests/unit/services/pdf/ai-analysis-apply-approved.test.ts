@@ -1273,10 +1273,10 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
   });
 
   // A contrast issue whose text already meets the ratio against its solid
-  // fill (by the fill colours) is a detection false positive: not applied,
-  // not failed, terminal not-applicable with the reason, and counted under
-  // its own key in declinedExistingContentByType.
-  it('records a contrast detection false positive as not-applicable, counted apart from fixes and failures', async () => {
+  // fill (by the fill colours) is held for a visual check: not applied, not
+  // failed, not closed -- on the manual review list with the reason -- and
+  // counted under its own key in declinedExistingContentByType.
+  it('holds a contrast issue that passes by Ninja\'s colours for manual review, counted apart from fixes and failures', async () => {
     const jobWithIssues = {
       id: 'job-1',
       output: {
@@ -1298,9 +1298,9 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
 
     const writer = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
-    const reason = 'Contrast detection false positive, no change: text #231f20 on solid fill #d0d2d3 is 12.10:1 by fill colours (required 4.5:1; audit measured #8a8a8a on #d0d0d0)';
+    const reason = "Ninja's colour computation says this passes; audit disagrees. Check visually. Text #231f20 on solid fill #d0d2d3 is 12.10:1 by fill colours (required 4.5:1; audit measured #8a8a8a on #d0d0d0)";
     vi.mocked(writer.resolveColorContrastTargets).mockReturnValue(new Map());
-    vi.mocked(writer.isContrastDetectionFalsePositive).mockImplementation((r) => r?.startsWith('Contrast detection false positive') ?? false);
+    vi.mocked(writer.isContrastDetectionFalsePositive).mockImplementation((r) => r?.startsWith("Ninja's colour computation says this passes") ?? false);
     vi.mocked(writer.pdfContrastWriterService.fixColorContrast).mockResolvedValue({
       issueId: 'contrast-1', success: false, declined: true, before: 'a', after: 'unchanged', error: reason,
     });
@@ -1310,7 +1310,10 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     expect(result.applied).toBe(0);
     expect(result.failed).toBe(0);
     expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: reason }),
+      data: expect.objectContaining({
+        status: 'not-applicable', lastErrorReason: reason,
+        requiresManualReview: true, manualReviewCompletedAt: null, guidance: reason,
+      }),
     }));
     expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
       expect.objectContaining({ declinedExistingContentByType: { 'color-contrast-fix:detection-false-positive': 1 } })

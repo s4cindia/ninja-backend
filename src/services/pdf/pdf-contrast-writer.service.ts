@@ -174,12 +174,13 @@ const SAMPLE_MOVE_MIN = 4 / 255;
 /**
  * Prefix of the reason recorded when text the audit flagged already meets
  * the required ratio against the solid fill it sits on, by the fill colours
- * themselves: a detection false positive (the pixel sampler read small text
- * lighter than it is). Nothing is changed; the result is a decline, not a
- * fix and not a failure, so the apply loop records it as not-applicable and
- * counts it separately.
+ * themselves: probably a detection false positive (the pixel sampler read
+ * small text lighter than it is). Nothing is changed, and the issue is not
+ * closed: the apply loop leaves it for manual review with this reason (the
+ * ratio and both colours), counted apart from other declines, so no error in
+ * the colour computation can make a real failure disappear.
  */
-export const CONTRAST_DETECTION_FALSE_POSITIVE_MARKER = 'Contrast detection false positive, no change';
+export const CONTRAST_DETECTION_FALSE_POSITIVE_MARKER = "Ninja's colour computation says this passes; audit disagrees. Check visually.";
 export const isContrastDetectionFalsePositive = (reason: string | undefined): boolean =>
   reason?.startsWith(CONTRAST_DETECTION_FALSE_POSITIVE_MARKER) ?? false;
 
@@ -192,6 +193,14 @@ export const isContrastDetectionFalsePositive = (reason: string | undefined): bo
  * that sits on white. The issue stays open for manual review.
  */
 export const CONTRAST_FIX_DAMAGE_MARKER = 'Contrast fix reverted, it lowered contrast against the text\'s real surroundings';
+
+/**
+ * Prefix of the reason when the fix was written but the check after it could
+ * not be made (the render failed) though the one before it could: the fix is
+ * reverted rather than kept unchecked, and the issue stays open for manual
+ * review.
+ */
+export const CONTRAST_FIX_UNCHECKED_MARKER = 'Contrast fix reverted, its result could not be checked against the text\'s real surroundings';
 
 // How much lower (absolute, or relative to the before value, whichever is
 // larger) the after-fix measurement against the real surroundings may be
@@ -1090,7 +1099,7 @@ export class PdfContrastWriterService {
           declined: true,
           before,
           after: 'unchanged',
-          error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER}: text ${unitRgbToHex(renderedTextRgb)} on solid fill ${fillHex} is ` +
+          error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER} Text ${unitRgbToHex(renderedTextRgb)} on solid fill ${fillHex} is ` +
             `${currentRatio.toFixed(2)}:1 by fill colours (required ${cd.requiredRatio}:1; audit measured ${cd.foreground} on ${cd.background})`,
         };
       }
@@ -1168,7 +1177,8 @@ export class PdfContrastWriterService {
    * draws as several runs (findRunsInItemBox): a header label drawn word
    * piece by word piece, one pdfjs item, one audit issue. Each run is judged
    * on the colour pdfjs renders it with against the fill. When every run
-   * passes, the issue is a detection false positive and nothing changes;
+   * passes, nothing changes and the issue is left for a visual check
+   * (CONTRAST_DETECTION_FALSE_POSITIVE_MARKER);
    * otherwise every failing run is fixed (text colour only, fixOneRun), and
    * if any of them cannot be, all are reverted, so the line is never left
    * partly recoloured. Judging only the run at the item's left edge closed
@@ -1213,25 +1223,27 @@ export class PdfContrastWriterService {
       boxes[runIndex] = { ...boundingBox, x, width: Math.max(end - x, 1) };
     });
 
-    const judged: Array<{ run: TextRunMatch; box: NonNullable<AuditIssue['boundingBox']>; ratio: number | null; passes: boolean }> = [];
+    const judged: Array<{ run: TextRunMatch; box: NonNullable<AuditIssue['boundingBox']>; rgb: [number, number, number] | null; ratio: number | null; passes: boolean }> = [];
     for (let i = 0; i < runs.length; i++) {
       const run = runs[i];
       const fillMode = textRenderModesInRange(content, run.start, run.lastShowEnd).every((m) => m === 0);
       const rgb = fillMode ? await this.renderedTextColor(doc, pageNumber, content, run.start, run.lastShowEnd) : null;
       const ratio = rgb ? contrastRatioOfHex(unitRgbToHex(rgb), fillHex) : null;
-      judged.push({ run, box: boxes[i], ratio, passes: ratio !== null && ratio >= cd.requiredRatio + SOLID_FILL_RATIO_MARGIN });
+      judged.push({ run, box: boxes[i], rgb, ratio, passes: ratio !== null && ratio >= cd.requiredRatio + SOLID_FILL_RATIO_MARGIN });
     }
 
     if (judged.every((j) => j.passes)) {
-      const lowest = Math.min(...judged.map((j) => j.ratio!));
+      const lowestRun = judged.reduce((a, b) => (b.ratio! < a.ratio! ? b : a));
+      const lowest = lowestRun.ratio!;
+      const lowestHex = unitRgbToHex(lowestRun.rgb!);
       return {
         issueId,
         success: false,
         declined: true,
         before,
         after: 'unchanged',
-        error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER}: all ${runs.length} text runs of the flagged item on solid fill ${fillHex} ` +
-          `pass by fill colours (lowest ${lowest.toFixed(2)}:1, required ${cd.requiredRatio}:1; audit measured ${cd.foreground} on ${cd.background})`,
+        error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER} All ${runs.length} text runs of the flagged item on solid fill ${fillHex} ` +
+          `pass by fill colours (lowest ${lowest.toFixed(2)}:1 for text ${lowestHex}, required ${cd.requiredRatio}:1; audit measured ${cd.foreground} on ${cd.background})`,
       };
     }
 
@@ -1239,10 +1251,25 @@ export class PdfContrastWriterService {
     // the runs still to fix stay valid.
     const failing = judged.filter((j) => !j.passes);
     const fixed: string[] = [];
+    // Rolling back restores the page as it was before the loop: its content,
+    // and the backplate exclusions its runs registered (a backplate one run
+    // drew is gone again, so later verifications must not skip its area).
+    const exclusionCount = backplateExclusionRects?.length ?? 0;
+    const rollBack = async (): Promise<void> => {
+      await this.writeContentLocked(doc, pageNumber, content);
+      pageOperatorListCache.get(doc)?.delete(pageNumber);
+      if (backplateExclusionRects) backplateExclusionRects.length = exclusionCount;
+    };
     for (const { run, box } of [...failing].reverse()) {
-      const result = await this.fixOneRun(issueId, doc, pageNumber, run, box, cd, before, backplateExclusionRects);
+      let result: FixResult;
+      try {
+        result = await this.fixOneRun(issueId, doc, pageNumber, run, box, cd, before, backplateExclusionRects);
+      } catch (err) {
+        await rollBack();
+        throw err;
+      }
       if (!result.success) {
-        await this.writeContentLocked(doc, pageNumber, content);
+        await rollBack();
         return {
           issueId,
           success: false,
@@ -1268,10 +1295,17 @@ export class PdfContrastWriterService {
   private async measureRunSurroundings(
     doc: PDFDocument, pageNumber: number, box: NonNullable<AuditIssue['boundingBox']>,
   ): Promise<SurroundingsMeasurement | null> {
-    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
-    if (!buffer) return null;
-    const measured = await measureAgainstSurroundings(buffer, 1, [box]);
-    return measured?.[0] ?? null;
+    try {
+      const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+      if (!buffer) return null;
+      const measured = await measureAgainstSurroundings(buffer, 1, [box]);
+      return measured?.[0] ?? null;
+    } catch (err) {
+      // A render that fails (a worker timeout, say) is an unavailable
+      // measurement, not an error that skips fixOneRun's own revert.
+      logger.warn(`[ContrastWriter] surroundings measurement failed on page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
   }
 
   /**
@@ -1301,17 +1335,34 @@ export class PdfContrastWriterService {
     const result = await this.fixOneRunUnguarded(issueId, doc, pageNumber, match, boundingBox, cd, before, backplateExclusionRects);
     if (!result.success || pristine === null || decodePageContent(doc, pageNumber) === pristine) return result;
 
-    const afterMeasure = await this.measureRunSurroundings(doc, pageNumber, boundingBox);
-    if (!beforeMeasure || !afterMeasure) {
+    if (!beforeMeasure) {
+      // Not measurable before anything was written (the box is off the
+      // rendered page, say): the guard cannot run, and the fix stands.
       logger.warn(`[ContrastWriter] damage guard could not measure issue ${issueId} on page ${pageNumber} against its surroundings; fix kept`);
       return result;
+    }
+    const revert = async (): Promise<void> => {
+      await this.writeContentLocked(doc, pageNumber, pristine);
+      pageOperatorListCache.get(doc)?.delete(pageNumber);
+      if (backplateExclusionRects) backplateExclusionRects.length = exclusionCount;
+    };
+    const afterMeasure = await this.measureRunSurroundings(doc, pageNumber, boundingBox);
+    if (!afterMeasure) {
+      // Measurable before, not after: the check failed, so the fix is not kept unchecked.
+      await revert();
+      logger.warn(`[ContrastWriter] damage guard reverted issue ${issueId} on page ${pageNumber}: the check after the fix failed (${result.after})`);
+      return {
+        issueId,
+        success: false,
+        before,
+        after: 'unknown',
+        error: `${CONTRAST_FIX_UNCHECKED_MARKER} (it measured ${beforeMeasure.ratio}:1 before the fix; ${result.after}); left for manual review`,
+      };
     }
     const tolerance = Math.max(DAMAGE_RATIO_TOLERANCE_ABS, beforeMeasure.ratio * DAMAGE_RATIO_TOLERANCE_REL);
     if (afterMeasure.ratio + tolerance >= beforeMeasure.ratio) return result;
 
-    await this.writeContentLocked(doc, pageNumber, pristine);
-    pageOperatorListCache.get(doc)?.delete(pageNumber);
-    if (backplateExclusionRects) backplateExclusionRects.length = exclusionCount;
+    await revert();
     logger.warn(
       `[ContrastWriter] damage guard reverted issue ${issueId} on page ${pageNumber}: ` +
       `${beforeMeasure.ratio}:1 against its surroundings before, ${afterMeasure.ratio}:1 after (${result.after})`
