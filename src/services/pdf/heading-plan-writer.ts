@@ -115,6 +115,14 @@ export function rankStyleLevels(
   entries: Array<{ page: number; key: string; style: HeadingStyle; y?: number | null }>,
   chapterLevel: number,
   outlineEntries?: OutlineTreeEntry[],
+  /** Which outline depth is the chapter tier (HeadingPlan.chapterTierDepth,
+   *  0 when absent -- every plan built before the chapter-tier test existed,
+   *  and every non-rescued document today). A matched entry's own depth is
+   *  read relative to this, not from the tree's raw top level: when a
+   *  deeper tier was chosen as the chapter openers (a front-matter-heavy
+   *  top level), the real chapter's own depth must map to
+   *  chapterLevel, not chapterLevel + however far it sits from depth 0. */
+  chapterTierDepth = 0,
 ): number[] {
   const openers = [...new Set(openerPages)].sort((a, b) => a - b);
   const chapterOf = (page: number): number => openers.filter((p) => p <= page).length;
@@ -188,7 +196,7 @@ export function rankStyleLevels(
     tierOfEntry[i] = tier;
     const matched = matchOutlineEntry(e.page, e.key, e.y);
     matchedLevelOfEntry[i] = matched
-      ? Math.min(MAX_HEADING_LEVEL, Math.max(chapterLevel + 1, chapterLevel + matched.depth))
+      ? Math.min(MAX_HEADING_LEVEL, Math.max(chapterLevel + 1, chapterLevel + (matched.depth - chapterTierDepth)))
       : null;
     const groupKey = `${c}|${tier}`;
     if (!entriesByChapterTier.has(groupKey)) entriesByChapterTier.set(groupKey, []);
@@ -336,6 +344,7 @@ export function planRenames(plan: HeadingPlan, state: CurrentState, styleOf?: St
       sized.map(({ it, style, y }) => ({ page: it.page, key: headingKey(it.text), style, y })),
       plan.chapterLevel,
       plan.outlineEntries,
+      plan.chapterTierDepth ?? 0,
     );
     sized.forEach(({ it }, i) => { it.target = { kind: 'size', level: levels[i] }; });
   }

@@ -47,7 +47,7 @@ import {
 import { decodePageContent } from './pdf-content-stream-io';
 import { pageFontTraits } from './pdf-font-traits';
 import { applyHeadingPlan, rebuildOutlineFromHeadings, fontForMcid } from './heading-plan-writer';
-import type { HeadingPlan } from './heading-plan';
+import { evaluateHeadingPlanPlausibility, type HeadingPlan, type HeadingPlanPlausibilityResult } from './heading-plan';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
 import type { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
@@ -384,6 +384,15 @@ export interface ReapplyHeadingPlanResult {
   sourceLifted: number;
   backstopLifted: number;
   promoted: number;
+  /** Both plausibility checks (heading-plan.ts), evaluated against the
+   *  actual heading counts right after applyHeadingPlan -- before this
+   *  round's own heading-tag promotions land, so a handful of counts can be
+   *  slightly stale; promotions are typically single digits and never
+   *  enough to flip either check's own, much larger thresholds. Null when
+   *  there's no plan to evaluate (plan was null) or the re-parse for
+   *  promotion failed. Neither check changes anything this function does --
+   *  see evaluateHeadingPlanPlausibility's own doc comment. */
+  plausibility: HeadingPlanPlausibilityResult | null;
 }
 
 export interface ReapplyHeadingPlanOptions {
@@ -419,6 +428,7 @@ export async function reapplyHeadingPlanAndPromotions(
   }
 
   let promoted = 0;
+  let plausibility: HeadingPlanPlausibilityResult | null = null;
   try {
     const freshParsed = await pdfParserService.parseBuffer(Buffer.from(await doc.save()), fileName);
     try {
@@ -436,6 +446,13 @@ export async function reapplyHeadingPlanAndPromotions(
         const result = pdfStructureWriterService.fixHeadingPromoteFix(doc, tagIssue, decision.level);
         if (result.success) promoted++;
       }
+
+      if (plan) {
+        const { existingHeadings } = await collectHeadingStyleData(freshParsed);
+        const levelCounts = new Map<number, number>();
+        for (const h of existingHeadings) levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+        plausibility = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
+      }
     } finally {
       await pdfParserService.close(freshParsed).catch(() => undefined);
     }
@@ -446,5 +463,5 @@ export async function reapplyHeadingPlanAndPromotions(
   await rebuildOutlineFromHeadings(doc, plan, fileName).catch((err) => options.onError?.('outline rebuild', err));
 
   const backstopLifted = pdfStructureWriterService.liftAllHeadingsFromParagraphs(doc);
-  return { sourceLifted, backstopLifted, promoted };
+  return { sourceLifted, backstopLifted, promoted, plausibility };
 }

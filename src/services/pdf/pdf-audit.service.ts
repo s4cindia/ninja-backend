@@ -39,6 +39,9 @@ import { pdfHeadingStyleMismatchValidator } from './validators/pdf-heading-style
 import { pdfSpanIllegalNestingValidator } from './validators/pdf-span-illegal-nesting.validator';
 import { pdfTableInParagraphValidator } from './validators/pdf-table-in-paragraph.validator';
 import { pdfHeadingInParagraphValidator } from './validators/pdf-heading-in-paragraph.validator';
+import { pdfHeadingPlanPlausibilityValidator } from './validators/pdf-heading-plan-plausibility.validator';
+import { peekHeadingPlan } from './heading-plan-store';
+import type { HeadingPlan } from './heading-plan';
 import { pdfDuplicateFigureTilesValidator } from './validators/pdf-duplicate-figure-tiles.validator';
 import { pdfHyphenatedLineBreakValidator } from './validators/pdf-hyphenated-line-break.validator';
 import { pdfTableCellTreeValidator } from './validators/pdf-table-cell-tree.validator';
@@ -328,7 +331,13 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // See pdf-alttext.validator.ts's own validate() doc comment for the
     // exact split. Defaults false so every existing caller (the real
     // initial audit) keeps drafting.
-    altTextDetectOnly: boolean = false
+    altTextDetectOnly: boolean = false,
+    // The job's heading plan, when one is already stored (peekHeadingPlan --
+    // never built here). Undefined for any caller that doesn't have a jobId
+    // to look one up with (keeps every existing call site unaffected):
+    // pdfHeadingPlanPlausibilityValidator treats a missing plan as "nothing
+    // to compare against", same as no outline at all.
+    headingPlan?: HeadingPlan | null
   ): Promise<PdfValidationResult> {
     logger.info(`[PdfAudit] Running validators...`);
 
@@ -724,6 +733,24 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
             logger.error(`[PdfAudit] PdfHeadingInParagraphValidator failed:`, error);
             result.validatorErrors.push({ validator: 'PdfHeadingInParagraphValidator', error: errorMessage });
+          }
+        }
+
+        // 1l-d. Heading-Plan Plausibility Validator -- flags a heading
+        // structure deeper, or far denser per chapter opener, than this
+        // document's own outline evidence can justify. Manual disposition
+        // only (HEADING-PLAN-IMPLAUSIBLE): see that validator's own header
+        // comment for why this never auto-fixes. No-op when the job has no
+        // stored heading plan yet (headingPlan undefined/null).
+        if (willRunStructure && headingPlan) {
+          try {
+            const plausibilityResult = await pdfHeadingPlanPlausibilityValidator.validate(parsedPdf, headingPlan);
+            result.structureIssues.push(...plausibilityResult.issues);
+            result.issues.push(...plausibilityResult.issues);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfHeadingPlanPlausibilityValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfHeadingPlanPlausibilityValidator', error: errorMessage });
           }
         }
 
@@ -2021,7 +2048,12 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
 
         // Validate
         logger.info(`[PdfAudit] Validating with ${scanLevel} scan level...`);
-        const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress, altTextDetectOnly);
+        // peekHeadingPlan, never getHeadingPlan: an audit pass must not take
+        // on a full parse-and-build's cost just to feed
+        // PdfHeadingPlanPlausibilityValidator -- see that validator's own
+        // header comment.
+        const headingPlan = await peekHeadingPlan(jobId).catch(() => null);
+        const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress, altTextDetectOnly, headingPlan);
         logger.info(`[PdfAudit] Validation complete`);
 
         // Generate report

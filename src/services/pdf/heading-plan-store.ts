@@ -22,6 +22,23 @@ function isHeadingPlan(value: unknown): value is HeadingPlan {
   return !!v && typeof v === 'object' && v.version === HEADING_PLAN_VERSION && Array.isArray(v.openers) && Array.isArray(v.sizeLevels);
 }
 
+/**
+ * The job's heading plan if one is already stored -- never builds one.
+ * For callers that want to use the plan when it happens to exist (an audit
+ * pass, which runs for jobs that haven't reached a remediation round yet)
+ * without taking on a full parse-and-build's cost on every call. Null when
+ * there's no job, no stored plan, or the lookup fails.
+ */
+export async function peekHeadingPlan(jobId: string): Promise<HeadingPlan | null> {
+  try {
+    const job = await prisma.job.findUnique({ where: { id: jobId }, select: { headingPlan: true } });
+    return isHeadingPlan(job?.headingPlan) ? job.headingPlan : null;
+  } catch (err) {
+    logger.warn(`[HeadingPlan] job ${jobId}: could not read the stored plan: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
 /** One build per job at a time in this process (many issues ask at once). */
 const inFlight = new Map<string, Promise<HeadingPlan | null>>();
 

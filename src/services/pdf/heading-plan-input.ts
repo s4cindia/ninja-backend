@@ -220,5 +220,6 @@ export async function collectPlanInput(parsed: ParsedPDF): Promise<PlanInput> {
     outlineTop: outline.entries,
     sourceHasOutline: outline.hasOutline,
     outlineEntries: outline.treeEntries,
+    pageCount: parsed.structure?.pageCount,
   };
 }

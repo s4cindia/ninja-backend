@@ -87,6 +87,41 @@ const LEADING_LABEL = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+${LABEL_NUMBER}|\
 const CHAPTER_LABEL_NUMBER = new RegExp(`^\\s*(?:(?:${LABEL_WORD})\\s+(${LABEL_NUMBER})|(\\d{1,3}))\\s*[.:]?\\s*$`, 'i');
 const NUMBER_WORDS = NUMBER_WORD.split('|');
 
+/** Same shape as CHAPTER_LABEL/CHAPTER_LABEL_NUMBER, but with no separator
+ *  required between the label word and its number -- for matching against
+ *  a letter-spaced label (see collapseIfLetterSpaced below) once every
+ *  space in it, including the one between word and number, is gone. */
+const CHAPTER_LABEL_COLLAPSED = new RegExp(`^(?:(?:${LABEL_WORD})${LABEL_NUMBER}|\\d{1,3})[.:]?$`, 'i');
+const CHAPTER_LABEL_NUMBER_COLLAPSED = new RegExp(`^(?:(?:${LABEL_WORD})(${LABEL_NUMBER})|(\\d{1,3}))[.:]?$`, 'i');
+
+/** A real chapter-opener label is sometimes typeset with a space after
+ *  EVERY letter for emphasis ("C H A P T E R 3 1") -- CHAPTER_LABEL's own
+ *  `\s+` between word and number can't tell that gap apart from any other
+ *  inter-letter gap, so it never matches text like this at all. Strips a
+ *  single space between every character and returns the collapsed form,
+ *  but ONLY when the whole (trimmed) text is single characters separated
+ *  by single spaces end to end -- never touches ordinary text that merely
+ *  contains a short word or two, which this must not collapse. Null when
+ *  the text doesn't have that shape. */
+const MIN_LETTER_SPACED_CHARS = 5;
+function collapseIfLetterSpaced(text: string): string | null {
+  const trimmed = text.trim();
+  if (trimmed.length < 2 * MIN_LETTER_SPACED_CHARS - 1) return null;
+  if (!/^(?:\S )+\S$/.test(trimmed)) return null;
+  return trimmed.replace(/ /g, '');
+}
+
+/** Whether `text` is a chapter-number label on its own ("CHAPTER 31", "3"),
+ *  normally set or letter-spaced ("C H A P T E R 3 1") -- the single entry
+ *  point every label/opener decision in this file goes through, so the
+ *  letter-spaced case is recognized the same way everywhere, not just at
+ *  the one call site that first surfaced it. */
+export function isChapterLabel(text: string): boolean {
+  if (CHAPTER_LABEL.test(text)) return true;
+  const collapsed = collapseIfLetterSpaced(text);
+  return collapsed !== null && CHAPTER_LABEL_COLLAPSED.test(collapsed);
+}
+
 /** "iv" -> 4, "ix" -> 9. Null on anything that isn't a well-formed roman numeral. */
 function romanToNumber(token: string): number | null {
   const values: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
@@ -105,7 +140,11 @@ function romanToNumber(token: string): number | null {
  *  -> 3, "Part IV" -> 4, "Lesson Nine" -> 9, "3" -> 3). Null when the text
  *  isn't a CHAPTER_LABEL at all, or its number can't be parsed. */
 function parseLabelNumber(text: string): number | null {
-  const m = CHAPTER_LABEL_NUMBER.exec(text);
+  let m = CHAPTER_LABEL_NUMBER.exec(text);
+  if (!m) {
+    const collapsed = collapseIfLetterSpaced(text);
+    m = collapsed !== null ? CHAPTER_LABEL_NUMBER_COLLAPSED.exec(collapsed) : null;
+  }
   if (!m) return null;
   const token = m[1] ?? m[2];
   if (!token) return null;
@@ -154,6 +193,11 @@ export interface HeadingPlan {
    *  entry here to correct a style-only level). Absent on plans stored
    *  before this field existed. */
   outlineEntries?: OutlineTreeEntry[];
+  /** Which outline depth (0 = top level) openersFromOutline/resolveOutlineOpeners
+   *  actually used as the chapter tier. 0 on every plan built before the
+   *  chapter-tier test existed, and on every non-outline source. Diagnostic
+   *  only -- nothing reads this to decide a level. */
+  chapterTierDepth?: number;
 }
 
 /** A run of same-size lines on one page, top to bottom in page order. */
@@ -217,6 +261,11 @@ export interface PlanInput {
   /** Every outline/bookmark entry, across the WHOLE tree (not just the top
    *  level, unlike outlineTop). */
   outlineEntries?: OutlineTreeEntry[];
+  /** Total page count, for the chapter-tier test (looksLikeChapterTier) and
+   *  the headings-per-opener plausibility check. Absent on old stored plans
+   *  and on synthetic test input that doesn't set it -- both checks that
+   *  need it treat an absent/non-positive count as "cannot evaluate". */
+  pageCount?: number;
 }
 
 /** A chapter number or label fused onto the title in a key ("3rivers", "chapter3rivers"). */
@@ -295,7 +344,7 @@ interface MatchedCandidate {
  *  page, when there is one. */
 function labelBeforeCandidate(input: PlanInput, m: MatchedCandidate): TextBlock | null {
   const prev = input.blocks[m.i - 1];
-  return prev && prev.page === m.b.page && CHAPTER_LABEL.test(prev.text) ? prev : null;
+  return prev && prev.page === m.b.page && isChapterLabel(prev.text) ? prev : null;
 }
 
 /** Words that open or close a book outside its numbered chapters -- a
@@ -368,7 +417,7 @@ function openersFromContents(input: PlanInput): OpenerResult | null {
       const label = input.blocks[idx];
       const title = input.blocks[idx + 1];
       if (label.page !== title.page || label.page <= input.contentsLastPage) continue;
-      if (!CHAPTER_LABEL.test(label.text) || CHAPTER_LABEL.test(title.text)) continue;
+      if (!isChapterLabel(label.text) || isChapterLabel(title.text)) continue;
       if (title.size < maxSize * OPENER_SIZE_FRACTION) continue;
       const n = parseLabelNumber(label.text);
       if (n === null || matchedNumbers.has(n) || n < lo || n > hi) continue;
@@ -461,14 +510,14 @@ function openersFromOutline(input: PlanInput): OpenerResult | null {
       const k = onPage.findIndex(({ b }) => b.size >= minSize && keysMatch(strippedKey(b.text), titleKey));
       if (k < 0) continue;
       let hit = onPage[k];
-      if (CHAPTER_LABEL.test(hit.b.text)) {
+      if (isChapterLabel(hit.b.text)) {
         const next = onPage[k + 1];
-        if (!next || next.b.size < minSize || CHAPTER_LABEL.test(next.b.text)) break;
+        if (!next || next.b.size < minSize || isChapterLabel(next.b.text)) break;
         labels.push({ page, text: hit.b.text });
         hit = next;
       } else {
         const prev = input.blocks[hit.i - 1];
-        if (prev && prev.page === page && CHAPTER_LABEL.test(prev.text)) labels.push({ page, text: prev.text });
+        if (prev && prev.page === page && isChapterLabel(prev.text)) labels.push({ page, text: prev.text });
       }
       if (!seen.has(hit.i)) {
         seen.add(hit.i);
@@ -481,6 +530,213 @@ function openersFromOutline(input: PlanInput): OpenerResult | null {
   return { openers, labels };
 }
 
+/** Enough entries at this depth for the page count: a tier averaging fewer
+ *  pages per entry than a real chapter ever runs, or more than a long one
+ *  ever does, is picking up something other than chapters (sub-points, or
+ *  parts spanning several chapters each). */
+const MIN_AVG_PAGES_PER_CHAPTER_TIER = 2;
+const MAX_AVG_PAGES_PER_CHAPTER_TIER = 120;
+/** Most of a real chapter tier starts its own page; several entries sharing
+ *  one page is a dense front-matter page (a title page listing several
+ *  credits) or a sub-list, not chapter openers. */
+const MIN_CHAPTER_TIER_NEW_PAGE_FRACTION = 0.8;
+/** The window, at each end of the page range, a front/back-matter-heavy
+ *  tier clusters in -- title page, copyright, dedication at the front;
+ *  index, colophon at the back. A real chapter tier is spread through the
+ *  body instead. */
+const CHAPTER_TIER_EDGE_FRACTION = 0.1;
+/** More than half a tier's entries sitting in that edge window, at either
+ *  end, is that tier clustering at the boundary rather than spreading
+ *  through the body. */
+const MAX_CHAPTER_TIER_EDGE_FRACTION = 0.5;
+/** A tier needs at least this many entries to be a chapter tier at all --
+ *  same floor as an outline opener source needs today (MIN_OUTLINE_OPENERS). */
+const MIN_CHAPTER_TIER_ENTRIES = MIN_OUTLINE_OPENERS;
+
+export interface ChapterTierTestResult {
+  passes: boolean;
+  /** Empty when passes is true; one entry per failed hard gate otherwise. */
+  reasons: string[];
+  metrics: {
+    entryCount: number;
+    avgPagesPerEntry: number;
+    newPageFraction: number;
+    edgeClusterFraction: number;
+    /** Advisory only (never a reason to fail): the fraction of entries whose
+     *  key reads as a stripped chapter/part/section-number label -- "ideally
+     *  share a label pattern", not required, since a topic-titled book
+     *  (no "Chapter N" numbering at all) can still have a real chapter tier. */
+    labelPatternFraction: number;
+  };
+}
+
+/**
+ * Whether one outline depth's entries look like a book's real chapter
+ * divisions, rather than a front-matter-heavy top level or a too-fine
+ * sub-section level: enough entries for the page count, most starting their
+ * own page, spread through the body rather than clustered at either edge.
+ * Pure function of plain (page, key) pairs -- no raw title text, same
+ * privacy convention as every other PlanEntry.
+ */
+export function looksLikeChapterTier(
+  entries: Array<{ page: number; key: string }>,
+  pageCount: number,
+): ChapterTierTestResult {
+  const entryCount = entries.length;
+  const emptyMetrics = { entryCount, avgPagesPerEntry: 0, newPageFraction: 0, edgeClusterFraction: 1, labelPatternFraction: 0 };
+  if (entryCount < MIN_CHAPTER_TIER_ENTRIES) {
+    return { passes: false, reasons: [`only ${entryCount} entries (need >= ${MIN_CHAPTER_TIER_ENTRIES})`], metrics: emptyMetrics };
+  }
+  if (!(pageCount > 0)) {
+    return { passes: false, reasons: ['no page count to test against'], metrics: emptyMetrics };
+  }
+
+  const reasons: string[] = [];
+  const sorted = [...entries].sort((a, b) => a.page - b.page);
+
+  const avgPagesPerEntry = pageCount / entryCount;
+  if (avgPagesPerEntry < MIN_AVG_PAGES_PER_CHAPTER_TIER || avgPagesPerEntry > MAX_AVG_PAGES_PER_CHAPTER_TIER) {
+    reasons.push(
+      `${avgPagesPerEntry.toFixed(1)} pages/entry outside [${MIN_AVG_PAGES_PER_CHAPTER_TIER}, ${MAX_AVG_PAGES_PER_CHAPTER_TIER}]`,
+    );
+  }
+
+  let newPageCount = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    if (i === 0 || sorted[i].page !== sorted[i - 1].page) newPageCount++;
+  }
+  const newPageFraction = newPageCount / entryCount;
+  if (newPageFraction < MIN_CHAPTER_TIER_NEW_PAGE_FRACTION) {
+    reasons.push(`only ${(newPageFraction * 100).toFixed(0)}% start their own page (need >= ${MIN_CHAPTER_TIER_NEW_PAGE_FRACTION * 100}%)`);
+  }
+
+  const lowEdge = pageCount * CHAPTER_TIER_EDGE_FRACTION;
+  const highEdge = pageCount * (1 - CHAPTER_TIER_EDGE_FRACTION);
+  const edgeCount = sorted.filter((e) => e.page <= lowEdge || e.page >= highEdge).length;
+  const edgeClusterFraction = edgeCount / entryCount;
+  if (edgeClusterFraction > MAX_CHAPTER_TIER_EDGE_FRACTION) {
+    reasons.push(
+      `${(edgeClusterFraction * 100).toFixed(0)}% cluster in the outer ${CHAPTER_TIER_EDGE_FRACTION * 100}% of pages at either end ` +
+        `(max ${MAX_CHAPTER_TIER_EDGE_FRACTION * 100}%)`,
+    );
+  }
+
+  const labelled = entries.filter((e) => keyVariants(e.key).length > 1).length;
+  const labelPatternFraction = labelled / entryCount;
+
+  return {
+    passes: reasons.length === 0,
+    reasons,
+    metrics: { entryCount, avgPagesPerEntry, newPageFraction, edgeClusterFraction, labelPatternFraction },
+  };
+}
+
+/**
+ * Generalized version of openersFromOutline's own matching loop: matches
+ * (page, key) pairs from any outline depth to heading-sized body text, by
+ * key variant rather than openersFromOutline's raw-title strippedKey (no raw
+ * title text available below the top level -- see OutlineTreeEntry's doc
+ * comment). Used for a deeper chapter tier, and for promoting whichever
+ * depth-0 (front-matter) entries visibly print their own heading text once a
+ * deeper tier replaces depth-0 as the chapter source. No entry-count floor
+ * here -- that's the caller's decision (a candidate CHAPTER TIER needs
+ * enough matches to be usable; a front-matter TOP-UP doesn't, one real match
+ * is still worth keeping).
+ */
+function matchOutlineTierToBody(input: PlanInput, entries: Array<{ page: number; key: string }>): OpenerResult | null {
+  if (!(input.bodyFontSize > 0) || entries.length === 0) return null;
+  const minSize = input.bodyFontSize * HEADING_MIN_RATIO;
+  const byPage = new Map<number, Array<{ b: TextBlock; i: number }>>();
+  input.blocks.forEach((b, i) => {
+    if (!byPage.has(b.page)) byPage.set(b.page, []);
+    byPage.get(b.page)!.push({ b, i });
+  });
+  const openers: OpenerResult['openers'] = [];
+  const labels: OpenerResult['labels'] = [];
+  const seen = new Set<number>();
+  for (const entry of entries) {
+    if (!entry.key || entry.key.length < 3) continue;
+    const entryVariants = keyVariants(entry.key);
+    for (const page of [entry.page, entry.page + 1]) {
+      const onPage = byPage.get(page) ?? [];
+      const k = onPage.findIndex(({ b }) => {
+        if (b.size < minSize) return false;
+        const bodyVariants = keyVariants(headingKey(b.text));
+        return entryVariants.some((ev) => bodyVariants.some((bv) => keysMatch(bv, ev)));
+      });
+      if (k < 0) continue;
+      let hit = onPage[k];
+      if (isChapterLabel(hit.b.text)) {
+        const next = onPage[k + 1];
+        if (!next || next.b.size < minSize || isChapterLabel(next.b.text)) break;
+        labels.push({ page, text: hit.b.text });
+        hit = next;
+      } else {
+        const prev = input.blocks[hit.i - 1];
+        if (prev && prev.page === page && isChapterLabel(prev.text)) labels.push({ page, text: prev.text });
+      }
+      if (!seen.has(hit.i)) {
+        seen.add(hit.i);
+        openers.push({ page, text: hit.b.text, size: hit.b.size });
+      }
+      break;
+    }
+  }
+  return openers.length > 0 ? { openers, labels } : null;
+}
+
+/**
+ * Chooses which outline depth is the chapter tier, and resolves its openers.
+ *
+ * Today's behaviour, unchanged: when depth 0 (the top-level bookmarks
+ * openersFromOutline already uses) looks like a chapter tier, or there's no
+ * outline tree to test it against (an older stored plan, or synthetic input
+ * that never set outlineEntries), use openersFromOutline exactly as before.
+ *
+ * Guarded new behaviour: when depth 0 fails the chapter-tier test (a
+ * front-matter-heavy top level with the real chapters one level deeper),
+ * try each deeper depth in turn and use the first that both looks like a
+ * chapter tier AND resolves enough matches to the body text to be usable.
+ * Depth-0 entries are then folded back in as H1-level openers too, but only
+ * the ones that themselves resolve to visible heading text on their page --
+ * a bookmark-only entry ("Title Page", "Copyright Page") never becomes a
+ * heading.
+ */
+function resolveOutlineOpeners(input: PlanInput): { result: OpenerResult; depth: number } | null {
+  const tree = input.outlineEntries;
+  const pageCount = input.pageCount ?? 0;
+  const depth0 = (tree ?? []).filter((e) => e.depth === 0);
+
+  if (!tree || tree.length === 0 || looksLikeChapterTier(depth0, pageCount).passes) {
+    const found = openersFromOutline(input);
+    return found ? { result: found, depth: 0 } : null;
+  }
+
+  const byDepth = new Map<number, Array<{ page: number; key: string }>>();
+  for (const e of tree) {
+    if (e.depth === 0) continue;
+    if (!byDepth.has(e.depth)) byDepth.set(e.depth, []);
+    byDepth.get(e.depth)!.push({ page: e.page, key: e.key });
+  }
+  const depths = [...byDepth.keys()].sort((a, b) => a - b);
+  for (const depth of depths) {
+    const candidate = byDepth.get(depth)!;
+    if (!looksLikeChapterTier(candidate, pageCount).passes) continue;
+    const chapterOpeners = matchOutlineTierToBody(input, candidate);
+    if (!chapterOpeners || chapterOpeners.openers.length < MIN_OUTLINE_OPENERS) continue;
+
+    const frontMatter = matchOutlineTierToBody(input, depth0);
+    const result: OpenerResult = frontMatter
+      ? {
+          openers: [...frontMatter.openers, ...chapterOpeners.openers].sort((a, b) => a.page - b.page),
+          labels: [...frontMatter.labels, ...chapterOpeners.labels].sort((a, b) => a.page - b.page),
+        }
+      : chapterOpeners;
+    return { result, depth };
+  }
+  return null;
+}
+
 /** (c) The source's own H1s; a label heading hands the opener role to the heading after it. */
 function openersFromTaggedH1s(input: PlanInput): OpenerResult | null {
   const hs = input.taggedHeadings;
@@ -488,10 +744,10 @@ function openersFromTaggedH1s(input: PlanInput): OpenerResult | null {
   const labelIdx = new Set<number>();
   hs.forEach((h, i) => {
     const next = hs[i + 1];
-    if (CHAPTER_LABEL.test(h.text) && next && next.page === h.page && !CHAPTER_LABEL.test(next.text)) {
+    if (isChapterLabel(h.text) && next && next.page === h.page && !isChapterLabel(next.text)) {
       labelIdx.add(i);
       openerIdx.add(i + 1);
-    } else if (h.level === 1 && !CHAPTER_LABEL.test(h.text)) {
+    } else if (h.level === 1 && !isChapterLabel(h.text)) {
       openerIdx.add(i);
     }
   });
@@ -518,9 +774,9 @@ function openersFromLayout(input: PlanInput): OpenerResult | null {
     const k = top.findIndex((b) => b.size >= minSize);
     if (k < 0) continue;
     const first = top[k];
-    if (CHAPTER_LABEL.test(first.text)) {
+    if (isChapterLabel(first.text)) {
       const next = byPage.get(page)![k + 1];
-      if (next && next.size >= minSize && !CHAPTER_LABEL.test(next.text)) {
+      if (next && next.size >= minSize && !isChapterLabel(next.text)) {
         candidates.push({ page, text: next.text, size: next.size, label: first });
       }
       continue;
@@ -562,13 +818,20 @@ function buildSizeLevels(input: PlanInput, others: TaggedHeading[], openerFontSi
 
 export function buildHeadingPlan(input: PlanInput): HeadingPlan {
   let source: HeadingPlanSource = 'none';
+  let chapterTierDepth = 0;
   const contentsFromLayout = input.contentsFromLayout === true;
   let found: OpenerResult | null = contentsFromLayout ? null : openersFromContents(input);
   if (found) source = 'contents';
-  else if ((found = openersFromOutline(input))) source = 'outline';
-  else if ((found = openersFromTaggedH1s(input))) source = 'tagged-h1';
-  else if (contentsFromLayout && (found = openersFromContents(input))) source = 'contents-layout';
-  else if ((found = openersFromLayout(input))) source = 'layout';
+  else {
+    const outlineResolved = resolveOutlineOpeners(input);
+    if (outlineResolved) {
+      found = outlineResolved.result;
+      source = 'outline';
+      chapterTierDepth = outlineResolved.depth;
+    } else if ((found = openersFromTaggedH1s(input))) source = 'tagged-h1';
+    else if (contentsFromLayout && (found = openersFromContents(input))) source = 'contents-layout';
+    else if ((found = openersFromLayout(input))) source = 'layout';
+  }
   const openers = [...(found?.openers ?? [])];
   const labels = found?.labels ?? [];
   // Front matter: an untagged Contents read from its layout lists the
@@ -613,6 +876,7 @@ export function buildHeadingPlan(input: PlanInput): HeadingPlan {
     sizeLevels: buildSizeLevels(input, others, openerFontSize),
     sourceHasOutline: input.sourceHasOutline ?? (input.outlineTop?.length ?? 0) > 0,
     outlineEntries: input.outlineEntries,
+    chapterTierDepth,
   };
 }
 
@@ -636,7 +900,7 @@ export function plannedLevel(
   if (!key) return null;
   const variants = keyVariants(key);
   const on = (e: PlanEntry) => e.page === h.page && variants.some((k) => keysMatch(e.key, k));
-  if (plan.labels.some(on) && CHAPTER_LABEL.test(h.text)) return { kind: 'label' };
+  if (plan.labels.some(on) && isChapterLabel(h.text)) return { kind: 'label' };
   if (!opts.skipOpeners && plan.openers.some(on)) return { kind: 'opener', level: plan.chapterLevel };
   const src = plan.sourceHeadings.find(on);
   if (src) return { kind: 'source', level: src.level };
@@ -665,4 +929,100 @@ export function openerMatchQuality(plan: HeadingPlan, h: { page: number; text: s
   if (entries.some((e) => e.key === key)) return 2;
   const variants = keyVariants(key);
   return entries.some((e) => variants.some((k) => keysMatch(e.key, k))) ? 1 : 0;
+}
+
+// ─── Plausibility checks ───────────────────────────────────────────────────
+// Neither check changes what the plan applies -- both are read-only, run
+// after the fact against the plan's own output, and only ever raise a flag
+// for a human to look at. Never silently cap a level or drop a heading.
+
+export interface DepthOverflowCheck {
+  fires: boolean;
+  maxLevelUsed: number;
+  /** -1 when there's no outline at all to compare against -- the check
+   *  never fires in that case (maxOutlineDepth stays -1 too). */
+  maxAllowedLevel: number;
+  maxOutlineDepth: number;
+}
+
+/**
+ * Fires when the plan's actual output uses a heading level deeper than the
+ * document's own outline evidence can justify -- zero slack: a level is
+ * only ever allowed when at least one real outline entry is nested that
+ * deep (chapterLevel + that entry's own depth RELATIVE TO the chapter tier,
+ * same convention rankStyleLevels's own outline-depth calibration uses --
+ * see its chapterTierDepth parameter's doc comment). Anything deeper was
+ * invented by the style-only fallback (rankStyleLevels, when a zone has no
+ * outline entry of its own to calibrate from), not read from the
+ * publisher's own structure. Skipped entirely when there's no outline at
+ * all -- nothing to compare against, so this check has nothing to say.
+ */
+export function checkDepthOverflow(plan: HeadingPlan, levelCounts: Map<number, number>): DepthOverflowCheck {
+  const depths = (plan.outlineEntries ?? []).map((e) => e.depth);
+  const maxOutlineDepth = depths.length > 0 ? Math.max(...depths) - (plan.chapterTierDepth ?? 0) : -1;
+  const usedLevels = [...levelCounts.entries()].filter(([, count]) => count > 0).map(([level]) => level);
+  const maxLevelUsed = usedLevels.length > 0 ? Math.max(...usedLevels) : 0;
+  if (maxOutlineDepth < 0) {
+    return { fires: false, maxLevelUsed, maxAllowedLevel: -1, maxOutlineDepth: -1 };
+  }
+  const maxAllowedLevel = plan.chapterLevel + maxOutlineDepth;
+  return { fires: maxLevelUsed > maxAllowedLevel, maxLevelUsed, maxAllowedLevel, maxOutlineDepth };
+}
+
+export interface HeadingVolumeCheck {
+  fires: boolean;
+  headingsPerOpener: number;
+  openerCount: number;
+  totalHeadings: number;
+  threshold: number;
+}
+
+/**
+ * Fires when the plan's output averages far more headings per matched
+ * chapter opener than a real chapter plausibly holds. Threshold justified
+ * from measured good-case titles, not fit to any one document: a
+ * contents-sourced title with one opener per real chapter ran about 5
+ * headings/opener; an outline-sourced title with a genuinely deep but real
+ * per-chapter-and-section structure ran about 23/opener. 75 leaves both
+ * generous headroom while still catching the failure this exists for -- an
+ * outline-sourced title whose matched openers are coarser than its real
+ * chapters, so each opener's bucket actually spans several chapters' worth
+ * of headings (observed on exactly that failure mode: ~170/opener).
+ * Per-opener, not per-page: the two titles above have nearly identical
+ * per-page heading density despite a 4x difference in per-opener volume --
+ * this failure is about headings concentrating inside too-wide buckets,
+ * which per-page density hides and per-opener volume catches directly.
+ */
+const HEADINGS_PER_OPENER_THRESHOLD = 75;
+
+export function checkHeadingVolume(openerCount: number, totalHeadings: number): HeadingVolumeCheck {
+  const headingsPerOpener = openerCount > 0 ? totalHeadings / openerCount : 0;
+  return {
+    fires: openerCount > 0 && headingsPerOpener > HEADINGS_PER_OPENER_THRESHOLD,
+    headingsPerOpener,
+    openerCount,
+    totalHeadings,
+    threshold: HEADINGS_PER_OPENER_THRESHOLD,
+  };
+}
+
+export interface HeadingPlanPlausibilityResult {
+  depthOverflow: DepthOverflowCheck;
+  headingVolume: HeadingVolumeCheck;
+  anyFired: boolean;
+}
+
+/** Runs both plausibility checks against the plan's actual applied output:
+ *  `levelCounts` is the real per-level heading tally after applying the
+ *  plan (and heading-tag promotion), not anything derived from the plan
+ *  alone. `openerCount` is plan.openers.length. */
+export function evaluateHeadingPlanPlausibility(
+  plan: HeadingPlan,
+  levelCounts: Map<number, number>,
+  openerCount: number,
+): HeadingPlanPlausibilityResult {
+  const totalHeadings = [...levelCounts.values()].reduce((a, b) => a + b, 0);
+  const depthOverflow = checkDepthOverflow(plan, levelCounts);
+  const headingVolume = checkHeadingVolume(openerCount, totalHeadings);
+  return { depthOverflow, headingVolume, anyFired: depthOverflow.fires || headingVolume.fires };
 }

@@ -8,11 +8,18 @@ import {
   buildHeadingPlan,
   plannedLevel,
   headingKey,
+  looksLikeChapterTier,
+  checkDepthOverflow,
+  checkHeadingVolume,
+  evaluateHeadingPlanPlausibility,
   CHAPTER_LEVEL,
   CHAPTER_LABEL,
+  isChapterLabel,
   type PlanInput,
   type TextBlock,
   type TaggedHeading,
+  type OutlineTreeEntry,
+  type HeadingPlan,
 } from '../../../../src/services/pdf/heading-plan';
 
 const RIVERS = ['Sources', 'Springs', 'Streams', 'Meanders', 'Floodplains', 'Deltas', 'Estuaries', 'Wetlands', 'Dams', 'Restoration'];
@@ -47,6 +54,26 @@ describe('CHAPTER_LABEL', () => {
   it('matches chapter-number labels only', () => {
     for (const t of ['CHAPTER 3', 'Chapter Twelve', 'Part II', '7', 'Unit 4.']) expect(CHAPTER_LABEL.test(t)).toBe(true);
     for (const t of ['Chapter 3 Rivers', 'Introduction', 'Section Overview', '2026 Floods']) expect(CHAPTER_LABEL.test(t)).toBe(false);
+  });
+});
+
+describe('isChapterLabel', () => {
+  it('matches everything CHAPTER_LABEL matches, normally set', () => {
+    for (const t of ['CHAPTER 3', 'Chapter Twelve', 'Part II', '7', 'Unit 4.']) expect(isChapterLabel(t)).toBe(true);
+  });
+
+  it('matches the same label typeset with a space after every letter', () => {
+    for (const t of ['C H A P T E R 3 1', 'P A R T I I', 'U N I T 4 .']) expect(isChapterLabel(t)).toBe(true);
+  });
+
+  it('does not match ordinary text letter-spaced the same way, when it is not actually a label', () => {
+    expect(isChapterLabel('A B C D E')).toBe(false);
+  });
+
+  it('does not treat ordinary multi-word text containing a short word as letter-spaced', () => {
+    for (const t of ['Chapter 3 Rivers', 'Introduction', 'Section Overview', '2026 Floods', 'A Tale of Two Cities']) {
+      expect(isChapterLabel(t)).toBe(false);
+    }
   });
 });
 
@@ -276,6 +303,25 @@ describe('buildHeadingPlan: (b) the publisher\'s outline', () => {
     expect(plan.labels.map((l) => l.page)).toEqual([3, 7, 11, 15]);
   });
 
+  it('follows a bookmark titled with the label alone to the title even when the label is letter-spaced in print ("C H A P T E R 3 1")', () => {
+    const spacedBlocks: TextBlock[] = [];
+    const spacedTagged: TaggedHeading[] = [];
+    titles.forEach((t, i) => {
+      const page = 3 + i * 4;
+      const spacedLabel = `CHAPTER${i + 1}`.split('').join(' ');
+      spacedBlocks.push({ page, text: spacedLabel, size: 16 }, { page, text: t, size: 24 }, { page, text: 'Body text.', size: 10 });
+      spacedTagged.push({ page, text: t, fontSize: 24, level: 1 });
+    });
+    const outlineTop = titles.map((_, i) => ({ title: `Chapter ${i + 1}`, page: 3 + i * 4 }));
+    const plan = buildHeadingPlan(input({ blocks: spacedBlocks, taggedHeadings: spacedTagged, outlineTop }));
+
+    expect(plan.source).toBe('outline');
+    // The real titles become the openers, not the letter-spaced labels sitting above them.
+    expect(plan.openers.map((o) => o.page)).toEqual([3, 7, 11, 15]);
+    expect(plan.openers.map((o) => o.key)).toEqual(titles.map((t) => headingKey(t)));
+    expect(plan.labels.map((l) => l.page)).toEqual([3, 7, 11, 15]);
+  });
+
   it("moves the source's own levels down one when the bookmarked openers sit above its H1s (parts over chapters)", () => {
     const partBlocks: TextBlock[] = [];
     const tagged: TaggedHeading[] = [];
@@ -406,5 +452,285 @@ describe('the same plan every time', () => {
 
   it('matches text whose spacing differs between the text layer and the structure tree', () => {
     expect(headingKey('Upper  Tributaries')).toBe(headingKey('UpperTributaries'));
+  });
+});
+
+describe('looksLikeChapterTier', () => {
+  /** 20 entries, spread through a 200-page book, each starting its own page: a real chapter tier. */
+  function wellFormedChapters(): Array<{ page: number; key: string }> {
+    return Array.from({ length: 20 }, (_, i) => ({ page: 10 + i * 9, key: headingKey(`Chapter ${i + 1}: Topic ${i + 1}`) }));
+  }
+
+  it('passes a well-formed chapter tier: enough entries, each its own page, spread through the body', () => {
+    const result = looksLikeChapterTier(wellFormedChapters(), 200);
+    expect(result.passes).toBe(true);
+    expect(result.reasons).toEqual([]);
+    expect(result.metrics.entryCount).toBe(20);
+    expect(result.metrics.labelPatternFraction).toBe(1); // every "Chapter N" key strips a leading label.
+  });
+
+  it('passes even with no shared label pattern at all -- that signal is advisory, not a hard gate', () => {
+    const entries = Array.from({ length: 20 }, (_, i) => ({ page: 10 + i * 9, key: headingKey(`Topic ${i + 1} Untitled`) }));
+    const result = looksLikeChapterTier(entries, 200);
+    expect(result.passes).toBe(true);
+    expect(result.metrics.labelPatternFraction).toBe(0);
+  });
+
+  it('fails with too few entries for a chapter tier', () => {
+    const result = looksLikeChapterTier([{ page: 10, key: 'a' }, { page: 50, key: 'b' }], 200);
+    expect(result.passes).toBe(false);
+    expect(result.reasons[0]).toMatch(/only 2 entries/);
+  });
+
+  it('fails when most entries cluster in the first or last 10% of pages (front/back matter, not real chapters)', () => {
+    // A front-matter-heavy depth-1 shape: a handful of front-matter bookmarks, all in the first few pages.
+    const entries = [1, 2, 3, 4].map((page) => ({ page, key: headingKey(`Front Matter ${page}`) }));
+    const result = looksLikeChapterTier(entries, 200);
+    expect(result.passes).toBe(false);
+    expect(result.reasons.some((r) => r.includes('cluster'))).toBe(true);
+    expect(result.metrics.edgeClusterFraction).toBe(1);
+  });
+
+  it('fails when most entries do not start their own page (several per page: a dense list, not chapter openers)', () => {
+    const entries = Array.from({ length: 10 }, (_, i) => ({ page: 50 + Math.floor(i / 2), key: headingKey(`Entry ${i}`) }));
+    const result = looksLikeChapterTier(entries, 200);
+    expect(result.passes).toBe(false);
+    expect(result.reasons.some((r) => r.includes('start their own page'))).toBe(true);
+  });
+
+  it('fails when entries average far fewer pages apart than any real chapter (a too-fine sub-section level)', () => {
+    // 100 entries over 200 pages averages 2 pages/entry -- right at the floor; one more entry fails it.
+    const entries = Array.from({ length: 101 }, (_, i) => ({ page: i + 1, key: headingKey(`Entry ${i}`) }));
+    const result = looksLikeChapterTier(entries, 200);
+    expect(result.passes).toBe(false);
+    expect(result.reasons.some((r) => r.includes('pages/entry'))).toBe(true);
+  });
+
+  it('fails when entries average far more pages apart than any real chapter (a "Parts" level spanning several chapters each)', () => {
+    const entries = [300, 500, 700].map((page, i) => ({ page, key: headingKey(`Part ${i}`) }));
+    const result = looksLikeChapterTier(entries, 1000);
+    expect(result.passes).toBe(false);
+    expect(result.reasons.some((r) => r.includes('pages/entry'))).toBe(true);
+  });
+
+  it('fails without a page count to test against', () => {
+    const result = looksLikeChapterTier(wellFormedChapters(), 0);
+    expect(result.passes).toBe(false);
+    expect(result.reasons).toEqual(['no page count to test against']);
+  });
+});
+
+describe("buildHeadingPlan: (b) the publisher's outline -- chapter-tier depth selection", () => {
+  const PAGE_COUNT = 200;
+  /** Front matter at depth 0: two bookmarks print their own heading text (promotable), two are bookmark-only. */
+  const frontMatterTitles = ['Front Matter Title', 'Title Page', 'Copyright Page', 'Preface'];
+  const frontMatterPages = [1, 2, 3, 4];
+  /** Real chapters at depth 1: enough entries, spread through the body, each starting its own page. */
+  const chapterCount = 20;
+  const chapterTitle = (i: number) => `Chapter ${i + 1}: Topic ${i + 1}`;
+  const chapterPage = (i: number) => 10 + i * 9;
+
+  function buildOutlineTree(): OutlineTreeEntry[] {
+    const depth0 = frontMatterTitles.map((title, i) => ({ page: frontMatterPages[i], depth: 0, key: headingKey(title), y: null }));
+    const depth1 = Array.from({ length: chapterCount }, (_, i) => ({ page: chapterPage(i), depth: 1, key: headingKey(chapterTitle(i)), y: null }));
+    return [...depth0, ...depth1];
+  }
+
+  /** Heading-sized body text for the two front-matter entries that print their own heading, and every chapter -- nothing for the two bookmark-only entries. */
+  function buildBlocks(): TextBlock[] {
+    const blocks: TextBlock[] = [
+      { page: 1, text: 'Front Matter Title', size: 20 },
+      { page: 4, text: 'Preface', size: 20 },
+    ];
+    for (let i = 0; i < chapterCount; i++) blocks.push({ page: chapterPage(i), text: chapterTitle(i), size: 20 });
+    return blocks;
+  }
+
+  it("keeps today's behaviour exactly when depth 0 already looks like a chapter tier", () => {
+    // A depth-0 tier that itself passes looksLikeChapterTier (same shape as the existing "4 chapters" outline fixture above, now with a tree + pageCount attached).
+    const titles = ['Rivers and Streams', 'Lakes and Ponds', 'Coasts and Deltas', 'Glaciers and Ice', 'Wetlands and Marshes', 'Deserts and Dunes'];
+    const blocks: TextBlock[] = [];
+    titles.forEach((t, i) => blocks.push({ page: 3 + i * 10, text: t, size: 24 }));
+    const outlineTop = titles.map((t, i) => ({ title: t, page: 3 + i * 10 }));
+    const outlineEntries: OutlineTreeEntry[] = titles.map((t, i) => ({ page: 3 + i * 10, depth: 0, key: headingKey(t), y: null }));
+
+    const withTree = buildHeadingPlan(input({ blocks, outlineTop, outlineEntries, pageCount: 200 }));
+    const withoutTree = buildHeadingPlan(input({ blocks, outlineTop }));
+
+    expect(withTree.source).toBe('outline');
+    expect(withTree.chapterTierDepth).toBe(0);
+    // Identical to what openersFromOutline alone would give (no outlineEntries/pageCount at all).
+    expect(withTree.openers).toEqual(withoutTree.openers);
+    expect(withTree.labels).toEqual(withoutTree.labels);
+  });
+
+  it('falls through exactly as today (no outlineEntries set at all) for old stored plans and callers that never populate the tree', () => {
+    const titles = ['Rivers and Streams', 'Lakes and Ponds', 'Coasts and Deltas', 'Glaciers and Ice'];
+    const blocks: TextBlock[] = titles.map((t, i) => ({ page: 3 + i * 4, text: t, size: 24 }));
+    const outlineTop = titles.map((t, i) => ({ title: t, page: 3 + i * 4 }));
+    const plan = buildHeadingPlan(input({ blocks, outlineTop }));
+    expect(plan.source).toBe('outline');
+    expect(plan.chapterTierDepth).toBe(0);
+  });
+
+  it('uses a deeper outline level as the chapter tier when depth 0 is front-matter-heavy, promoting only the front-matter entries that print their own heading text', () => {
+    const outlineTop = frontMatterTitles.map((title, i) => ({ title, page: frontMatterPages[i] }));
+    const outlineEntries = buildOutlineTree();
+    const blocks = buildBlocks();
+    const plan = buildHeadingPlan(input({ blocks, outlineTop, outlineEntries, pageCount: PAGE_COUNT }));
+
+    expect(plan.source).toBe('outline');
+    expect(plan.chapterTierDepth).toBe(1);
+    // 20 real chapters, plus the 2 front-matter entries that visibly print their own heading.
+    expect(plan.openers).toHaveLength(chapterCount + 2);
+    expect(plan.openers.some((o) => o.page === 1)).toBe(true); // Front Matter Title: visible.
+    expect(plan.openers.some((o) => o.page === 4)).toBe(true); // Preface: visible.
+    // Title Page / Copyright Page: bookmark-only, never became headings.
+    expect(plan.openers.some((o) => o.page === 2)).toBe(false);
+    expect(plan.openers.some((o) => o.page === 3)).toBe(false);
+
+    for (let i = 0; i < chapterCount; i++) {
+      expect(plannedLevel(plan, { page: chapterPage(i), text: chapterTitle(i), fontSize: 20 })).toEqual({ kind: 'opener', level: CHAPTER_LEVEL });
+    }
+    expect(plannedLevel(plan, { page: 1, text: 'Front Matter Title', fontSize: 20 })).toEqual({ kind: 'opener', level: CHAPTER_LEVEL });
+  });
+
+  it('falls through to the next opener source when depth 0 fails and no deeper depth looks like a chapter tier either', () => {
+    // Only 2 depth-1 entries: below MIN_CHAPTER_TIER_ENTRIES, so depth 1 fails too.
+    const outlineTop = frontMatterTitles.map((title, i) => ({ title, page: frontMatterPages[i] }));
+    const spareDepth1: OutlineTreeEntry[] = [
+      { page: 50, depth: 1, key: headingKey('Only Chapter A'), y: null },
+      { page: 100, depth: 1, key: headingKey('Only Chapter B'), y: null },
+    ];
+    const outlineEntries = [
+      ...frontMatterTitles.map((title, i) => ({ page: frontMatterPages[i], depth: 0, key: headingKey(title), y: null })),
+      ...spareDepth1,
+    ];
+    const taggedHeadings: TaggedHeading[] = [
+      { page: 50, text: 'Only Chapter A', fontSize: 24, level: 1 },
+      { page: 100, text: 'Only Chapter B', fontSize: 24, level: 1 },
+      { page: 150, text: 'Only Chapter C', fontSize: 24, level: 1 },
+    ];
+    const blocks: TextBlock[] = taggedHeadings.map((h) => ({ page: h.page, text: h.text, size: h.fontSize }));
+    const plan = buildHeadingPlan(input({ blocks, taggedHeadings, outlineTop, outlineEntries, pageCount: PAGE_COUNT }));
+
+    expect(plan.source).toBe('tagged-h1');
+    expect(plan.chapterTierDepth).toBe(0);
+  });
+});
+
+describe('heading-plan plausibility checks', () => {
+  function fakePlan(over: Partial<HeadingPlan> = {}): HeadingPlan {
+    return {
+      version: 1,
+      source: 'outline',
+      chapterLevel: CHAPTER_LEVEL,
+      bodyFontSize: 10,
+      openerFontSize: 20,
+      openers: [],
+      labels: [],
+      sourceHeadings: [],
+      sizeLevels: [],
+      ...over,
+    };
+  }
+
+  describe('checkDepthOverflow', () => {
+    it('never fires when the document has no outline at all', () => {
+      const plan = fakePlan({ outlineEntries: undefined });
+      const result = checkDepthOverflow(plan, new Map([[4, 500]]));
+      expect(result.fires).toBe(false);
+      expect(result.maxOutlineDepth).toBe(-1);
+    });
+
+    it('does not fire when every used level is within the outline\'s own deepest evidence', () => {
+      const plan = fakePlan({
+        outlineEntries: [
+          { page: 1, depth: 0, key: 'a', y: null },
+          { page: 5, depth: 1, key: 'b', y: null },
+        ],
+      });
+      // chapterLevel(1) + maxOutlineDepth(1) = 2: H1 and H2 are both justified.
+      const result = checkDepthOverflow(plan, new Map([[1, 10], [2, 40]]));
+      expect(result.fires).toBe(false);
+      expect(result.maxAllowedLevel).toBe(2);
+    });
+
+    it('fires when a level deeper than any outline evidence was actually used', () => {
+      const plan = fakePlan({
+        outlineEntries: [
+          { page: 1, depth: 0, key: 'a', y: null },
+          { page: 5, depth: 1, key: 'b', y: null },
+        ],
+      });
+      const result = checkDepthOverflow(plan, new Map([[1, 10], [2, 40], [3, 1252]]));
+      expect(result.fires).toBe(true);
+      expect(result.maxLevelUsed).toBe(3);
+      expect(result.maxAllowedLevel).toBe(2);
+    });
+
+    it('does not fire exactly at the boundary (zero slack means allowed, not forbidden, at the ceiling)', () => {
+      const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: 'a', y: null }] });
+      const result = checkDepthOverflow(plan, new Map([[1, 10]]));
+      expect(result.fires).toBe(false);
+    });
+
+    it('reads the outline\'s own depth relative to the chosen chapter tier, not the raw top of the tree', () => {
+      // A 3-outline-level document (0, 1, 2) with the chapter tier chosen at
+      // depth 1 -- the real ceiling is chapterLevel(1) + (2 - 1) = H2, not
+      // chapterLevel + the raw max depth (2) = H3.
+      const plan = fakePlan({
+        chapterTierDepth: 1,
+        outlineEntries: [
+          { page: 1, depth: 0, key: 'a', y: null },
+          { page: 5, depth: 1, key: 'b', y: null },
+          { page: 6, depth: 2, key: 'c', y: null },
+        ],
+      });
+      expect(checkDepthOverflow(plan, new Map([[1, 10], [2, 40]])).fires).toBe(false);
+      expect(checkDepthOverflow(plan, new Map([[1, 10], [2, 40], [3, 500]])).maxAllowedLevel).toBe(2);
+      expect(checkDepthOverflow(plan, new Map([[1, 10], [2, 40], [3, 500]])).fires).toBe(true);
+    });
+  });
+
+  describe('checkHeadingVolume', () => {
+    it('does not fire for known-good baselines (a contents-sourced and an outline-sourced real title)', () => {
+      expect(checkHeadingVolume(17, 87).fires).toBe(false); // ~5.1/opener
+      expect(checkHeadingVolume(12, 271).fires).toBe(false); // ~22.6/opener
+    });
+
+    it('fires for a measured real failure (coarse openers, exploded style-ranked headings)', () => {
+      const result = checkHeadingVolume(11, 1872);
+      expect(result.fires).toBe(true);
+      expect(result.headingsPerOpener).toBeCloseTo(170.2, 1);
+    });
+
+    it('does not divide by zero when there are no openers at all', () => {
+      const result = checkHeadingVolume(0, 50);
+      expect(result.fires).toBe(false);
+      expect(result.headingsPerOpener).toBe(0);
+    });
+
+    it('does not fire exactly at the threshold, only strictly above it', () => {
+      expect(checkHeadingVolume(1, 75).fires).toBe(false);
+      expect(checkHeadingVolume(1, 76).fires).toBe(true);
+    });
+  });
+
+  describe('evaluateHeadingPlanPlausibility', () => {
+    it('fires overall when either individual check fires', () => {
+      const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: 'a', y: null }] });
+      const levelCounts = new Map([[1, 10], [2, 2000]]); // depth overflow: level 2 > chapterLevel(1)+maxDepth(0)=1.
+      const result = evaluateHeadingPlanPlausibility(plan, levelCounts, 50);
+      expect(result.depthOverflow.fires).toBe(true);
+      expect(result.anyFired).toBe(true);
+    });
+
+    it('does not fire when neither check does', () => {
+      const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: 'a', y: null }, { page: 5, depth: 1, key: 'b', y: null }] });
+      const levelCounts = new Map([[1, 17], [2, 87]]);
+      const result = evaluateHeadingPlanPlausibility(plan, levelCounts, 17);
+      expect(result.anyFired).toBe(false);
+    });
   });
 });
