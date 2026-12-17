@@ -46,6 +46,13 @@ describe('extractPageGridGeometry', () => {
     expect(geom.fills).toHaveLength(0);
   });
 
+  it('measures a gently curved rule by the curve itself, not its control points, so it still counts as a rule', async () => {
+    // Control points 3 pt above the ends; the curve itself rises 2.25 pt.
+    const geom = await geometryOf('0 G 0.5 w\n45 700 m 215 703 385 703 555 700 c\nS');
+    expect(near(geom.segs, [45, 700, 555, 702.25])).toBe(true);
+    expect(hasFullWidthRuleInBbox(geom, [40, 600, 560, 720])).toBe(true);
+  });
+
   it('measures each line of a multi-line stroked path separately', async () => {
     const geom = await geometryOf('0 G 0.5 w\n45 700 m 555 700 l\n45 680 m 555 680 l\nS');
     expect(near(geom.segs, [45, 700, 555, 700])).toBe(true);
@@ -124,6 +131,18 @@ describe('subpathBoxes', () => {
   it('returns nothing when the path data is unusable and there is no minMax', () => {
     expect(subpathBoxes(id, args(null, null))).toEqual([]);
     expect(subpathBoxes(id, null)).toEqual([]);
+  });
+
+  it('bounds a cubic or quadratic curve by its extremes, not its control points', () => {
+    // Cubic: moveTo (45,700), curveTo (215,703) (385,703) (555,700): peak 702.25 at t = 0.5.
+    const [cubic] = subpathBoxes(id, args([0, 45, 700, 2, 215, 703, 385, 703, 555, 700], null));
+    cubic.forEach((v, i) => expect(v).toBeCloseTo([45, 700, 555, 702.25][i], 6));
+    // Quadratic: moveTo (0,0), quadraticCurveTo (50,100) (100,0): peak 50 at t = 0.5.
+    const [quad] = subpathBoxes(id, args([0, 0, 0, 3, 50, 100, 100, 0], null));
+    quad.forEach((v, i) => expect(v).toBeCloseTo([0, 0, 100, 50][i], 6));
+    // Under a CTM that swaps x and y, the extreme moves to x.
+    const [swapped] = subpathBoxes([0, 1, 1, 0, 0, 0], args([0, 0, 0, 3, 50, 100, 100, 0], null));
+    swapped.forEach((v, i) => expect(v).toBeCloseTo([0, 0, 50, 100][i], 6));
   });
 
   it('drops a moveTo with no following segment', () => {

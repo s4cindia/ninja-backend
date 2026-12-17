@@ -47,6 +47,8 @@ const containsBox = (outer: Box, inner: Box): boolean =>
 /** pdfjs 5 path-data op codes (DrawOPS) and the number of coordinates each carries. */
 const DRAW_ARGS: Record<number, number> = { 0: 2, 1: 2, 2: 6, 3: 4, 4: 0 };
 const DRAW_MOVE_TO = 0;
+const DRAW_CURVE_TO = 2;
+const DRAW_QUADRATIC_CURVE_TO = 3;
 
 /**
  * Page-space box of each subpath of a constructPath (a new subpath starts at
@@ -55,6 +57,45 @@ const DRAW_MOVE_TO = 0;
  * pdfjs's own minMax does. Falls back to the path's minMax when the path data
  * is missing or not in the expected form. Exported for tests.
  */
+/**
+ * The points that bound a quadratic (3 control points) or cubic (4) Bézier
+ * segment: its end point and every point where it turns in x or y. The start
+ * point is the previous segment's end, already counted.
+ */
+function bezierExtent(cp: Array<[number, number]>): Array<[number, number]> {
+  const out: Array<[number, number]> = [cp[cp.length - 1]];
+  const at = (t: number): [number, number] => {
+    const u = 1 - t;
+    if (cp.length === 3) {
+      return [0, 1].map((d) => u * u * cp[0][d] + 2 * u * t * cp[1][d] + t * t * cp[2][d]) as [number, number];
+    }
+    return [0, 1].map((d) => u * u * u * cp[0][d] + 3 * u * u * t * cp[1][d] + 3 * u * t * t * cp[2][d] + t * t * t * cp[3][d]) as [number, number];
+  };
+  for (const d of [0, 1]) {
+    const ts: number[] = [];
+    if (cp.length === 3) {
+      const den = cp[0][d] - 2 * cp[1][d] + cp[2][d];
+      if (Math.abs(den) > 1e-12) ts.push((cp[0][d] - cp[1][d]) / den);
+    } else {
+      // B'(t)/3 = a t^2 + b t + c
+      const a = -cp[0][d] + 3 * cp[1][d] - 3 * cp[2][d] + cp[3][d];
+      const b = 2 * (cp[0][d] - 2 * cp[1][d] + cp[2][d]);
+      const c = cp[1][d] - cp[0][d];
+      if (Math.abs(a) < 1e-12) {
+        if (Math.abs(b) > 1e-12) ts.push(-c / b);
+      } else {
+        const disc = b * b - 4 * a * c;
+        if (disc >= 0) {
+          const r = Math.sqrt(disc);
+          ts.push((-b + r) / (2 * a), (-b - r) / (2 * a));
+        }
+      }
+    }
+    for (const t of ts) if (t > 0 && t < 1) out.push(at(t));
+  }
+  return out;
+}
+
 export function subpathBoxes(ctm: Mat, args: unknown[] | null): Box[] {
   const data = (args?.[1] as unknown[] | undefined)?.[0] as ArrayLike<number> | null | undefined;
   const boxes: Box[] = [];
@@ -63,6 +104,11 @@ export function subpathBoxes(ctm: Mat, args: unknown[] | null): Box[] {
     parsed = true;
     let cur: Box | null = null;
     let points = 0;
+    // The current point, in page space: a curve's segment starts there.
+    let last: [number, number] | null = null;
+    const add = ([x, y]: [number, number]): void => {
+      cur = cur ? [Math.min(cur[0], x), Math.min(cur[1], y), Math.max(cur[2], x), Math.max(cur[3], y)] : [x, y, x, y];
+    };
     const flush = (): void => { if (cur && points >= 2) boxes.push(cur); cur = null; points = 0; };
     for (let k = 0; k < data.length;) {
       const op = data[k];
@@ -70,11 +116,20 @@ export function subpathBoxes(ctm: Mat, args: unknown[] | null): Box[] {
       // An op's coordinates sit at k+1 .. k+n.
       if (n === undefined || k + n >= data.length) { parsed = false; break; }
       if (op === DRAW_MOVE_TO) flush();
-      for (let j = 0; j < n; j += 2) {
-        const [x, y] = apply(ctm, data[k + 1 + j], data[k + 2 + j]);
-        cur = cur ? [Math.min(cur[0], x), Math.min(cur[1], y), Math.max(cur[2], x), Math.max(cur[3], y)] : [x, y, x, y];
-        points++;
+      const pts: Array<[number, number]> = [];
+      for (let j = 0; j < n; j += 2) pts.push(apply(ctm, data[k + 1 + j], data[k + 2 + j]));
+      if ((op === DRAW_CURVE_TO || op === DRAW_QUADRATIC_CURVE_TO) && last) {
+        // The painted extent of a Bézier segment: its end point plus its
+        // interior extremes, not its control points, which can lie well
+        // outside the curve (a gently bowed rule's control points sit
+        // several points above the line itself). An affine CTM maps a
+        // Bézier to a Bézier, so the control points are transformed first.
+        for (const p of bezierExtent([last, ...pts])) add(p);
+      } else {
+        for (const p of pts) add(p);
       }
+      points += pts.length;
+      if (pts.length > 0) last = pts[pts.length - 1];
       k += 1 + n;
     }
     if (parsed) flush();
