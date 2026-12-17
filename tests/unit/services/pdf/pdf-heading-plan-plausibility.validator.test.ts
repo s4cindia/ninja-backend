@@ -95,26 +95,21 @@ describe('PdfHeadingPlanPlausibilityValidator', () => {
   });
 
   it('does not evaluate when getHeadingsOnly falls back to its font-size/bold heuristic (no real tags yet)', async () => {
-    // Shape confirmed on a real corpus title (QC regression tooling,
-    // 2026-12-17): getHeadingsOnly's heuristic fallback invented a
-    // plausible-looking 2,107-heading census (down to H4, isFromTags: false
-    // on every entry) on a document that had no real tagged headings yet --
-    // author bylines, repeated "References" footers and run-in bold
-    // lead-ins read as "headings" purely from font size/boldness. Measuring
-    // the actual job output for that same title afterward (real tags, via
-    // an independent struct-tree walk) found a completely different, much
-    // smaller real census. The heuristic numbers are not reliable enough to
-    // judge plausibility against, so this must not fire on them.
+    // getHeadingsOnly's heuristic fallback (isFromTags: false on every
+    // entry) can invent a plausible-looking, even large and deep, heading
+    // census purely from font size/boldness on a document with no real
+    // tagged headings yet -- not reliable enough to judge plausibility
+    // against, so this must not fire regardless of how it looks.
     const levels = [
-      ...Array.from({ length: 143 }, () => 1),
-      ...Array.from({ length: 282 }, () => 2),
-      ...Array.from({ length: 471 }, () => 3),
-      ...Array.from({ length: 1211 }, () => 4),
+      ...Array.from({ length: 50 }, () => 1),
+      ...Array.from({ length: 80 }, () => 2),
+      ...Array.from({ length: 120 }, () => 3),
+      ...Array.from({ length: 200 }, () => 4),
     ];
     withHeuristicHeadings(levels);
     const plan = fakePlan({
       chapterTierDepth: 1,
-      openers: Array.from({ length: 45 }, (_, i) => ({ page: i + 1, key: `opener${i}` })),
+      openers: Array.from({ length: 10 }, (_, i) => ({ page: i + 1, key: `opener${i}` })),
       outlineEntries: [
         { page: 1, depth: 1, key: 'a', y: 0 },
         { page: 2, depth: 2, key: 'b', y: 0 },
@@ -126,24 +121,22 @@ describe('PdfHeadingPlanPlausibilityValidator', () => {
     expect(result.metadata.fired).toBe(false);
   });
 
-  it('fires on the real tagged census from that same title\'s actual job output', async () => {
-    // The real, independently-measured (pikepdf, real tags only) census for
-    // the job output behind the heuristic numbers above: h1=10, h2=70,
-    // h3=540, h4=1272, h5=34, h6=9 (QC regression tooling, 2026-12-17) --
-    // genuinely tagged this time (isFromTags: true), and still reaches far
-    // deeper (H6) than the same 45-opener, depth-1-outline plan justifies.
+  it('fires on a real tagged census reaching deeper than the outline justifies', async () => {
+    // Genuinely tagged (isFromTags: true) and reaching all the way to H6,
+    // far deeper than this 10-opener, depth-1-outline plan justifies
+    // (maxAllowedLevel = chapterLevel + maxOutlineDepth = 2).
     const levels = [
-      ...Array.from({ length: 10 }, () => 1),
-      ...Array.from({ length: 70 }, () => 2),
-      ...Array.from({ length: 540 }, () => 3),
-      ...Array.from({ length: 1272 }, () => 4),
-      ...Array.from({ length: 34 }, () => 5),
-      ...Array.from({ length: 9 }, () => 6),
+      ...Array.from({ length: 6 }, () => 1),
+      ...Array.from({ length: 12 }, () => 2),
+      ...Array.from({ length: 18 }, () => 3),
+      ...Array.from({ length: 24 }, () => 4),
+      ...Array.from({ length: 4 }, () => 5),
+      ...Array.from({ length: 2 }, () => 6),
     ];
     withExistingHeadings(levels);
     const plan = fakePlan({
       chapterTierDepth: 1,
-      openers: Array.from({ length: 45 }, (_, i) => ({ page: i + 1, key: `opener${i}` })),
+      openers: Array.from({ length: 10 }, (_, i) => ({ page: i + 1, key: `opener${i}` })),
       outlineEntries: [
         { page: 1, depth: 1, key: 'a', y: 0 },
         { page: 2, depth: 2, key: 'b', y: 0 },
