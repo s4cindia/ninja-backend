@@ -68,10 +68,10 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFNumber, PDFSt
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
-import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
+import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, findRunsInItemBox, textRenderModesInRange, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
 import { computeCompliantColor, contrastRatioOfHex } from './color-contrast-correction';
 import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, textShowFillColors, type PageOperatorList } from './contrast-solid-background';
-import { verifyContrastInRegion, verifyBackplateContrast } from './color-contrast-verification';
+import { verifyContrastInRegion, verifyBackplateContrast, measureAgainstSurroundings, type SurroundingsMeasurement } from './color-contrast-verification';
 import { computeBackplateRect, spliceBackplate, findPrecedingBackplate } from './pdf-contrast-backplate';
 import { BUSY_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
 import { decodeStreamBytes } from './image-extractor.service';
@@ -182,6 +182,22 @@ const SAMPLE_MOVE_MIN = 4 / 255;
 export const CONTRAST_DETECTION_FALSE_POSITIVE_MARKER = 'Contrast detection false positive, no change';
 export const isContrastDetectionFalsePositive = (reason: string | undefined): boolean =>
   reason?.startsWith(CONTRAST_DETECTION_FALSE_POSITIVE_MARKER) ?? false;
+
+/**
+ * Prefix of the reason recorded when a fix was written but made the text
+ * contrast LESS with what is actually around it on the rendered page
+ * (fixOneRun's damage guard), so it was reverted. The audit's background
+ * estimate can be wrong -- dark body text next to a photo, with the photo
+ * read as its background -- and a fix computed against it lightens text
+ * that sits on white. The issue stays open for manual review.
+ */
+export const CONTRAST_FIX_DAMAGE_MARKER = 'Contrast fix reverted, it lowered contrast against the text\'s real surroundings';
+
+// How much lower (absolute, or relative to the before value, whichever is
+// larger) the after-fix measurement against the real surroundings may be
+// before the damage guard treats it as worse: absorbs rendering noise.
+const DAMAGE_RATIO_TOLERANCE_ABS = 0.1;
+const DAMAGE_RATIO_TOLERANCE_REL = 0.05;
 
 /**
  * Per-page pdfjs operator lists for the solid-fill check, cached for the
@@ -745,6 +761,11 @@ export class PdfContrastWriterService {
       };
     }
 
+    // An item on a solid fill that the stream draws as several runs: judged
+    // and fixed as a whole (fixItemRunsOnSolidFill).
+    const itemResult = await this.fixItemRunsOnSolidFill(issue.id, doc, pageNumber, content, match, boundingBox, cd, before, backplateExclusionRects);
+    if (itemResult) return itemResult;
+
     // Try the existing, unchanged single-run escalation (moderate ->
     // extreme -> backplate) against the audit-matched position FIRST --
     // fixOneRun below is byte-for-byte the same logic this file always
@@ -1142,7 +1163,171 @@ export class PdfContrastWriterService {
     };
   }
 
+  /**
+   * A flagged item on a solid, non-white fill whose text the content stream
+   * draws as several runs (findRunsInItemBox): a header label drawn word
+   * piece by word piece, one pdfjs item, one audit issue. Each run is judged
+   * on the colour pdfjs renders it with against the fill. When every run
+   * passes, the issue is a detection false positive and nothing changes;
+   * otherwise every failing run is fixed (text colour only, fixOneRun), and
+   * if any of them cannot be, all are reverted, so the line is never left
+   * partly recoloured. Judging only the run at the item's left edge closed
+   * real failures: once an earlier fix had recoloured that first piece, the
+   * rest of the label, still failing, was declined as already passing.
+   * Returns null when this does not apply (no fill, or the item is just the
+   * matched run).
+   */
+  private async fixItemRunsOnSolidFill(
+    issueId: string,
+    doc: PDFDocument,
+    pageNumber: number,
+    content: string,
+    match: TextRunMatch,
+    boundingBox: NonNullable<AuditIssue['boundingBox']>,
+    cd: NonNullable<AuditIssue['contrastData']>,
+    before: string,
+    backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+  ): Promise<FixResult | null> {
+    const runs = findRunsInItemBox(content, {
+      x: boundingBox.x,
+      baselineY: boundingBox.pageHeight - boundingBox.y,
+      width: boundingBox.width,
+      height: boundingBox.height,
+    });
+    if (runs.length === 0 || (runs.length === 1 && runs[0].start === match.start)) return null;
+    // A backplate this writer drew earlier is re-verified by fixOneRun's own tier.
+    const enclosing = locateEnclosingTextObject(content, match.start);
+    if (enclosing && findPrecedingBackplate(content, enclosing.btStart, computeBackplateRect(boundingBox))) return null;
+    const ops = (await this.pageOperatorEntry(doc, pageNumber)).ops;
+    const solid = ops ? findSolidBackgroundInOperatorList(ops, boundingBox) : null;
+    if (!solid || !solid.fromFill || solid.rgb.every((v) => v >= 0.98)) return null;
+    const fillHex = unitRgbToHex(solid.rgb);
+
+    // Each run's own box: from its anchor to the next run's, left to right,
+    // or to the item's right edge.
+    const byX = runs.map((_, i) => i).sort((a, b) => runs[a].anchorX! - runs[b].anchorX!);
+    const boxes = new Array<NonNullable<AuditIssue['boundingBox']>>(runs.length);
+    byX.forEach((runIndex, k) => {
+      const x = runs[runIndex].anchorX!;
+      const end = k + 1 < byX.length ? runs[byX[k + 1]].anchorX! : boundingBox.x + boundingBox.width;
+      boxes[runIndex] = { ...boundingBox, x, width: Math.max(end - x, 1) };
+    });
+
+    const judged: Array<{ run: TextRunMatch; box: NonNullable<AuditIssue['boundingBox']>; ratio: number | null; passes: boolean }> = [];
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      const fillMode = textRenderModesInRange(content, run.start, run.lastShowEnd).every((m) => m === 0);
+      const rgb = fillMode ? await this.renderedTextColor(doc, pageNumber, content, run.start, run.lastShowEnd) : null;
+      const ratio = rgb ? contrastRatioOfHex(unitRgbToHex(rgb), fillHex) : null;
+      judged.push({ run, box: boxes[i], ratio, passes: ratio !== null && ratio >= cd.requiredRatio + SOLID_FILL_RATIO_MARGIN });
+    }
+
+    if (judged.every((j) => j.passes)) {
+      const lowest = Math.min(...judged.map((j) => j.ratio!));
+      return {
+        issueId,
+        success: false,
+        declined: true,
+        before,
+        after: 'unchanged',
+        error: `${CONTRAST_DETECTION_FALSE_POSITIVE_MARKER}: all ${runs.length} text runs of the flagged item on solid fill ${fillHex} ` +
+          `pass by fill colours (lowest ${lowest.toFixed(2)}:1, required ${cd.requiredRatio}:1; audit measured ${cd.foreground} on ${cd.background})`,
+      };
+    }
+
+    // Last run first: a splice moves only what follows it, so the offsets of
+    // the runs still to fix stay valid.
+    const failing = judged.filter((j) => !j.passes);
+    const fixed: string[] = [];
+    for (const { run, box } of [...failing].reverse()) {
+      const result = await this.fixOneRun(issueId, doc, pageNumber, run, box, cd, before, backplateExclusionRects);
+      if (!result.success) {
+        await this.writeContentLocked(doc, pageNumber, content);
+        return {
+          issueId,
+          success: false,
+          before,
+          after: 'unknown',
+          error: `Could not fix every failing text run of the flagged item on solid fill ${fillHex} ` +
+            `(${failing.length} of ${runs.length} fail): ${result.error}; reverted all of them, so the line is not left partly recoloured`,
+        };
+      }
+      fixed.unshift(result.after);
+    }
+    const passing = runs.length - failing.length;
+    return {
+      issueId,
+      success: true,
+      before,
+      after: `recoloured ${failing.length} of ${runs.length} text runs of the flagged item on solid fill ${fillHex}` +
+        `${passing > 0 ? ` (${passing} already passed)` : ''}: ${fixed.join('; ')}`,
+    };
+  }
+
+  /** The text in `box` against its real surroundings on page `pageNumber` as it stands now (measureAgainstSurroundings). */
+  private async measureRunSurroundings(
+    doc: PDFDocument, pageNumber: number, box: NonNullable<AuditIssue['boundingBox']>,
+  ): Promise<SurroundingsMeasurement | null> {
+    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+    if (!buffer) return null;
+    const measured = await measureAgainstSurroundings(buffer, 1, [box]);
+    return measured?.[0] ?? null;
+  }
+
+  /**
+   * fixOneRunUnguarded plus a damage guard. Before anything is written, the
+   * run's text is measured against what is actually around it on the
+   * rendered page (measureAgainstSurroundings: pixels around the glyphs, not
+   * the audit's background estimate), and again after a successful fix. A
+   * fix that leaves it lower than before is reverted -- page content,
+   * cached operator list, and any backplate exclusion it registered -- and
+   * reported as a failure for manual review (CONTRAST_FIX_DAMAGE_MARKER).
+   * This catches a fix computed against a wrong background, such as dark
+   * text on white next to a photo, lightened toward invisibility.
+   */
   private async fixOneRun(
+    issueId: string,
+    doc: PDFDocument,
+    pageNumber: number,
+    match: TextRunMatch,
+    boundingBox: NonNullable<AuditIssue['boundingBox']>,
+    cd: NonNullable<AuditIssue['contrastData']>,
+    before: string,
+    backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+  ): Promise<FixResult> {
+    const pristine = decodePageContent(doc, pageNumber);
+    const beforeMeasure = pristine === null ? null : await this.measureRunSurroundings(doc, pageNumber, boundingBox);
+    const exclusionCount = backplateExclusionRects?.length ?? 0;
+    const result = await this.fixOneRunUnguarded(issueId, doc, pageNumber, match, boundingBox, cd, before, backplateExclusionRects);
+    if (!result.success || pristine === null || decodePageContent(doc, pageNumber) === pristine) return result;
+
+    const afterMeasure = await this.measureRunSurroundings(doc, pageNumber, boundingBox);
+    if (!beforeMeasure || !afterMeasure) {
+      logger.warn(`[ContrastWriter] damage guard could not measure issue ${issueId} on page ${pageNumber} against its surroundings; fix kept`);
+      return result;
+    }
+    const tolerance = Math.max(DAMAGE_RATIO_TOLERANCE_ABS, beforeMeasure.ratio * DAMAGE_RATIO_TOLERANCE_REL);
+    if (afterMeasure.ratio + tolerance >= beforeMeasure.ratio) return result;
+
+    await this.writeContentLocked(doc, pageNumber, pristine);
+    pageOperatorListCache.get(doc)?.delete(pageNumber);
+    if (backplateExclusionRects) backplateExclusionRects.length = exclusionCount;
+    logger.warn(
+      `[ContrastWriter] damage guard reverted issue ${issueId} on page ${pageNumber}: ` +
+      `${beforeMeasure.ratio}:1 against its surroundings before, ${afterMeasure.ratio}:1 after (${result.after})`
+    );
+    return {
+      issueId,
+      success: false,
+      before,
+      after: 'unknown',
+      error: `${CONTRAST_FIX_DAMAGE_MARKER}: the text measured ${beforeMeasure.ratio}:1 against its surroundings ` +
+        `(${beforeMeasure.text} on ${beforeMeasure.surroundings}) before the fix and ${afterMeasure.ratio}:1 ` +
+        `(${afterMeasure.text} on ${afterMeasure.surroundings}) after it (${result.after}); left for manual review`,
+    };
+  }
+
+  private async fixOneRunUnguarded(
     issueId: string,
     doc: PDFDocument,
     pageNumber: number,
@@ -1215,7 +1400,11 @@ export class PdfContrastWriterService {
     if (solid && solid.fromFill && !solid.rgb.every((v) => v >= 0.98)) {
       // The run's colour as pdfjs renders it (exact, any colour space), or
       // null when that cannot be read; only then the content-stream estimate.
-      const renderedText = await this.renderedTextColor(doc, pageNumber, content, match.start, restoreAt);
+      // Only for text drawn in fill mode (Tr 0): stroked, clipping or
+      // invisible text is not seen in its fill colour, so it is never
+      // declined as already passing.
+      const fillMode = textRenderModesInRange(content, match.start, restoreAt).every((m) => m === 0);
+      const renderedText = fillMode ? await this.renderedTextColor(doc, pageNumber, content, match.start, restoreAt) : null;
       const textStatePos = match.internalFillColorOp ? match.internalFillColorOp.end : match.start;
       const estimatedText = match.restoreColorOverride
         ?? (await pdfjsRenderedFillRgb(fillColorStateOpsAt(content, textStatePos)))
@@ -1355,6 +1544,12 @@ export class PdfContrastWriterService {
       if (enclosing) {
         const existing = findPrecedingBackplate(content, enclosing.btStart, rect);
         if (existing) {
+          // The recolour tiers above wrote the text in an extreme colour
+          // chosen against the audit's background, which can be the
+          // backplate's own colour (black text on a black backplate). The
+          // backplate was drawn for the ORIGINAL text colour: put that back
+          // before verifying it, and keep it whatever the verdict.
+          await this.writeContentLocked(doc, pageNumber, content);
           const existingColorHex = unitRgbToHex(existing.color);
           const existingBuffer = await this.extractSinglePageBuffer(doc, pageNumber);
           const existingVerification = existingBuffer

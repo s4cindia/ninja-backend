@@ -678,6 +678,10 @@ describe('PdfContrastWriterService.fixColorContrast', () => {
     const contentAfterRound2 = decodePageContent(doc, 1)!;
     const backplateCountAfterRound2 = contentAfterRound2.split(' re\nf\n').length - 1;
     expect(backplateCountAfterRound2).toBe(1); // still exactly one -- not stacked to two
+    // And the text keeps the colour the backplate was drawn for: the
+    // recolour tiers' writes (black, chosen against the audit's white
+    // background, on a black backplate) are undone before re-verifying.
+    expect(contentAfterRound2).toBe(contentAfterRound1);
   });
 
   // Real-world incident, confirmed live on T2.pdf: several

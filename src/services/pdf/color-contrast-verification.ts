@@ -381,3 +381,124 @@ export async function verifyBackplateContrastImpl(
     if (pdfjsDoc) await destroySafely(pdfjsDoc, 'verifyBackplateContrast');
   }
 }
+
+/** The text's colour against the pixels around it (see measureAgainstSurroundings). */
+export interface SurroundingsMeasurement {
+  ratio: number;
+  text: string;
+  surroundings: string;
+}
+
+/**
+ * Measures text against what is actually around it on a rendered page, for
+ * one box in canvas pixels (`x`, `top`, `w`, `h`): the surroundings are the
+ * per-channel median of a ring of pixels just outside the box, the text is
+ * the mean of the tenth of the box's pixels that differ most from them.
+ * Deliberately independent of the audit's background estimate, which can
+ * be wrong (a photo next to the text read as its background). Anti-aliasing
+ * makes thin text read lighter, but equally before and after a fix, so
+ * the two readings of one box compare fairly. Null when the box is off
+ * the canvas.
+ */
+export function measureInkAgainstSurroundings(
+  data: Uint8ClampedArray | Uint8Array,
+  cw: number,
+  ch: number,
+  box: { x: number; top: number; w: number; h: number }
+): SurroundingsMeasurement | null {
+  const x0 = Math.max(0, box.x);
+  const y0 = Math.max(0, box.top);
+  const x1 = Math.min(cw, box.x + box.w);
+  const y1 = Math.min(ch, box.top + box.h);
+  if (x1 <= x0 || y1 <= y0) return null;
+  const margin = Math.max(2, Math.round(box.h * 0.35));
+  const rx0 = Math.max(0, x0 - margin);
+  const ry0 = Math.max(0, y0 - margin);
+  const rx1 = Math.min(cw, x1 + margin);
+  const ry1 = Math.min(ch, y1 + margin);
+  const ring: [number[], number[], number[]] = [[], [], []];
+  for (let y = ry0; y < ry1; y++) {
+    for (let x = rx0; x < rx1; x++) {
+      if (x >= x0 && x < x1 && y >= y0 && y < y1) continue;
+      const i = (y * cw + x) * 4;
+      ring[0].push(data[i]); ring[1].push(data[i + 1]); ring[2].push(data[i + 2]);
+    }
+  }
+  if (ring[0].length === 0) return null;
+  const median = (v: number[]): number => {
+    v.sort((a, b) => a - b);
+    return v[Math.floor(v.length / 2)];
+  };
+  const around: RgbColor = { r: median(ring[0]), g: median(ring[1]), b: median(ring[2]) };
+  const inside: Array<{ d: number; r: number; g: number; b: number }> = [];
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * cw + x) * 4;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      inside.push({ d: Math.abs(r - around.r) + Math.abs(g - around.g) + Math.abs(b - around.b), r, g, b });
+    }
+  }
+  inside.sort((a, b) => b.d - a.d);
+  const top = inside.slice(0, Math.max(1, Math.round(inside.length * 0.1)));
+  const ink: RgbColor = {
+    r: Math.round(top.reduce((sum, p) => sum + p.r, 0) / top.length),
+    g: Math.round(top.reduce((sum, p) => sum + p.g, 0) / top.length),
+    b: Math.round(top.reduce((sum, p) => sum + p.b, 0) / top.length),
+  };
+  const ratio = pdfContrastValidator.calculateContrastRatio(ink, around);
+  return {
+    ratio: Math.round(ratio * 100) / 100,
+    text: pdfContrastValidator.rgbToHex(ink),
+    surroundings: pdfContrastValidator.rgbToHex(around),
+  };
+}
+
+/**
+ * Renders `pageNumber` of `buffer` once and measures the text in each box
+ * (top-left-origin, unscaled PDF points, the AuditIssue.boundingBox
+ * convention) against its real surroundings: measureInkAgainstSurroundings.
+ * One entry per box, null where a box cannot be measured; null overall when
+ * the page cannot be rendered.
+ */
+export async function measureAgainstSurroundings(
+  buffer: Buffer,
+  pageNumber: number,
+  boxes: Array<{ x: number; y: number; width: number; height: number }>
+): Promise<Array<SurroundingsMeasurement | null> | null> {
+  return colorContrastRenderWorkerPool.run<Array<SurroundingsMeasurement | null> | null>('measureAgainstSurroundings', [
+    buffer, pageNumber, boxes,
+  ]);
+}
+
+/** The real implementation -- runs on a worker thread via color-contrast-render.worker.ts. See measureAgainstSurroundings. */
+export async function measureAgainstSurroundingsImpl(
+  buffer: Buffer,
+  pageNumber: number,
+  boxes: Array<{ x: number; y: number; width: number; height: number }>
+): Promise<Array<SurroundingsMeasurement | null> | null> {
+  let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  try {
+    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
+    const page = await pdfjsDoc.getPage(pageNumber);
+    const viewport = page.getViewport({ scale: RENDER_SCALE });
+    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+    const ctx = canvas.getContext('2d');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await page.render({ canvas: canvas as any, canvasContext: ctx as any, viewport }).promise;
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    return boxes.map((b) => {
+      // Same canvas mapping as verifyContrastInRegion: y is the baseline.
+      const itemH = Math.max(6, Math.round(b.height * RENDER_SCALE));
+      return measureInkAgainstSurroundings(data, canvas.width, canvas.height, {
+        x: Math.round(b.x * RENDER_SCALE),
+        top: Math.round(b.y * RENDER_SCALE) - itemH,
+        w: Math.max(10, Math.round(b.width * RENDER_SCALE)),
+        h: itemH,
+      });
+    });
+  } catch {
+    return null;
+  } finally {
+    if (pdfjsDoc) await destroySafely(pdfjsDoc, 'measureAgainstSurroundings');
+  }
+}

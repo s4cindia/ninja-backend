@@ -1294,6 +1294,69 @@ export function textShowOpStarts(content: string): number[] {
     .map((t) => t.start);
 }
 
+/**
+ * The text rendering mode (`Tr`) in effect at each text-show operator whose
+ * start lies in [start, end), in stream order. `Tr` is graphics state, so it
+ * is saved and restored by q/Q and carries across BT/ET; it starts at 0
+ * (fill). A mode other than 0 strokes, clips or hides the text, so its fill
+ * colour alone says nothing about what a reader sees.
+ */
+export function textRenderModesInRange(content: string, start: number, end: number): number[] {
+  const modes: number[] = [];
+  let mode = 0;
+  const stack: number[] = [];
+  let lastNumber: number | null = null;
+  for (const tk of tokenizeContent(content)) {
+    if (tk.start >= end) break;
+    if (tk.t !== 'op') {
+      lastNumber = tk.t === 'n' ? Number(tk.v) : null;
+      continue;
+    }
+    if (tk.v === 'q') stack.push(mode);
+    else if (tk.v === 'Q') mode = stack.pop() ?? mode;
+    else if (tk.v === 'Tr' && lastNumber !== null && Number.isFinite(lastNumber)) mode = lastNumber;
+    else if ((tk.v === 'Tj' || tk.v === 'TJ' || tk.v === "'" || tk.v === '"') && tk.start >= start) modes.push(mode);
+    lastNumber = null;
+  }
+  return modes;
+}
+
+/**
+ * Every text run (as findSiblingRuns builds them, with anchors) that a
+ * flagged text item's box covers: anchored on the item's baseline (within
+ * half its height) and from its left edge to before its right edge, in
+ * stream order. pdfjs reports one item for text that the content stream
+ * often draws as several runs (a header label drawn word piece by word
+ * piece, each placed by its own Td), so the item's colour problem belongs
+ * to all of them, not only to the run at its left edge. Runs that show only
+ * whitespace are left out.
+ */
+export function findRunsInItemBox(
+  content: string,
+  box: { x: number; baselineY: number; width: number; height: number }
+): TextRunMatch[] {
+  const tokens = tokenizeContent(content);
+  const runs: TextRunMatch[] = [];
+  for (const u of findTextUnits(tokens)) {
+    if (u.anchorX === null || u.anchorY === null || u.lastShowEnd === null) continue;
+    if (Math.abs(u.anchorY - box.baselineY) > box.height / 2) continue;
+    if (u.anchorX < box.x - 2 || u.anchorX >= box.x + box.width - 0.5) continue;
+    if (isWhitespaceOnlyRun(content, { start: u.start, end: u.end })) continue;
+    const ops = findFillColorOps(tokens, u.start, u.lastShowEnd);
+    runs.push({
+      start: u.start,
+      end: u.end,
+      confidence: 1,
+      ambiguous: ops.length > 1,
+      internalFillColorOp: ops.length === 1 ? ops[0] : undefined,
+      lastShowEnd: u.lastShowEnd,
+      anchorX: u.anchorX,
+      anchorY: u.anchorY,
+    });
+  }
+  return runs;
+}
+
 /** The fill-colour operator kind in effect at `beforePos`: 'g' | 'rg' | 'k' | 'sc' | 'scn' | 'cs' | null (never set). */
 export function fillColorOpKindAt(content: string, beforePos: number): string | null {
   const state = walkFillColorState(content, beforePos);
