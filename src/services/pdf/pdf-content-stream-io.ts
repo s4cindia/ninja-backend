@@ -219,17 +219,48 @@ export function findMcidContentSpan(content: string, mcid: number): { start: num
   const tag = findBdcTagSpanForMcid(content, mcid);
   if (!tag) return null;
 
-  const re = new RegExp(MARKED_CONTENT_OPEN_CLOSE_RE.source, 'g');
-  re.lastIndex = tag.end;
+  // Only operator tokens count: "EMC" inside a string operand ("(EMC) Tj"),
+  // a hex string or a % comment must not close the sequence early (QC D-24
+  // review).
+  // Sticky: a match is tried only at the cursor, never searched for ahead
+  // of it, so the scan stays linear in the stream's length.
+  const re = new RegExp(MARKED_CONTENT_OPEN_CLOSE_RE.source, 'y');
   let depth = 0;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(content)) !== null) {
-    if (match[1] === 'EMC') {
-      if (depth === 0) return { start: tag.end, end: match.index };
-      depth--;
-    } else {
-      depth++;
+  let i = tag.end;
+  while (i < content.length) {
+    const ch = content[i];
+    if (ch === '(') {
+      let d = 0;
+      while (i < content.length) {
+        const c = content[i];
+        if (c === '\\') { i += 2; continue; }
+        if (c === '(') d++;
+        else if (c === ')' && --d === 0) { i++; break; }
+        i++;
+      }
+      continue;
     }
+    if (ch === '%') { while (i < content.length && content[i] !== '\n' && content[i] !== '\r') i++; continue; }
+    if (ch === '<' && content[i + 1] !== '<') {
+      const close = content.indexOf('>', i);
+      i = close < 0 ? content.length : close + 1;
+      continue;
+    }
+    if (ch === 'B' || ch === 'E') {
+      re.lastIndex = i;
+      const match = re.exec(content);
+      if (match) {
+        if (match[1] === 'EMC') {
+          if (depth === 0) return { start: tag.end, end: i };
+          depth--;
+        } else {
+          depth++;
+        }
+        i += 3;
+        continue;
+      }
+    }
+    i++;
   }
   return null; // no matching EMC found -- malformed/truncated stream
 }
