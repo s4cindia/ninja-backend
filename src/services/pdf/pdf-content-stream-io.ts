@@ -222,7 +222,9 @@ export function findMcidContentSpan(content: string, mcid: number): { start: num
   // Only operator tokens count: "EMC" inside a string operand ("(EMC) Tj"),
   // a hex string or a % comment must not close the sequence early (QC D-24
   // review).
-  const re = new RegExp(MARKED_CONTENT_OPEN_CLOSE_RE.source, 'g');
+  // Sticky: a match is tried only at the cursor, never searched for ahead
+  // of it, so the scan stays linear in the stream's length.
+  const re = new RegExp(MARKED_CONTENT_OPEN_CLOSE_RE.source, 'y');
   let depth = 0;
   let i = tag.end;
   while (i < content.length) {
@@ -247,7 +249,7 @@ export function findMcidContentSpan(content: string, mcid: number): { start: num
     if (ch === 'B' || ch === 'E') {
       re.lastIndex = i;
       const match = re.exec(content);
-      if (match && match.index === i) {
+      if (match) {
         if (match[1] === 'EMC') {
           if (depth === 0) return { start: tag.end, end: i };
           depth--;

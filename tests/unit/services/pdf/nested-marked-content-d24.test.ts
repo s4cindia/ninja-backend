@@ -888,6 +888,15 @@ describe('D-24 review, round 4', () => {
     expect(findMcidContentSpan(nestedC, 0)!.end).toBe(nestedC.lastIndexOf('EMC'));
   });
 
+  it('scans a long sequence in linear time: 100,000 BT/ET pairs in well under 3 s', () => {
+    const c = `/P <</MCID 0>> BDC\n${'BT (x) Tj ET\n'.repeat(100_000)}EMC`;
+    const t0 = performance.now();
+    const span = findMcidContentSpan(c, 0)!;
+    const ms = performance.now() - t0;
+    expect(span.end).toBe(c.lastIndexOf('EMC'));
+    expect(ms).toBeLessThan(3000);
+  }, 60_000);
+
   it('a cell\'s sequence holding the text "EMC" in a literal string, then text outside the cell, is not reused whole', async () => {
     // MCID 0: Alpha, then "EMC", then a line outside the table; MCID 1: Beta.
     const lines = [twoCells[0], { text: 'EMC', x: 50, y: 300 }, { text: 'Not a cell', x: 50, y: 200 }, twoCells[1]];
