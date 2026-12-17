@@ -1356,11 +1356,21 @@ class ImageExtractorService {
                 // toColourspace('srgb') honours whatever ICC profile the
                 // JPEG itself carries, or libvips's own default CMYK
                 // handling when none is embedded, instead of that naive
-                // math. .negate() is the pipeline-native equivalent of the
-                // old manual "255 - raw[k]" byte-flip for Adobe-tool-
-                // authored CMYK JPEGs, which store samples inverted.
-                let pipeline = sharp(Buffer.from(data)).toColourspace('cmyk');
-                if (hasAdobeApp14Marker(data)) pipeline = pipeline.negate({ alpha: false });
+                // math.
+                //
+                // Adobe-marked CMYK JPEGs: libvips un-inverts every CMYK
+                // JPEG on load, marker or not (the standalone Adobe
+                // convention), but a PDF viewer paints the stored samples
+                // as ink. So, as the old "255 - raw[k]" flip did, the
+                // samples are inverted back -- in CMYK, before the
+                // conversion. That needs pipelineColourspace('cmyk') plus
+                // linear(-1, 255): toColourspace() only sets the output
+                // space, and sharp applies negate() after converting to it,
+                // which complements the RGB result instead. Without the
+                // marker the decode is unchanged.
+                const pipeline = hasAdobeApp14Marker(data)
+                  ? sharp(Buffer.from(data)).pipelineColourspace('cmyk').linear(-1, 255)
+                  : sharp(Buffer.from(data)).toColourspace('cmyk');
                 const converted = await pipeline
                   .toColourspace('srgb')
                   .resize(maxSize, maxSize, { fit: 'inside' })

@@ -19,6 +19,9 @@
  */
 import { describe, it, expect } from 'vitest';
 import sharp from 'sharp';
+import { PDFDocument, PDFName } from 'pdf-lib';
+import { createCanvas } from '@napi-rs/canvas';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { imageExtractorService } from '../../../../src/services/pdf/image-extractor.service';
 
 // convertToBase64 is private; same cast-access pattern as
@@ -95,5 +98,72 @@ describe('convertToBase64: CMYK colour accuracy (D-11b)', () => {
   it('achromatic swatches (white/black) round-trip correctly too', async () => {
     await expectRecovers([255, 255, 255]);
     await expectRecovers([0, 0, 0]);
+  });
+});
+
+/**
+ * An Adobe-marked CMYK JPEG that a PDF viewer paints as `rgb`. libvips
+ * stores CMYK JPEG samples inverted and stamps the APP14 marker; inverting
+ * its ink before encoding leaves the stored samples equal to the swatch's
+ * ink, which is what a viewer paints from (the marker is not consulted in a
+ * PDF). The premise test below checks this with pdf.js, not sharp.
+ */
+async function makeAdobeCmykJpeg(rgb: [number, number, number], w = 8, h = 8): Promise<Buffer> {
+  const rgbBuf = Buffer.alloc(w * h * 3);
+  for (let i = 0; i < w * h; i++) rgbBuf.set(rgb, i * 3);
+  return sharp(rgbBuf, { raw: { width: w, height: h, channels: 3 } })
+    .pipelineColourspace('cmyk').linear(-1, 255).toColourspace('cmyk').jpeg({ quality: 100 }).toBuffer();
+}
+
+/** The colour pdf.js paints the JPEG with as a DeviceCMYK DCTDecode image in a PDF. */
+async function renderedByPdfjs(jpeg: Buffer): Promise<[number, number, number]> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([20, 20]);
+  const image = doc.context.register(doc.context.stream(jpeg, {
+    Type: 'XObject', Subtype: 'Image', Width: 8, Height: 8, ColorSpace: 'DeviceCMYK', BitsPerComponent: 8, Filter: 'DCTDecode',
+  }));
+  page.node.setXObject(PDFName.of('Im0'), image);
+  page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream('q 20 0 0 20 0 0 cm /Im0 Do Q')));
+  const pdf = await pdfjsLib.getDocument({ data: await doc.save(), isEvalSupported: false, useWorkerFetch: false }).promise;
+  try {
+    const p = await pdf.getPage(1);
+    const canvas = createCanvas(20, 20);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await p.render({ canvasContext: canvas.getContext('2d') as any, viewport: p.getViewport({ scale: 1 }), canvas: canvas as any }).promise;
+    const px = canvas.getContext('2d').getImageData(10, 10, 1, 1).data;
+    return [px[0], px[1], px[2]];
+  } finally {
+    await pdf.destroy();
+  }
+}
+
+async function meanPixel(base64: string): Promise<[number, number, number]> {
+  const { data, info } = await sharp(Buffer.from(base64, 'base64')).raw().toBuffer({ resolveWithObject: true });
+  const sum = [0, 0, 0];
+  for (let i = 0; i < data.length; i += info.channels) for (let c = 0; c < 3; c++) sum[c] += data[i + c];
+  const n = data.length / info.channels;
+  return [sum[0] / n, sum[1] / n, sum[2] / n];
+}
+
+const within = (a: number[], b: number[], tol: number): boolean => a.every((v, i) => Math.abs(v - b[i]) <= tol);
+
+describe('convertToBase64: Adobe-marked CMYK JPEG colour', () => {
+  const swatches: Array<[number, number, number]> = [[30, 110, 180], [200, 60, 40], [40, 140, 70], [90, 60, 140]];
+
+  it('fixture premise: pdf.js paints each Adobe-marked fixture as its swatch, not its inverse', async () => {
+    for (const rgb of swatches) {
+      const painted = await renderedByPdfjs(await makeAdobeCmykJpeg(rgb));
+      // pdf.js's own CMYK conversion differs from an ICC one by up to ~25 per channel.
+      expect(within(painted, rgb, 32), `pdf.js painted ${painted} for ${rgb}`).toBe(true);
+    }
+  });
+
+  it('decodes each to its swatch: the samples are un-inverted in CMYK, before the conversion to sRGB', async () => {
+    for (const rgb of swatches) {
+      const jpeg = await makeAdobeCmykJpeg(rgb);
+      const base64 = await svc.convertToBase64(new Uint8Array(jpeg), 'jpeg', 8, 8, 1024, 8, { kind: 'cmyk' }, null, true);
+      const decoded = await meanPixel(base64);
+      expect(within(decoded, rgb, TOLERANCE), `decoded ${decoded.map(Math.round)} for ${rgb}`).toBe(true);
+    }
   });
 });
