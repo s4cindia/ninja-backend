@@ -49,6 +49,12 @@ const REVIEW_REASON_TEXT: Record<FloatReviewReason, string> = {
   'list-runs-past-page':
     'Manual review recommended -- this element sits between a lead-in ending in ":" and its list, which runs on to the next page, ' +
     "and its own page has no paragraph boundary before the lead-in, so it is read mid-sentence. Check where it should be read.",
+  'list-items-out-of-order':
+    'Manual review recommended -- this element sits between items of a list whose content is out of order, so there is no ' +
+    'reliable position to move it to. Check the reading order of the list and this element.',
+  'no-safe-position':
+    "Manual review recommended -- this element's content sits inside another element's content range, and no position was " +
+    'found where it could be moved without risk of guessing wrong. Check where it should be read.',
 };
 import { logger } from '../../../lib/logger';
 
@@ -83,13 +89,9 @@ class PdfReadingOrderFloatValidator {
         location: `Page ${f.minPage}`,
         suggestion: f.reviewReason
           ? REVIEW_REASON_TEXT[f.reviewReason]
-          : autoFixable
-          ? `Relocate this element into the main flow container at the position matching its own page/content, immediately after its ` +
+          : `Relocate this element into the main flow container at the position matching its own page/content, immediately after its ` +
             'confirmed neighbor there -- safe, since no content-stream bytes or MCIDs change, only where in the structure tree this ' +
-            'element is reachable from.'
-          : `Manual review recommended -- this element's own content range doesn't fall cleanly between two of the main flow container's ` +
-            'direct children (it is nested inside a single one of them instead), so no unambiguous relocation position can be determined ' +
-            'without risk of guessing wrong.',
+            'element is reachable from.',
         category: 'reading-order',
         element: `float-interruption_r${f.misplacedRef.objectNumber}`,
         pageNumber: f.minPage,
