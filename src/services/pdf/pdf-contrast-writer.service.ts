@@ -1189,6 +1189,10 @@ export class PdfContrastWriterService {
       const rewritten = spliceColorFix(content, match, match.internalFillColorOp, colorOp, restoreOps);
       const guard = fillColorsUnchangedOutside(content, rewritten, match.start, restoreAt, resolve);
       if (!guard.ok) {
+        logger.warn(
+          `[ContrastWriter] splice guard rejected ${colorOp} for issue ${issueId} on page ${pageNumber}: ` +
+          `${guard.changed} painted element(s) outside the run [${match.start}, ${restoreAt}) would change fill colour`
+        );
         return `Rejected the fix: it would also change the fill colour of ${guard.changed} other painted element(s) outside this text run`;
       }
       await this.writeContentLocked(doc, pageNumber, rewritten);

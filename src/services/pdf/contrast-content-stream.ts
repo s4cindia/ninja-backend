@@ -27,6 +27,70 @@ import { tokenize } from '../zone-extractor/seam-c/content-stream';
 
 type Token = ReturnType<typeof tokenize>[number];
 
+/**
+ * `tokenize`, with inline image data (BI <dict> ID <data> EI) skipped: the
+ * bytes between ID and EI are image samples, not operators, so they produce
+ * no tokens. Raw `tokenize` reads them as content -- a byte run that looks
+ * like `Q`, `rg` or `Tj` becomes an operator, and a `(` byte starts a string
+ * that swallows the real operators after the image -- which would corrupt
+ * every colour state, restore and splice-guard computation here. The BI,
+ * dictionary, ID and EI tokens themselves are kept.
+ *
+ * EI is found as the first `EI` after the data that is preceded by white
+ * space and followed by white space or the end of the stream (the
+ * PDF32000-1:2008 §8.9.7 delimiting; image data containing that exact byte
+ * sequence is ambiguous in every reader).
+ *
+ * Results are cached for the last few content strings: one contrast fix
+ * walks the same page content several times (state, kind, guard, shows).
+ */
+const TOKEN_CACHE_MAX = 8;
+const tokenCache = new Map<string, readonly Token[]>();
+
+function tokenizeContent(content: string): readonly Token[] {
+  const hit = tokenCache.get(content);
+  if (hit) {
+    // Refresh recency.
+    tokenCache.delete(content);
+    tokenCache.set(content, hit);
+    return hit;
+  }
+  const out: Token[] = [];
+  let base = 0;
+  for (;;) {
+    const part = tokenize(content.slice(base));
+    let resumeAt: number | null = null;
+    for (let i = 0; i < part.length; i++) {
+      const tk = part[i];
+      const abs: Token = { ...tk, start: tk.start + base, end: tk.end + base };
+      out.push(abs);
+      // The inline-image dictionary's only bare keywords are true/false/null.
+      if (abs.t === 'op' && abs.v === 'ID'
+        && out.slice(0, -1).reverse().find((t) => t.t === 'op' && t.v !== 'true' && t.v !== 'false' && t.v !== 'null')?.v === 'BI') {
+        // Data starts after the single white-space byte that ends ID.
+        const dataStart = abs.end + 1;
+        const ei = /\sEI(?=\s|$)/.exec(content.slice(dataStart));
+        if (!ei) return cacheTokens(content, out); // unterminated: nothing after ID is content
+        const eiStart = dataStart + ei.index + 1;
+        out.push({ t: 'op', v: 'EI', start: eiStart, end: eiStart + 2 });
+        resumeAt = eiStart + 2;
+        break;
+      }
+    }
+    if (resumeAt === null) return cacheTokens(content, out);
+    base = resumeAt;
+  }
+}
+
+function cacheTokens(content: string, tokens: Token[]): readonly Token[] {
+  if (tokenCache.size >= TOKEN_CACHE_MAX) {
+    const oldest = tokenCache.keys().next().value;
+    if (oldest !== undefined) tokenCache.delete(oldest);
+  }
+  tokenCache.set(content, tokens);
+  return tokens;
+}
+
 export interface TextRunMatch {
   /** Byte offset where this run begins (right after the positioning op that placed it, or right after `BT` for the object's first run). */
   start: number;
@@ -206,7 +270,7 @@ function confidenceForDistance(dist: number): number {
  * given color op are attributed to it.
  */
 function findFillColorOps(
-  tokens: Token[],
+  tokens: readonly Token[],
   rangeStart: number,
   rangeEnd: number
 ): Array<{ start: number; end: number }> {
@@ -258,7 +322,7 @@ function findFillColorOps(
  * b/c (rotation/skew) are assumed zero throughout, same assumption content-
  * stream.ts's caller-side rotation guard already depends on.
  */
-function findTextUnits(tokens: Token[]): TextUnit[] {
+function findTextUnits(tokens: readonly Token[]): TextUnit[] {
   const units: TextUnit[] = [];
 
   type Ctm = { a: number; d: number; e: number; f: number };
@@ -495,7 +559,7 @@ export interface EnclosingTextObject {
 const SHEAR_EPSILON = 1e-6;
 
 export function locateEnclosingTextObject(content: string, runStart: number): EnclosingTextObject | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
 
   // CodeRabbit finding on PR #545: this module's a/d/e/f-only Ctm tracks
   // scale+translate and silently drops a `cm`'s b/c (rotation/skew)
@@ -568,7 +632,7 @@ export function locateEnclosingTextObject(content: string, runStart: number): En
  * that case is refused rather than compensated for).
  */
 export function computeCtmAt(content: string, position: number): { a: number; d: number; e: number; f: number } | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   type Ctm = { a: number; d: number; e: number; f: number; sheared: boolean };
   let ctm: Ctm = { a: 1, d: 1, e: 0, f: 0, sheared: false };
   const ctmStack: Ctm[] = [];
@@ -609,7 +673,7 @@ export function computeCtmAt(content: string, position: number): { a: number; d:
  * pass across every target on a page instead of repeating both per issue.
  */
 function locateTextRunFromUnits(
-  tokens: Token[],
+  tokens: readonly Token[],
   units: TextUnit[],
   target: { x: number; baselineY: number },
   tolerancePt: number
@@ -671,7 +735,7 @@ export function locateTextRun(
   target: { x: number; baselineY: number },
   tolerancePt = 12
 ): TextRunMatch | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens);
   return locateTextRunFromUnits(tokens, units, target, tolerancePt);
 }
@@ -716,7 +780,7 @@ export function locateTextRun(
 export function prepareClipExclusionCheck(
   content: string
 ): (x: number, baselineY: number, tolerancePt?: number) => boolean {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens).filter(
     (u): u is TextUnit & { anchorX: number; anchorY: number } => u.anchorX !== null && u.anchorY !== null
   );
@@ -811,7 +875,7 @@ export function prepareClipExclusionCheck(
  * defect exists before dropping an issue as a false positive.
  */
 function isWhitespaceOnlyRun(content: string, run: { start: number; end: number }): boolean {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   let sawAnyShow = false;
 
   const operandIsConfirmedWhitespace = (tk: Token): boolean => {
@@ -870,7 +934,7 @@ export function findSiblingRuns(
   const enclosing = locateEnclosingTextObject(content, afterRun.start);
   if (!enclosing) return [];
 
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens);
 
   const buildMatch = (u: TextUnit): TextRunMatch | null => {
@@ -1080,7 +1144,7 @@ export function findPrecedingColor(
   beforePos: number,
   resolveColorSpace?: (csName: string, nums: number[]) => [number, number, number] | null
 ): [number, number, number] | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
 
   // 'unset' = the PDF default black, never overridden by any op seen so far
   // at this stack depth. 'unknown' = last set by an unparseable/unresolvable
@@ -1165,7 +1229,7 @@ function walkFillColorState(
   stopAt: number,
   onPaint?: (op: { start: number; end: number }, state: FillColorState) => void
 ): FillColorState {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   let state: FillColorState = { csOp: null, colorOp: null, csName: null };
   const stack: FillColorState[] = [];
   let pendingStart: number | null = null;
@@ -1225,7 +1289,7 @@ export function fillColorStateOpsAt(content: string, beforePos: number): string 
  * operators for this stream (textShowFillColors in contrast-solid-background).
  */
 export function textShowOpStarts(content: string): number[] {
-  return tokenize(content)
+  return tokenizeContent(content)
     .filter((t) => t.t === 'op' && (t.v === 'Tj' || t.v === 'TJ' || t.v === "'" || t.v === '"'))
     .map((t) => t.start);
 }
@@ -1363,7 +1427,7 @@ export function locateTextRunsForPage(
   targets: PageContrastTarget[],
   tolerancePt = 12
 ): Map<string, TextRunMatch | null> {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens);
   const anchoredUnits = units.filter((u): u is TextUnit & { anchorX: number; anchorY: number } => u.anchorX !== null && u.anchorY !== null);
 
