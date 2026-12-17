@@ -26,8 +26,16 @@ function fakePlan(over: Partial<HeadingPlan> = {}): HeadingPlan {
 }
 
 function withExistingHeadings(levels: number[]): void {
+  mockHeadings(levels.map((level) => ({ level, isFromTags: true })));
+}
+
+function withHeuristicHeadings(levels: number[]): void {
+  mockHeadings(levels.map((level) => ({ level, isFromTags: false })));
+}
+
+function mockHeadings(entries: Array<{ level: number; isFromTags: boolean }>): void {
   vi.mocked(structureAnalyzerService.getHeadingsOnly).mockResolvedValue({
-    headings: levels.map((level) => ({ id: 'x', level, text: 'x', pageNumber: 1 }) as never),
+    headings: entries.map((e) => ({ id: 'x', level: e.level, text: 'x', pageNumber: 1, isFromTags: e.isFromTags }) as never),
     hasProperHierarchy: true,
     hasH1: true,
     multipleH1: false,
@@ -86,19 +94,51 @@ describe('PdfHeadingPlanPlausibilityValidator', () => {
     expect(result.issues[0].message).toContain('headings per chapter opener');
   });
 
-  it('still fires on a large, deep real-document-shaped census -- getHeadingsOnly, not collectHeadingStyleData, must be what feeds the counts', async () => {
+  it('does not evaluate when getHeadingsOnly falls back to its font-size/bold heuristic (no real tags yet)', async () => {
     // Shape confirmed on a real corpus title (QC regression tooling,
-    // 2026-12-17): thousands of real headings down to H4, 45 chapter
-    // openers, an outline only one level deeper than the chapter tier
-    // (maxAllowedLevel = chapterLevel + 1 = 2) -- collectHeadingStyleData's
-    // struct-tree walk found zero existing headings on that real document,
-    // which would have made this never fire no matter how deep the real
-    // structure actually went.
+    // 2026-12-17): getHeadingsOnly's heuristic fallback invented a
+    // plausible-looking 2,107-heading census (down to H4, isFromTags: false
+    // on every entry) on a document that had no real tagged headings yet --
+    // author bylines, repeated "References" footers and run-in bold
+    // lead-ins read as "headings" purely from font size/boldness. Measuring
+    // the actual job output for that same title afterward (real tags, via
+    // an independent struct-tree walk) found a completely different, much
+    // smaller real census. The heuristic numbers are not reliable enough to
+    // judge plausibility against, so this must not fire on them.
     const levels = [
       ...Array.from({ length: 143 }, () => 1),
       ...Array.from({ length: 282 }, () => 2),
       ...Array.from({ length: 471 }, () => 3),
       ...Array.from({ length: 1211 }, () => 4),
+    ];
+    withHeuristicHeadings(levels);
+    const plan = fakePlan({
+      chapterTierDepth: 1,
+      openers: Array.from({ length: 45 }, (_, i) => ({ page: i + 1, key: `opener${i}` })),
+      outlineEntries: [
+        { page: 1, depth: 1, key: 'a', y: 0 },
+        { page: 2, depth: 2, key: 'b', y: 0 },
+      ],
+    });
+
+    const result = await pdfHeadingPlanPlausibilityValidator.validate(fakeParsedPdf, plan);
+    expect(result.issues).toHaveLength(0);
+    expect(result.metadata.fired).toBe(false);
+  });
+
+  it('fires on the real tagged census from that same title\'s actual job output', async () => {
+    // The real, independently-measured (pikepdf, real tags only) census for
+    // the job output behind the heuristic numbers above: h1=10, h2=70,
+    // h3=540, h4=1272, h5=34, h6=9 (QC regression tooling, 2026-12-17) --
+    // genuinely tagged this time (isFromTags: true), and still reaches far
+    // deeper (H6) than the same 45-opener, depth-1-outline plan justifies.
+    const levels = [
+      ...Array.from({ length: 10 }, () => 1),
+      ...Array.from({ length: 70 }, () => 2),
+      ...Array.from({ length: 540 }, () => 3),
+      ...Array.from({ length: 1272 }, () => 4),
+      ...Array.from({ length: 34 }, () => 5),
+      ...Array.from({ length: 9 }, () => 6),
     ];
     withExistingHeadings(levels);
     const plan = fakePlan({
@@ -113,10 +153,6 @@ describe('PdfHeadingPlanPlausibilityValidator', () => {
     const result = await pdfHeadingPlanPlausibilityValidator.validate(fakeParsedPdf, plan);
     expect(result.metadata.fired).toBe(true);
     expect(result.issues[0].code).toBe('HEADING-PLAN-IMPLAUSIBLE');
-    // headingsPerOpener here (2107/45 ~= 46.8) stays under the volume
-    // threshold -- depth overflow alone is what should fire this case,
-    // same as the real document's own split between the two checks.
-    expect(result.issues[0].message).toContain('H4');
-    expect(result.issues[0].message).not.toContain('headings per chapter opener');
+    expect(result.issues[0].message).toContain('H6');
   });
 });

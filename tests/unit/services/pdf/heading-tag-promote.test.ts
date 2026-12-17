@@ -422,7 +422,7 @@ describe('reapplyHeadingPlanAndPromotions (ordering regression)', () => {
   });
 });
 
-describe('reapplyHeadingPlanAndPromotions: plausibility counts come from getHeadingsOnly', () => {
+describe('reapplyHeadingPlanAndPromotions: plausibility counts come from getHeadingsOnly, real tags only', () => {
   // Real corpus finding (QC regression tooling, 2026-12-17):
   // collectHeadingStyleData's struct-tree walk found zero existing headings
   // on a real document getHeadingsOnly correctly read over two thousand
@@ -431,26 +431,30 @@ describe('reapplyHeadingPlanAndPromotions: plausibility counts come from getHead
   // to report a level collectHeadingStyleData's own real walk of this tiny
   // synthetic doc could never produce (there is no H5 anywhere in it) and
   // confirming the plausibility result reflects the mock, not reality.
-  it("reads plausibility's heading counts from getHeadingsOnly, not collectHeadingStyleData", async () => {
+  const fakePlan: HeadingPlan = {
+    version: 1,
+    source: 'contents',
+    chapterLevel: 1,
+    bodyFontSize: 10.5,
+    openerFontSize: 16,
+    openers: [{ page: 1, key: headingKey('Opener') }],
+    labels: [],
+    sourceHeadings: [],
+    sizeLevels: [],
+  };
+
+  async function buildFixtureDoc() {
     const rows: Row[] = [
       { text: 'Opener', y: 740, size: 16, bold: true, tag: 'H1' },
       { text: 'Body text for surrounding context here, long enough.', y: 700, size: 10.5, bold: false, tag: 'P' },
     ];
-    const parsed = await buildDoc(rows);
-    const plan: HeadingPlan = {
-      version: 1,
-      source: 'contents',
-      chapterLevel: 1,
-      bodyFontSize: 10.5,
-      openerFontSize: 16,
-      openers: [{ page: 1, key: headingKey('Opener') }],
-      labels: [],
-      sourceHeadings: [],
-      sizeLevels: [],
-    };
+    return buildDoc(rows);
+  }
 
+  it("reads plausibility's heading counts from getHeadingsOnly, not collectHeadingStyleData", async () => {
+    const parsed = await buildFixtureDoc();
     const spy = vi.spyOn(structureAnalyzerService, 'getHeadingsOnly').mockResolvedValue({
-      headings: [{ id: 'x', level: 5, text: 'mocked', pageNumber: 1 } as never],
+      headings: [{ id: 'x', level: 5, text: 'mocked', pageNumber: 1, isFromTags: true } as never],
       hasProperHierarchy: true,
       hasH1: true,
       multipleH1: false,
@@ -458,8 +462,33 @@ describe('reapplyHeadingPlanAndPromotions: plausibility counts come from getHead
       issues: [],
     } as never);
     try {
-      const result = await reapplyHeadingPlanAndPromotions(parsed.pdfLibDoc, plan, 'plausibility-fixture.pdf');
+      const result = await reapplyHeadingPlanAndPromotions(parsed.pdfLibDoc, fakePlan, 'plausibility-fixture.pdf');
       expect(result.plausibility?.depthOverflow.maxLevelUsed).toBe(5);
+    } finally {
+      spy.mockRestore();
+      await pdfParserService.close(parsed).catch(() => undefined);
+    }
+  });
+
+  it('leaves plausibility null when getHeadingsOnly has no real tags (heuristic-only fallback)', async () => {
+    // Same real-corpus finding as above, the other half of it: on a
+    // document with no real tagged headings yet, getHeadingsOnly's own
+    // font-size/bold heuristic fills in a plausible-looking census
+    // (isFromTags: false throughout) that isn't reliable enough to judge
+    // plausibility against -- confirmed by mocking exactly that shape here
+    // and checking plausibility was never computed from it.
+    const parsed = await buildFixtureDoc();
+    const spy = vi.spyOn(structureAnalyzerService, 'getHeadingsOnly').mockResolvedValue({
+      headings: [{ id: 'x', level: 5, text: 'mocked', pageNumber: 1, isFromTags: false } as never],
+      hasProperHierarchy: true,
+      hasH1: true,
+      multipleH1: false,
+      skippedLevels: [],
+      issues: [],
+    } as never);
+    try {
+      const result = await reapplyHeadingPlanAndPromotions(parsed.pdfLibDoc, fakePlan, 'plausibility-fixture.pdf');
+      expect(result.plausibility).toBeNull();
     } finally {
       spy.mockRestore();
       await pdfParserService.close(parsed).catch(() => undefined);

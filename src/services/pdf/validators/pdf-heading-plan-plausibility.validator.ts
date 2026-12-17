@@ -40,9 +40,24 @@ class PdfHeadingPlanPlausibilityValidator {
     // census, and silently returning empty counts would make both
     // plausibility checks below never fire regardless of how implausible
     // the real structure is.
+    //
+    // getHeadingsOnly itself falls back to a font-size/bold text heuristic
+    // (isFromTags: false on every entry) whenever the document has no real
+    // tagged headings yet -- confirmed on the same real corpus title: the
+    // heuristic invented a plausible-looking 2,107-heading census purely
+    // from running text (author bylines, repeated "References" footers,
+    // run-in bold lead-ins) on a document real tags later showed had a
+    // completely different, much smaller real structure once actually
+    // tagged. Only real tags (isFromTags: true) are reliable enough to
+    // judge plausibility against; with none, there is nothing trustworthy
+    // to evaluate, not evidence of an implausible-but-absent structure.
     const { headings } = await structureAnalyzerService.getHeadingsOnly(parsedPdf);
     const levelCounts = new Map<number, number>();
-    for (const h of headings) levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+    for (const h of headings) {
+      if (!h.isFromTags) continue;
+      levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+    }
+    if (levelCounts.size === 0) return { issues: [], metadata: { fired: false } };
 
     const result = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
     if (!result.anyFired) return { issues: [], metadata: { fired: false } };

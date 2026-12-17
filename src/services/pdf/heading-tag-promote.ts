@@ -462,10 +462,23 @@ export async function reapplyHeadingPlanAndPromotions(
         // correctly read over two thousand from, which would make both
         // plausibility checks below never fire no matter how implausible the
         // real structure actually is.
+        //
+        // Real tags only (isFromTags): getHeadingsOnly's own font-size/bold
+        // heuristic fallback (isFromTags: false) invented a plausible-looking
+        // multi-thousand-heading census on that same real document purely
+        // from running text, before it had any real tagged structure at all
+        // -- not reliable enough to judge plausibility against. No real tags
+        // means nothing trustworthy to evaluate, so plausibility stays null
+        // (not evaluated) rather than being computed from the heuristic.
         const { headings } = await structureAnalyzerService.getHeadingsOnly(freshParsed);
         const levelCounts = new Map<number, number>();
-        for (const h of headings) levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
-        plausibility = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
+        for (const h of headings) {
+          if (!h.isFromTags) continue;
+          levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+        }
+        if (levelCounts.size > 0) {
+          plausibility = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
+        }
       }
     } finally {
       await pdfParserService.close(freshParsed).catch(() => undefined);
