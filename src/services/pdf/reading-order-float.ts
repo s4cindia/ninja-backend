@@ -193,16 +193,23 @@ export interface FloatInterruption {
    */
   anchor: { afterRef: PDFRef; spliceParent: PDFRef; mode?: AnchorMode } | null;
   /**
-   * Why a float that is already placed is reported for manual review (anchor
-   * null), when that is the reason (D-17): it sits after a paragraph that
-   * runs on past its page ('no-paragraph-boundary-on-page'), or between a
-   * lead-in ending in ":" and a list that runs on past its page
+   * Why the element is reported for manual review; set whenever `anchor` is
+   * null. A float that is already placed (D-17): it sits after a paragraph
+   * that runs on past its page ('no-paragraph-boundary-on-page'), or between
+   * a lead-in ending in ":" and a list that runs on past its page
    * ('list-runs-past-page'), and its page offers no paragraph boundary.
+   * Otherwise: it sits among the items of a list whose items are not listed
+   * in content order ('list-items-out-of-order'), or no safe position was
+   * found ('no-safe-position').
    */
   reviewReason?: FloatReviewReason;
 }
 
-export type FloatReviewReason = 'no-paragraph-boundary-on-page' | 'list-runs-past-page';
+export type FloatReviewReason =
+  | 'no-paragraph-boundary-on-page'
+  | 'list-runs-past-page'
+  | 'list-items-out-of-order'
+  | 'no-safe-position';
 
 /**
  * How a fallback anchor was chosen (absent for an ordinary between-two-siblings
@@ -988,6 +995,21 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
     );
   }
 
+  /** True when `dict` is a /L whose direct children are not listed in
+   *  content order (a child starts before the one listed ahead of it). An
+   *  element between such a list's items has no reliable reading position. */
+  function isListOutOfOrder(dict: PDFDict): boolean {
+    if (nameStr(dict.get(PDFName.of('S'))) !== 'L') return false;
+    let prev: Position | null = null;
+    for (const c of directStructChildren(dict)) {
+      const r = computeRange(c.ref, c.dict, null);
+      if (!r) continue;
+      if (prev && comparePositions(r.first, prev) < 0) return true;
+      prev = r.first;
+    }
+    return false;
+  }
+
   /**
    * Last-resort fallback tried only at the exact point findAnchorRecursive
    * is about to give up (neither an array-order "between two" split nor an
@@ -1301,6 +1323,10 @@ export function findFloatInterruptions(doc: PDFDocument): FloatInterruption[] {
               continue;
             }
             reviewReason = 'no-paragraph-boundary-on-page';
+          }
+          // Every manual item carries a reason.
+          if (!anchor && !reviewReason) {
+            reviewReason = isListOutOfOrder(children[i].dict) ? 'list-items-out-of-order' : 'no-safe-position';
           }
 
           results.push({
