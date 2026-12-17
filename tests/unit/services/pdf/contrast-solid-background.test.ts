@@ -54,6 +54,17 @@ describe('solidBackgroundFromOperatorList: filled and stroked paths', () => {
     expect(solidBackgroundFromOperatorList(await opsFor('0.5 g 1 G 60 w 0 0 100 100 re B'), CORE)).toBeNull();
   });
 
+  it('is unknown when a stroke under a non-uniform CTM reaches the text, however thin its nominal width', async () => {
+    // 0.5 pt line, scaled x100 across and x0.01 along: drawn 50 pt wide, white, over the grey fill.
+    const content = '0.5 g 0 0 100 100 re f q 100 0 0 0.01 0 0 cm 1 G 0.5 w 0.75 0 m 0.75 10000 l S Q';
+    expect(solidBackgroundFromOperatorList(await opsFor(content), CORE)).toBeNull();
+  });
+
+  it('ignores a thin stroke under a uniform CTM, scaled or not', async () => {
+    const bg = solidBackgroundFromOperatorList(await opsFor('0.5 g 0 0 100 100 re f q 2 0 0 2 0 0 cm 0 G 0.25 w 0 37 m 50 37 l S Q'), CORE);
+    expect(bg?.fromFill).toBe(true);
+  });
+
   it('still finds the fill when the stroke of a B path is thin or away from the text', async () => {
     const bg = solidBackgroundFromOperatorList(await opsFor('0.5 g 0 G 0.5 w 0 0 100 100 re B'), CORE);
     expect(bg?.fromFill).toBe(true);

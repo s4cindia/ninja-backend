@@ -246,9 +246,18 @@ export function solidBackgroundFromOperatorList(
         // the fill colour is not what is under a stroke that covers the text.
         let strokeCoversCore = false;
         if (isStroke) {
-          const scale = Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]));
-          const half = (lineWidth * scale) / 2;
-          strokeCoversCore = lineWidth * scale > 1
+          // Under a uniform CTM (scale plus rotation) the stroke is
+          // lineWidth * scale wide everywhere. Under a non-uniform one its
+          // width depends on direction, so it is bounded by the widest
+          // transformed width and any reach to the text counts as unknown,
+          // however thin it is in the other direction.
+          const xNorm = Math.hypot(ctm[0], ctm[1]);
+          const yNorm = Math.hypot(ctm[2], ctm[3]);
+          const uniform = Math.abs(xNorm - yNorm) <= 1e-6 * Math.max(xNorm, yNorm, 1)
+            && Math.abs(ctm[0] * ctm[2] + ctm[1] * ctm[3]) <= 1e-6 * Math.max(xNorm * yNorm, 1);
+          const width = lineWidth * (uniform ? xNorm : Math.max(xNorm, yNorm));
+          const half = width / 2;
+          strokeCoversCore = (!uniform || width > 1)
             && subpaths.some((s) => overlaps([s.box[0] - half, s.box[1] - half, s.box[2] + half, s.box[3] + half], core));
           if (strokeCoversCore) bg = null;
         }
