@@ -1399,6 +1399,10 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     let droppedCount = 0;
     const reconciled = contrastIssues.filter((issue) => {
       if (!issue.contrastData || !issue.pageNumber || !issue.boundingBox) return true;
+      // Measured by page colours already (exact, from this same content
+      // stream): this check exists to catch pixel-sampling errors, and its
+      // own colour resolution is cruder (a naive CMYK conversion, say).
+      if (issue.contrastData.measuredBy === 'page-colours') return true;
       if (issue.boundingBox.width > CROSSCHECK_MAX_BOX_WIDTH) return true;
       const match = matches.get(issue.id);
       if (!match) return true;

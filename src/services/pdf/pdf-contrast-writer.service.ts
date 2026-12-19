@@ -181,6 +181,9 @@ const SAMPLE_MOVE_MIN = 4 / 255;
  * the colour computation can make a real failure disappear.
  */
 export const CONTRAST_DETECTION_FALSE_POSITIVE_MARKER = "Ninja's colour computation says this passes; audit disagrees. Check visually.";
+/** A text region's darkest-ink colour as sampled from a render. */
+interface TextInkSample { rgb: [number, number, number]; foreground: string; ratio: number }
+
 export const isContrastDetectionFalsePositive = (reason: string | undefined): boolean =>
   reason?.startsWith(CONTRAST_DETECTION_FALSE_POSITIVE_MARKER) ?? false;
 
@@ -193,6 +196,15 @@ export const isContrastDetectionFalsePositive = (reason: string | undefined): bo
  * that sits on white. The issue stays open for manual review.
  */
 export const CONTRAST_FIX_DAMAGE_MARKER = 'Contrast fix reverted, it lowered contrast against the text\'s real surroundings';
+
+/**
+ * Whether the damage guard reverted the flagged text's own fix (the reason
+ * carries CONTRAST_FIX_DAMAGE_MARKER anywhere, as it does when it is passed
+ * up from one run of a multi-run item). The issue is then held for manual
+ * review, never reported as fixed, even if neighbouring runs were recoloured.
+ */
+export const isContrastFixRevertedForReview = (reason: string | undefined): boolean =>
+  reason?.includes(CONTRAST_FIX_DAMAGE_MARKER) ?? false;
 
 /**
  * Prefix of the reason when the fix was written but the check after it could
@@ -931,6 +943,20 @@ export class PdfContrastWriterService {
           `item-level color blending hid: ${fixedDescriptions.join('; ')}`,
       };
     }
+    // The guard reverted the flagged text's own fix (or could not check it):
+    // whatever its neighbours got, the flagged text is unchanged, so the
+    // issue is not fixed. The reason keeps the guard's wording first, so it
+    // is held for review (damage) or retried (unchecked) as without siblings.
+    if (isContrastFixRevertedForReview(primaryResult.error) || primaryResult.error?.startsWith(CONTRAST_FIX_UNCHECKED_MARKER)) {
+      return {
+        issueId: issue.id,
+        success: false,
+        before,
+        after: 'unknown',
+        error: `${primaryResult.error}; the flagged text is unchanged, though ${fixedDescriptions.length} sibling run(s) ` +
+          `nearby were recoloured: ${fixedDescriptions.join('; ')}`,
+      };
+    }
     return {
       issueId: issue.id,
       success: true,
@@ -1079,6 +1105,7 @@ export class PdfContrastWriterService {
     originalOpKind: string | null,
     applyColorOp: (colorOp: string) => Promise<string | null>,
     backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+    beforeInk?: TextInkSample | null,
   ): Promise<FixResult> {
     const fillHex = unitRgbToHex(fillRgb);
     const originalText = textRgb ?? hexToUnitRgb(cd.foreground);
@@ -1116,14 +1143,11 @@ export class PdfContrastWriterService {
     // below asks whether it MOVED toward the fix colour, which holds even
     // when the fix colour is close to the original (a mid-tone moderate fix)
     // and anti-aliasing keeps either sample off its exact colour.
-    const sampleText = async (): Promise<{ rgb: [number, number, number]; foreground: string; ratio: number } | null> => {
-      const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
-      const sample = buffer
-        ? await verifyContrastInRegion(buffer, 1, boundingBox, cd.requiredRatio, fillHex, backplateExclusionRects)
-        : null;
-      return sample ? { rgb: hexToUnitRgb(sample.foreground), foreground: sample.foreground, ratio: sample.ratio } : null;
-    };
-    let beforeSample: Awaited<ReturnType<typeof sampleText>> | undefined;
+    // When the caller sampled it already (beforeInk, fixItemRunsOnSolidFill:
+    // before any run of the item was written), that sample is the baseline.
+    const sampleText = (): Promise<TextInkSample | null> =>
+      this.sampleTextInk(doc, pageNumber, boundingBox, cd.requiredRatio, fillHex, backplateExclusionRects);
+    let beforeSample: TextInkSample | null | undefined = beforeInk;
 
     for (const colorOp of candidates) {
       const rendered = await pdfjsRenderedFillRgb(colorOp);
@@ -1187,6 +1211,18 @@ export class PdfContrastWriterService {
    * Returns null when this does not apply (no fill, or the item is just the
    * matched run).
    */
+  /** The darkest-ink colour sampled in `box` on the page as it stands now, against fill `fillHex`. */
+  private async sampleTextInk(
+    doc: PDFDocument, pageNumber: number, box: NonNullable<AuditIssue['boundingBox']>, requiredRatio: number, fillHex: string,
+    backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+  ): Promise<TextInkSample | null> {
+    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+    const sample = buffer
+      ? await verifyContrastInRegion(buffer, 1, box, requiredRatio, fillHex, backplateExclusionRects)
+      : null;
+    return sample ? { rgb: hexToUnitRgb(sample.foreground), foreground: sample.foreground, ratio: sample.ratio } : null;
+  }
+
   private async fixItemRunsOnSolidFill(
     issueId: string,
     doc: PDFDocument,
@@ -1250,6 +1286,15 @@ export class PdfContrastWriterService {
     // Last run first: a splice moves only what follows it, so the offsets of
     // the runs still to fix stay valid.
     const failing = judged.filter((j) => !j.passes);
+    // Each run's ink sampled once, before any run of the item is written: a
+    // tiny kerned run's box also catches its neighbours' glyphs, and once
+    // those are recoloured, a sample taken just before its own write already
+    // reads the new colour, so the rendered check saw no change and reverted
+    // the whole item.
+    const beforeInk = new Map<TextRunMatch, TextInkSample | null>();
+    for (const { run, box } of failing) {
+      beforeInk.set(run, await this.sampleTextInk(doc, pageNumber, box, cd.requiredRatio, fillHex, backplateExclusionRects));
+    }
     const fixed: string[] = [];
     // Rolling back restores the page as it was before the loop: its content,
     // and the backplate exclusions its runs registered (a backplate one run
@@ -1263,7 +1308,7 @@ export class PdfContrastWriterService {
     for (const { run, box } of [...failing].reverse()) {
       let result: FixResult;
       try {
-        result = await this.fixOneRun(issueId, doc, pageNumber, run, box, cd, before, backplateExclusionRects);
+        result = await this.fixOneRun(issueId, doc, pageNumber, run, box, cd, before, backplateExclusionRects, beforeInk.get(run));
       } catch (err) {
         await rollBack();
         throw err;
@@ -1328,11 +1373,12 @@ export class PdfContrastWriterService {
     cd: NonNullable<AuditIssue['contrastData']>,
     before: string,
     backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+    beforeInk?: TextInkSample | null,
   ): Promise<FixResult> {
     const pristine = decodePageContent(doc, pageNumber);
     const beforeMeasure = pristine === null ? null : await this.measureRunSurroundings(doc, pageNumber, boundingBox);
     const exclusionCount = backplateExclusionRects?.length ?? 0;
-    const result = await this.fixOneRunUnguarded(issueId, doc, pageNumber, match, boundingBox, cd, before, backplateExclusionRects);
+    const result = await this.fixOneRunUnguarded(issueId, doc, pageNumber, match, boundingBox, cd, before, backplateExclusionRects, beforeInk);
     if (!result.success || pristine === null || decodePageContent(doc, pageNumber) === pristine) return result;
 
     if (!beforeMeasure) {
@@ -1387,6 +1433,7 @@ export class PdfContrastWriterService {
     cd: NonNullable<AuditIssue['contrastData']>,
     before: string,
     backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+    beforeInk?: TextInkSample | null,
   ): Promise<FixResult> {
     const content = decodePageContent(doc, pageNumber);
     if (content === null) {
@@ -1461,7 +1508,7 @@ export class PdfContrastWriterService {
         ?? (await pdfjsRenderedFillRgb(fillColorStateOpsAt(content, textStatePos)))
         ?? (match.internalFillColorOp ? findPrecedingColor(content, match.internalFillColorOp.end, resolve) : originalRgb);
       return this.fixOnSolidFill(issueId, doc, pageNumber, content, boundingBox, cd, before, solid.rgb,
-        renderedText, renderedText ?? estimatedText, originalOpKind, applyColorOp, backplateExclusionRects);
+        renderedText, renderedText ?? estimatedText, originalOpKind, applyColorOp, backplateExclusionRects, beforeInk);
     }
     const verify = async (): Promise<{ ratio: number; passes: boolean; uncertain: boolean; variance: number } | null> => {
       // Page-scoped, not doc.save() on the whole shared document -- see

@@ -17,6 +17,7 @@ import { AuditIssue } from '../../audit/base-audit.service';
 import { PdfParseResult } from '../pdf-comprehensive-parser.service';
 import { pdfConfig } from '../../../config/pdf.config';
 import { prepareClipExclusionCheck } from '../contrast-content-stream';
+import { measureItemsByStream, type StreamContrast, type StreamItemBox } from '../contrast-stream-measure';
 import { decodePageContent } from '../pdf-content-stream-io';
 import { colorContrastRenderWorkerPool } from '../render-worker-pool.service';
 
@@ -63,6 +64,37 @@ interface ContrastPageRenderResult {
    * call site in renderPageForContrast.
    */
   contentStream: string | null;
+  /**
+   * Per text item (in the order of textItems' str items), its lowest
+   * contrast by page colours (contrast-stream-measure.ts), or null where
+   * that can't be measured. Absent when the page's content or operator list
+   * couldn't be read, or the page is rotated.
+   */
+  streamContrast?: Array<StreamContrast | null>;
+}
+
+/**
+ * Below this ratio by page colours, text and background are the same colour
+ * (allowing for rounding): treated as no detectable ink, not a ratio.
+ */
+const SAME_COLOUR_RATIO = 1.05;
+
+/** One text item as scorePageContrast measured it. */
+interface MeasuredItem {
+  str: string;
+  pdfX: number;
+  pdfY: number;
+  fontSize: number;
+  width: number | undefined;
+  transform: number[];
+  box: { x: number; y: number; w: number; h: number };
+  threshold: number;
+  isLarge: boolean;
+  /** Null when it passes, or nothing could be measured. */
+  failure:
+    | { ratio: number; foreground: string; background: string; measuredBy: 'pixels' | 'page-colours' }
+    | { noInk: string }
+    | null;
 }
 
 
@@ -561,10 +593,9 @@ export class PdfContrastValidator {
     issueCounterState: { value: number },
     backgroundSignatureCounts: Map<string, number>
   ): AuditIssue[] {
-    const { page, data, cw, ch, textItems, styles, artifactTextItemIndices, allItemBoxes, viewportTransform, contentStream } = rendered;
+    const { page, data, cw, ch, textItems, styles, artifactTextItemIndices, allItemBoxes, viewportTransform, contentStream, streamContrast } = rendered;
 
     const issues: AuditIssue[] = [];
-    const usedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
     // Distinct background signatures actually seen on THIS page -- folded
     // into the cross-page backgroundSignatureCounts once, after this page's
     // items are done, so a signature repeated across multiple items on the
@@ -583,10 +614,14 @@ export class PdfContrastValidator {
       ? prepareClipExclusionCheck(contentStream)
       : (): boolean => false;
 
+    // Every item is measured, and each visual line is reported once, by its
+    // worst item. Measuring only the first item of a line (the previous
+    // behaviour) left the rest of it unread: a table header whose cells
+    // were merged into one "line" was reported by its first cells only, and
+    // a later cell that failed just as badly was never flagged.
+    const measured: MeasuredItem[] = [];
     let textItemIndex = -1;
     for (const rawItem of textItems) {
-      if (issues.length >= MAX_ISSUES_PER_PAGE) break;
-
       // TextItem (not TextMarkedContent which has no str field)
       if (!('str' in rawItem)) continue;
       textItemIndex++;
@@ -597,7 +632,7 @@ export class PdfContrastValidator {
       const item = rawItem as { str: string; transform: number[]; width?: number; height?: number; fontName?: string };
 
       const str = item.str ?? '';
-      if (str.trim().length < 3) continue;
+      if (str.trim().length === 0) continue;
 
       // item.transform = [a, b, c, d, pdfX, pdfY]
       const pdfX = item.transform[4];
@@ -624,122 +659,119 @@ export class PdfContrastValidator {
       const top = itemBox.y;
       if (top < 4 || canvasX < 0 || canvasX + itemW > cw || top + itemH > ch) continue;
 
-      // Spatial deduplication -- skip an item that's part of the SAME visual
-      // line as one already recorded on this page, not a genuinely separate
-      // line to independently sample. A fixed-size grid bucket (the previous
-      // approach: floor(x/80),floor(y/80)) merged any two items landing in
-      // the same 80px canvas cell regardless of direction, which silently
-      // swallowed a genuinely distinct ADJACENT line (one ordinary
-      // line-height away, ~15pt/22px at this module's RENDER_SCALE --
-      // comfortably inside an 80px/53pt cell) into the same bucket as its
-      // neighbor. Confirmed live on X3.pdf: a two-line
-      // wrapped list item where line 1 (still ratio ~1.06, catastrophically
-      // failing) and line 2 (already fixed, ratio ~15) sat in the exact same
-      // grid cell, so only line 2 was ever sampled and line 1 was invisible
-      // to every subsequent re-audit however visibly unreadable it stayed.
-      //
-      // Y-band overlap (relative to the shorter box's own height) correctly
-      // separates that case: split fragments of one line share nearly the
-      // same baseline/font-size, while distinct adjacent lines' Y-bands
-      // barely touch. X-adjacency uses a GAP threshold (not "any positive
-      // overlap") for two reasons, both CodeRabbit findings on this PR,
-      // confirmed real: (1) same-line word fragments normally ABUT rather
-      // than overlap in X at all -- requiring positive overlap treated every
-      // fragment of a many-word failing line as independent, capable of
-      // exhausting MAX_ISSUES_PER_PAGE on one line and starving a separate
-      // failing line further down the page; (2) computeItemCanvasBox rounds
-      // position/width independently, so two genuinely distinct adjacent
-      // runs can gain a spurious ~1px "overlap" -- a bare positive-overlap
-      // check is unstable right at that boundary, while a generous, explicit
-      // gap tolerance is not. The matched line's tracked box is extended
-      // (unioned) with each absorbed fragment so an arbitrarily long line of
-      // many small fragments keeps consolidating into ONE reported line
-      // instead of restarting a new cluster every ~80px.
-      const X_ADJACENCY_GAP_PX = 80;
-      let matchedLineIndex = -1;
-      for (let i = 0; i < usedBoxes.length; i++) {
-        const b = usedBoxes[i];
-        const yOverlap = Math.min(top + itemH, b.y + b.h) - Math.max(top, b.y);
-        if (yOverlap <= 0 || yOverlap / Math.min(itemH, b.h) <= DEDUP_Y_OVERLAP_RATIO) continue;
-        const xGap = Math.max(0, Math.max(canvasX, b.x) - Math.min(canvasX + itemW, b.x + b.w));
-        if (xGap <= X_ADJACENCY_GAP_PX) { matchedLineIndex = i; break; }
-      }
-      if (matchedLineIndex !== -1) {
-        const b = usedBoxes[matchedLineIndex];
-        const minX = Math.min(b.x, canvasX);
-        const maxX = Math.max(b.x + b.w, canvasX + itemW);
-        const minY = Math.min(b.y, top);
-        const maxY = Math.max(b.y + b.h, top + itemH);
-        usedBoxes[matchedLineIndex] = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-        continue;
-      }
-      usedBoxes.push(itemBox);
-
-      // Background: same tiered/flat-variance search sampleBackgroundRobust
-      // already does for fix-verification (PR #513/#514) -- a single fixed
-      // 5px strip above the text lands squarely inside a solid-fill band on
-      // a genuinely static background, corrupting this reading (cd.background)
-      // at the source; no amount of improving the fix-time search can rescue
-      // a hint that's already wrong. No expectedBackground hint here (this
-      // *is* the first-ever reading; there's nothing prior to compare against).
-      // backgroundSignatureCounts (cross-page recurrence so far, from EARLIER
-      // pages only -- this page's own occurrences aren't folded in until
-      // after its loop finishes below) lets this exclude a candidate that's
-      // recurred at the same position/color on enough prior pages to look
-      // like a page-template element rather than genuine background.
-      // otherTextBoxes excludes this item's own entry so a candidate that
-      // (correctly) sits just outside our own box is never self-disqualified.
-      const otherTextBoxes = allItemBoxes.filter(
-        (b, i): b is { x: number; y: number; w: number; h: number } => b !== null && i !== textItemIndex
-      );
-      const bgSample = this.sampleBackgroundRobust(data, canvasX, top, itemW, itemH, cw, ch, undefined, backgroundSignatureCounts, otherTextBoxes);
-      if (!bgSample) continue;
-      const bgColor = bgSample.color;
-      signaturesSeenThisPage.add(bgSample.signature);
-
-      // Text color: darkest ink-like pixels within the text bbox, adaptive
-      // to actual ink density via the already-sampled background (see
-      // sampleDark's own doc comment)
-      const textColor = this.sampleDark(data, canvasX, top, itemW, itemH, cw, ch, bgColor);
-      if (!textColor) continue;
-
       const isBold = this.detectBold(item.fontName ? styles?.[item.fontName]?.fontFamily : undefined);
       const isLarge = this.isLargeText(fontSize, isBold);
       const threshold = isLarge ? 3.0 : 4.5;
 
-      // The ENTIRE box is a single flat color, pixel for pixel -- not merely
-      // "sampleDark and sampleBackgroundRobust happened to agree," which can
-      // also happen when a real second color IS present but every sampling
-      // guard still converges on the same wrong one (the accepted KNOWN
-      // LIMITATION fixtures in color-contrast-verification.test.ts: a large
-      // static fill fools both the darkest-percentile default AND the
-      // background search into picking its own color, even though genuine
-      // low-contrast text ink is really there too). Comparing textColor to
-      // bgColor directly would misfire on exactly that case. isRegionUniform
-      // instead scans the raw pixels for any real variance at all -- true
-      // for the KNOWN LIMITATION fixtures (their ink is a different, if
-      // wrongly-sampled, color) and false only when nothing but one solid
-      // color exists anywhere in the box.
-      //
-      // Root-caused live: ~49 real issues were specific embedded font
-      // subsets (chapter-opener bylines/credits) that render as zero visible
-      // ink in this validator's own rendering pipeline (@napi-rs/canvas +
-      // pdfjs-dist), even though adjacent text in a DIFFERENT font subset on
-      // the same page rendered fine -- sampleDark itself is working
-      // correctly (there is no second color in the box to find). Reporting
-      // a precise "ratio 1.00:1" here overstates what was actually measured
-      // (nothing) and reads as a confirmed failure rather than the genuine
-      // ambiguity it is: this could be truly invisible authored text (same
-      // color as its background -- a real defect) OR a rendering-pipeline
-      // gap unrelated to how the text actually renders elsewhere (not a
-      // real defect). Flagged honestly instead, with no fabricated ratio
-      // and no contrastData -- omitting it also makes pdf-contrast-writer.
-      // service.ts's fixColorContrast correctly refuse to auto-"fix" a
-      // color that was never actually measured (it already requires
-      // contrastData to be present).
-      const noDetectableInk = this.isRegionUniform(data, canvasX, top, itemW, itemH, cw, ch);
+      // Measured by page colours (contrast-stream-measure.ts): the colour the
+      // text is painted with against the solid fill under it. Exact, so it
+      // also covers items too short for pixel sampling, and it flags a
+      // failure even where the pixel reading passes (a mixed-colour item
+      // read by its darkest ink, say).
+      const byColours = streamContrast?.[textItemIndex] ?? null;
 
-      if (noDetectableInk) {
+      // Pixel sampling is skipped for items under 3 characters: on so few
+      // glyphs the reading is mostly anti-aliased edge, and lone
+      // punctuation in black body text reads as low as ~1.8:1 (a period)
+      // or ~2.9:1 (a hyphen). Those items are measured by page colours
+      // only, where that measurement is available.
+      let pixel: { ratio: number; text: RgbColor; background: RgbColor } | null = null;
+      let noDetectableInk: RgbColor | null = null;
+      if (str.trim().length >= 3) {
+        // Background: same tiered/flat-variance search sampleBackgroundRobust
+        // already does for fix-verification (PR #513/#514) -- a single fixed
+        // 5px strip above the text lands squarely inside a solid-fill band on
+        // a genuinely static background, corrupting this reading at the
+        // source. No expectedBackground hint here (this *is* the first-ever
+        // reading). backgroundSignatureCounts (cross-page recurrence so far,
+        // from EARLIER pages only) lets this exclude a candidate that's
+        // recurred at the same position/color on enough prior pages to look
+        // like a page-template element rather than genuine background.
+        // otherTextBoxes excludes this item's own entry so a candidate that
+        // (correctly) sits just outside our own box is never self-disqualified.
+        const otherTextBoxes = allItemBoxes.filter(
+          (b, i): b is { x: number; y: number; w: number; h: number } => b !== null && i !== textItemIndex
+        );
+        const bgSample = this.sampleBackgroundRobust(data, canvasX, top, itemW, itemH, cw, ch, undefined, backgroundSignatureCounts, otherTextBoxes);
+        if (bgSample) {
+          signaturesSeenThisPage.add(bgSample.signature);
+          // Text color: darkest ink-like pixels within the text bbox,
+          // adaptive to actual ink density via the already-sampled
+          // background (see sampleDark's own doc comment).
+          const textColor = this.sampleDark(data, canvasX, top, itemW, itemH, cw, ch, bgSample.color);
+          if (textColor) {
+            // The ENTIRE box is a single flat color, pixel for pixel (see
+            // isRegionUniform): nothing was actually measured. This could be
+            // genuinely invisible text or a font that this rendering
+            // pipeline draws without ink; flagged for manual review, with no
+            // fabricated ratio and no contrastData (so the contrast writer
+            // never auto-"fixes" a colour that was never measured).
+            if (this.isRegionUniform(data, canvasX, top, itemW, itemH, cw, ch)) {
+              noDetectableInk = bgSample.color;
+            } else {
+              pixel = { ratio: this.calculateContrastRatio(textColor, bgSample.color), text: textColor, background: bgSample.color };
+            }
+          }
+        }
+      }
+
+      let failure: MeasuredItem['failure'] = null;
+      if (byColours && byColours.ratio < SAME_COLOUR_RATIO) {
+        // Painted in its own background's colour: invisible, perhaps on
+        // purpose. Same as no detectable ink: manual review, no
+        // contrastData, so no fix ever makes hidden text visible unasked.
+        failure = { noInk: byColours.background };
+      } else if (byColours && byColours.ratio < threshold) {
+        failure = { ratio: byColours.ratio, foreground: byColours.text, background: byColours.background, measuredBy: 'page-colours' };
+      } else if (pixel && pixel.ratio < threshold) {
+        failure = { ratio: pixel.ratio, foreground: this.rgbToHex(pixel.text), background: this.rgbToHex(pixel.background), measuredBy: 'pixels' };
+      } else if (noDetectableInk && !(byColours && byColours.ratio >= threshold)) {
+        failure = { noInk: this.rgbToHex(noDetectableInk) };
+      }
+
+      measured.push({ str, pdfX, pdfY, fontSize, width: item.width, transform: item.transform, box: itemBox, threshold, isLarge, failure });
+    }
+
+    // Lines: items whose Y-bands overlap by more than half the shorter
+    // box's height (one baseline) and that are horizontally adjacent. Split
+    // fragments of one line (a generator splitting a line per word or per
+    // style) abut or sit a word space apart; a gap wider than 1.5 em of the
+    // text (at most X_ADJACENCY_GAP_PX) separates columns, such as the cells
+    // of a table row, which are reported apart. The line's tracked box grows
+    // with each item it absorbs, so a long line of many small fragments
+    // stays one line. (A fixed 80px grid used to merge distinct adjacent
+    // lines; Y-band overlap separates those.)
+    const X_ADJACENCY_GAP_PX = 80;
+    const lines: Array<{ box: { x: number; y: number; w: number; h: number }; items: MeasuredItem[] }> = [];
+    for (const m of measured) {
+      const gapLimit = Math.min(X_ADJACENCY_GAP_PX, 1.5 * m.fontSize * RENDER_SCALE);
+      const { x, y, w, h } = m.box;
+      const line = lines.find(({ box: b }) => {
+        const yOverlap = Math.min(y + h, b.y + b.h) - Math.max(y, b.y);
+        if (yOverlap <= 0 || yOverlap / Math.min(h, b.h) <= DEDUP_Y_OVERLAP_RATIO) return false;
+        const xGap = Math.max(0, Math.max(x, b.x) - Math.min(x + w, b.x + b.w));
+        return xGap <= gapLimit;
+      });
+      if (line) {
+        const b = line.box;
+        const minX = Math.min(b.x, x);
+        const maxX = Math.max(b.x + b.w, x + w);
+        const minY = Math.min(b.y, y);
+        const maxY = Math.max(b.y + b.h, y + h);
+        line.box = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+        line.items.push(m);
+      } else {
+        lines.push({ box: { ...m.box }, items: [m] });
+      }
+    }
+
+    for (const line of lines) {
+      if (issues.length >= MAX_ISSUES_PER_PAGE) break;
+      const failing = line.items.filter((m) => m.failure !== null);
+      if (failing.length === 0) continue;
+      const measuredFailures = failing.filter((m) => m.failure !== null && 'ratio' in m.failure);
+      if (measuredFailures.length === 0) {
+        const m = failing[0];
         issues.push({
           id: `contrast-${++issueCounterState.value}`,
           source: 'contrast-validator',
@@ -747,57 +779,56 @@ export class PdfContrastValidator {
           code: 'COLOR-CONTRAST',
           message: `Text on page ${page.pageNumber} has no visually distinguishable ink from its background`,
           wcagCriteria: ['1.4.3'],
-          location: `Page ${page.pageNumber} at (${Math.round(pdfX)}, ${Math.round(pdfY)})`,
+          location: `Page ${page.pageNumber} at (${Math.round(m.pdfX)}, ${Math.round(m.pdfY)})`,
           category: 'contrast',
           suggestion:
             'Could not visually distinguish this text\'s ink from its background when rendered — verify manually. ' +
             'This may indicate genuinely invisible text (same color as its background) or a font-rendering issue ' +
             'specific to this document. Not a measured contrast ratio.',
-          context: `Text: "${str.substring(0, 50)}", rendered as a single uniform color (${this.rgbToHex(bgColor)})`,
+          context: `Text: "${m.str.substring(0, 50)}", rendered as a single uniform color (${(m.failure as { noInk: string }).noInk})`,
           pageNumber: page.pageNumber,
-          boundingBox: this.computeTextBoundingBox(
-            pdfX, pdfY, item.width, fontSize, page.width, page.height
-          ),
+          boundingBox: this.computeTextBoundingBox(m.pdfX, m.pdfY, m.width, m.fontSize, page.width, page.height),
           triage: { disposition: 'manual', method: 'heuristic', confidence: 0 },
         });
         continue;
       }
 
-      const ratio = this.calculateContrastRatio(textColor, bgColor);
-
-      if (ratio < threshold) {
-        const severity: AuditIssue['severity'] = ratio < 3.0 ? 'critical' : 'serious';
-        issues.push({
-          id: `contrast-${++issueCounterState.value}`,
-          source: 'contrast-validator',
-          severity,
-          code: 'COLOR-CONTRAST',
-          message: `Text has contrast ratio ${ratio.toFixed(2)}:1 (minimum ${threshold}:1 required for ${isLarge ? 'large' : 'normal'} text)`,
-          wcagCriteria: ['1.4.3'],
-          location: `Page ${page.pageNumber} at (${Math.round(pdfX)}, ${Math.round(pdfY)})`,
-          category: 'contrast',
-          suggestion:
-            'Increase contrast between text and background. Use a color contrast checker to achieve ' +
-            '≥4.5:1 for normal text or ≥3:1 for large text (18pt+ or 14pt+ bold).',
-          context:
-            `Text: "${str.substring(0, 50)}", ` +
-            `fg=${this.rgbToHex(textColor)}, bg=${this.rgbToHex(bgColor)}, ratio=${ratio.toFixed(2)}:1`,
-          pageNumber: page.pageNumber,
-          // Use UNSCALED PDF-point coords (not the canvas/RENDER_SCALE values above)
-          boundingBox: this.computeTextBoundingBox(
-            pdfX, pdfY, item.width, fontSize, page.width, page.height
-          ),
-          contrastData: {
-            foreground: this.rgbToHex(textColor),
-            background: this.rgbToHex(bgColor),
-            ratio: Math.round(ratio * 100) / 100,
-            requiredRatio: threshold,
-            isLargeText: isLarge,
-          },
-        });
-      }
+      const ratioOf = (m: MeasuredItem): number => (m.failure as { ratio: number }).ratio;
+      const worst = measuredFailures.reduce((a, b) => (ratioOf(b) < ratioOf(a) ? b : a));
+      const f = worst.failure as Extract<NonNullable<MeasuredItem['failure']>, { ratio: number }>;
+      const boundingBox = this.lineBoundingBox(worst, measuredFailures, page.width, page.height);
+      const severity: AuditIssue['severity'] = f.ratio < 3.0 ? 'critical' : 'serious';
+      const others = measuredFailures.length - 1;
+      issues.push({
+        id: `contrast-${++issueCounterState.value}`,
+        source: 'contrast-validator',
+        severity,
+        code: 'COLOR-CONTRAST',
+        message: `Text has contrast ratio ${f.ratio.toFixed(2)}:1 (minimum ${worst.threshold}:1 required for ${worst.isLarge ? 'large' : 'normal'} text)`,
+        wcagCriteria: ['1.4.3'],
+        location: `Page ${page.pageNumber} at (${Math.round(worst.pdfX)}, ${Math.round(worst.pdfY)})`,
+        category: 'contrast',
+        suggestion:
+          'Increase contrast between text and background. Use a color contrast checker to achieve ' +
+          '≥4.5:1 for normal text or ≥3:1 for large text (18pt+ or 14pt+ bold).',
+        context:
+          `Text: "${worst.str.substring(0, 50)}", ` +
+          `fg=${f.foreground}, bg=${f.background}, ratio=${f.ratio.toFixed(2)}:1` +
+          `${f.measuredBy === 'page-colours' ? ' (by page colours)' : ''}` +
+          `${others > 0 ? `; worst of ${others + 1} failing items on this line` : ''}`,
+        pageNumber: page.pageNumber,
+        // UNSCALED PDF-point coords (not the canvas/RENDER_SCALE values above)
+        boundingBox,
+        contrastData: {
+          foreground: f.foreground,
+          background: f.background,
+          ratio: Math.round(f.ratio * 100) / 100,
+          requiredRatio: worst.threshold,
+          isLargeText: worst.isLarge,
+          measuredBy: f.measuredBy,
+        },
+      });
     }
-
     // Fold this page's distinct background signatures into the persistent,
     // cross-page count -- once per signature, regardless of how many items
     // on this page shared it. Deliberately after this page's own items are
@@ -825,6 +856,29 @@ export class PdfContrastValidator {
   // Not private: renderPageForContrastFromBuffer (module-level, exported
   // for the worker thread) reuses this pure helper via the singleton
   // rather than duplicating it.
+  /**
+   * An issue's box for a line's failing items: the worst item's own box
+   * (baseline and font size), widened to span every failing item on the
+   * same baseline, so a fix covers all of them. Unrotated text only; else
+   * the worst item's box alone.
+   */
+  private lineBoundingBox(
+    worst: MeasuredItem, failing: MeasuredItem[], pageWidth: number, pageHeight: number,
+  ): AuditIssue['boundingBox'] | undefined {
+    const box = this.computeTextBoundingBox(worst.pdfX, worst.pdfY, worst.width, worst.fontSize, pageWidth, pageHeight);
+    const upright = (t: number[]): boolean => Math.abs(t[1]) < 1e-6 && Math.abs(t[2]) < 1e-6 && t[0] > 0 && t[3] > 0;
+    if (!box || !upright(worst.transform)) return box;
+    let left = box.x;
+    let right = box.x + box.width;
+    for (const m of failing) {
+      if (m === worst || !upright(m.transform) || !(typeof m.width === 'number' && m.width > 0)) continue;
+      if (Math.abs(m.pdfY - worst.pdfY) > worst.fontSize / 2) continue;
+      left = Math.min(left, m.pdfX);
+      right = Math.max(right, m.pdfX + m.width);
+    }
+    return { ...box, x: left, width: right - left };
+  }
+
   textItemFontSize(transform: number[]): number {
     return Math.hypot(transform[2], transform[3]);
   }
@@ -1635,6 +1689,39 @@ export async function renderPageForContrastFromBuffer(
         contentStream = null; // scorePageContrast's isClippedOut falls back to "never clipped"
       }
 
+      // Contrast by page colours, per text item (contrast-stream-measure.ts).
+      // Upright text on an unrotated page only: the stream's run anchors are
+      // matched to items axis-aligned. Never fails the page: on any error the
+      // pixel measurement alone stands.
+      let streamContrast: Array<StreamContrast | null> | undefined;
+      if (contentStream !== null && page.rotation === 0) {
+        try {
+          const ops = await pdfjsPage.getOperatorList();
+          const boxes: Array<StreamItemBox | null> = [];
+          for (const rawItem of textContent.items) {
+            if (!('str' in rawItem)) continue;
+            const it = rawItem as { transform: number[]; width?: number };
+            const t = it.transform;
+            const upright = Math.abs(t[1]) < 1e-6 && Math.abs(t[2]) < 1e-6 && t[0] > 0 && t[3] > 0;
+            const fs = pdfContrastValidator.textItemFontSize(t);
+            boxes.push(upright && typeof it.width === 'number' && it.width > 0 && fs > 0
+              ? { x: t[4], baselineY: t[5], width: it.width, height: fs }
+              : null);
+          }
+          streamContrast = measureItemsByStream(
+            contentStream,
+            { fnArray: Array.from(ops.fnArray), argsArray: ops.argsArray as unknown[] },
+            boxes,
+          );
+        } catch (err) {
+          logger.debug(
+            `[PdfContrastValidator] Page ${page.pageNumber}: page-colour contrast unavailable (non-fatal): ` +
+            (err instanceof Error ? err.message : String(err))
+          );
+          streamContrast = undefined;
+        }
+      }
+
       return {
         page,
         data,
@@ -1646,6 +1733,7 @@ export async function renderPageForContrastFromBuffer(
         allItemBoxes,
         viewportTransform: viewport.transform,
         contentStream,
+        streamContrast,
       };
     } finally {
       try {

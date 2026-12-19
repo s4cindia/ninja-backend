@@ -42,6 +42,19 @@ describe('PdfAuditService.reconcileContrastFalsePositives', () => {
     expect(result).toEqual([]);
   });
 
+  // Measured by page colours already: exact, and this check's own colour
+  // resolution is cruder, so it never overrides that measurement.
+  // Same input as the first test, which this check drops, but for that flag.
+  it('keeps a finding measured by page colours even when this check would pass it', async () => {
+    const doc = await buildDoc('BT\n1 0 0 1 50 150 Tm\n1 1 1 rg\n(Whole) Tj\nET');
+    const issue = contrastIssue('c1', 50, {
+      contrastData: { foreground: '#707176', background: '#707176', ratio: 1, requiredRatio: 4.5, isLargeText: false, measuredBy: 'page-colours' },
+    });
+
+    const result = svc.reconcileContrastFalsePositives([issue], doc);
+    expect(result).toHaveLength(1);
+  });
+
   it('keeps a COLOR-CONTRAST finding when the matched run genuinely fails', async () => {
     const doc = await buildDoc('BT\n1 0 0 1 50 150 Tm\n0.4 0.4 0.42 rg\n(Whole) Tj\nET');
     const issue = contrastIssue('c1', 50);

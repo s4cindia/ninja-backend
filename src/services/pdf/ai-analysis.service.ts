@@ -51,7 +51,7 @@ import {
 import { fontToUnicodeService } from './font-tounicode.service';
 import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from './pdf-content-stream-io';
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
-import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive } from './pdf-contrast-writer.service';
+import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from './pdf-contrast-writer.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
 import { AppError } from '../../utils/app-error';
@@ -317,6 +317,13 @@ export const NOT_APPLICABLE_STATUS = 'not-applicable';
  * color-contrast-fix type's real declines.
  */
 export const CONTRAST_DETECTION_FALSE_POSITIVE_KEY = 'color-contrast-fix:detection-false-positive';
+
+/**
+ * Key, in an apply_fixes event's declinedExistingContentByType, for contrast
+ * fixes the damage guard reverted (isContrastFixRevertedForReview): held for
+ * manual review, counted apart from fixes, failures and the key above.
+ */
+export const CONTRAST_FIX_REVERTED_KEY = 'color-contrast-fix:fix-reverted';
 
 /**
  * The AiAnalysis fields for a contrast issue held for a visual check
@@ -9628,15 +9635,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
               }),
             },
           });
-        } else if (isContrastDetectionFalsePositive(modification.error)) {
+        } else if (isContrastDetectionFalsePositive(modification.error) || isContrastFixRevertedForReview(modification.error)) {
           // Flagged contrast text that already meets the ratio against the
           // solid fill it sits on, by the fill colours themselves: the audit's
           // pixel sampling was wrong. Nothing changed; neither applied nor
           // failed. The reason (with the computed ratio and both colours)
           // goes in lastErrorReason, and the round counts it under its own
           // key in declinedExistingContentByType, apart from real declines.
-          declinedExistingContentByType[CONTRAST_DETECTION_FALSE_POSITIVE_KEY] =
-            (declinedExistingContentByType[CONTRAST_DETECTION_FALSE_POSITIVE_KEY] ?? 0) + 1;
+          // Likewise a fix the damage guard reverted: the text is unchanged
+          // and a retry would compute the same fix, so it is held for review
+          // with the guard's reason, under its own key.
+          const heldKey = isContrastDetectionFalsePositive(modification.error)
+            ? CONTRAST_DETECTION_FALSE_POSITIVE_KEY
+            : CONTRAST_FIX_REVERTED_KEY;
+          declinedExistingContentByType[heldKey] = (declinedExistingContentByType[heldKey] ?? 0) + 1;
           declinedExistingContentIssueIds.add(issueId);
           await prisma.aiAnalysis.update({
             where: { jobId_issueId: { jobId, issueId } },
