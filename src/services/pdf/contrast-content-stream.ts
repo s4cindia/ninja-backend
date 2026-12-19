@@ -1368,9 +1368,27 @@ export function findRunsInItemBox(
   content: string,
   box: { x: number; baselineY: number; width: number; height: number }
 ): TextRunMatch[] {
+  return findRunsInItemBoxes(content, [box])[0];
+}
+
+/** findRunsInItemBox for many items of one page, finding the page's text runs once. */
+export function findRunsInItemBoxes(
+  content: string,
+  boxes: ReadonlyArray<{ x: number; baselineY: number; width: number; height: number }>
+): TextRunMatch[][] {
   const tokens = tokenizeContent(content);
+  const units = findTextUnits(tokens);
+  return boxes.map((box) => runsInItemBox(content, tokens, units, box));
+}
+
+function runsInItemBox(
+  content: string,
+  tokens: readonly Token[],
+  units: ReturnType<typeof findTextUnits>,
+  box: { x: number; baselineY: number; width: number; height: number }
+): TextRunMatch[] {
   const runs: TextRunMatch[] = [];
-  for (const u of findTextUnits(tokens)) {
+  for (const u of units) {
     if (u.anchorX === null || u.anchorY === null || u.lastShowEnd === null) continue;
     if (Math.abs(u.anchorY - box.baselineY) > box.height / 2) continue;
     if (u.anchorX < box.x - 2 || u.anchorX >= box.x + box.width - 0.5) continue;

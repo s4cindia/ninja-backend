@@ -20,7 +20,7 @@ import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined
 import { isNoDataCellsDecline } from '../services/pdf/table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, type DeclineKind, type TableManualReview } from '../services/pdf/table-nested-mcid-decline';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
-import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive } from '../services/pdf/pdf-contrast-writer.service';
+import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from '../services/pdf/pdf-contrast-writer.service';
 import { pdfReauditService } from '../services/pdf/pdf-reaudit.service';
 import { pdfComprehensiveParserService } from '../services/pdf/pdf-comprehensive-parser.service';
 import { pdfParserService } from '../services/pdf/pdf-parser.service';
@@ -914,7 +914,7 @@ export class PdfAiAnalysisController {
         return;
       }
 
-      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error, tableDeclineKind) || isContrastDetectionFalsePositive(modification.error))) {
+      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error, tableDeclineKind) || isContrastDetectionFalsePositive(modification.error) || isContrastFixRevertedForReview(modification.error))) {
         // setAltText/setLinkAltText correctly declined (a real, non-generic
         // existing alt/link-description was found and the guard refused to
         // silently replace it), OR font-tounicode-extend-fix genuinely had no
@@ -936,7 +936,8 @@ export class PdfAiAnalysisController {
             status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date(),
             ...(isLinkAutoSwitchOffDecline(modification.error) && { issueFingerprint: null }),
             // Not closed: held on the manual review list for a visual check.
-            ...(isContrastDetectionFalsePositive(modification.error) && contrastHeldForReviewData(modification.error)),
+            ...((isContrastDetectionFalsePositive(modification.error) || isContrastFixRevertedForReview(modification.error)) &&
+              contrastHeldForReviewData(modification.error)),
           },
         });
         res.json({ success: true, data: { ...notApplicable, modification } });

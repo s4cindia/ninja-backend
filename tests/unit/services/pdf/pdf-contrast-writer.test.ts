@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { PDFDocument, PDFName, PDFDict, StandardFonts, degrees, rgb } from 'pdf-lib';
-import { spliceColorFix, pdfContrastWriterService, resolveColorContrastTargets, resolveColorSpaceKind, resolveSourceColor } from '../../../../src/services/pdf/pdf-contrast-writer.service';
+import { spliceColorFix, pdfContrastWriterService, resolveColorContrastTargets, resolveColorSpaceKind, resolveSourceColor, CONTRAST_FIX_DAMAGE_MARKER, isContrastFixRevertedForReview } from '../../../../src/services/pdf/pdf-contrast-writer.service';
 import { locateTextRun, findPrecedingColor, deviceComponentsToRgb } from '../../../../src/services/pdf/contrast-content-stream';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { pdfAuditService } from '../../../../src/services/pdf/pdf-audit.service';
@@ -785,6 +785,91 @@ ET
     // check the op that paints it, not the whole stream.)
     expect(finalContent).not.toMatch(/0\.15 0\.15 0\.15 rg\s*\(749\) Tj/);
     expect(finalContent).toMatch(/0\.9882 0\.9882 0\.9882 rg\s*\(749\) Tj/);
+  });
+
+  // The flagged run's own fix was reverted by the damage guard, and a
+  // sibling run was recoloured: the flagged text is unchanged, so the issue
+  // must be held for review (the guard's reason), never reported as fixed.
+  it("holds the issue for review, not fixed, when the flagged run's own fix was reverted even though a sibling was recoloured", async () => {
+    vi.mocked(verifyContrastInRegion).mockResolvedValue({ ratio: 21, passes: true, foreground: '#ffffff', background: '#707176', uncertain: false, variance: 0 });
+    const src = await PDFDocument.create();
+    src.addPage([500, 700]);
+    const doc = await PDFDocument.load(await src.save());
+    writePageContent(doc, 1, `BT
+1 0 0 1 50 150 Tm
+1 1 1 rg
+(8) Tj
+10 0 Td
+0.15 0.15 0.15 rg
+(749) Tj
+ET
+`);
+    const issue = contrastIssue({
+      boundingBox: { x: 50, y: 700 - 150, width: 40, height: 14, pageWidth: 500, pageHeight: 700 },
+      contrastData: { foreground: '#262626', background: '#707176', ratio: 3.12, requiredRatio: 4.5, isLargeText: false },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = pdfContrastWriterService as any;
+    const realFixOneRun = svc.fixOneRun.bind(svc);
+    const original = decodePageContent(doc, 1);
+    const reverted = `${CONTRAST_FIX_DAMAGE_MARKER} (2.10:1 after vs 3.00:1 before); reverted`;
+    const spy = vi.spyOn(svc, 'fixOneRun')
+      .mockImplementationOnce(async (id: string) => ({ issueId: id, success: false, before: 'x', after: 'unknown', error: reverted }))
+      .mockImplementation(realFixOneRun);
+    try {
+      const result = await pdfContrastWriterService.fixColorContrast(doc, issue);
+      expect(spy.mock.calls.length).toBeGreaterThan(1); // a sibling was attempted
+      expect(result.success).toBe(false);
+      expect(result.error?.startsWith(CONTRAST_FIX_DAMAGE_MARKER)).toBe(true);
+      expect(result.error).toContain('flagged item is unchanged');
+      expect(isContrastFixRevertedForReview(result.error)).toBe(true);
+      // The sibling's recolouring is undone too: a failed result leaves no edits.
+      expect(decodePageContent(doc, 1)).toBe(original);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // The flagged run's own fix verified, but the damage guard refused a
+  // sibling's: that sibling's text still fails, so the issue is held for
+  // review, not reported as fixed, and the flagged run's fix is undone too.
+  it("holds the issue for review, with every edit undone, when the guard refused a sibling's fix after the flagged run's own fix", async () => {
+    const src = await PDFDocument.create();
+    src.addPage([500, 700]);
+    const doc = await PDFDocument.load(await src.save());
+    writePageContent(doc, 1, `BT
+1 0 0 1 50 150 Tm
+1 1 1 rg
+(8) Tj
+10 0 Td
+0.15 0.15 0.15 rg
+(749) Tj
+ET
+`);
+    const original = decodePageContent(doc, 1)!;
+    const issue = contrastIssue({
+      boundingBox: { x: 50, y: 700 - 150, width: 40, height: 14, pageWidth: 500, pageHeight: 700 },
+      contrastData: { foreground: '#262626', background: '#707176', ratio: 3.12, requiredRatio: 4.5, isLargeText: false },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = pdfContrastWriterService as any;
+    const refused = `${CONTRAST_FIX_DAMAGE_MARKER}: the text measured 3.00:1 before the fix and 2.10:1 after it; left for manual review`;
+    const spy = vi.spyOn(svc, 'fixOneRun')
+      .mockImplementationOnce(async (id: string) => {
+        writePageContent(doc, 1, original.replace('1 1 1 rg', '0 0 0 rg'));
+        return { issueId: id, success: true, before: 'x', after: '#000000 (0 0 0 rg)' };
+      })
+      .mockImplementationOnce(async (id: string) => ({ issueId: id, success: false, before: 'x', after: 'unknown', error: refused }));
+    try {
+      const result = await pdfContrastWriterService.fixColorContrast(doc, issue);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(result.success).toBe(false);
+      expect(result.error?.startsWith(CONTRAST_FIX_DAMAGE_MARKER)).toBe(true);
+      expect(result.error).toContain('also undid the flagged run');
+      expect(decodePageContent(doc, 1)).toBe(original);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   // Real-world incident, confirmed live on X3.pdf: a
