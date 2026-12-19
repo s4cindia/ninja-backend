@@ -13,6 +13,36 @@ const MAX_SKEW = 0.05;
 
 interface TextItemLike { str?: string; transform?: number[]; width?: number }
 
+const isUpright = (t: readonly number[]): boolean => {
+  const [a, b, c, d] = t;
+  return a > 0 && d > 0 && Math.abs(b) <= MAX_SKEW * a && Math.abs(c) <= MAX_SKEW * d;
+};
+
+/**
+ * A page drawn sideways or upside down: more than this share of its text
+ * items are not upright. Its glyph boxes are left out entirely (reading order
+ * falls back to zone gaps): the upright remainder would show false gutters.
+ */
+const MAX_NON_UPRIGHT_SHARE = 0.5;
+
+/**
+ * Whether the page's glyph boxes can be used for column gutters: the page has
+ * no /Rotate (pdfjs's text and view are in the unrotated page space, the
+ * detector's boxes in the rendered one) and most of its text is upright.
+ */
+export function pageTextUsable(rotate: number, items: readonly unknown[]): 'ok' | 'rotated' | 'non-upright' {
+  if (((rotate % 360) + 360) % 360 !== 0) return 'rotated';
+  let text = 0;
+  let sideways = 0;
+  for (const raw of items) {
+    const item = raw as TextItemLike;
+    if (!item.str || !item.str.trim() || !item.transform) continue;
+    text++;
+    if (!isUpright(item.transform)) sideways++;
+  }
+  return text > 0 && sideways > MAX_NON_UPRIGHT_SHARE * text ? 'non-upright' : 'ok';
+}
+
 /** Boxes for one page's pdfjs text items. `view` is pdfjs's page.view [x0, y0, x1, y1]. */
 export function textBoxesFromItems(items: readonly unknown[], view: readonly number[]): TextBox[] {
   const out: TextBox[] = [];
@@ -21,8 +51,8 @@ export function textBoxesFromItems(items: readonly unknown[], view: readonly num
   for (const raw of items) {
     const item = raw as TextItemLike;
     if (!item.str || !item.str.trim() || !item.transform) continue;
-    const [a, b, c, d, x, y] = item.transform;
-    if (!(a > 0) || !(d > 0) || Math.abs(b) > MAX_SKEW * a || Math.abs(c) > MAX_SKEW * d) continue;
+    if (!isUpright(item.transform)) continue;
+    const [, , , d, x, y] = item.transform;
     const width = item.width ?? 0;
     if (!(width > 0)) continue;
     const baseline = top - y;
@@ -55,7 +85,8 @@ async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | typeof 
 
 /**
  * Upright glyph boxes for every page of a PDF, keyed by 1-based page number.
- * A page whose text cannot be read, or that exceeds `limits`, gets no entry
+ * A page with /Rotate or mostly non-upright text (pageTextUsable), whose text
+ * cannot be read, or that exceeds `limits`, gets no entry
  * (reading order then falls back to zone gaps on that page); each such page
  * is logged.
  */
@@ -74,11 +105,17 @@ export async function collectPageTextBoxes(pdfBuffer: Uint8Array, limits: PageTe
     for (let n = 1; n <= doc.numPages; n++) {
       const page = await doc.getPage(n);
       try {
+        if (((page.rotate % 360) + 360) % 360 !== 0) {
+          skipped.push(`${n} (rotated)`);
+          continue;
+        }
         const content = await withTimeout(page.getTextContent(), limits.pageTimeoutMs);
         if (content === TIMED_OUT) {
           skipped.push(`${n} (over ${limits.pageTimeoutMs} ms)`);
         } else if (content.items.length > limits.maxItemsPerPage) {
           skipped.push(`${n} (${content.items.length} text items)`);
+        } else if (pageTextUsable(page.rotate, content.items) !== 'ok') {
+          skipped.push(`${n} (text not upright)`);
         } else {
           out.set(n, textBoxesFromItems(content.items, page.view));
         }
@@ -92,7 +129,7 @@ export async function collectPageTextBoxes(pdfBuffer: Uint8Array, limits: PageTe
     await doc.destroy();
   }
   if (skipped.length > 0) {
-    logger.warn(`[SeamC] column gutters skipped on ${skipped.length} page(s) over the text limits, ordering by zone gaps: ${skipped.slice(0, 20).join(', ')}${skipped.length > 20 ? ', ...' : ''}`);
+    logger.warn(`[SeamC] column gutters skipped on ${skipped.length} page(s) (rotated, text not upright, or over the text limits), ordering by zone gaps: ${skipped.slice(0, 20).join(', ')}${skipped.length > 20 ? ', ...' : ''}`);
   }
   return out;
 }

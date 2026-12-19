@@ -5,10 +5,10 @@
  * Synthetic PDFs built from raw content streams only.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, degrees } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { buildStructTreeFromZones } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
-import { collectPageTextBoxes } from '../../../../../src/services/zone-extractor/seam-c/page-text-boxes';
+import { collectPageTextBoxes, pageTextUsable } from '../../../../../src/services/zone-extractor/seam-c/page-text-boxes';
 import { groupUnzonedLines } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { findUnzonedTextLines } from '../../../../../src/services/zone-extractor/seam-c/content-stream';
 import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
@@ -155,6 +155,35 @@ describe('page text limits', () => {
     const { bytes } = await build({ gutter: 12 });
     expect((await collectPageTextBoxes(bytes)).get(1)?.length).toBeGreaterThan(40);
     expect((await collectPageTextBoxes(bytes, { maxItemsPerPage: 10, pageTimeoutMs: 5_000 })).has(1)).toBe(false);
+  });
+
+  it('a page with /Rotate is left out', async () => {
+    const { bytes } = await build({ gutter: 12 });
+    const doc = await PDFDocument.load(bytes);
+    doc.getPage(0).setRotation(degrees(90));
+    expect((await collectPageTextBoxes(await doc.save())).has(1)).toBe(false);
+  });
+
+  it('a page whose text is drawn sideways (rotated text matrix) is left out', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([W, H]);
+    const font = doc.context.register(doc.context.obj({ Type: PDFName.of('Font'), Subtype: PDFName.of('Type1'), BaseFont: PDFName.of('Helvetica') }));
+    page.node.set(PDFName.of('Resources'), doc.context.obj({ Font: { F1: font } }));
+    let body = `BT\n/F1 ${FS} Tf\n`;
+    for (const x of [100, 360]) for (let k = 0; k < 20; k++) body += `0 1 -1 0 ${x + k * LEAD} 60 Tm (sideways line ${k} aaaa bbbb cccc) Tj\n`;
+    body += `1 0 0 1 48 ${H - 40} Tm (upright header) Tj\nET\n`;
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(body)));
+    expect((await collectPageTextBoxes(await doc.save())).has(1)).toBe(false);
+  });
+
+  it('pageTextUsable: upright text is usable, /Rotate or mostly sideways text is not', () => {
+    const up = { str: 'a', transform: [9, 0, 0, 9, 50, 700] };
+    const side = { str: 'b', transform: [0, 9, -9, 0, 50, 700] };
+    expect(pageTextUsable(0, [up, up, side])).toBe('ok');
+    expect(pageTextUsable(-360, [up])).toBe('ok');
+    expect(pageTextUsable(90, [up])).toBe('rotated');
+    expect(pageTextUsable(270, [up])).toBe('rotated');
+    expect(pageTextUsable(0, [up, side, side])).toBe('non-upright');
   });
 });
 
