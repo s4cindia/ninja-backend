@@ -236,6 +236,150 @@ describe('mcidHasImageOrVectorContent / extractMcidText -- nested marked content
 
     expect(extractMcidText(content, 11)).toBe('real caption');
   });
+
+  /**
+   * Real, destructive bug found live via sweepEmptyStructuralLeaves's own
+   * validation (Q1-run1-fixed.pdf, 2026-12-19), right after the dotAll and
+   * TJ-array bracket fixes, on the SAME document: a nested BDC/BMC with
+   * NEITHER /Artifact NOR its own /MCID (e.g. a /Span carrying only
+   * /ActualText, no /MCID at all) used to be excluded unconditionally, the
+   * same as a real nested struct element or an Artifact. But measure.py's
+   * own _state() skips straight past a plain "other" stack entry to the
+   * nearest real MCID underneath -- it's transparent, not a claim. Real
+   * text drawn inside such a wrapper, with no other struct element to
+   * belong to, was silently discarded, making the OUTER leaf (P, LBody)
+   * read as empty and get wrongly removed.
+   */
+  it('still attributes text drawn inside a nested BDC with no /Artifact and no /MCID of its own to the enclosing mcid', async () => {
+    const doc = await realPdf();
+    const original = decodePageContent(doc, 1)!;
+    writePageContent(
+      doc,
+      1,
+      `${original}\n/P <</MCID 40>> BDC\n/Span<</ActualText<FEFF0041>>> BDC\n(real text)Tj\nEMC\nEMC\n`,
+    );
+    const content = decodePageContent(doc, 1)!;
+
+    expect(extractMcidText(content, 40)).toBe('real text');
+  });
+
+  it('still excludes text drawn inside a nested MCID-bearing struct element even when it sits inside an outer non-MCID wrapper', async () => {
+    const doc = await realPdf();
+    const original = decodePageContent(doc, 1)!;
+    writePageContent(
+      doc,
+      1,
+      `${original}\n/P <</MCID 41>> BDC\n/Span<</ActualText<FEFF0041>>> BDC\n/Span <</MCID 42>> BDC\n(child text)Tj\nEMC\n(own text)Tj\nEMC\nEMC\n`,
+    );
+    const content = decodePageContent(doc, 1)!;
+
+    // "child text" belongs to the real nested mcid 42, not the outer mcid 41.
+    expect(extractMcidText(content, 41)).toBe('own text');
+    expect(extractMcidText(content, 42)).toBe('child text');
+  });
+
+  it('still excludes everything under an /Artifact even when a real MCID-bearing struct element is nested inside it (matches measure.py: artifact anywhere in the stack wins unconditionally)', async () => {
+    const doc = await realPdf();
+    const original = decodePageContent(doc, 1)!;
+    writePageContent(
+      doc,
+      1,
+      `${original}\n/Figure <</MCID 50>> BDC\n/Artifact BMC\n/Span <</MCID 51>> BDC\n(buried)Tj\nEMC\nEMC\nEMC\n`,
+    );
+    const content = decodePageContent(doc, 1)!;
+
+    expect(extractMcidText(content, 50)).toBe('');
+  });
+});
+
+describe('extractMcidText -- backslash-EOL line-continuation escape (PDF32000-1:2008 Table 3)', () => {
+  /**
+   * Real, destructive bug found live via sweepEmptyStructuralLeaves's own
+   * validation (Q1-run1-fixed.pdf, 2026-12-19): a literal string broken
+   * across source lines with a bare `\` immediately followed by a raw
+   * CR/LF byte (not the two-character `\n`/`\r` escapes) is a legal
+   * zero-width continuation, not a real escaped character. Without the `s`
+   * (dotAll) flag, `.` in `\\.` can't match that raw CR/LF, so the
+   * alternation (?:\\.|[^()\\])* halts right at the backslash (neither
+   * alternative matches it), leaving the required closing `)` unmatched --
+   * the whole Tj call silently fails to match, and real drawn text reads
+   * as empty. On a real 805-page trial document this made
+   * sweepEmptyStructuralLeaves wrongly remove 103 content-bearing leaves.
+   */
+  it('still extracts text from a Tj string broken across lines with a backslash-CR continuation, instead of matching nothing at all', async () => {
+    const doc = await realPdf();
+    const original = decodePageContent(doc, 1)!;
+    writePageContent(doc, 1, `${original}\n/Span <</MCID 20>> BDC\n(before\\\rafter)Tj\nEMC\n`);
+    const content = decodePageContent(doc, 1)!;
+
+    const text = extractMcidText(content, 20);
+    expect(text).not.toBe(''); // pre-fix: the whole Tj call failed to match, returning no text
+    expect(text).toContain('before');
+    expect(text).toContain('after');
+    expect(text.trim().length).toBeGreaterThan(0);
+  });
+
+  it('also handles a backslash-LF and a backslash-CRLF continuation the same way', async () => {
+    const doc = await realPdf();
+    const original = decodePageContent(doc, 1)!;
+    writePageContent(
+      doc,
+      1,
+      `${original}\n/Span <</MCID 21>> BDC\n(lf\\\nsplit)Tj\nEMC\n/Span <</MCID 22>> BDC\n(crlf\\\r\nsplit)Tj\nEMC\n`,
+    );
+    const content = decodePageContent(doc, 1)!;
+
+    const lf = extractMcidText(content, 21);
+    const crlf = extractMcidText(content, 22);
+    expect(lf).toContain('lf');
+    expect(lf).toContain('split');
+    expect(lf.trim().length).toBeGreaterThan(0);
+    expect(crlf).toContain('crlf');
+    expect(crlf).toContain('split');
+    expect(crlf.trim().length).toBeGreaterThan(0);
+  });
+});
+
+describe('extractMcidText -- literal "[" or "]" inside a TJ array\'s own string operand', () => {
+  /**
+   * Real, destructive bug found live via sweepEmptyStructuralLeaves's own
+   * validation (Q1-run1-fixed.pdf, 2026-12-19), found right after the
+   * backslash-EOL fix above on the SAME document: a TJ array's string
+   * operand can legally contain a literal, unescaped `[` or `]` as part of
+   * its own text (PDF32000-1:2008 §7.3.4.2 -- only `(`, `)`, `\` are
+   * special inside a literal string). The array-matching alternative's
+   * fallback `[^[\]\\]` treated every `[`/`]` byte as array-structural
+   * regardless of whether it sat inside a nested `(...)` string, so a
+   * bracket in the TEXT -- e.g. `[(Appendix [3)20 (Notes], continued)]TJ`
+   * -- made it misread the string's own bracket as the array's
+   * opener/closer, failing to find the real one at all. Same "whole
+   * operand silently fails to match" failure as the dotAll bug, different
+   * trigger byte.
+   */
+  it('still extracts text from a TJ array whose string operand contains a literal "[" and "]"', async () => {
+    const doc = await realPdf();
+    const original = decodePageContent(doc, 1)!;
+    writePageContent(
+      doc,
+      1,
+      `${original}\n/Span <</MCID 30>> BDC\n[(Appendix [3)20 (Notes], continued)]TJ\nEMC\n`,
+    );
+    const content = decodePageContent(doc, 1)!;
+
+    const text = extractMcidText(content, 30);
+    expect(text).not.toBe(''); // pre-fix: the whole TJ call failed to match, returning no text
+    expect(text).toContain('Appendix [3');
+    expect(text).toContain('Notes], continued');
+  });
+
+  it('still correctly finds the real array close when the string operand has no brackets at all', async () => {
+    const doc = await realPdf();
+    const original = decodePageContent(doc, 1)!;
+    writePageContent(doc, 1, `${original}\n/Span <</MCID 31>> BDC\n[(plain)20 (text)]TJ\nEMC\n`);
+    const content = decodePageContent(doc, 1)!;
+
+    expect(extractMcidText(content, 31)).toBe('plaintext');
+  });
 });
 
 describe('orderedPageContentMcids', () => {
