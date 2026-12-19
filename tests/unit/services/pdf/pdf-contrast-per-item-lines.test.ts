@@ -6,7 +6,8 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
 import { pdfAuditService } from '../../../../src/services/pdf/pdf-audit.service';
-import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { pdfContrastWriterService } from '../../../../src/services/pdf/pdf-contrast-writer.service';
 
 async function auditPage(content: string) {
   const doc = await PDFDocument.create();
@@ -53,9 +54,32 @@ describe('PdfContrastValidator: every item, worst per line', () => {
     expect(issues).toHaveLength(1);
     expect(issues[0].context).toContain('Text: "faint text"');
     expect(issues[0].contrastData!.ratio).toBeLessThan(2);
-    // The box spans both failing fragments, so a fix covers the whole line.
-    expect(issues[0].boundingBox!.x).toBeCloseTo(50, 0);
-    expect(issues[0].boundingBox!.x + issues[0].boundingBox!.width).toBeGreaterThan(130);
+    // The box is the worst item's own, so the fix lands on it (the next
+    // round's audit reports the line's other failing item).
+    expect(issues[0].boundingBox!.x).toBeCloseTo(104, 0);
+  });
+
+  it('fixes the worst item of a line drawn as separate text objects on white, not the item at its left edge', async () => {
+    const doc = await PDFDocument.create();
+    const p = doc.addPage([400, 400]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    p.node.setFontDictionary(PDFName.of('F1'), font.ref);
+    writePageContent(doc, 1, [show(50, 296, 'Moderately', '0.55 0.55 0.55'), show(104, 296, 'faint text', '0.82 0.82 0.82')].join('\n'));
+    const report = await pdfAuditService.runAuditFromBuffer(Buffer.from(await doc.save()), 'per-item-fix-test', 'test.pdf', 'custom', ['contrast']);
+    const [issue] = report.issues.filter((i) => i.code === 'COLOR-CONTRAST');
+
+    const result = await pdfContrastWriterService.fixColorContrast(doc, issue);
+    expect(result.success).toBe(true);
+    const after = decodePageContent(doc, 1)!;
+    expect(after).toContain('0.55 0.55 0.55 rg 1 0 0 1 50 296 Tm (Moderately) Tj');
+    expect(after).not.toMatch(/0\.82 0\.82 0\.82 rg\s+1 0 0 1 104 296 Tm \(faint text\) Tj/);
+  });
+
+  it('keeps the no-ink finding for text an opaque box is painted over, though page colours pass', async () => {
+    const issues = await auditPage([show(50, 296, 'Covered words here', '0 0 0'), '1 1 1 rg 45 290 120 20 re f'].join('\n'));
+    expect(issues).toHaveLength(1);
+    expect(issues[0].contrastData).toBeUndefined();
+    expect(issues[0].message).toContain('no visually distinguishable ink');
   });
 
   it('flags a two-character label on a grey fill, by page colours, though too short for pixel sampling', async () => {

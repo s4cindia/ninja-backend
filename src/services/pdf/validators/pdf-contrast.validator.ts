@@ -725,7 +725,9 @@ export class PdfContrastValidator {
         failure = { ratio: byColours.ratio, foreground: byColours.text, background: byColours.background, measuredBy: 'page-colours' };
       } else if (pixel && pixel.ratio < threshold) {
         failure = { ratio: pixel.ratio, foreground: this.rgbToHex(pixel.text), background: this.rgbToHex(pixel.background), measuredBy: 'pixels' };
-      } else if (noDetectableInk && !(byColours && byColours.ratio >= threshold)) {
+      } else if (noDetectableInk) {
+        // Even when page colours pass: they cannot see paint laid over the
+        // text afterwards (an opaque box covering it), which the render can.
         failure = { noInk: this.rgbToHex(noDetectableInk) };
       }
 
@@ -796,7 +798,12 @@ export class PdfContrastValidator {
       const ratioOf = (m: MeasuredItem): number => (m.failure as { ratio: number }).ratio;
       const worst = measuredFailures.reduce((a, b) => (ratioOf(b) < ratioOf(a) ? b : a));
       const f = worst.failure as Extract<NonNullable<MeasuredItem['failure']>, { ratio: number }>;
-      const boundingBox = this.lineBoundingBox(worst, measuredFailures, page.width, page.height);
+      // The worst item's own box, not one widened over the line: the writer
+      // fixes what the box locates and reports success on it, so a widened
+      // box could fix a lesser item and close the issue with the worst one
+      // still failing. Other failing items on the line surface in the next
+      // round's audit, each judged against its own required ratio.
+      const boundingBox = this.computeTextBoundingBox(worst.pdfX, worst.pdfY, worst.width, worst.fontSize, page.width, page.height);
       const severity: AuditIssue['severity'] = f.ratio < 3.0 ? 'critical' : 'serious';
       const others = measuredFailures.length - 1;
       issues.push({
@@ -856,29 +863,6 @@ export class PdfContrastValidator {
   // Not private: renderPageForContrastFromBuffer (module-level, exported
   // for the worker thread) reuses this pure helper via the singleton
   // rather than duplicating it.
-  /**
-   * An issue's box for a line's failing items: the worst item's own box
-   * (baseline and font size), widened to span every failing item on the
-   * same baseline, so a fix covers all of them. Unrotated text only; else
-   * the worst item's box alone.
-   */
-  private lineBoundingBox(
-    worst: MeasuredItem, failing: MeasuredItem[], pageWidth: number, pageHeight: number,
-  ): AuditIssue['boundingBox'] | undefined {
-    const box = this.computeTextBoundingBox(worst.pdfX, worst.pdfY, worst.width, worst.fontSize, pageWidth, pageHeight);
-    const upright = (t: number[]): boolean => Math.abs(t[1]) < 1e-6 && Math.abs(t[2]) < 1e-6 && t[0] > 0 && t[3] > 0;
-    if (!box || !upright(worst.transform)) return box;
-    let left = box.x;
-    let right = box.x + box.width;
-    for (const m of failing) {
-      if (m === worst || !upright(m.transform) || !(typeof m.width === 'number' && m.width > 0)) continue;
-      if (Math.abs(m.pdfY - worst.pdfY) > worst.fontSize / 2) continue;
-      left = Math.min(left, m.pdfX);
-      right = Math.max(right, m.pdfX + m.width);
-    }
-    return { ...box, x: left, width: right - left };
-  }
-
   textItemFontSize(transform: number[]): number {
     return Math.hypot(transform[2], transform[3]);
   }

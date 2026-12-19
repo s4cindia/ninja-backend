@@ -793,6 +793,7 @@ export class PdfContrastWriterService {
     // had. Every existing success path, including the backplate tier's
     // own trueTextRgb-based color computation (PR #596), stays completely
     // unchanged and gets zero exposure to the sibling logic below.
+    const exclusionsAtStart = backplateExclusionRects?.length ?? 0;
     const primaryResult = await this.fixOneRun(issue.id, doc, pageNumber, match, boundingBox, cd, before, backplateExclusionRects);
 
     // A run located by POSITION isn't always the one that's actually
@@ -861,6 +862,7 @@ export class PdfContrastWriterService {
     // next re-scan (its true color changed), so no separate already-fixed
     // tracking is needed either.
     const fixedDescriptions: string[] = [];
+    let refusedSiblingError: string | undefined;
     const MAX_SIBLING_FIX_ATTEMPTS = 8;
     for (let attempt = 0; attempt < MAX_SIBLING_FIX_ATTEMPTS; attempt++) {
       const freshContent = decodePageContent(doc, pageNumber);
@@ -924,8 +926,36 @@ export class PdfContrastWriterService {
         `(slice=${JSON.stringify(freshContent.slice(sibling.start, Math.min(sibling.end, sibling.start + 40)))}): ` +
         `success=${result.success}${result.success ? ` after=${result.after}` : ` error=${result.error}`}`
       );
-      if (!result.success) break; // this sibling's true color won't change by retrying — stop rather than looping
+      if (!result.success) {
+        refusedSiblingError = result.error;
+        break; // this sibling's true color won't change by retrying — stop rather than looping
+      }
       fixedDescriptions.push(result.after);
+    }
+
+    // The damage guard reverted (or could not check) the flagged run's own
+    // fix or a sibling's: that text is unchanged, so the issue is held for
+    // review, never reported as fixed. Whatever else this issue changed is
+    // rolled back too, so a failed result never leaves edits on the page
+    // (callers re-resolve a page's runs only after a successful fix).
+    const isHeld = (reason: string | undefined): boolean =>
+      isContrastFixRevertedForReview(reason) || (reason?.startsWith(CONTRAST_FIX_UNCHECKED_MARKER) ?? false);
+    const heldReason = isHeld(primaryResult.error) ? primaryResult.error : isHeld(refusedSiblingError) ? refusedSiblingError : undefined;
+    if (heldReason !== undefined && (primaryResult.success || fixedDescriptions.length > 0)) {
+      await this.writeContentLocked(doc, pageNumber, content);
+      pageOperatorListCache.get(doc)?.delete(pageNumber);
+      if (backplateExclusionRects) backplateExclusionRects.length = exclusionsAtStart;
+      const changed = [
+        ...(primaryResult.success ? [`the flagged run (${primaryResult.after})`] : []),
+        ...(fixedDescriptions.length > 0 ? [`${fixedDescriptions.length} sibling run(s): ${fixedDescriptions.join('; ')}`] : []),
+      ];
+      return {
+        issueId: issue.id,
+        success: false,
+        before,
+        after: 'unknown',
+        error: `${heldReason}; the flagged item is unchanged: also undid ${changed.join(' and ')}`,
+      };
     }
 
     if (fixedDescriptions.length === 0) {
@@ -941,20 +971,6 @@ export class PdfContrastWriterService {
         before,
         after: `${primaryResult.after}; also fixed ${fixedDescriptions.length} sibling run(s) the audit's own ` +
           `item-level color blending hid: ${fixedDescriptions.join('; ')}`,
-      };
-    }
-    // The guard reverted the flagged text's own fix (or could not check it):
-    // whatever its neighbours got, the flagged text is unchanged, so the
-    // issue is not fixed. The reason keeps the guard's wording first, so it
-    // is held for review (damage) or retried (unchecked) as without siblings.
-    if (isContrastFixRevertedForReview(primaryResult.error) || primaryResult.error?.startsWith(CONTRAST_FIX_UNCHECKED_MARKER)) {
-      return {
-        issueId: issue.id,
-        success: false,
-        before,
-        after: 'unknown',
-        error: `${primaryResult.error}; the flagged text is unchanged, though ${fixedDescriptions.length} sibling run(s) ` +
-          `nearby were recoloured: ${fixedDescriptions.join('; ')}`,
       };
     }
     return {
