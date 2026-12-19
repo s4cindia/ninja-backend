@@ -31,11 +31,16 @@
  * isn't this sweep's to fix.
  *
  * Deliberately conservative: a /K entry this module can't fully classify
- * (an inline struct dict with no ref, an unrecognized shape) makes the
- * WHOLE node "has other content" -- kept untouched, never guessed at, same
- * discipline mcid-page-mismatch.ts already uses for the same reason. An
- * OBJR entry (Link elements) is never treated as empty; it references an
- * annotation, not marked content.
+ * (an unrecognized shape) makes the WHOLE node "has other content" -- kept
+ * untouched, never guessed at, same discipline mcid-page-mismatch.ts
+ * already uses for the same reason. An OBJR entry (Link elements) is never
+ * treated as empty; it references an annotation, not marked content. A
+ * struct element with its own /Alt or /ActualText is never removed or
+ * pruned either, regardless of what its content stream draws -- both
+ * attributes convey content directly to assistive technology, and a blank
+ * placeholder glyph under real /ActualText is not empty (confirmed real on
+ * a second title: 62 single-space Span leaves, all carrying /ActualText,
+ * 2026-12-19).
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
@@ -97,9 +102,24 @@ function clearParentTreeSlot(doc: PDFDocument, nums: PDFArray, pageIdx0: number,
   }
 }
 
+/** A struct element's own identity in its parent's /K: either an indirect
+ *  reference (the common case) or the struct dict itself, stored inline
+ *  (no reference at all) -- a confirmed, pervasive real-world shape (T1,
+ *  2026-12-19: 180 occurrences, from the top-level Document child down
+ *  through ordinary Span leaves six levels deep), not a one-off curiosity.
+ *  Carried through unchanged wherever nothing under it changes: a PDFDict
+ *  is a JS object, so mutating it in place (rebuildK below) is visible
+ *  through whichever slot already holds it, ref or inline, with no need to
+ *  ever convert one into the other. Promoting it to an indirect object
+ *  would touch (and change the saved bytes of) every subtree it appears
+ *  in, even ones the sweep never altered -- exactly what independent
+ *  verification against the original document must NOT see for a subtree
+ *  with zero removals in it. */
+type NodeId = PDFRef | PDFDict;
+
 type ClassifiedEntry =
   | { kind: 'mcid'; raw: unknown; mcid: number; page: number }
-  | { kind: 'child'; raw: PDFRef }
+  | { kind: 'child'; raw: NodeId }
   | { kind: 'other'; raw: unknown };
 
 function classifyEntries(
@@ -116,7 +136,11 @@ function classifyEntries(
     const resolved = lookup(doc, raw);
     if (resolved instanceof PDFDict) {
       if (resolved.get(PDFName.of('S')) !== undefined) {
-        return raw instanceof PDFRef ? { kind: 'child', raw } : { kind: 'other', raw };
+        // raw is already the right identity either way: the ref itself
+        // when this child is indirect, or (since lookup only resolves
+        // refs, returning anything else unchanged) the same inline dict
+        // when it isn't.
+        return { kind: 'child', raw: raw as NodeId };
       }
       const typeRaw = resolved.get(PDFName.of('Type'));
       const isObjr = typeRaw instanceof PDFName && typeRaw.decodeText().replace(/^\//, '') === 'OBJR';
@@ -133,19 +157,37 @@ function classifyEntries(
   });
 }
 
+/** PDF32000-1:2008 7.9.1/Table 323: /ActualText can appear directly on a
+ *  structure element (not only on a marked-content properties dict), and
+ *  /Alt is the structure element's own alternate-description attribute.
+ *  Both convey content to assistive technology independent of whatever the
+ *  content stream actually draws -- confirmed real and load-bearing, not
+ *  theoretical: a real title's single-space-glyph Span leaves (T1,
+ *  2026-12-19, all 62 of them) carry their own /ActualText; the drawn
+ *  glyph is a blank placeholder, but the attribute is the real content.
+ *  Removing a node like this because its glyph stream looks empty would
+ *  delete the only thing actually conveying that content to AT -- the
+ *  opposite of this sweep's job. */
+function conveysContentToAT(node: PDFDict): boolean {
+  return node.get(PDFName.of('Alt')) !== undefined || node.get(PDFName.of('ActualText')) !== undefined;
+}
+
 /** Post-order: recurses into children first, then decides this node's own fate.
- *  Returns the ref(s) that should occupy this node's slot in its PARENT's /K. */
+ *  Returns the identity/identities that should occupy this node's slot in
+ *  its PARENT's /K -- the same NodeId it was given when kept unchanged, so
+ *  a node (and everything under it) that the sweep doesn't touch stays
+ *  byte-for-byte as it was, inline or ref alike. */
 function processNode(
   doc: PDFDocument,
-  nodeRef: PDFRef,
+  nodeId: NodeId,
   inheritedPage: number | null,
   pageByRef: Map<string, number>,
   contentCache: Map<number, string | null>,
   parentTreeNums: PDFArray | null,
   removals: EmptyLeafRemoval[],
-): PDFRef[] {
-  const node = lookup(doc, nodeRef);
-  if (!(node instanceof PDFDict)) return [nodeRef];
+): NodeId[] {
+  const node = nodeId instanceof PDFRef ? lookup(doc, nodeId) : nodeId;
+  if (!(node instanceof PDFDict)) return [nodeId];
 
   const ownPgRaw = node.get(PDFName.of('Pg'));
   const ownPage = ownPgRaw instanceof PDFRef ? pageByRef.get(ownPgRaw.toString()) ?? null : null;
@@ -157,7 +199,7 @@ function processNode(
   const classified = classifyEntries(doc, kEntries, effectivePage, pageByRef);
 
   // Recurse into struct children first (post-order), tracking each entry's replacement.
-  const replacementByIndex = new Map<number, PDFRef[]>();
+  const replacementByIndex = new Map<number, NodeId[]>();
   let anyOther = false;
   for (let i = 0; i < classified.length; i++) {
     const entry = classified[i];
@@ -171,7 +213,7 @@ function processNode(
 
   let childrenChanged = false;
   for (const [idx, replacement] of replacementByIndex) {
-    if (replacement.length !== 1 || replacement[0] !== classified[idx].raw) {
+    if (replacement.length !== 1 || replacement[0] !== kEntries[idx]) {
       childrenChanged = true;
       break;
     }
@@ -184,12 +226,12 @@ function processNode(
     // Can't fully classify this node's own /K shape -- never decide its fate,
     // but still apply whatever child substitutions were resolved above.
     maybeRebuildK();
-    return [nodeRef];
+    return [nodeId];
   }
 
   const ownMcidEntries = classified.filter((e) => e.kind === 'mcid') as Extract<ClassifiedEntry, { kind: 'mcid' }>[];
 
-  const survivingChildRefs: PDFRef[] = [];
+  const survivingChildRefs: NodeId[] = [];
   for (let i = 0; i < classified.length; i++) {
     if (classified[i].kind === 'child') survivingChildRefs.push(...(replacementByIndex.get(i) ?? []));
   }
@@ -203,27 +245,32 @@ function processNode(
   // way, so it doesn't survive as a dangling empty wrapper. A container that
   // was ALREADY empty (no struct-child entries at all) is left exactly as it
   // was -- that's not something this sweep did. A container with an
-  // unrecognized /K shape (OBJR, an inline struct dict, etc.) never reaches
-  // here at all -- the anyOther branch above already returned for it.
+  // unrecognized /K shape (OBJR, etc.) never reaches here at all -- the
+  // anyOther branch above already returned for it. A container that itself
+  // conveys content to AT (/Alt or /ActualText, unusual on a pure container
+  // but not impossible) is never pruned either, even with zero surviving
+  // children -- the same rule leaves leaves alone below.
   if (ownMcidEntries.length === 0) {
     const hadChildrenBefore = replacementByIndex.size > 0;
-    if (hadChildrenBefore && survivingChildRefs.length === 0) {
+    if (hadChildrenBefore && survivingChildRefs.length === 0 && !conveysContentToAT(node)) {
       removals.push({ role: roleOf(node), page: effectivePage, mcids: [], action: 'removed' });
       return [];
     }
     maybeRebuildK();
-    return [nodeRef];
+    return [nodeId];
   }
 
-  const hasOwnContent = ownMcidEntries.some((e) => {
-    if (!contentCache.has(e.page)) contentCache.set(e.page, decodePageContent(doc, e.page));
-    const content = contentCache.get(e.page) ?? null;
-    return content !== null && mcidHasDrawableContent(content, e.mcid);
-  });
+  const hasOwnContent =
+    conveysContentToAT(node) ||
+    ownMcidEntries.some((e) => {
+      if (!contentCache.has(e.page)) contentCache.set(e.page, decodePageContent(doc, e.page));
+      const content = contentCache.get(e.page) ?? null;
+      return content !== null && mcidHasDrawableContent(content, e.mcid);
+    });
 
   if (hasOwnContent) {
     maybeRebuildK();
-    return [nodeRef];
+    return [nodeId];
   }
 
   const clearOwnSlots = (): void => {
@@ -248,7 +295,7 @@ function rebuildK(
   doc: PDFDocument,
   node: PDFDict,
   classified: ClassifiedEntry[],
-  replacementByIndex: Map<number, PDFRef[]>,
+  replacementByIndex: Map<number, NodeId[]>,
 ): void {
   const newEntries: unknown[] = [];
   for (let i = 0; i < classified.length; i++) {
@@ -282,7 +329,14 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
 
   const newRootEntries: unknown[] = [];
   for (const entry of rootEntries) {
-    if (entry instanceof PDFRef) {
+    if (entry instanceof PDFRef || (entry instanceof PDFDict && entry.get(PDFName.of('S')) !== undefined)) {
+      // The second case: a real struct element stored INLINE directly
+      // under StructTreeRoot's own /K, not via an indirect reference --
+      // confirmed real (T1, 2026-12-19): its single top-level child (role
+      // Document) is an inline dict, not a ref. processNode (see NodeId
+      // above) handles either identity the same way, recursing into it and
+      // returning it UNCHANGED when nothing under it changes -- no need to
+      // promote it to an indirect object just to reach it.
       newRootEntries.push(...processNode(doc, entry, null, pageByRef, contentCache, parentTreeNums, removals));
     } else {
       newRootEntries.push(entry);

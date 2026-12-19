@@ -99,6 +99,61 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect((doc.context.lookup(slot as PDFRef) as PDFDict).keys()).toHaveLength(0);
   });
 
+  /**
+   * Real near-miss caught by this sweep's own validation (T1-cert-4-final-b.pdf,
+   * 2026-12-19): all 62 of a real title's single-space-glyph Span leaves
+   * carry their own /ActualText -- the drawn glyph is a blank placeholder,
+   * but the attribute is what actually conveys the content to assistive
+   * technology. PDF32000-1:2008 7.9.1/Table 323: /Alt and /ActualText can
+   * both appear directly on a structure element, independent of whatever
+   * the content stream draws.
+   */
+  it('never removes a leaf whose content stream is empty if the struct element itself carries /ActualText', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/Span <</MCID 0>> BDC EMC\n');
+    const leafRef = doc.context.register(
+      doc.context.obj({ S: PDFName.of('Span'), Pg: page1Ref, K: PDFNumber.of(0), ActualText: 'Real AT text' }),
+    );
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
+  it('never removes a leaf whose content stream is empty if the struct element itself carries /Alt', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/Figure <</MCID 0>> BDC EMC\n');
+    const leafRef = doc.context.register(
+      doc.context.obj({ S: PDFName.of('Figure'), Pg: page1Ref, K: PDFNumber.of(0), Alt: 'A description' }),
+    );
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
+  it('never prunes a container whose own content is empty and whose only child was removed, if the container itself carries /ActualText', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC EMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    const wrapperRef = doc.context.register(
+      doc.context.obj({ S: PDFName.of('Span'), K: doc.context.obj([leafRef]), ActualText: 'Container-level AT text' }),
+    );
+    registerStructTree(doc, [wrapperRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    // The leaf is removed (empty, no AT attributes of its own); the wrapper
+    // survives despite losing its only child, because its own /ActualText
+    // still conveys content.
+    expect(result.removals).toEqual([{ role: 'P', page: 1, mcids: [0], action: 'removed' }]);
+    expect(getK(doc, wrapperRef)).toEqual([]);
+  });
+
   it('leaves a true leaf with multiple MCIDs alone when at least one still has content', async () => {
     const { doc, page1Ref } = await buildDoc();
     writePageContent(doc, 1, '/P <</MCID 0>> BDC EMC\n/P <</MCID 1>> BDC (Real text)Tj EMC\n');
@@ -153,6 +208,134 @@ describe('sweepEmptyStructuralLeaves', () => {
     // The child's slot is untouched -- it still points at the same child element.
     const slot1 = parentTreeSlot(doc, root, 0, 1);
     expect(slot1).toEqual(childRef);
+  });
+
+  /**
+   * Real, destructive bug found live via this sweep's own validation
+   * (T1-cert-4-final-b.pdf, 2026-12-19): a real struct element stored
+   * INLINE directly in its parent's /K (not via an indirect reference) is
+   * a confirmed, pervasive real-world shape -- 180 occurrences in one real
+   * document, from the top-level Document child down through ordinary
+   * Span leaves six levels deep -- not a one-off curiosity. Before this
+   * fix, StructTreeRoot's own loop only recursed into a /K entry that was
+   * already a PDFRef; an inline entry was passed through untouched,
+   * silently skipping the WHOLE SUBTREE under it with zero errors or
+   * removals to show for it -- indistinguishable from "this document has
+   * no empty leaves" without independently re-deriving the expected count
+   * another way. The same gap existed one level deeper too: classifyEntries
+   * treated a non-ref struct-dict child as kind 'other', making the whole
+   * PARENT "unclassifiable" (never touched) rather than recursing into it.
+   */
+  it('reaches and removes an empty leaf even when the struct element wrapping it is stored INLINE directly under the struct root (no indirect reference)', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC EMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    // Deliberately NOT registered -- an inline dict, not a ref, standing in
+    // for the struct root's own single top-level child.
+    const inlineDocumentDict = doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([leafRef]) });
+    const root = registerStructTree(doc, [], new Map([[0, [leafRef]]]));
+    root.set(PDFName.of('K'), inlineDocumentDict);
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    // The leaf is reached (proving the inline Document was recursed into at
+    // all) and removed for being empty; Document is then itself pruned, same
+    // as any other container left with no surviving children.
+    expect(result.removals).toEqual([
+      { role: 'P', page: 1, mcids: [0], action: 'removed' },
+      { role: 'Document', page: null, mcids: [], action: 'removed' },
+    ]);
+    const rootK = doc.context.lookup(root.get(PDFName.of('K'))) as PDFArray;
+    expect(rootK.asArray()).toHaveLength(0); // nothing left under the struct root at all
+  });
+
+  it('reaches and removes an empty leaf even when the struct element wrapping it is stored INLINE one level below the struct root (not just at the root itself)', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC EMC\n/P <</MCID 1>> BDC (Real text)Tj EMC\n');
+    const emptyLeafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    const siblingLeafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(1) }));
+    // The /Article is a real ref (so the root's own loop is unaffected by
+    // this test), but ITS own child /Story is inline -- not a ref -- one
+    // level further down, exercising classifyEntries's own promotion path.
+    // siblingLeafRef sits directly under Article (not Story), so Article
+    // keeps a surviving child once Story is pruned, letting this test
+    // inspect Article's own rebuilt /K instead of a full cascade to the root.
+    const inlineStoryDict = doc.context.obj({ S: PDFName.of('Story'), K: doc.context.obj([emptyLeafRef]) });
+    const articleRef = doc.context.register(
+      doc.context.obj({ S: PDFName.of('Article'), K: doc.context.obj([inlineStoryDict, siblingLeafRef]) }),
+    );
+    registerStructTree(doc, [articleRef], new Map([[0, [emptyLeafRef, siblingLeafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    // The empty leaf is reached (proving the inline Story was recursed
+    // into) and removed; Story is then pruned for having no surviving
+    // children left. Article itself survives -- siblingLeafRef keeps it alive.
+    expect(result.removals).toEqual([
+      { role: 'P', page: 1, mcids: [0], action: 'removed' },
+      { role: 'Story', page: null, mcids: [], action: 'removed' },
+    ]);
+    // Article's own /K now holds just the surviving sibling -- Story's
+    // slot (which held a stale inline dict) is gone entirely, not replaced
+    // by a dangling promoted ref.
+    expect(childRefs(doc, articleRef)).toEqual([siblingLeafRef]);
+  });
+
+  /**
+   * Requirement added after the inline-promotion fix above went live
+   * (2026-12-19): an inline struct dict must be promoted to an indirect
+   * object ONLY when the sweep actually changes that subtree -- never
+   * just to recurse into it. Promoting on mere reachability would touch
+   * (and change the saved bytes of) every inline subtree in a document,
+   * even ones with zero removals, which independent verification against
+   * the original document must never see.
+   */
+  it('leaves an inline struct dict completely untouched -- same object identity, no promotion -- when nothing inside it changes', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC (Real content, nothing to remove)Tj EMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    const inlineDocumentDict = doc.context.obj({ S: PDFName.of('Document'), K: doc.context.obj([leafRef]) });
+    const root = registerStructTree(doc, [], new Map([[0, [leafRef]]]));
+    root.set(PDFName.of('K'), inlineDocumentDict);
+    const objectCountBefore = doc.context.largestObjectNumber;
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    // Not just equal in content -- the SAME JS object reference, proving no
+    // registration/replacement ever touched it.
+    expect(doc.context.lookup(root.get(PDFName.of('K')))).toBe(inlineDocumentDict);
+    expect(doc.context.largestObjectNumber).toBe(objectCountBefore);
+  });
+
+  it('promotes only the subtree with an actual removal in it -- an unaffected inline sibling subtree stays untouched', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(
+      doc,
+      1,
+      '/P <</MCID 0>> BDC EMC\n' + // empty leaf, under the first inline Section
+        '/P <</MCID 1>> BDC (Untouched sibling content)Tj EMC\n', // real content, under the second inline Section
+    );
+    const emptyLeafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    const realLeafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(1) }));
+    const inlineSectionWithRemoval = doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([emptyLeafRef]) });
+    const inlineSectionUntouched = doc.context.obj({ S: PDFName.of('Sect'), K: realLeafRef });
+    const root = registerStructTree(doc, [], new Map([[0, [emptyLeafRef, realLeafRef]]]));
+    root.set(PDFName.of('K'), doc.context.obj([inlineSectionWithRemoval, inlineSectionUntouched]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    // The empty leaf is removed; its Section is pruned (no surviving children, no AT attrs).
+    expect(result.removals).toEqual([
+      { role: 'P', page: 1, mcids: [0], action: 'removed' },
+      { role: 'Sect', page: null, mcids: [], action: 'removed' },
+    ]);
+    // The untouched sibling Section is still the SAME inline dict object,
+    // never promoted or rebuilt, and its own /K is still the bare leaf ref
+    // it always was -- nothing about this subtree changed.
+    const rootK = doc.context.lookup(root.get(PDFName.of('K'))) as PDFArray;
+    expect(rootK.asArray()).toEqual([inlineSectionUntouched]);
+    expect(inlineSectionUntouched.get(PDFName.of('K'))).toBe(realLeafRef);
   });
 
   it('prunes an empty leaf\'s container recursively, up to the struct root: list -> list item -> empty leaf, all three go', async () => {
