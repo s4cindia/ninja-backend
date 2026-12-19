@@ -457,7 +457,16 @@ export interface UnzonedTextLine {
  * struct-tree-builder turns the ones outside the page's header/footer bands
  * into paragraph zones first, so body text the detector missed stays readable.
  */
-export function findUnzonedTextLines(content: string, bands: ZoneBand[]): UnzonedTextLine[] {
+export function findUnzonedTextLines(
+  content: string,
+  bands: ZoneBand[],
+  /** Column gutters, device-space [left, right] x (struct-tree-builder, from the page's glyph boxes): a page that
+   *  draws its columns line by line puts both columns' shows on one baseline in one text object, and they are
+   *  not one line. */
+  gutters: ReadonlyArray<readonly [number, number]> = [],
+): UnzonedTextLine[] {
+  const across = (a: number, b: number): boolean =>
+    gutters.some(([g0, g1]) => (a < g0 && b >= g1 - 1) || (b < g0 && a >= g1 - 1));
   const lines: UnzonedTextLine[] = [];
   for (const u of walkContent(content, tokenize(content))) {
     if (u.kind !== 'text' || !u.obj) continue;
@@ -465,7 +474,7 @@ export function findUnzonedTextLines(content: string, bands: ZoneBand[]): Unzone
     let cur: UnzonedTextLine | null = null;
     u.obj.shows.forEach((s, i) => {
       if (zoned[i]) { cur = null; return; }
-      if (cur && Math.abs(s.y - cur.y) < 0.3 * Math.max(s.size, cur.size)) {
+      if (cur && Math.abs(s.y - cur.y) < 0.3 * Math.max(s.size, cur.size) && !across(cur.x, s.x)) {
         cur.x = Math.min(cur.x, s.x);
         cur.endX = Math.max(cur.endX, s.endX);
         cur.size = Math.max(cur.size, s.size);
