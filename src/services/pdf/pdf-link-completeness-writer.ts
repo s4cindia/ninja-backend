@@ -555,6 +555,8 @@ export interface LinkCompletenessSplice {
   enclosingTag: string;
   /** The enclosing span's own original MCID, or null if it was an untagged /Artifact span -- needed by Slice 3 to resolve the existing structure element to extend (or to skip that step entirely for an Artifact). */
   enclosingMcid: number | null;
+  /** The run sits inside a span with /ActualText (see EnclosingTagSpan.insideActualText). */
+  insideActualText: boolean;
 }
 
 /**
@@ -612,7 +614,7 @@ export function buildLinkCompletenessSplice(
     }
   }
 
-  return { edits, linkMcid, remainderMcid, enclosingTag: enclosing.tag, enclosingMcid: enclosing.mcid };
+  return { edits, linkMcid, remainderMcid, enclosingTag: enclosing.tag, enclosingMcid: enclosing.mcid, insideActualText: enclosing.insideActualText };
 }
 
 // ─── Same-operand URL splitter (the 30.1%+5.3% "shares an operand with ───

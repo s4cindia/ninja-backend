@@ -112,4 +112,31 @@ describe('fixLinkMissingAnnotation inside a span with /ActualText', () => {
     const annots = doc.getPage(0).node.get(PDFName.of('Annots'));
     expect(annots instanceof PDFArray ? annots.size() : 0).toBe(0);
   });
+
+  // The single-rectangle path (an issue without matcher fragments; also
+  // the route cross-reference and TOC links take) splices through
+  // applyLinkSplice.
+  function bboxIssue(): AuditIssue {
+    return {
+      id: 'link-completeness-2', source: 'link-completeness-validator', severity: 'minor', code: 'LINK-MISSING-ANNOTATION',
+      message: 'm', category: 'links', pageNumber: 1,
+      linkCompletenessData: { url: URL },
+      boundingBox: { x: 100, y: 180, width: 200, height: 12, pageWidth: 612, pageHeight: 792 },
+    } as AuditIssue;
+  }
+
+  it.each([
+    ['its own operator (clean path)', `/P <</MCID 0>> BDC BT\n/F1 12 Tf\n(See )Tj\n(${URL})Tj\n( here.)Tj\nET EMC`, true],
+    ['its own operator inside /ActualText', `/P <</MCID 0 /ActualText (See the page here.)>> BDC BT\n/F1 12 Tf\n(See )Tj\n(${URL})Tj\n( here.)Tj\nET EMC`, false],
+    ['a shared operand inside /ActualText', `/P <</MCID 0 /ActualText (See the page here.)>> BDC BT\n/F1 12 Tf\n[(See ${URL} here.)]TJ\nET EMC`, false],
+  ])('single-rectangle path, address in %s', async (_label, content, made) => {
+    const { doc } = await buildDoc(content);
+    const before = decodePageContent(doc, 1);
+    const r = pdfStructureWriterService.fixLinkMissingAnnotation(doc, bboxIssue());
+    expect(r.success).toBe(made);
+    if (!made) {
+      expect(r.error).toMatch(/ActualText/);
+      expect(decodePageContent(doc, 1)).toBe(before);
+    }
+  });
 });
