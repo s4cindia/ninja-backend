@@ -2,7 +2,7 @@ import {
   PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject,
   decodePDFRawStream,
 } from 'pdf-lib';
-import { synthesizeReadingOrder, type OrderableZone } from './reading-order';
+import { synthesizeReadingOrder, findColumnGutters, type OrderableZone, type PageTextBoxes } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
 import { tagContentStream, findUnzonedTextLines, zoneTexts, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
@@ -81,29 +81,43 @@ export const UNZONED_MARGIN_BAND = 0.10;
  * 0.6 em; a paragraph's second line may sit up to 3 em left of an indented
  * first line), at about the same size. A larger gap, an indent, another
  * column or a size change starts a new paragraph.
+ *
+ * With the page's column gutters (device-space x bands, from its glyph
+ * boxes), two lines on one baseline but either side of a gutter are not one
+ * paragraph, and -- since a page can draw two columns line by line (left
+ * line, right line, next left line...) -- a line that does not continue the
+ * latest paragraph is also tried against earlier ones, as long as every
+ * paragraph passed over ends in another column (its last line does not
+ * overlap this line horizontally): the left column's next line rejoins the
+ * left paragraph. Without gutters only the latest paragraph is a candidate,
+ * as before.
  */
-export function groupUnzonedLines(lines: UnzonedTextLine[]): UnzonedTextLine[][] {
+export function groupUnzonedLines(lines: UnzonedTextLine[], gutters: ReadonlyArray<readonly [number, number]> = []): UnzonedTextLine[][] {
   const paragraphs: UnzonedTextLine[][] = [];
-  let cur: UnzonedTextLine[] | null = null;
+  const across = (a: UnzonedTextLine, b: UnzonedTextLine): boolean =>
+    gutters.some(([g0, g1]) => (a.x < g0 && b.x >= g1 - 1) || (b.x < g0 && a.x >= g1 - 1));
+  const continues = (para: UnzonedTextLine[], line: UnzonedTextLine): boolean => {
+    const prev = para[para.length - 1];
+    const em = Math.max(prev.size, line.size);
+    const gap = prev.y - line.y;
+    const sameSize = Math.abs(prev.size - line.size) <= 0.2 * em;
+    const sameBaseline = Math.abs(gap) < 0.3 * em && !across(prev, line);
+    const normalSpacing = gap > 0 && gap <= 1.6 * em;
+    const dx = line.x - prev.x;
+    const sameColumn =
+      Math.abs(dx) <= 0.6 * em ||
+      (para.length === 1 && dx < 0 && -dx <= 3 * em);   // back from an indented first line
+    return sameSize && (sameBaseline || (normalSpacing && sameColumn));
+  };
+  const overlapsX = (a: UnzonedTextLine, b: UnzonedTextLine): boolean => a.x < b.endX && b.x < a.endX;
   for (const line of lines) {
-    const prev = cur?.[cur.length - 1];
-    if (cur && prev) {
-      const em = Math.max(prev.size, line.size);
-      const gap = prev.y - line.y;
-      const sameSize = Math.abs(prev.size - line.size) <= 0.2 * em;
-      const sameBaseline = Math.abs(gap) < 0.3 * em;
-      const normalSpacing = gap > 0 && gap <= 1.6 * em;
-      const dx = line.x - prev.x;
-      const sameColumn =
-        Math.abs(dx) <= 0.6 * em ||
-        (cur.length === 1 && dx < 0 && -dx <= 3 * em);   // back from an indented first line
-      if (sameSize && (sameBaseline || (normalSpacing && sameColumn))) {
-        cur.push(line);
-        continue;
-      }
+    let target: UnzonedTextLine[] | null = null;
+    for (let i = paragraphs.length - 1; i >= 0; i--) {
+      if (continues(paragraphs[i], line)) { target = paragraphs[i]; break; }
+      if (gutters.length === 0 || overlapsX(paragraphs[i][paragraphs[i].length - 1], line)) break; // same column: only the latest counts
     }
-    cur = [line];
-    paragraphs.push(cur);
+    if (target) target.push(line);
+    else paragraphs.push([line]);
   }
   return paragraphs;
 }
@@ -116,7 +130,7 @@ export function groupUnzonedLines(lines: UnzonedTextLine[]): UnzonedTextLine[][]
  * of the CropBox, or outside the CropBox) is left alone and stays an
  * Artifact. The zones go through reading order and hierarchy like detected ones.
  */
-export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[]): OrderableZone[] {
+export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[], pageText?: PageTextBoxes): OrderableZone[] {
   const byPage = new Map<number, OrderableZone[]>();
   zones.forEach((z) => {
     const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
@@ -135,8 +149,10 @@ export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZ
       const rel = (l.y - crop.y) / crop.height;
       return rel >= UNZONED_MARGIN_BAND && rel <= 1 - UNZONED_MARGIN_BAND;
     };
-    const lines = findUnzonedTextLines(content, bands).filter(inBody);
-    for (const para of groupUnzonedLines(lines)) {
+    // Column gutters from the page's glyph boxes, in device space (text boxes are measured from the CropBox's left).
+    const gutters = findColumnGutters(pageText?.get(pageNumber) ?? []).map((g) => [crop.x + g.x0, crop.x + g.x1] as const);
+    const lines = findUnzonedTextLines(content, bands, gutters).filter(inBody);
+    for (const para of groupUnzonedLines(lines, gutters)) {
       const left = Math.min(...para.map((l) => l.x)) - 1;
       const right = Math.max(...para.map((l) => l.endX)) + 1;
       const top = Math.max(...para.map((l) => l.y + 0.8 * l.size));
@@ -383,6 +399,8 @@ export function buildStructTreeFromZones(
   doc: PDFDocument,
   detectedZones: OrderableZone[],
   lang = 'en-US',
+  /** The pages' upright glyph boxes (collectPageTextBoxes), for column gutters in reading order. */
+  pageText?: PageTextBoxes,
 ): BuildResult {
   if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0, proseHeadings: 0 };
 
@@ -402,10 +420,10 @@ export function buildStructTreeFromZones(
     return region ? { ...z, zoneType: region } : z;
   });
 
-  const unzoned = paragraphZonesForUnzonedText(doc, zones);
+  const unzoned = paragraphZonesForUnzonedText(doc, zones, pageText);
   const unzonedSet = new Set<OrderableZone>(unzoned);
   const allZones = [...zones, ...unzoned];
-  const ordered = synthesizeReadingOrder(allZones);
+  const ordered = synthesizeReadingOrder(allZones, undefined, pageText);
   const tagged = tagOrderedZones(ordered);
   const forest = assembleHierarchy(tagged);
 
