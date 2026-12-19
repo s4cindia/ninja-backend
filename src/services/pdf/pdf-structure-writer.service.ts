@@ -13937,6 +13937,7 @@ export class PdfStructureWriterService {
         while (pageArr.size() < nextMcid) pageArr.push(PDFNull);
         const splice = buildUrlSubstringSplice(content, run, nextMcid);
         if (!splice) return rollback('Text is not inside one marked-content span -- declining');
+        if (splice.insideActualText) return rollback('Text is inside a span with /ActualText (replacement text) -- declining rather than split it');
         if (splice.enclosingMcid === null) return rollback('Text is in untagged (Artifact) content -- declining');
         if (splice.enclosingTag === 'Link') return rollback('Text is already inside a Link span -- declining');
 

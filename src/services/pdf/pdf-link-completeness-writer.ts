@@ -413,6 +413,13 @@ export interface EnclosingTagSpan {
   mcid: number | null;
   /** Offset right after this span's own opening BDC/BMC operator. */
   contentStart: number;
+  /**
+   * True when this span or any span enclosing it carries an inline
+   * /ActualText: the text a reader gets is that replacement, not the
+   * glyphs, and splitting the span would leave the replacement on only
+   * part of them.
+   */
+  insideActualText: boolean;
   /** Offset of this span's own matching EMC operator. */
   closeOpStart: number;
   /** Offset right after that EMC. */
@@ -432,13 +439,13 @@ export interface EnclosingTagSpan {
  */
 export function findEnclosingTagSpan(content: string, position: number): EnclosingTagSpan | null {
   const tokens = tokenize(content);
-  interface Frame { tag: string; mcid: number | null; contentStart: number }
+  interface Frame { tag: string; mcid: number | null; contentStart: number; actualText: boolean }
   const stack: Frame[] = [];
   const operands: string[] = [];
   let dictDepth = 0;
   let dictTokens: Token[] = [];
-  let lastClosedDict: { closeTokenIndex: number; mcid: number | null } | null = null;
-  let target: (Frame & { stackIndex: number }) | null = null;
+  let lastClosedDict: { closeTokenIndex: number; mcid: number | null; actualText: boolean } | null = null;
+  let target: (Frame & { stackIndex: number; insideActualText: boolean }) | null = null;
 
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
@@ -455,7 +462,8 @@ export function findEnclosingTagSpan(content: string, position: number): Enclosi
               break;
             }
           }
-          lastClosedDict = { closeTokenIndex: k, mcid };
+          const actualText = dictTokens.some((t) => t.t === 'name' && t.v === '/ActualText');
+          lastClosedDict = { closeTokenIndex: k, mcid, actualText };
           dictTokens = [];
         }
       } else {
@@ -477,19 +485,19 @@ export function findEnclosingTagSpan(content: string, position: number): Enclosi
       // AFTER the match it was supposed to enclose.
       if (stack.length === 0) return null;
       const idx = stack.length - 1;
-      target = { ...stack[idx], stackIndex: idx };
+      target = { ...stack[idx], stackIndex: idx, insideActualText: stack.some((f) => f.actualText) };
     }
 
     if (tk.t !== 'op') { operands.push(tk.v); continue; }
 
     if (tk.v === 'BDC' || tk.v === 'BMC') {
-      const mcid = tk.v === 'BDC' && lastClosedDict && lastClosedDict.closeTokenIndex === k - 1 ? lastClosedDict.mcid : null;
+      const props = tk.v === 'BDC' && lastClosedDict && lastClosedDict.closeTokenIndex === k - 1 ? lastClosedDict : null;
       const tag = (operands[0] ?? '').replace(/^\//, '');
-      stack.push({ tag, mcid, contentStart: tk.end });
+      stack.push({ tag, mcid: props ? props.mcid : null, contentStart: tk.end, actualText: props ? props.actualText : false });
     } else if (tk.v === 'EMC') {
       stack.pop();
       if (target !== null && stack.length === target.stackIndex) {
-        return { tag: target.tag, mcid: target.mcid, contentStart: target.contentStart, closeOpStart: tk.start, closeOpEnd: tk.end };
+        return { tag: target.tag, mcid: target.mcid, contentStart: target.contentStart, closeOpStart: tk.start, closeOpEnd: tk.end, insideActualText: target.insideActualText };
       }
     }
     operands.length = 0;
@@ -841,6 +849,8 @@ export interface UrlSubstringSplice {
   remainderMcid: number | null;
   enclosingTag: string;
   enclosingMcid: number | null;
+  /** The match sits inside a span with /ActualText (see EnclosingTagSpan.insideActualText). */
+  insideActualText: boolean;
 }
 
 /**
@@ -1015,7 +1025,7 @@ export function buildUrlSubstringSplice(
     }
   }
 
-  return { edits, linkMcid, remainderMcid, enclosingTag: enclosing.tag, enclosingMcid: enclosing.mcid };
+  return { edits, linkMcid, remainderMcid, enclosingTag: enclosing.tag, enclosingMcid: enclosing.mcid, insideActualText: enclosing.insideActualText };
 }
 
 // ─── Glyph-aware range text decoder (CITATION-MISSING-LINK's own real ───

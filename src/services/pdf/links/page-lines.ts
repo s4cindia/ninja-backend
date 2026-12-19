@@ -43,6 +43,9 @@ export interface LineSpan {
   fontSize: number;
   /** Baseline, PDF user space. */
   y: number;
+  /** False when the item is drawn rotated, mirrored or skewed, so its glyphs
+   *  are not where this upright line layout places them (see isLaidOutUpright). */
+  laidOut: boolean;
 }
 
 export interface PageLine {
@@ -77,6 +80,28 @@ function isTextItem(item: PdfjsContentItem): item is PdfjsTextItemLike {
   return typeof (item as PdfjsTextItemLike).str === 'string';
 }
 
+/** Largest distance, in font sizes, between where an item's glyphs are drawn and where the upright layout puts them. */
+const LAYOUT_TOLERANCE = 0.25;
+
+/**
+ * True when a pdfjs text item's transform [a, b, c, d, x, y] draws it the
+ * way this module lays it out: running right along the baseline from
+ * (x, y), glyphs standing up. A rotated item (90 degrees: a = d = 0) runs
+ * up or down the page, so a rectangle built from (x, y, width) lands on
+ * other text. Compares the item's real end point and glyph top with the
+ * upright ones; up to LAYOUT_TOLERANCE font sizes of difference is allowed
+ * (a slight skew such as a synthetic oblique).
+ */
+export function isLaidOutUpright(transform: number[], width: number): boolean {
+  const [a, b, c, d] = transform;
+  const along = Math.hypot(a, b);
+  const size = Math.hypot(c, d);
+  if (!(along > 0) || !(size > 0)) return false;
+  const endError = width * Math.hypot(a / along - 1, b / along);
+  const topError = size * Math.hypot(c / size, d / size - 1);
+  return Math.max(endError, topError) <= LAYOUT_TOLERANCE * size;
+}
+
 /** pdfjs marks tagged content with ids like "p123R_mc45". */
 export function mcidFromMarkedContentId(id: string | undefined): number | null {
   const m = id ? /_mc(\d+)$/.exec(id) : null;
@@ -84,7 +109,7 @@ export function mcidFromMarkedContentId(id: string | undefined): number | null {
 }
 
 export function buildPageText(items: PdfjsContentItem[], pageWidth: number): PageText {
-  interface Raw { str: string; x: number; y: number; width: number; fs: number; mcid: number | null; streamIndex: number }
+  interface Raw { str: string; x: number; y: number; width: number; fs: number; mcid: number | null; streamIndex: number; laidOut: boolean }
   const raws: Raw[] = [];
   const streamItems: string[] = [];
   const artifactItems: PageText['artifactItems'] = [];
@@ -111,6 +136,7 @@ export function buildPageText(items: PdfjsContentItem[], pageWidth: number): Pag
       fs: Math.abs(t[0]) || Math.abs(t[3]) || 10,
       mcid,
       streamIndex: streamItems.length,
+      laidOut: isLaidOutUpright(t, item.width ?? 0),
     });
     streamItems.push(item.str);
   }
@@ -135,7 +161,7 @@ export function buildPageText(items: PdfjsContentItem[], pageWidth: number): Pag
       }
       const start = cur.text.length;
       cur.text += p.str;
-      cur.spans.push({ start, end: cur.text.length, x: p.x, width: p.width, mcid: p.mcid, streamIndex: p.streamIndex, fontSize: p.fs, y: p.y });
+      cur.spans.push({ start, end: cur.text.length, x: p.x, width: p.width, mcid: p.mcid, streamIndex: p.streamIndex, fontSize: p.fs, y: p.y, laidOut: p.laidOut });
       cur.x1 = Math.max(cur.x1, p.x + p.width);
     }
   }
@@ -216,10 +242,17 @@ function splitAtGutter(line: PageLine, mid: number): PageLine[] {
  * [start, end) of a line. Character positions inside an item are
  * interpolated by character count, which is exact for monospace text and
  * within a character for proportional text.
+ *
+ * The height comes from the items the range covers (their own baseline and
+ * font size), not from the row: a row can take in a larger heading from
+ * the other column, whose size would stretch the rectangle over the line
+ * above.
  */
 export function rangeRect(line: PageLine, start: number, end: number): [number, number, number, number] {
   let x0 = Infinity;
   let x1 = -Infinity;
+  let y0 = Infinity;
+  let y1 = -Infinity;
   for (const s of line.spans) {
     const a = Math.max(start, s.start);
     const b = Math.min(end, s.end);
@@ -227,10 +260,19 @@ export function rangeRect(line: PageLine, start: number, end: number): [number, 
     const len = s.end - s.start || 1;
     x0 = Math.min(x0, s.x + (s.width * (a - s.start)) / len);
     x1 = Math.max(x1, s.x + (s.width * (b - s.start)) / len);
+    y0 = Math.min(y0, s.y - 0.25 * s.fontSize);
+    y1 = Math.max(y1, s.y + 0.85 * s.fontSize);
   }
-  if (!Number.isFinite(x0)) { x0 = line.x0; x1 = line.x1; }
-  const fs = line.fontSize;
-  return [x0, line.y - 0.25 * fs, x1, line.y + 0.85 * fs];
+  if (!Number.isFinite(x0)) {
+    const fs = line.fontSize;
+    return [line.x0, line.y - 0.25 * fs, line.x1, line.y + 0.85 * fs];
+  }
+  return [x0, y0, x1, y1];
+}
+
+/** True when every item the characters [start, end) of a line touch is drawn upright (see isLaidOutUpright). */
+export function rangeLaidOut(line: PageLine, start: number, end: number): boolean {
+  return line.spans.every((s) => Math.max(start, s.start) >= Math.min(end, s.end) || s.laidOut);
 }
 
 /** The span a character offset of a line falls in, or null for an inserted space. */
