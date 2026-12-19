@@ -31,6 +31,7 @@ import { getActiveReviewBlock } from '../services/team-review/review-gate.servic
 import { classifyApplyFailureReason } from '../services/pdf/apply-failure-classification';
 import { buildIssueFingerprint } from '../services/pdf/ai-analysis.service';
 import type { AuditIssue } from '../services/audit/base-audit.service';
+import { buildRegressionDetailsJson } from '../services/pdf/regression-details';
 
 const comparisonService = new ComparisonService(prisma);
 
@@ -1620,6 +1621,7 @@ export class PdfRemediationController {
         resolvedCount: comparisonResult.metrics.resolvedCount,
         remainingCount: comparisonResult.metrics.remainingCount,
         regressionCount: comparisonResult.metrics.regressionCount,
+        regressionDetailsJson: buildRegressionDetailsJson(comparisonResult.comparison),
         resolutionRate: comparisonResult.metrics.resolutionRate,
         errorMessage: comparisonResult.success ? undefined : comparisonResult.error,
         triggeredBy: req.user!.id,
@@ -1785,6 +1787,7 @@ export class PdfRemediationController {
           resolvedCount: comparisonResult.metrics.resolvedCount,
           remainingCount: comparisonResult.metrics.remainingCount,
           regressionCount: comparisonResult.metrics.regressionCount,
+          regressionDetailsJson: buildRegressionDetailsJson(comparisonResult.comparison),
           resolutionRate: comparisonResult.metrics.resolutionRate,
           errorMessage: comparisonResult.success ? undefined : comparisonResult.error,
           triggeredBy: req.user!.id,

@@ -67,6 +67,11 @@ export interface IssueComparison {
    *  is fixed), not something the fixes broke. Optional, same caveat as
    *  trueRegressions. */
   newlyRevealed?: AuditIssue[];
+
+  /** For each of `trueRegressions`, in the same order, the earlier-resolved
+   *  issue it matched (message and page only). Optional, same caveat as
+   *  trueRegressions. */
+  trueRegressionPriors?: Array<{ message: string; pageNumber: number | null }>;
 }
 
 /**
