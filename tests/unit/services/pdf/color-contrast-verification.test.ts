@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, PDFName, StandardFonts, rgb } from 'pdf-lib';
+import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { verifyContrastInRegion, verifyBackplateContrast, verifyContrastInRegionImpl, verifyBackplateContrastImpl } from '../../../../src/services/pdf/color-contrast-verification';
 import { pdfAuditService } from '../../../../src/services/pdf/pdf-audit.service';
@@ -52,6 +53,25 @@ async function buildPdf(color: number): Promise<Buffer> {
 // Top-left-origin, unscaled PDF points — the same convention
 // PdfContrastValidator.computeTextBoundingBox produces.
 const BOUNDING_BOX = { x: 100, y: 150, width: 106, height: 14 };
+
+/**
+ * Pages with a dark 10 pt band just above grey text ("Low contrast text",
+ * 14 pt Helvetica at 100,450), the text in render mode `tr` (0 fill, 2
+ * fill and stroke in the same grey).
+ */
+async function staticFillPdf(pages: number, tr: 0 | 2): Promise<Buffer> {
+  const src = await PDFDocument.create();
+  const font = await src.embedFont(StandardFonts.Helvetica);
+  for (let i = 0; i < pages; i++) src.addPage([400, 600]);
+  const doc = await PDFDocument.load(await src.save());
+  for (let i = 1; i <= pages; i++) {
+    doc.getPage(i - 1).node.setFontDictionary(PDFName.of('F1'), font.ref); // refs survive save/load
+    writePageContent(doc, i,
+      '0.1 0.1 0.1 rg 95 460 200 10 re f\n' +
+      `BT /F1 14 Tf ${tr} Tr 0.6 0.6 0.6 rg 0.6 0.6 0.6 RG 1 0 0 1 100 450 Tm (Low contrast text) Tj ET`);
+  }
+  return Buffer.from(await doc.save());
+}
 
 describe('verifyContrastInRegion', () => {
   it('reproduces the same measurement PdfContrastValidator itself would make', async () => {
@@ -262,11 +282,12 @@ describe('verifyContrastInRegion', () => {
     // sparse/high-variance rather than flat, so it's already handled by
     // variance-based candidate selection without needing the hint to be
     // perfectly accurate.
-    const src = await PDFDocument.create();
-    const page = src.addPage([400, 600]);
-    page.drawRectangle({ x: 95, y: 460, width: 200, height: 10, color: rgb(0.1, 0.1, 0.1) });
-    page.drawText('Low contrast text', { x: 100, y: 450, size: 14, color: rgb(0.6, 0.6, 0.6) });
-    const buffer = Buffer.from(await src.save());
+    //
+    // Text drawn in fill mode on a solid page is now also measured by page
+    // colours (contrast-stream-measure.ts), which this fill cannot fool (see
+    // the next test). The text here is drawn fill-and-stroke (Tr 2), which
+    // page colours do not measure, so this still exercises the pixel path.
+    const buffer = await staticFillPdf(1, 2);
 
     const report = await pdfAuditService.runAuditFromBuffer(buffer, 'known-limitation-static-fill', 'test.pdf', 'custom', ['contrast']);
     const issue = report.issues.find(i => i.code === 'COLOR-CONTRAST')!;
@@ -276,6 +297,14 @@ describe('verifyContrastInRegion', () => {
 
     expect(result).toBeTruthy();
     expect(result!.passes).toBe(false); // the fix (if attempted) would still fail here -- a known, accepted gap
+  });
+
+  it('is not fooled by the static fill when the text is measured by page colours', async () => {
+    const report = await pdfAuditService.runAuditFromBuffer(await staticFillPdf(1, 0), 'static-fill-page-colours', 'test.pdf', 'custom', ['contrast']);
+    const issue = report.issues.find(i => i.code === 'COLOR-CONTRAST')!;
+    expect(issue.contrastData!.background).toBe('#ffffff');
+    expect(issue.contrastData!.foreground).toBe('#999999');
+    expect(issue.contrastData!.measuredBy).toBe('page-colours');
   });
 });
 
@@ -381,15 +410,10 @@ describe('PdfContrastValidator cross-page recurrence detection', () => {
     // issue at all for this text -- a different, but equally valid, way to
     // observe the fix taking effect (detection now computes a materially
     // different, correct outcome for page 4 vs. pages 1-3).
-    const src = await PDFDocument.create();
-    const font = await src.embedFont(StandardFonts.Helvetica);
-    const PAGE_COUNT = 4;
-    for (let i = 0; i < PAGE_COUNT; i++) {
-      const page = src.addPage([400, 600]);
-      page.drawRectangle({ x: 95, y: 460, width: 200, height: 10, color: rgb(0.1, 0.1, 0.1) });
-      page.drawText('Low contrast text', { x: 100, y: 450, size: 14, font, color: rgb(0.6, 0.6, 0.6) });
-    }
-    const buffer = Buffer.from(await src.save());
+    //
+    // Drawn fill-and-stroke (Tr 2), so page colours do not measure it and
+    // this exercises the pixel sampler's recurrence check, as before.
+    const buffer = await staticFillPdf(4, 2);
 
     const report = await pdfAuditService.runAuditFromBuffer(buffer, 'recurrence-multipage', 'test.pdf', 'custom', ['contrast']);
     const issuesByPage = new Map<number, typeof report.issues[number]>();

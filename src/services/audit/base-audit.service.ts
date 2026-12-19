@@ -88,6 +88,12 @@ export interface AuditIssue {
     ratio: number;
     requiredRatio: number;
     isLargeText: boolean;
+    /**
+     * How the failing reading was taken: rendered pixels, or page colours
+     * (the text's paint colour against the solid fill under it, from the
+     * content stream). Absent on issues from before this field existed.
+     */
+    measuredBy?: 'pixels' | 'page-colours';
   };
   /**
    * The full, untruncated URL text — populated only by PdfLinkCompletenessValidator

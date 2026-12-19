@@ -48,10 +48,10 @@ vi.mock('../../../../src/services/pdf/color-contrast-verification', async (impor
 const PAGE_W = 500;
 const PAGE_H = 700;
 
-async function pageWithFont(): Promise<{ doc: PDFDocument; font: string }> {
+async function pageWithFont(standardFont: StandardFonts = StandardFonts.Helvetica): Promise<{ doc: PDFDocument; font: string }> {
   const src = await PDFDocument.create();
   const page = src.addPage([PAGE_W, PAGE_H]);
-  const font = await src.embedFont(StandardFonts.Helvetica);
+  const font = await src.embedFont(standardFont);
   page.drawText('x', { x: 0, y: 0, size: 1, font });
   const doc = await PDFDocument.load(await src.save());
   const fonts = doc.getPage(0).node.Resources()!.lookup(PDFName.of('Font'), PDFDict);
@@ -281,3 +281,41 @@ function darkPng(): Uint8Array {
     'base64'
   ));
 }
+
+// Small type kerned pair by pair: each run is placed by its own Td and a
+// few are two narrow glyphs ("ta", "ik"), under the 10 px the ink sampler
+// reads at least, so a run's box also catches the stem of the "b" after it. Runs are fixed last to first; once a neighbour is
+// recoloured, an ink sample taken just before a narrow run's own write
+// already reads the new colour, the rendered check sees no change, and the
+// whole item was reverted. Each run is now compared against its ink as
+// sampled before any run of the item was written.
+describe('fixColorContrast: many tiny kerned runs on a solid fill', () => {
+  it('recolours every run, comparing each against its ink before any run was written', async () => {
+    const { doc, font } = await pageWithFont(StandardFonts.HelveticaBold);
+    const pieces = ['Sa', 'ta', 'bl', 'ik', 'bl', 'um', ' ', 'ta', 'bl', 'es'];
+    const size = 5.76;
+    const metrics = await (await PDFDocument.create()).embedFont(StandardFonts.HelveticaBold);
+    const widths = pieces.map((piece) => metrics.widthOfTextAtSize(piece, size));
+    let x = 100;
+    const shows: string[] = [];
+    pieces.forEach((piece, i) => {
+      shows.push(`${i === 0 ? `${size} 0 0 ${size} ${x} 400 Tm` : `${(widths[i - 1] / size).toFixed(3)} 0 Td`}\n(${piece}) Tj`);
+      x += widths[i];
+    });
+    const content = `0.725 0.725 0.737 rg\n90 392 120 20 re\nf\nBT\n0 0 0 0 k\n/${font} 1 Tf\n${shows.join('\n')}\nET\n`;
+    writePageContent(doc, 1, content);
+
+    const issue = { ...issueFor(100, 400, x - 100, '#ffffff', '#b9b9bc', 1.96), boundingBox: {
+      x: 100, y: PAGE_H - 400, width: x - 100, height: size, pageWidth: PAGE_W, pageHeight: PAGE_H,
+    } };
+    const result = await pdfContrastWriterService.fixColorContrast(doc, issue);
+
+    expect(result.error).toBeUndefined();
+    expect(result.success).toBe(true);
+    const after = decodePageContent(doc, 1)!;
+    // Every piece with glyphs is recoloured (a lone space has no ink to fix).
+    for (const piece of pieces.filter((p) => p.trim() !== '')) {
+      expect(keyOfShow(after, piece)).not.toBe(keyOfShow(content, piece));
+    }
+  });
+});
