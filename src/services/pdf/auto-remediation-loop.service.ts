@@ -35,6 +35,7 @@ import type { AuditIssue } from '../audit/base-audit.service';
 import { areQueuesAvailable, getAutoRemediationQueue } from '../../queues';
 import { getEffectiveAiRemediationConfig, DEFAULT_AI_REMEDIATION_CONFIG } from './ai-remediation-tenant-config.service';
 import type { NotificationType } from '@prisma/client';
+import { buildRegressionDetailsJson } from './regression-details';
 
 /** Suggestion type that always requires manual approval, even in auto mode --
  * a wrong decorative classification silently suppresses image content
@@ -1445,6 +1446,7 @@ class AutoRemediationLoopService {
           regressionsByCode: tallyByCode(comparison.comparison.regressions),
           trueRegressionsByCode: tallyByCode(comparison.comparison.trueRegressions ?? []),
           newlyRevealedByCode: tallyByCode(comparison.comparison.newlyRevealed ?? comparison.comparison.regressions),
+          regressionDetailsJson: buildRegressionDetailsJson(comparison.comparison, 'newly_revealed'),
           errorMessage: comparison.success ? undefined : comparison.error,
           triggeredBy: 'watchdog',
           startedAt,
@@ -2504,6 +2506,8 @@ class AutoRemediationLoopService {
       regressionsByCode: tallyByCode(comparison.comparison.regressions),
       trueRegressionsByCode: tallyByCode(comparison.comparison.trueRegressions ?? comparison.comparison.regressions),
       newlyRevealedByCode: tallyByCode(comparison.comparison.newlyRevealed ?? []),
+      // Unsplit regressions count as true ones here, as in the tallies above.
+      regressionDetailsJson: buildRegressionDetailsJson(comparison.comparison, 'true_regression'),
       errorMessage: comparison.success ? undefined : comparison.error,
       triggeredBy: AUTO_MODE_ACTOR,
       startedAt: reauditStartedAt,

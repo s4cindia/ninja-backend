@@ -551,11 +551,13 @@ class PdfReauditService {
     // explain more than one of this round's regressions (match, don't
     // consume).
     const trueRegressions: AuditIssue[] = [];
+    const trueRegressionPriors: Array<{ message: string; pageNumber: number | null }> = [];
     const newlyRevealed: AuditIssue[] = [];
     for (const issue of regressions) {
       const matchedPriorResolve = this.findMatchingIssue(issue, resolvedHistory, new Set());
       if (matchedPriorResolve) {
         trueRegressions.push(issue);
+        trueRegressionPriors.push({ message: matchedPriorResolve.message, pageNumber: matchedPriorResolve.pageNumber ?? null });
       } else {
         newlyRevealed.push(issue);
       }
@@ -585,7 +587,7 @@ class PdfReauditService {
       );
     }
 
-    return { resolved, remaining, regressions, trueRegressions, newlyRevealed };
+    return { resolved, remaining, regressions, trueRegressions, newlyRevealed, trueRegressionPriors };
   }
 
   /**

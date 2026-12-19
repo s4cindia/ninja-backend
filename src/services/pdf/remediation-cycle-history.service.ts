@@ -11,6 +11,7 @@
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import type { RemediationCycleEvent } from '@prisma/client';
+import type { RegressionDetailsJson } from './regression-details';
 
 export interface LogCycleEventInput {
   jobId: string;
@@ -60,6 +61,11 @@ export interface LogCycleEventInput {
    *  newlyRevealed's own doc comments. */
   trueRegressionsByCode?: Record<string, number>;
   newlyRevealedByCode?: Record<string, number>;
+  /** Page-level detail behind the byCode tallies, capped -- only ever
+   * populated on the 'reaudit' action, and only when there were
+   * regressions. See buildRegressionDetailsJson and the Prisma field's own
+   * doc comment. */
+  regressionDetailsJson?: RegressionDetailsJson;
   /** Per-suggestion-type { count, totalMs } apply timing, and milliseconds
    * spent in pdfModifierService.savePDF(doc) -- only ever populated on the
    * 'apply_fixes' action. See the Prisma fields' own doc comments for the

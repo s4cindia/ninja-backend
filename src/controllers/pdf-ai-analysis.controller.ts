@@ -43,6 +43,7 @@ import { aiConfig } from '../config/ai.config';
 import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
 import { remediationCycleHistoryService } from '../services/pdf/remediation-cycle-history.service';
 import { notificationService } from '../services/notification/notification.service';
+import { buildRegressionDetailsJson, capReauditComparisonForStatus } from '../services/pdf/regression-details';
 
 // ─── Validation Schemas ───────────────────────────────────────────────────────
 
@@ -1181,6 +1182,7 @@ export class PdfAiAnalysisController {
               resolvedCount,
               remainingCount,
               regressionCount,
+              regressionDetailsJson: buildRegressionDetailsJson(comparison.comparison),
               resolutionRate,
               errorMessage: comparison.success ? undefined : comparison.error,
               triggeredBy: req.user!.id,
@@ -1410,6 +1412,11 @@ export class PdfAiAnalysisController {
           postRemediationStatus: output.postRemediationStatus as string | undefined,
           postRemediationAudit: output.postRemediationAudit as Record<string, unknown> | undefined,
           postRemediationProgress: output.postRemediationProgress as Record<string, unknown> | undefined,
+          // The last manual re-audit's comparison (Re-run Audit or an
+          // uploaded fixed PDF), as pdf-remediation.controller.ts stores it,
+          // so its regression detail is visible after the request returns.
+          // Capped per list, with a truncated flag, so polling stays light.
+          reauditComparison: capReauditComparisonForStatus(output.reauditComparison),
         },
       });
     } catch (error) {
