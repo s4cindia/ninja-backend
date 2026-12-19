@@ -120,7 +120,13 @@ export function writePageContent(doc: PDFDocument, pageNumber: number, content: 
 // digits/whitespace + `>`) consume as ONE atomic alternative before the
 // general character-by-character rule applies -- a hex string's own `>`
 // can then never be mistaken for the dict's.
-const BDC_PROPS_RE = /<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*)>>\s*BDC/g;
+// `s` (dotAll) here too -- a raw CR/LF byte inside the property dict body
+// (outside any hex-string token) is otherwise unmatched by the generic
+// `(?!>>).` fallback, the same way it broke STRING_OPERAND_RE/TEXT_SHOW_RE
+// above, which would make a perfectly real BDC tag invisible to every
+// function in this file built on top of it (findBdcTagSpanForMcid,
+// pageContentMcids, ...), reading as no tag at all rather than an empty one.
+const BDC_PROPS_RE = /<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*)>>\s*BDC/gs;
 const MCID_ATTR_RE = /\/MCID\s+(\d+)/;
 
 /**
@@ -275,19 +281,49 @@ const IMAGE_OR_VECTOR_OPERATOR_RE = /\b(Do|BI|f\*?|F|B\*?|b\*?|S|s)\b/;
 // live, 2026-11-25) emits the hex form for ordinary Latin text, not just
 // for genuinely binary/non-Latin1 content, so both forms are load-bearing
 // here, not just a defensive extra case.
-const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/g;
+// `s` (dotAll) is load-bearing on both regexes below, not cosmetic: PDF32000-1:2008
+// §7.3.4.2 (Table 3) lets a literal string contain a bare REVERSE SOLIDUS + end-of-line
+// as a zero-width line-continuation escape (`\` followed directly by a raw CR and/or
+// LF byte, not the two-character "\n"/"\r" escapes). Without dotAll, `.` in `\\.` can't
+// match that raw CR/LF, so `\\.` fails at that byte; since the OTHER alternative
+// (`[^()\\]`) also excludes `\`, the whole captured group's match halts right before
+// it, leaving the required closing `\)`/`\]` unmatched against what's actually a
+// backslash next -- the whole string-show operand silently fails to match, and a
+// perfectly real, drawn piece of text reads as having none. Confirmed real and
+// destructive, not theoretical: with no dotAll, sweepEmptyStructuralLeaves
+// (empty-leaf-sweep.ts) wrongly flagged 103 content-bearing leaves as empty on a real
+// 805-page trial document, every one a string broken across source lines this way.
+const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 // Tj/'/" each take exactly one string operand; TJ takes a bracketed array
 // mixing string operands with plain numbers (kerning adjustments) -- only
 // the strings carry text, so this only needs to find the array body, not
 // parse the numbers out of it.
-const TEXT_SHOW_RE = /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|')|<([0-9A-Fa-f\s]*)>\s*(?:Tj|')|\[((?:\\.|[^[\]\\])*)\]\s*TJ/g;
+//
+// The TJ alternative's captured group treats a COMPLETE parenthesized string
+// (its own balanced-paren/escape handling, same as the Tj alternative above)
+// and a complete hex string as single atomic units, each consumed whole,
+// rather than inspecting their bytes one at a time the way the fallback
+// `[^[\]\\]` does. Load-bearing, not defensive: a literal, unescaped `[` or
+// `]` INSIDE a nested string's own text is ordinary PDF32000 §7.3.4.2 string
+// content (only `(`, `)`, `\` are special inside a literal string) -- e.g.
+// `[(College of Nurse-Midwives [A)20 (CNM], 2024...)]TJ`, confirmed real
+// (same trial document as the dotAll fix above). Treating every `[`/`]`
+// as array-structural, unconditionally, made the regex misread the
+// string's OWN bracket as the array's closer (or opener), failing to find
+// the TJ array's real boundary at all -- the same "whole operand silently
+// fails to match" failure mode as the dotAll bug above, just triggered by
+// a different byte.
+const TEXT_SHOW_RE =
+  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|')|<([0-9A-Fa-f\s]*)>\s*(?:Tj|')|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\])*)\]\s*TJ/gs;
 
 /** Decodes a PDF literal string's own backslash escapes just enough to
  *  tell whether it's whitespace-only -- \\n/\\t/\\r/\\( etc. all collapse
  *  to a single non-informative char here, which is all isWhitespaceOnly
- *  below needs; this is NOT a general PDF string→Unicode decoder. */
+ *  below needs; this is NOT a general PDF string→Unicode decoder. `s`
+ *  (dotAll) for the same raw-CR/LF line-continuation reason as
+ *  STRING_OPERAND_RE/TEXT_SHOW_RE above. */
 function collapseEscapes(s: string): string {
-  return s.replace(/\\(.)/g, ' ');
+  return s.replace(/\\(.)/gs, ' ');
 }
 
 /** Hex string "<41 42>" -> "AB" (strips whitespace the spec allows between
@@ -318,49 +354,103 @@ function decodeTJArrayBody(body: string, decodeLiteral: (s: string) => string = 
   return out;
 }
 
+// Classifies a BDC/BMC occurrence's tag name and (for BDC) its own /MCID,
+// in one pass, for stripNestedMarkedContent below. `(?:<<...>>\s*)?` is
+// optional: a BDC's properties operand can be a named /Resources/Properties
+// reference instead of an inline dict (the same documented, accepted gap as
+// BDC_PROPS_RE above -- this falls back to classifying it as a plain
+// untagged wrapper, same conservative default this file already uses
+// elsewhere for a shape it can't fully resolve). `s` (dotAll) for the same
+// raw-CR/LF reason as the regexes above (a tag name is never split across a
+// line this way in practice, but the properties dict it may carry can be).
+const TAG_BDC_BMC_RE = /\/([^\s/<>()[\]]+)\s*(?:<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*)>>\s*)?(BDC|BMC)\b/gs;
+
 /**
- * Removes every NESTED marked-content region (any BDC or BMC, regardless
- * of tag, depth-tracked so an inner span's own nested EMC never
- * prematurely closes an outer one) from `body` -- leaving only the
- * content directly inside the OUTER mcid's own span, not anything
- * belonging to a nested child struct element or Artifact instead.
- * Matches measure.py's own _state() semantics (the INNERMOST open
- * marked-content region on the stack claims content, never an
- * ancestor's).
+ * Removes every NESTED marked-content region that's either tagged
+ * /Artifact or carries its own /MCID (depth-tracked so an inner span's own
+ * nested EMC never prematurely closes an outer one) from `body` -- leaving
+ * only the content directly inside the OUTER mcid's own span, not anything
+ * belonging to a nested child struct element or Artifact instead. Mirrors
+ * measure.py's own _state() exactly: an /Artifact anywhere in the open
+ * stack excludes unconditionally (even one nested inside a real MCID);
+ * otherwise, the innermost MCID-bearing entry claims the content; a nested
+ * BDC/BMC with NEITHER (a plain /OC, or a /Span carrying only /ActualText
+ * with no /MCID of its own) is transparent -- it opens and closes on the
+ * stack like anything else, but doesn't change who owns the content inside
+ * it, which keeps falling through to whatever (real MCID or none) is
+ * further down.
  *
- * Real bug this closes, 2026-11-25: without this, a Figure whose own
- * drawable content is ENTIRELY nested inside e.g. an /Artifact BMC reads
- * as "has content" to the two functions below, when nothing is actually
- * exposed as the Figure's own. Confirmed live: T4's own page-90 Figure
- * (MCID 8) opens, then immediately opens a nested `/Artifact BMC` whose
- * matching EMC doesn't appear until AFTER a real image Do and a page's
- * worth of vector-art strokes -- every bit of that drawing is Artifact
- * content, correctly excluded by measure.py's figures_content_empty
- * metric (which is how this Figure was found to still be "empty" despite
- * visibly containing an image and vector paint), but NOT excluded by
- * mcidHasImageOrVectorContent/extractMcidText before this fix -- so alt
- * text dispatch (ai-analysis.service.ts) saw "real content" and sent it
- * to vision, which duly hallucinated a description for a region with
- * nothing actually exposed to describe.
+ * Real bug this closes, 2026-11-25: without ANY exclusion at all, a Figure
+ * whose own drawable content is ENTIRELY nested inside e.g. an /Artifact
+ * BMC read as "has content" to the two functions below, when nothing is
+ * actually exposed as the Figure's own. Confirmed live: T4's own page-90
+ * Figure (MCID 8) opens, then immediately opens a nested `/Artifact BMC`
+ * whose matching EMC doesn't appear until AFTER a real image Do and a
+ * page's worth of vector-art strokes -- every bit of that drawing is
+ * Artifact content, correctly excluded by measure.py's figures_content_empty
+ * metric, but NOT excluded by mcidHasImageOrVectorContent/extractMcidText
+ * before that first fix -- so alt text dispatch (ai-analysis.service.ts)
+ * saw "real content" and sent it to vision, which duly hallucinated a
+ * description for a region with nothing actually exposed to describe.
+ *
+ * Second real bug this closes, 2026-12-19 (same trial document as the
+ * dotAll/bracket fixes above, found by sweepEmptyStructuralLeaves's own
+ * validation): excluding EVERY nested BDC/BMC unconditionally -- the
+ * original, cruder version of this function -- wrongly excluded a
+ * /Span<</ActualText<...>>> wrapper with NO /MCID of its own, discarding
+ * real drawn text ("efficacy...to physicians.") that had nowhere else to
+ * go, making the ENCLOSING LBody/P read as empty and get wrongly removed.
+ * measure.py's own _state() never excludes for a wrapper like that
+ * (reversed(stack) skips straight past a non-int "other" entry to the
+ * nearest real MCID underneath) -- this now matches it exactly instead of
+ * excluding every nested tag on sight.
  */
 function stripNestedMarkedContent(body: string): string {
+  const tagRe = new RegExp(TAG_BDC_BMC_RE.source, TAG_BDC_BMC_RE.flags);
+  const classifyByEnd = new Map<number, 'artifact' | 'mcid' | 'other'>();
+  let tm: RegExpExecArray | null;
+  while ((tm = tagRe.exec(body)) !== null) {
+    const isArtifact = tm[1] === 'Artifact';
+    const isMcid = !isArtifact && tm[3] === 'BDC' && tm[2] !== undefined && MCID_ATTR_RE.test(tm[2]);
+    classifyByEnd.set(tm.index + tm[0].length, isArtifact ? 'artifact' : isMcid ? 'mcid' : 'other');
+  }
+
   const re = new RegExp(MARKED_CONTENT_OPEN_CLOSE_RE.source, 'g');
   let out = '';
   let copyFrom = 0;
-  let depth = 0;
+  const stack: Array<'artifact' | 'mcid' | 'other'> = [];
+  let artifactDepth = 0;
+  let mcidDepth = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(body)) !== null) {
     if (m[1] === 'EMC') {
-      if (depth > 0) {
-        depth--;
-        if (depth === 0) copyFrom = m.index + m[0].length;
+      const popped = stack.pop();
+      // Only an EMC that actually CHANGES one of the counters (closing a
+      // real artifact or mcid region) can mark a new resume point. Closing
+      // a transparent 'other' wrapper while both counters are already 0
+      // must NOT touch copyFrom -- content pending since the last real
+      // transition (e.g. text drawn directly inside that 'other' wrapper,
+      // with no mcid of its own) has to keep accumulating toward the next
+      // flush, not be silently skipped over.
+      if (popped === 'artifact') {
+        artifactDepth--;
+        if (artifactDepth === 0 && mcidDepth === 0) copyFrom = m.index + m[0].length;
+      } else if (popped === 'mcid') {
+        mcidDepth--;
+        if (artifactDepth === 0 && mcidDepth === 0) copyFrom = m.index + m[0].length;
       }
     } else {
-      if (depth === 0) out += body.slice(copyFrom, m.index);
-      depth++;
+      const kind = classifyByEnd.get(m.index + m[0].length) ?? 'other';
+      if (artifactDepth === 0 && mcidDepth === 0) {
+        out += body.slice(copyFrom, m.index);
+        copyFrom = m.index;
+      }
+      stack.push(kind);
+      if (kind === 'artifact') artifactDepth++;
+      else if (kind === 'mcid') mcidDepth++;
     }
   }
-  if (depth === 0) out += body.slice(copyFrom);
+  if (artifactDepth === 0 && mcidDepth === 0) out += body.slice(copyFrom);
   return out;
 }
 
