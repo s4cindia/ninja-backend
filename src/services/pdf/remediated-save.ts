@@ -68,6 +68,12 @@ async function promote(jobId: string, rec: RemediatedSaveRecord, buffer: Buffer)
  * saved, and promotePendingRemediatedSave finishes it before the file is
  * next loaded.
  */
+/** job.output.emptyLeafSweep -- running total across every cycle's final sweep for this job. */
+export interface EmptyLeafSweepTotals {
+  removed: number;
+  unwrapped: number;
+}
+
 export async function commitRemediatedSave(params: {
   jobId: string;
   cycleNumber: number;
@@ -75,6 +81,11 @@ export async function commitRemediatedSave(params: {
   buffer: Buffer;
   /** job.output snapshot to fall back on if the job row can't be re-read. */
   fallbackOutput?: unknown;
+  /** This cycle's own empty-leaf-sweep counts, added to the running total
+   *  (job.output.emptyLeafSweep) in this same atomic write -- never computed
+   *  from a snapshot the caller read earlier, since the running total must
+   *  add onto whatever the freshest row actually has. */
+  emptyLeafSweepDelta?: EmptyLeafSweepTotals;
 }): Promise<string> {
   const { jobId, cycleNumber, fileName, buffer } = params;
   await fileStorageService.stageRemediatedCycleFile(jobId, cycleNumber, fileName, buffer);
@@ -85,6 +96,7 @@ export async function commitRemediatedSave(params: {
   // the apply loop can run long enough for another writer to touch job.output.
   const latest = await prisma.job.findUnique({ where: { id: jobId } });
   const currentOutput = (latest?.output ?? params.fallbackOutput ?? {}) as Record<string, unknown>;
+  const priorSweep = (currentOutput.emptyLeafSweep ?? { removed: 0, unwrapped: 0 }) as EmptyLeafSweepTotals;
   await prisma.job.update({
     where: { id: jobId },
     data: {
@@ -93,6 +105,14 @@ export async function commitRemediatedSave(params: {
         remediatedFileUrl,
         postRemediationStatus: 'pending',
         remediatedSave: record,
+        ...(params.emptyLeafSweepDelta
+          ? {
+              emptyLeafSweep: {
+                removed: priorSweep.removed + params.emptyLeafSweepDelta.removed,
+                unwrapped: priorSweep.unwrapped + params.emptyLeafSweepDelta.unwrapped,
+              },
+            }
+          : {}),
       } as unknown as Prisma.InputJsonObject,
     },
   });
