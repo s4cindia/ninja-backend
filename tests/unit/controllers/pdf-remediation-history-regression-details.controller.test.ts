@@ -12,6 +12,7 @@ import { AuthenticatedRequest } from '../../../src/types/authenticated-request';
 import prisma from '../../../src/lib/prisma';
 import { remediationCycleHistoryService } from '../../../src/services/pdf/remediation-cycle-history.service';
 import { remediationCycleLockService } from '../../../src/services/pdf/remediation-cycle-lock.service';
+import { REGRESSION_DETAILS_CAP } from '../../../src/services/pdf/regression-details';
 
 vi.mock('../../../src/lib/prisma', () => ({
   default: {
@@ -37,8 +38,8 @@ function makeRes(): Response {
 }
 
 const details = {
-  items: [{ code: 'SYNTH-CODE', matterhornCheckpoint: null, page: 3, message: 'Synthetic regression', kind: 'true_regression', before: { message: 'Earlier', page: 3 } }],
-  totalCount: 1,
+  regressions: [{ code: 'SYNTH-CODE', matterhornCheckpoint: null, page: 3, message: 'Synthetic regression', kind: 'true_regression', before: { message: 'Earlier', page: 3 } }],
+  totalRegressions: 1,
   truncated: false,
 };
 
@@ -64,7 +65,8 @@ describe('regression detail on the read endpoints', () => {
 
   it('GET /auto-tag/status forwards the stored manual re-audit comparison, or null', async () => {
     const reauditComparison = { success: true, comparison: { regressions: [{ id: 'r1', code: 'SYNTH-CODE' }] }, metrics: { regressionCount: 1 } };
-    for (const [output, expected] of [[{ reauditComparison }, reauditComparison], [{}, null]] as const) {
+    const forwarded = { ...reauditComparison, truncated: false };
+    for (const [output, expected] of [[{ reauditComparison }, forwarded], [{}, null]] as const) {
       const res = makeRes();
       const next = vi.fn() as unknown as NextFunction;
       await pdfAiAnalysisController.getAutoTagStatus(
@@ -73,5 +75,34 @@ describe('regression detail on the read endpoints', () => {
       expect(next).not.toHaveBeenCalled();
       expect((vi.mocked(res.json).mock.calls[0][0] as any).data.reauditComparison).toEqual(expected);
     }
+  });
+
+  it('GET /auto-tag/status caps each comparison list, flags the cut, and drops the full re-audit report', async () => {
+    const issues = (n: number, tag: string) => Array.from({ length: n }, (_, i) => ({ id: `${tag}${i}`, code: 'SYNTH-CODE' }));
+    const priors = Array.from({ length: REGRESSION_DETAILS_CAP + 5 }, (_, i) => ({ message: `prior ${i}`, pageNumber: i }));
+    const reauditComparison = {
+      success: true,
+      comparison: {
+        resolved: issues(REGRESSION_DETAILS_CAP + 30, 'f'),
+        remaining: issues(3, 'm'),
+        regressions: issues(REGRESSION_DETAILS_CAP + 5, 'r'),
+        trueRegressions: issues(REGRESSION_DETAILS_CAP + 5, 'r'),
+        trueRegressionPriors: priors,
+      },
+      metrics: { resolvedCount: REGRESSION_DETAILS_CAP + 30, regressionCount: REGRESSION_DETAILS_CAP + 5 },
+      reauditReport: { issues: issues(500, 'a') },
+    };
+    const res = makeRes();
+    await pdfAiAnalysisController.getAutoTagStatus(
+      { user: { id: 'user-1' }, job: { id: 'job-1', input: {}, output: { reauditComparison } } } as unknown as Request, res, vi.fn() as unknown as NextFunction,
+    );
+    const sent = (vi.mocked(res.json).mock.calls[0][0] as any).data.reauditComparison;
+    expect(sent.truncated).toBe(true);
+    expect(sent.reauditReport).toBeUndefined();
+    expect(sent.comparison.resolved).toHaveLength(REGRESSION_DETAILS_CAP);
+    expect(sent.comparison.regressions).toHaveLength(REGRESSION_DETAILS_CAP);
+    expect(sent.comparison.remaining).toHaveLength(3);
+    expect(sent.comparison.trueRegressionPriors).toEqual(priors.slice(0, REGRESSION_DETAILS_CAP));
+    expect(sent.metrics).toEqual(reauditComparison.metrics);
   });
 });

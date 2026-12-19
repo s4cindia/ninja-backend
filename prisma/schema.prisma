@@ -3269,8 +3269,8 @@ model RemediationCycleEvent {
   trueRegressionsByCode   Json?
   newlyRevealedByCode     Json?
   /// Page-level detail behind the byCode tallies above (R02-F01):
-  /// { items: [{ code, matterhornCheckpoint, page, message, kind, before }],
-  /// totalCount, truncated }, capped like applyErrorsJson. kind is
+  /// { regressions: [{ code, matterhornCheckpoint, page, message, kind, before }],
+  /// totalRegressions, truncated }, capped like applyErrorsJson. kind is
   /// 'true_regression' or 'newly_revealed'; before is the earlier-resolved
   /// issue a true regression matched (null otherwise). Only ever populated
   /// on 'reaudit', and only when there were regressions.

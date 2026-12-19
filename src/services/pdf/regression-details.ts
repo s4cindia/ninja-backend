@@ -2,8 +2,9 @@
  * Page-level regression detail for a re-audit's RemediationCycleEvent
  * (R02-F01): which issues came back or newly appeared, not just how many
  * per code. Capped like apply_fixes's applyErrorsJson, so a round with
- * thousands of regressions doesn't blow up the history row; totalCount
- * keeps the real count when the list is cut. Type aliases, not interfaces,
+ * thousands of regressions doesn't blow up the history row;
+ * totalRegressions keeps the real count when the list is cut. Key names
+ * match the frontend's RegressionDetails type. Type aliases, not interfaces,
  * so Prisma accepts them as JSON input.
  */
 import type { AuditIssue } from '../audit/base-audit.service';
@@ -23,8 +24,8 @@ export type RegressionDetailItem = {
 };
 
 export type RegressionDetailsJson = {
-  items: RegressionDetailItem[];
-  totalCount: number;
+  regressions: RegressionDetailItem[];
+  totalRegressions: number;
   truncated: boolean;
 };
 
@@ -63,5 +64,34 @@ export function buildRegressionDetailsJson(
       before: prior ? { message: clip(prior.message ?? ''), page: prior.pageNumber } : null,
     };
   });
-  return { items, totalCount: regressions.length, truncated: regressions.length > REGRESSION_DETAILS_CAP };
+  return { regressions: items, totalRegressions: regressions.length, truncated: regressions.length > REGRESSION_DETAILS_CAP };
+}
+
+const COMPARISON_LISTS = ['resolved', 'remaining', 'regressions', 'trueRegressions', 'newlyRevealed', 'trueRegressionPriors'] as const;
+
+/**
+ * The stored manual re-audit comparison, trimmed for /auto-tag/status, which
+ * clients poll: each list in `comparison` keeps at most REGRESSION_DETAILS_CAP
+ * entries, `truncated` says whether any was cut (the full counts stay in
+ * `metrics`), and the full re-audit report is dropped (the job keeps it as
+ * its audit report). trueRegressions and trueRegressionPriors are cut at the
+ * same length, so they stay paired by index. Null when nothing is stored.
+ */
+export function capReauditComparisonForStatus(stored: unknown): Record<string, unknown> | null {
+  if (!stored || typeof stored !== 'object') return null;
+  const rest: Record<string, unknown> = { ...(stored as Record<string, unknown>) };
+  delete rest.reauditReport;
+  const comparison = rest.comparison;
+  let truncated = false;
+  if (comparison && typeof comparison === 'object') {
+    const capped: Record<string, unknown> = { ...(comparison as Record<string, unknown>) };
+    for (const key of COMPARISON_LISTS) {
+      const list = capped[key];
+      if (!Array.isArray(list)) continue;
+      if (list.length > REGRESSION_DETAILS_CAP) truncated = true;
+      capped[key] = list.slice(0, REGRESSION_DETAILS_CAP);
+    }
+    rest.comparison = capped;
+  }
+  return { ...rest, truncated };
 }

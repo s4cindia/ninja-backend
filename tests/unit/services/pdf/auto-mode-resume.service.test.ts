@@ -544,8 +544,8 @@ describe('resumeFirstStep -- by interrupt stage', () => {
     expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(expect.objectContaining({
       action: 'reaudit',
       regressionDetailsJson: {
-        items: [{ code: 'SYNTH-CODE', matterhornCheckpoint: '01-001', page: 4, message: 'Synthetic regression', kind: 'newly_revealed', before: null }],
-        totalCount: 1,
+        regressions: [{ code: 'SYNTH-CODE', matterhornCheckpoint: '01-001', page: 4, message: 'Synthetic regression', kind: 'newly_revealed', before: null }],
+        totalRegressions: 1,
         truncated: false,
       },
     }));

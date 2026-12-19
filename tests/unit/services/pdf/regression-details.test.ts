@@ -30,32 +30,32 @@ describe('buildRegressionDetailsJson', () => {
       trueRegressionPriors: [{ message: 'Earlier message', pageNumber: 6 }],
     });
     expect(details).toEqual({
-      items: [
+      regressions: [
         { code: 'SYNTH-CODE', matterhornCheckpoint: '28-002', page: 7, message: 'Message a', kind: 'true_regression', before: { message: 'Earlier message', page: 6 } },
         { code: 'SYNTH-CODE', matterhornCheckpoint: null, page: null, message: 'Message b', kind: 'newly_revealed', before: null },
       ],
-      totalCount: 2,
+      totalRegressions: 2,
       truncated: false,
     });
   });
 
   it('uses the caller\'s kind when the comparison carries no split, matching its tallies', () => {
     const only = issue('a');
-    expect(buildRegressionDetailsJson({ regressions: [only] }, 'true_regression')!.items[0]).toMatchObject({ kind: 'true_regression', before: null });
-    expect(buildRegressionDetailsJson({ regressions: [only] })!.items[0].kind).toBe('newly_revealed');
+    expect(buildRegressionDetailsJson({ regressions: [only] }, 'true_regression')!.regressions[0]).toMatchObject({ kind: 'true_regression', before: null });
+    expect(buildRegressionDetailsJson({ regressions: [only] })!.regressions[0].kind).toBe('newly_revealed');
   });
 
   it('caps the list and keeps the real count, like applyErrorsJson', () => {
     const many = Array.from({ length: REGRESSION_DETAILS_CAP + 7 }, (_, i) => issue(`i${i}`));
     const details = buildRegressionDetailsJson({ regressions: many, trueRegressions: [], newlyRevealed: many })!;
-    expect(details.items).toHaveLength(REGRESSION_DETAILS_CAP);
-    expect(details.totalCount).toBe(REGRESSION_DETAILS_CAP + 7);
+    expect(details.regressions).toHaveLength(REGRESSION_DETAILS_CAP);
+    expect(details.totalRegressions).toBe(REGRESSION_DETAILS_CAP + 7);
     expect(details.truncated).toBe(true);
   });
 
   it('cuts an over-long message', () => {
     const long = issue('a', { message: 'x'.repeat(REGRESSION_DETAIL_MESSAGE_MAX + 50) });
-    const msg = buildRegressionDetailsJson({ regressions: [long] })!.items[0].message;
+    const msg = buildRegressionDetailsJson({ regressions: [long] })!.regressions[0].message;
     expect(msg).toHaveLength(REGRESSION_DETAIL_MESSAGE_MAX);
     expect(msg.endsWith('…')).toBe(true);
   });
