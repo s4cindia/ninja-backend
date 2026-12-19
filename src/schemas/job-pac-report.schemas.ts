@@ -8,6 +8,7 @@
  */
 
 import { z } from 'zod';
+import { pacCategoriesSchema } from './pac-categories.schemas';
 
 export const jobPacReportUploadUrlSchema = {
   params: z.object({
@@ -37,6 +38,8 @@ export const jobPacReportConfirmSchema = {
         untested: z.number().int().nonnegative().optional(),
         humanRequired: z.number().int().nonnegative().optional(),
         notApplicable: z.number().int().nonnegative().optional(),
+        // PAC's per-category breakdown. Stored for display; `fail` stays the gate's number.
+        categories: pacCategoriesSchema.optional(),
       })
       .default({}),
   }),

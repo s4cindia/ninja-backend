@@ -31,6 +31,7 @@ import { PutObjectCommand, HeadObjectCommand, CopyObjectCommand, DeleteObjectCom
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { JobExternalPacReport, Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
+import type { PacCategoryCount } from '../../schemas/pac-categories.schemas';
 import { logger } from '../../lib/logger';
 import { config } from '../../config';
 import { s3Client, s3Service } from '../s3.service';
@@ -119,6 +120,8 @@ export interface JobPacReportSummaryInput {
   untested?: number;
   humanRequired?: number;
   notApplicable?: number;
+  /** PAC's per-category counts; display detail only (certification reads `fail`). */
+  categories?: PacCategoryCount[];
 }
 
 export interface ConfirmJobPacReportInput {
@@ -202,6 +205,8 @@ export async function confirmJobPacReportUpload(
     untested: input.summary.untested ?? null,
     humanRequired: input.summary.humanRequired ?? null,
     notApplicable: input.summary.notApplicable ?? null,
+    // DbNull, not undefined: a re-upload without categories must not keep the old report's.
+    categories: input.summary.categories ?? Prisma.DbNull,
     uploadedById: input.uploadedById,
     remediatedSha256: remediated?.sha256 ?? null,
   };

@@ -752,6 +752,21 @@ describe('comparison-study.service', () => {
       );
     });
 
+    it('stores the per-category counts, and clears them on a confirm without any', async () => {
+      mockPrisma.comparisonTrial.findUnique.mockResolvedValue({ id: 'trial-1' });
+      (s3Client.send as ReturnType<typeof vi.fn>).mockResolvedValue({ ContentLength: 1 });
+      mockPrisma.externalPacReport.upsert.mockResolvedValue({ id: 'report-1' });
+      const categories = [{ key: 'alternative_descriptions' as const, passed: 4, warned: 0, failed: 1 }];
+
+      await confirmPacReportUpload('trial-1', { ...baseInput, summary: { ...baseInput.summary, categories } });
+      await confirmPacReportUpload('trial-1', baseInput);
+
+      const [withCategories, without] = mockPrisma.externalPacReport.upsert.mock.calls.map((c) => c[0]);
+      expect(withCategories.create.categories).toEqual(categories);
+      expect(withCategories.update.categories).toEqual(categories);
+      expect(without.update.categories).toBe(Prisma.DbNull);
+    });
+
     it('throws a 404 AppError when the trial does not exist', async () => {
       mockPrisma.comparisonTrial.findUnique.mockResolvedValue(null);
 
