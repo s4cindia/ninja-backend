@@ -1272,6 +1272,54 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     );
   });
 
+  // A contrast issue whose text already meets the ratio against its solid
+  // fill (by the fill colours) is held for a visual check: not applied, not
+  // failed, not closed -- on the manual review list with the reason -- and
+  // counted under its own key in declinedExistingContentByType.
+  it('holds a contrast issue that passes by Ninja\'s colours for manual review, counted apart from fixes and failures', async () => {
+    const jobWithIssues = {
+      id: 'job-1',
+      output: {
+        fileName: 'doc.pdf',
+        auditReport: {
+          issues: [
+            { id: 'contrast-1', code: 'COLOR-CONTRAST', pageNumber: 1, contrastData: { foreground: '#8a8a8a', background: '#d0d0d0', ratio: 2.4, requiredRatio: 4.5, isLargeText: false } },
+          ],
+        },
+      },
+    };
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobWithIssues as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'contrast-1', suggestionType: 'color-contrast-fix', value: '#000000' },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+    vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+    const writer = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
+    const reason = "Ninja's colour computation says this passes; audit disagrees. Check visually. Text #231f20 on solid fill #d0d2d3 is 12.10:1 by fill colours (required 4.5:1; audit measured #8a8a8a on #d0d0d0)";
+    vi.mocked(writer.resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(writer.isContrastDetectionFalsePositive).mockImplementation((r) => r?.startsWith("Ninja's colour computation says this passes") ?? false);
+    vi.mocked(writer.pdfContrastWriterService.fixColorContrast).mockResolvedValue({
+      issueId: 'contrast-1', success: false, declined: true, before: 'a', after: 'unchanged', error: reason,
+    });
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+    expect(result.applied).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: 'not-applicable', lastErrorReason: reason,
+        requiresManualReview: true, manualReviewCompletedAt: null, guidance: reason,
+      }),
+    }));
+    expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ declinedExistingContentByType: { 'color-contrast-fix:detection-false-positive': 1 } })
+    );
+  });
+
   // See RemediationCycleEvent.concurrentSuggestionTypes' own doc comment:
   // color-contrast-fix is the one type applied under real Promise.all/
   // pLimit concurrency (the page-grouped "Phase 2" pass below the main

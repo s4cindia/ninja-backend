@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -20,7 +20,7 @@ import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined
 import { isNoDataCellsDecline } from '../services/pdf/table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, type DeclineKind, type TableManualReview } from '../services/pdf/table-nested-mcid-decline';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
-import { pdfContrastWriterService, resolveColorContrastTargets } from '../services/pdf/pdf-contrast-writer.service';
+import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive } from '../services/pdf/pdf-contrast-writer.service';
 import { pdfReauditService } from '../services/pdf/pdf-reaudit.service';
 import { pdfComprehensiveParserService } from '../services/pdf/pdf-comprehensive-parser.service';
 import { pdfParserService } from '../services/pdf/pdf-parser.service';
@@ -914,15 +914,18 @@ export class PdfAiAnalysisController {
         return;
       }
 
-      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error, tableDeclineKind))) {
+      if (!modification.success && (isDeclinedExistingOverwrite(modification.error) || isFontToUnicodeExtendNoOp(modification.error) || isLinkFixDeclined(modification.error) || isNoDataCellsDecline(modification.error) || isNestedMcidDecline(modification.error, tableDeclineKind) || isContrastDetectionFalsePositive(modification.error))) {
         // setAltText/setLinkAltText correctly declined (a real, non-generic
         // existing alt/link-description was found and the guard refused to
         // silently replace it), OR font-tounicode-extend-fix genuinely had no
         // font it could safely extend, OR a table header fix declined
         // because it would leave the table with no data cells (manual), OR a
         // table rebuild declined because it would nest marked content (QC
-        // D-24, manual). Terminal not-applicable with the
-        // reason, same shape as the alreadyTagged branch above (and
+        // D-24, manual), OR flagged contrast text already meets the ratio
+        // against its solid fill by Ninja's colours (held for a visual check
+        // on the manual review list, contrastHeldForReviewData). Terminal
+        // not-applicable with the reason, same shape as the alreadyTagged
+        // branch above (and
         // applyApprovedSuggestions' own bulk path) -- not a failure: no
         // failedAttempts bump, no retry-cap pressure, and the operator sees
         // why nothing changed.
@@ -932,6 +935,8 @@ export class PdfAiAnalysisController {
           data: {
             status: NOT_APPLICABLE_STATUS, lastErrorReason: modification.error, updatedAt: new Date(),
             ...(isLinkAutoSwitchOffDecline(modification.error) && { issueFingerprint: null }),
+            // Not closed: held on the manual review list for a visual check.
+            ...(isContrastDetectionFalsePositive(modification.error) && contrastHeldForReviewData(modification.error)),
           },
         });
         res.json({ success: true, data: { ...notApplicable, modification } });

@@ -516,6 +516,15 @@ describe('pending table rebuild review across re-analysis (QC D-24)', () => {
     expect(carriedPendingTableReview({ ...row, suggestionType: 'alt-text' }, { suggestionType: 'alt-text' }, 'fp-t')).toBeNull();
     expect(carriedPendingTableReview(null, s, 'fp-t')).toBeNull();
   });
+  it('carries a contrast issue held for a visual check forward until it is reviewed', () => {
+    const held = {
+      suggestionType: 'color-contrast-fix', issueFingerprint: 'fp-c', requiresManualReview: true, manualReviewCompletedAt: null,
+      guidance: "Ninja's colour computation says this passes; audit disagrees. Check visually. Text #111111 on solid fill #d0d0d0 is 12.10:1",
+    };
+    const s = { suggestionType: 'color-contrast-fix' };
+    expect(carriedPendingTableReview(held, s, 'fp-c')).toEqual({ guidance: held.guidance });
+    expect(carriedPendingTableReview({ ...held, manualReviewCompletedAt: new Date() }, s, 'fp-c')).toBeNull();
+  });
   it('the stale-row prune spares a pending table review whose issue resolved', () => {
     expect(staleSuggestionPruneWhere('job-1', new Set(['i-1', 'i-2']))).toEqual({
       jobId: 'job-1',
