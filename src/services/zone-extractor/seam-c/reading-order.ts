@@ -118,6 +118,12 @@ function orderPage<T extends OrderableZone>(zones: T[], config: OrderConfig, tex
 
 /** Vertical resolution of the text-height bookkeeping, points. */
 const HEIGHT_CELL = 0.25;
+/**
+ * Most cells one height grid may have (4,000 pt of text height, several
+ * pages' worth): a region whose text spans more gets no text gutter (zone-gap
+ * ordering), whatever the input geometry, so no grid is ever large.
+ */
+export const MAX_HEIGHT_CELLS = 16_000;
 
 /**
  * The height (union of y-extents) of a changing set of glyph boxes, on a
@@ -128,7 +134,7 @@ class HeightCover {
   private readonly counts: Int32Array;
   private covered = 0;
   constructor(private readonly top: number, bottom: number) {
-    this.counts = new Int32Array(Math.max(1, Math.ceil((bottom - top) / HEIGHT_CELL)));
+    this.counts = new Int32Array(Math.max(1, Math.min(MAX_HEIGHT_CELLS, Math.ceil((bottom - top) / HEIGHT_CELL))));
   }
   private cells(t: TextBox): [number, number] {
     return [Math.max(0, Math.floor((t.y0 - this.top) / HEIGHT_CELL)), Math.min(this.counts.length, Math.ceil((t.y1 - this.top) / HEIGHT_CELL))];
@@ -200,6 +206,7 @@ function gutterInRegion(rx0: number, rx1: number, ry0: number, ry1: number, text
   if (n < GUTTER_MIN_BOXES) return null;
   const top = Math.min(...boxes.map((t) => t.y0));
   const bottom = Math.max(...boxes.map((t) => t.y1));
+  if (!((bottom - top) / HEIGHT_CELL <= MAX_HEIGHT_CELLS)) return null;
   const cover = (): HeightCover => new HeightCover(top, bottom);
   const all = cover();
   for (const t of boxes) all.add(t);

@@ -4,7 +4,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { synthesizeReadingOrder, findColumnGutters, type OrderableZone, type TextBox } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
-import { textBoxesFromItems } from '../../../../../src/services/zone-extractor/seam-c/page-text-boxes';
+import { textBoxesFromItems, textExtentReasonable } from '../../../../../src/services/zone-extractor/seam-c/page-text-boxes';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
 
 const LEAD = 11;
@@ -153,5 +153,37 @@ describe('textBoxesFromItems', () => {
       { str: '   ', transform: [10, 0, 0, 10, 110, 600], width: 10 },
     ], view);
     expect(boxes).toEqual([{ x0: 100, x1: 130, y0: 104, y1: 114 }]);
+  });
+});
+
+describe('degenerate glyph geometry', () => {
+  // A text item whose matrix scales it 100,000,000 points tall (a degenerate Tm, as a malformed PDF can have).
+  const GIANT = { str: 'x', transform: [10, 0, 0, 100_000_000, 48, 700], width: 10 };
+  const VIEW = [0, 0, 612, 792];
+
+  it('an item taller than the page is dropped, and the page still reads column by column', () => {
+    const { page } = twoColumns(12, 2);
+    // The page's text as pdfjs items (baseline at the box's 80% line), plus the giant one.
+    const items = page.text.map((t) => ({ str: 'w', transform: [9, 0, 0, t.y1 - t.y0, t.x0, VIEW[3] - (t.y0 + 0.8 * (t.y1 - t.y0))], width: t.x1 - t.x0 }));
+    const boxes = textBoxesFromItems([...items, GIANT], VIEW);
+    expect(boxes).toHaveLength(page.text.length);
+    expect(boxes.every((t) => t.y1 - t.y0 < 20)).toBe(true);
+    expect(textExtentReasonable(boxes, VIEW)).toBe(true);
+    expect(order({ zones: page.zones, text: boxes })).toEqual(COLUMN_MAJOR);
+  });
+
+  it('a giant box reaching reading order directly allocates no large grid and falls back to zone gaps', () => {
+    const { page } = twoColumns(12, 2);
+    // Centred on the column text, so it is inside the region the gutter search looks at.
+    const text = [...page.text, { x0: 48, x1: 58, y0: 200 - 50_000_000, y1: 200 + 50_000_000 }];
+    expect(textExtentReasonable(text, VIEW)).toBe(false);
+    const before = process.memoryUsage().arrayBuffers;
+    const started = performance.now();
+    const got = order({ zones: page.zones, text });
+    const ms = performance.now() - started;
+    expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(16 * 1024 * 1024);
+    expect(ms).toBeLessThan(1000);
+    expect(got).toEqual(order(page, false)); // the zone-gap order, as without glyph boxes
+    expect(findColumnGutters(text)).toEqual([]);
   });
 });
