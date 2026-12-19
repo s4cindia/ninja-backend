@@ -13591,6 +13591,12 @@ export class PdfStructureWriterService {
   ): FixResult {
     const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
 
+    // Splitting a span with /ActualText would leave its replacement text on
+    // only part of the glyphs (or on none, when the whole span moves into
+    // the Link) -- same decline as spliceLinkFragments.
+    if (splice.insideActualText) {
+      return fail('Text is inside a span with /ActualText (replacement text) -- declining rather than split it');
+    }
     if (splice.enclosingMcid === null) {
       return fail(
         'Enclosing content is an untagged /Artifact span (no MCID of its own) -- no natural structure-tree parent ' +
@@ -13937,6 +13943,7 @@ export class PdfStructureWriterService {
         while (pageArr.size() < nextMcid) pageArr.push(PDFNull);
         const splice = buildUrlSubstringSplice(content, run, nextMcid);
         if (!splice) return rollback('Text is not inside one marked-content span -- declining');
+        if (splice.insideActualText) return rollback('Text is inside a span with /ActualText (replacement text) -- declining rather than split it');
         if (splice.enclosingMcid === null) return rollback('Text is in untagged (Artifact) content -- declining');
         if (splice.enclosingTag === 'Link') return rollback('Text is already inside a Link span -- declining');
 

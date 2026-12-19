@@ -11,13 +11,14 @@
  *             passes every DOI join check below;
  *   guidance  anything else: a joined non-DOI address, a DOI join that
  *             fails a check, a line end followed by lower-case or other
- *             text, the last line of a column or page.
+ *             text, the last line of a column or page, or text drawn
+ *             rotated or skewed (its rectangle would miss the glyphs).
  *
  * A wrong link is worse than none, so every rule that is not measured to be
  * exact sends the candidate to guidance with its reason.
  */
 
-import { PageLine, PageText, rangeRect, spanAt, textOccurrence } from './page-lines';
+import { PageLine, PageText, rangeLaidOut, rangeRect, spanAt, textOccurrence } from './page-lines';
 
 export type LinkConfidence = 'auto' | 'guidance';
 
@@ -203,6 +204,14 @@ export function findUriCandidates(page: PageText): UriCandidate[] {
       const lastText = last.line.text.slice(last.start, last.end);
       last.end = last.start + lastText.replace(TRAILING_PUNCT_RE, '').length;
       if (last.end <= last.start) ranges.pop();
+
+      // The annotation rectangles assume upright text; on rotated or skewed
+      // text they would sit away from the glyphs (over other text), so the
+      // link is left for review, whatever the address rules said.
+      if (!ranges.every((r) => rangeLaidOut(r.line, r.start, r.end))) {
+        reason = 'glyph-position-mismatch';
+        confidence = 'guidance';
+      }
 
       const url = normaliseUrl(target);
       const same = out.filter((c) => c.url === url).length;
