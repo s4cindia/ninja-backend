@@ -529,6 +529,28 @@ describe('resumeFirstStep -- by interrupt stage', () => {
     expect(pdfReauditService.reauditAndCompare).toHaveBeenCalledWith('job-1', Buffer.from('%PDF-synthetic'), 'doc.pdf');
   });
 
+  it('records the re-audit event with page-level regression detail', async () => {
+    jobOutput({ remediatedSave: committedSave, postRemediationStatus: 'pending', fileName: 'doc.pdf' });
+    const regression = { id: 'r1', code: 'SYNTH-CODE', message: 'Synthetic regression', pageNumber: 4, matterhornCheckpoint: '01-001' };
+    vi.mocked(pdfReauditService.reauditAndCompare).mockResolvedValue({
+      success: true,
+      comparison: { resolved: [], remaining: [], regressions: [regression], trueRegressions: [], newlyRevealed: [regression], trueRegressionPriors: [] },
+      metrics: { resolvedCount: 0, remainingCount: 0, regressionCount: 1, resolutionRate: 0 },
+      reauditReport: { issues: [] },
+    } as any);
+
+    await resumeFirstStep('job-1', 9, 'reaudit', applyStartedAt);
+
+    expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'reaudit',
+      regressionDetailsJson: {
+        items: [{ code: 'SYNTH-CODE', matterhornCheckpoint: '01-001', page: 4, message: 'Synthetic regression', kind: 'newly_revealed', before: null }],
+        totalCount: 1,
+        truncated: false,
+      },
+    }));
+  });
+
   it.each(['after_save', 'reaudit'] as const)(
     "'%s', postRemediationStatus pending: promotes the committed save FIRST, then re-audits it and records the result",
     async (stage) => {

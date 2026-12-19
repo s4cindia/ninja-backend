@@ -1060,7 +1060,7 @@ describe('PdfReauditService', () => {
       const resolvedHistory: AuditIssue[] = [
         {
           id: 'hist-1', source: 'test', severity: 'serious', code: 'SYNTH-LINK-NO-TEXT',
-          message: 'Link has no accessible text', wcagCriteria: ['2.4.4'], pageNumber: 3,
+          message: 'Link text missing (earlier round)', wcagCriteria: ['2.4.4'], pageNumber: 3,
           location: 'Page 3, Link A',
         },
       ];
@@ -1080,6 +1080,8 @@ describe('PdfReauditService', () => {
       expect(result.comparison.trueRegressions).toHaveLength(1);
       expect(result.comparison.trueRegressions?.[0].id).toBe('new-1');
       expect(result.comparison.newlyRevealed).toHaveLength(0);
+      // The earlier-resolved issue it matched, for the cycle event's detail.
+      expect(result.comparison.trueRegressionPriors).toEqual([{ message: 'Link text missing (earlier round)', pageNumber: 3 }]);
     });
 
     it('reports a regression on a different code than any earlier-resolved issue at the same location as newly revealed', async () => {

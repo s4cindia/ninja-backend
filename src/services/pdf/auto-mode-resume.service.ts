@@ -47,6 +47,7 @@ import {
   type AutoLoopResume,
   type AutoResumeCompletedRound,
 } from './auto-remediation-loop.service';
+import { buildRegressionDetailsJson } from './regression-details';
 
 /** No resume before autoInterruptedAt + this (Fargate's SIGTERM-to-SIGKILL cap). */
 export const RESUME_MIN_DELAY_MS = 120 * 1000;
@@ -235,6 +236,7 @@ export async function resumeFirstStep(
     resolvedCount,
     remainingCount,
     regressionCount,
+    regressionDetailsJson: buildRegressionDetailsJson(comparison.comparison),
     resolutionRate,
     errorMessage: comparison.success ? undefined : comparison.error,
     triggeredBy: AUTO_MODE_ACTOR,

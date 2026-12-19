@@ -3268,6 +3268,13 @@ model RemediationCycleEvent {
   /// doc comments (pdf-reaudit.types.ts).
   trueRegressionsByCode   Json?
   newlyRevealedByCode     Json?
+  /// Page-level detail behind the byCode tallies above (R02-F01):
+  /// { items: [{ code, matterhornCheckpoint, page, message, kind, before }],
+  /// totalCount, truncated }, capped like applyErrorsJson. kind is
+  /// 'true_regression' or 'newly_revealed'; before is the earlier-resolved
+  /// issue a true regression matched (null otherwise). Only ever populated
+  /// on 'reaudit', and only when there were regressions.
+  regressionDetailsJson   Json?
   /// Per-suggestion-type { count, totalMs } timing for this apply_fixes
   /// event -- real production incident, 2026-11-28: T2 (T2.pdf,
   /// 377 pages) was killed by the ECS health check mid cycle1_apply_fixes
