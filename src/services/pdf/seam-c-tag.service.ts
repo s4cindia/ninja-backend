@@ -3,6 +3,7 @@ import { detectWithYolo } from '../zone-extractor/yolo-client';
 import { ensureYoloServiceUp, touchYoloIdleTimer } from '../zone-extractor/yolo-service-scaler';
 import { mapYoloLabel } from '../zone-extractor/yolo-label-mapper';
 import { buildStructTreeFromZones } from '../zone-extractor/seam-c/struct-tree-builder';
+import { collectPageTextBoxes } from '../zone-extractor/seam-c/page-text-boxes';
 import { fontToUnicodeService } from './font-tounicode.service';
 import { retagTextOnlyFigures, type RetagTextOnlyFiguresResult } from './retag-text-only-figures';
 import type { OrderableZone } from '../zone-extractor/seam-c/reading-order';
@@ -185,9 +186,15 @@ export class SeamCTagService {
       throw new Error('SEAM_C_NO_ZONES: detector returned no zones');
     }
 
-    // 2 — build the /StructTreeRoot (throws SEAM_C_ALREADY_TAGGED if not untagged)
+    // 2 — build the /StructTreeRoot (throws SEAM_C_ALREADY_TAGGED if not untagged).
+    // The pages' glyph boxes let reading order find column gutters in the text
+    // (reading-order.ts); without them it falls back to zone gaps alone.
+    const pageText = await collectPageTextBoxes(pdfBuffer).catch((err: unknown) => {
+      logger.warn(`[SeamC] job ${jobId}: page text for column gutters unavailable, ordering by zone gaps: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    });
     const doc = await PDFDocument.load(pdfBuffer);
-    const buildResult = buildStructTreeFromZones(doc, zones);
+    const buildResult = buildStructTreeFromZones(doc, zones, undefined, pageText);
 
     // Tally raw detected zones, then subtract any the struct-tree builder
     // dropped for having no bound content (e.g. a "figure" zone over blank
