@@ -716,7 +716,13 @@ export class PdfContrastValidator {
       }
 
       let failure: MeasuredItem['failure'] = null;
-      if (byColours && byColours.ratio < SAME_COLOUR_RATIO) {
+      if (noDetectableInk) {
+        // No ink rendered, whatever page colours say: they cannot see paint
+        // laid over the text afterwards (an opaque box covering it), which
+        // the render can. Manual review, no contrastData, so no automatic
+        // fix is attempted (or verified) on text nobody can see.
+        failure = { noInk: this.rgbToHex(noDetectableInk) };
+      } else if (byColours && byColours.ratio < SAME_COLOUR_RATIO) {
         // Painted in its own background's colour: invisible, perhaps on
         // purpose. Same as no detectable ink: manual review, no
         // contrastData, so no fix ever makes hidden text visible unasked.
@@ -725,10 +731,6 @@ export class PdfContrastValidator {
         failure = { ratio: byColours.ratio, foreground: byColours.text, background: byColours.background, measuredBy: 'page-colours' };
       } else if (pixel && pixel.ratio < threshold) {
         failure = { ratio: pixel.ratio, foreground: this.rgbToHex(pixel.text), background: this.rgbToHex(pixel.background), measuredBy: 'pixels' };
-      } else if (noDetectableInk) {
-        // Even when page colours pass: they cannot see paint laid over the
-        // text afterwards (an opaque box covering it), which the render can.
-        failure = { noInk: this.rgbToHex(noDetectableInk) };
       }
 
       measured.push({ str, pdfX, pdfY, fontSize, width: item.width, transform: item.transform, box: itemBox, threshold, isLarge, failure });

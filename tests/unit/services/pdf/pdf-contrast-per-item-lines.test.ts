@@ -82,6 +82,13 @@ describe('PdfContrastValidator: every item, worst per line', () => {
     expect(issues[0].message).toContain('no visually distinguishable ink');
   });
 
+  it('keeps the no-ink finding for low-contrast text an opaque box is painted over, though page colours fail', async () => {
+    const issues = await auditPage([show(50, 296, 'Covered faint words', '0.82 0.82 0.82'), '1 1 1 rg 45 290 120 20 re f'].join('\n'));
+    expect(issues).toHaveLength(1);
+    expect(issues[0].contrastData).toBeUndefined();
+    expect(issues[0].message).toContain('no visually distinguishable ink');
+  });
+
   it('flags a two-character label on a grey fill, by page colours, though too short for pixel sampling', async () => {
     const issues = await auditPage(['0.72 0.72 0.74 rg 40 290 60 20 re f', show(50, 296, 'No')].join('\n'));
     expect(issues).toHaveLength(1);
