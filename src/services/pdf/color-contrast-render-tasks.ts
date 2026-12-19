@@ -11,6 +11,7 @@ import {
   verifyContrastInRegionImpl,
   verifyStillNoDetectableInkImpl,
   verifyBackplateContrastImpl,
+  measureAgainstSurroundingsImpl,
 } from './color-contrast-verification';
 import { renderPageForContrastFromBuffer } from './validators/pdf-contrast.validator';
 
@@ -28,6 +29,10 @@ export const RENDER_TASKS: Record<string, RenderTaskHandler> = {
   verifyBackplateContrast: (...args) =>
     verifyBackplateContrastImpl(
       ...(args as Parameters<typeof verifyBackplateContrastImpl>)
+    ),
+  measureAgainstSurroundings: (...args) =>
+    measureAgainstSurroundingsImpl(
+      ...(args as Parameters<typeof measureAgainstSurroundingsImpl>)
     ),
   renderPageForContrast: (...args) =>
     renderPageForContrastFromBuffer(

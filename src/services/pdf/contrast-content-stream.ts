@@ -27,6 +27,70 @@ import { tokenize } from '../zone-extractor/seam-c/content-stream';
 
 type Token = ReturnType<typeof tokenize>[number];
 
+/**
+ * `tokenize`, with inline image data (BI <dict> ID <data> EI) skipped: the
+ * bytes between ID and EI are image samples, not operators, so they produce
+ * no tokens. Raw `tokenize` reads them as content -- a byte run that looks
+ * like `Q`, `rg` or `Tj` becomes an operator, and a `(` byte starts a string
+ * that swallows the real operators after the image -- which would corrupt
+ * every colour state, restore and splice-guard computation here. The BI,
+ * dictionary, ID and EI tokens themselves are kept.
+ *
+ * EI is found as the first `EI` after the data that is preceded by white
+ * space and followed by white space or the end of the stream (the
+ * PDF32000-1:2008 §8.9.7 delimiting; image data containing that exact byte
+ * sequence is ambiguous in every reader).
+ *
+ * Results are cached for the last few content strings: one contrast fix
+ * walks the same page content several times (state, kind, guard, shows).
+ */
+const TOKEN_CACHE_MAX = 8;
+const tokenCache = new Map<string, readonly Token[]>();
+
+function tokenizeContent(content: string): readonly Token[] {
+  const hit = tokenCache.get(content);
+  if (hit) {
+    // Refresh recency.
+    tokenCache.delete(content);
+    tokenCache.set(content, hit);
+    return hit;
+  }
+  const out: Token[] = [];
+  let base = 0;
+  for (;;) {
+    const part = tokenize(content.slice(base));
+    let resumeAt: number | null = null;
+    for (let i = 0; i < part.length; i++) {
+      const tk = part[i];
+      const abs: Token = { ...tk, start: tk.start + base, end: tk.end + base };
+      out.push(abs);
+      // The inline-image dictionary's only bare keywords are true/false/null.
+      if (abs.t === 'op' && abs.v === 'ID'
+        && out.slice(0, -1).reverse().find((t) => t.t === 'op' && t.v !== 'true' && t.v !== 'false' && t.v !== 'null')?.v === 'BI') {
+        // Data starts after the single white-space byte that ends ID.
+        const dataStart = abs.end + 1;
+        const ei = /\sEI(?=\s|$)/.exec(content.slice(dataStart));
+        if (!ei) return cacheTokens(content, out); // unterminated: nothing after ID is content
+        const eiStart = dataStart + ei.index + 1;
+        out.push({ t: 'op', v: 'EI', start: eiStart, end: eiStart + 2 });
+        resumeAt = eiStart + 2;
+        break;
+      }
+    }
+    if (resumeAt === null) return cacheTokens(content, out);
+    base = resumeAt;
+  }
+}
+
+function cacheTokens(content: string, tokens: Token[]): readonly Token[] {
+  if (tokenCache.size >= TOKEN_CACHE_MAX) {
+    const oldest = tokenCache.keys().next().value;
+    if (oldest !== undefined) tokenCache.delete(oldest);
+  }
+  tokenCache.set(content, tokens);
+  return tokens;
+}
+
 export interface TextRunMatch {
   /** Byte offset where this run begins (right after the positioning op that placed it, or right after `BT` for the object's first run). */
   start: number;
@@ -221,7 +285,7 @@ function confidenceForDistance(dist: number): number {
  * given color op are attributed to it.
  */
 function findFillColorOps(
-  tokens: Token[],
+  tokens: readonly Token[],
   rangeStart: number,
   rangeEnd: number
 ): Array<{ start: number; end: number }> {
@@ -273,7 +337,7 @@ function findFillColorOps(
  * b/c (rotation/skew) are assumed zero throughout, same assumption content-
  * stream.ts's caller-side rotation guard already depends on.
  */
-function findTextUnits(tokens: Token[]): TextUnit[] {
+function findTextUnits(tokens: readonly Token[]): TextUnit[] {
   const units: TextUnit[] = [];
 
   type Ctm = { a: number; d: number; e: number; f: number };
@@ -510,7 +574,7 @@ export interface EnclosingTextObject {
 const SHEAR_EPSILON = 1e-6;
 
 export function locateEnclosingTextObject(content: string, runStart: number): EnclosingTextObject | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
 
   // CodeRabbit finding on PR #545: this module's a/d/e/f-only Ctm tracks
   // scale+translate and silently drops a `cm`'s b/c (rotation/skew)
@@ -583,7 +647,7 @@ export function locateEnclosingTextObject(content: string, runStart: number): En
  * that case is refused rather than compensated for).
  */
 export function computeCtmAt(content: string, position: number): { a: number; d: number; e: number; f: number } | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   type Ctm = { a: number; d: number; e: number; f: number; sheared: boolean };
   let ctm: Ctm = { a: 1, d: 1, e: 0, f: 0, sheared: false };
   const ctmStack: Ctm[] = [];
@@ -624,7 +688,7 @@ export function computeCtmAt(content: string, position: number): { a: number; d:
  * pass across every target on a page instead of repeating both per issue.
  */
 function locateTextRunFromUnits(
-  tokens: Token[],
+  tokens: readonly Token[],
   units: TextUnit[],
   target: { x: number; baselineY: number },
   tolerancePt: number
@@ -688,7 +752,7 @@ export function locateTextRun(
   target: { x: number; baselineY: number },
   tolerancePt = 12
 ): TextRunMatch | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens);
   return locateTextRunFromUnits(tokens, units, target, tolerancePt);
 }
@@ -733,7 +797,7 @@ export function locateTextRun(
 export function prepareClipExclusionCheck(
   content: string
 ): (x: number, baselineY: number, tolerancePt?: number) => boolean {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens).filter(
     (u): u is TextUnit & { anchorX: number; anchorY: number } => u.anchorX !== null && u.anchorY !== null
   );
@@ -828,7 +892,7 @@ export function prepareClipExclusionCheck(
  * defect exists before dropping an issue as a false positive.
  */
 function isWhitespaceOnlyRun(content: string, run: { start: number; end: number }): boolean {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   let sawAnyShow = false;
 
   const operandIsConfirmedWhitespace = (tk: Token): boolean => {
@@ -887,7 +951,7 @@ export function findSiblingRuns(
   const enclosing = locateEnclosingTextObject(content, afterRun.start);
   if (!enclosing) return [];
 
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens);
 
   const buildMatch = (u: TextUnit): TextRunMatch | null => {
@@ -1097,7 +1161,7 @@ export function findPrecedingColor(
   beforePos: number,
   resolveColorSpace?: (csName: string, nums: number[]) => [number, number, number] | null
 ): [number, number, number] | null {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
 
   // 'unset' = the PDF default black, never overridden by any op seen so far
   // at this stack depth. 'unknown' = last set by an unparseable/unresolvable
@@ -1153,6 +1217,253 @@ export function findPrecedingColor(
   if (current.kind === 'rgb') return current.rgb;
   if (current.kind === 'unset') return [0, 0, 0];
   return null;
+}
+
+/**
+ * The non-stroking colour state at one point of a content stream, as the
+ * operator text that set it: `csOp` is the last `cs` still in effect (for
+ * sc/scn, or a colour space selected with no colour op after it), `colorOp`
+ * the last fill-colour op. Both are verbatim source text (operands through
+ * the operator), so re-emitting them restores the exact original state in
+ * its own colour space: CMYK stays `k`, a Separation stays `cs` + `scn`.
+ */
+interface FillColorState {
+  csOp: string | null;
+  colorOp: string | null;
+  /** Name of the colour space `csOp` selects (without the leading '/'). */
+  csName: string | null;
+  /**
+   * The colour space in effect, whether selected by `cs` (its name) or
+   * implicitly by g/rg/k (DeviceGray/DeviceRGB/DeviceCMYK); DeviceGray
+   * before anything sets one. An sc/scn after g/rg/k has no `cs` of its own
+   * and is interpreted in this space.
+   */
+  space: string;
+}
+
+const DEVICE_SPACE_KIND: Record<string, DeviceColorKind> = { DeviceGray: 'gray', DeviceRGB: 'rgb', DeviceCMYK: 'cmyk' };
+const DEVICE_SPACE_OF_OP: Record<string, string> = { g: 'DeviceGray', rg: 'DeviceRGB', k: 'DeviceCMYK' };
+
+const PAINT_OPS = new Set(['Tj', 'TJ', "'", '"', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'Do']);
+
+/**
+ * Walks `content` (q/Q-aware, like findPrecedingColor) and calls `onPaint`
+ * for every operator that paints with the fill colour (text shows, path
+ * fills, XObjects), and returns the state in effect at `stopAt`.
+ */
+function walkFillColorState(
+  content: string,
+  stopAt: number,
+  onPaint?: (op: { start: number; end: number }, state: FillColorState) => void
+): FillColorState {
+  const tokens = tokenizeContent(content);
+  let state: FillColorState = { csOp: null, colorOp: null, csName: null, space: 'DeviceGray' };
+  const stack: FillColorState[] = [];
+  let pendingStart: number | null = null;
+  let lastOperand: Token | null = null;
+  for (const tk of tokens) {
+    if (tk.start >= stopAt) break;
+    if (tk.t !== 'op') {
+      if (pendingStart === null) pendingStart = tk.start;
+      lastOperand = tk;
+      continue;
+    }
+    const opText = content.slice(pendingStart ?? tk.start, tk.end).trim().replace(/\s+/g, ' ');
+    if (tk.v === 'q') {
+      stack.push(state);
+    } else if (tk.v === 'Q') {
+      state = stack.pop() ?? state;
+    } else if (tk.v === 'cs') {
+      // Selecting a colour space also resets the colour to that space's initial value.
+      const csName = lastOperand?.t === 'name' ? lastOperand.v.slice(1) : null;
+      state = { csOp: opText, colorOp: null, csName, space: csName ?? '?' };
+    } else if (tk.v === 'g' || tk.v === 'rg' || tk.v === 'k') {
+      // These set the colour space (DeviceGray/RGB/CMYK) as well as the colour.
+      state = { csOp: null, colorOp: opText, csName: null, space: DEVICE_SPACE_OF_OP[tk.v] };
+    } else if (tk.v === 'sc' || tk.v === 'scn') {
+      state = { ...state, colorOp: opText };
+    } else if (PAINT_OPS.has(tk.v) && onPaint) {
+      onPaint({ start: tk.start, end: tk.end }, state);
+    }
+    pendingStart = null;
+    lastOperand = null;
+  }
+  return state;
+}
+
+/**
+ * The operator text that re-establishes the fill colour in effect right
+ * before `beforePos`, verbatim and in its own colour space -- e.g.
+ * `0 0 0 0 k`, `/CS0 cs 1 scn`, or `0 g` when no fill colour was ever set
+ * (PDF's initial fill colour is DeviceGray black, PDF32000-1:2008 §8.6.3).
+ *
+ * This is what a contrast fix must restore after the run it recolours: the
+ * ORIGINAL colour state at the restore point, not a colour derived from
+ * before the run. When the run's own span holds the colour op that later
+ * runs of the same text object inherit (a text object that sets its colour
+ * once, at its start), the state before the run is whatever an earlier,
+ * unrelated graphic set -- typically a band fill drawn just before the
+ * text -- and restoring that recolours every later run.
+ */
+export function fillColorStateOpsAt(content: string, beforePos: number): string {
+  const state = walkFillColorState(content, beforePos);
+  // An sc/scn with no `cs` of its own is interpreted in the space g/rg/k
+  // selected implicitly; a fix written in another space changes that, so
+  // the restore names the space explicitly.
+  const scOnly = state.csOp === null && state.colorOp !== null && /\bscn?$/.test(state.colorOp);
+  const csOp = scOnly ? `/${state.space} cs` : state.csOp;
+  const parts = [csOp, state.colorOp].filter((p): p is string => p !== null);
+  return parts.length > 0 ? parts.join(' ') : '0 g';
+}
+
+/**
+ * Start offset of every text-show operator (Tj, TJ, ', ") in `content`, in
+ * stream order -- the same order, one for one, as pdfjs's showText
+ * operators for this stream (textShowFillColors in contrast-solid-background).
+ */
+export function textShowOpStarts(content: string): number[] {
+  return tokenizeContent(content)
+    .filter((t) => t.t === 'op' && (t.v === 'Tj' || t.v === 'TJ' || t.v === "'" || t.v === '"'))
+    .map((t) => t.start);
+}
+
+/**
+ * The text rendering mode (`Tr`) in effect at each text-show operator whose
+ * start lies in [start, end), in stream order. `Tr` is graphics state, so it
+ * is saved and restored by q/Q and carries across BT/ET; it starts at 0
+ * (fill). A mode other than 0 strokes, clips or hides the text, so its fill
+ * colour alone says nothing about what a reader sees.
+ */
+export function textRenderModesInRange(content: string, start: number, end: number): number[] {
+  const modes: number[] = [];
+  let mode = 0;
+  const stack: number[] = [];
+  let lastNumber: number | null = null;
+  for (const tk of tokenizeContent(content)) {
+    if (tk.start >= end) break;
+    if (tk.t !== 'op') {
+      lastNumber = tk.t === 'n' ? Number(tk.v) : null;
+      continue;
+    }
+    if (tk.v === 'q') stack.push(mode);
+    else if (tk.v === 'Q') mode = stack.pop() ?? mode;
+    else if (tk.v === 'Tr' && lastNumber !== null && Number.isFinite(lastNumber)) mode = lastNumber;
+    else if ((tk.v === 'Tj' || tk.v === 'TJ' || tk.v === "'" || tk.v === '"') && tk.start >= start) modes.push(mode);
+    lastNumber = null;
+  }
+  return modes;
+}
+
+/**
+ * Every text run (as findSiblingRuns builds them, with anchors) that a
+ * flagged text item's box covers: anchored on the item's baseline (within
+ * half its height) and from its left edge to before its right edge, in
+ * stream order. pdfjs reports one item for text that the content stream
+ * often draws as several runs (a header label drawn word piece by word
+ * piece, each placed by its own Td), so the item's colour problem belongs
+ * to all of them, not only to the run at its left edge. Runs that show only
+ * whitespace are left out.
+ */
+export function findRunsInItemBox(
+  content: string,
+  box: { x: number; baselineY: number; width: number; height: number }
+): TextRunMatch[] {
+  const tokens = tokenizeContent(content);
+  const runs: TextRunMatch[] = [];
+  for (const u of findTextUnits(tokens)) {
+    if (u.anchorX === null || u.anchorY === null || u.lastShowEnd === null) continue;
+    if (Math.abs(u.anchorY - box.baselineY) > box.height / 2) continue;
+    if (u.anchorX < box.x - 2 || u.anchorX >= box.x + box.width - 0.5) continue;
+    if (isWhitespaceOnlyRun(content, { start: u.start, end: u.end })) continue;
+    const ops = findFillColorOps(tokens, u.start, u.lastShowEnd);
+    runs.push({
+      start: u.start,
+      end: u.end,
+      confidence: 1,
+      ambiguous: ops.length > 1,
+      internalFillColorOp: ops.length === 1 ? ops[0] : undefined,
+      lastShowEnd: u.lastShowEnd,
+      anchorX: u.anchorX,
+      anchorY: u.anchorY,
+    });
+  }
+  return runs;
+}
+
+/** The fill-colour operator kind in effect at `beforePos`: 'g' | 'rg' | 'k' | 'sc' | 'scn' | 'cs' | null (never set). */
+export function fillColorOpKindAt(content: string, beforePos: number): string | null {
+  const state = walkFillColorState(content, beforePos);
+  if (state.colorOp) return state.colorOp.split(' ').pop() ?? null;
+  return state.csOp ? 'cs' : null;
+}
+
+/**
+ * The effective fill colour at every paint operator (text show, path fill,
+ * XObject) of `content`, in stream order, as a comparable key: the resolved
+ * RGB when the colour can be resolved (device spaces directly, including
+ * sc/scn in a space g/rg/k selected implicitly; other sc/scn through
+ * `resolveColorSpace`), else the colour space plus its components. Colour-op
+ * insertions and replacements never add or remove paint operators, so two
+ * versions of one stream can be compared index by index.
+ */
+export function fillColorKeysAtPaintOps(
+  content: string,
+  resolveColorSpace?: (csName: string, nums: number[]) => [number, number, number] | null
+): Array<{ start: number; key: string }> {
+  const out: Array<{ start: number; key: string }> = [];
+  const keyOf = (state: FillColorState): string => {
+    let rgb: [number, number, number] | null = null;
+    const deviceKind = DEVICE_SPACE_KIND[state.space];
+    let components = 'initial';
+    if (!state.colorOp) {
+      // A colour space's initial colour: black in every device space.
+      if (deviceKind) rgb = [0, 0, 0];
+    } else {
+      const parts = state.colorOp.split(' ');
+      const op = parts[parts.length - 1];
+      components = parts.slice(0, -1).join(' ');
+      const nums = parts.slice(0, -1).map(Number);
+      if (!nums.some((n) => Number.isNaN(n))) {
+        if (op === 'g') rgb = deviceComponentsToRgb('gray', nums);
+        else if (op === 'rg') rgb = deviceComponentsToRgb('rgb', nums);
+        else if (op === 'k') rgb = deviceComponentsToRgb('cmyk', nums);
+        else if (deviceKind) rgb = deviceComponentsToRgb(deviceKind, nums);
+        else if (state.csName && resolveColorSpace) rgb = resolveColorSpace(state.csName, nums);
+      }
+    }
+    if (rgb) return `rgb:${rgb.map((v) => v.toFixed(3)).join(',')}`;
+    // Unresolved: the colour space plus the components, never the operator
+    // text alone -- the same `0.5 sc` means different colours in different spaces.
+    return `space:${state.space}|${components}`;
+  };
+  walkFillColorState(content, Infinity, (op, state) => out.push({ start: op.start, key: keyOf(state) }));
+  return out;
+}
+
+/**
+ * Splice guard: true when `after` paints every operator outside
+ * [targetStart, targetEnd) of `before` with the same fill colour as `before`
+ * did. Both are versions of one stream that differ only by inserted or
+ * replaced colour operators; a different paint-operator count means the
+ * splice did something else, so it is rejected too. Pure content-stream
+ * check, no rendering.
+ */
+export function fillColorsUnchangedOutside(
+  before: string,
+  after: string,
+  targetStart: number,
+  targetEnd: number,
+  resolveColorSpace?: (csName: string, nums: number[]) => [number, number, number] | null
+): { ok: true } | { ok: false; changed: number } {
+  const a = fillColorKeysAtPaintOps(before, resolveColorSpace);
+  const b = fillColorKeysAtPaintOps(after, resolveColorSpace);
+  if (a.length !== b.length) return { ok: false, changed: Math.abs(a.length - b.length) };
+  let changed = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].start >= targetStart && a[i].start < targetEnd) continue;
+    if (a[i].key !== b[i].key) changed++;
+  }
+  return changed === 0 ? { ok: true } : { ok: false, changed };
 }
 
 export interface PageContrastTarget {
@@ -1220,7 +1531,7 @@ export function locateTextRunsForPage(
   targets: PageContrastTarget[],
   tolerancePt = 12
 ): Map<string, TextRunMatch | null> {
-  const tokens = tokenize(content);
+  const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens);
   const anchoredUnits = units.filter((u): u is TextUnit & { anchorX: number; anchorY: number } => u.anchorX !== null && u.anchorY !== null);
 
