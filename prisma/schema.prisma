@@ -2954,6 +2954,8 @@ model ExternalPacReport {
   untested         Int?
   humanRequired    Int?
   notApplicable    Int?
+  /// PAC's per-category passed/warned/failed counts (see src/schemas/pac-categories.schemas.ts); null for reports confirmed without them.
+  categories       Json?
   uploadedById     String
   createdAt        DateTime        @default(now())
 }
@@ -2977,6 +2979,9 @@ model JobExternalPacReport {
   untested         Int?
   humanRequired    Int?
   notApplicable    Int?
+  /// PAC's per-category passed/warned/failed counts (see src/schemas/pac-categories.schemas.ts); null for reports confirmed without them.
+  /// Display detail only: the certification gate reads `fail`.
+  categories       Json?
   uploadedById     String
   createdAt        DateTime @default(now())
   // createdAt never moves on a re-upload (confirm is an upsert); updatedAt

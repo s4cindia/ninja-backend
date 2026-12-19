@@ -250,6 +250,19 @@ describe('certifyJob', () => {
     expect(await blockedCodes(certifyJob('job-1', input()))).toEqual(['PAC_FAIL_COUNT_MISSING']);
   });
 
+  it('per-category counts never stand in for the flat PAC fail count', async () => {
+    const categories = [{ key: 'fonts', passed: 8, warned: 0, failed: 3 }];
+    db.jobExternalPacReport.findUnique.mockResolvedValue(pacReport({ fail: null, categories }));
+    expect(await blockedCodes(certifyJob('job-1', input()))).toEqual(['PAC_FAIL_COUNT_MISSING']);
+  });
+
+  it('gates on the flat PAC fail count even when the categories disagree', async () => {
+    const categories = [{ key: 'fonts', passed: 8, warned: 0, failed: 3 }];
+    db.jobExternalPacReport.findUnique.mockResolvedValue(pacReport({ fail: 0, categories }));
+    await certifyJob('job-1', input());
+    expect(db.jobCertification.create.mock.calls[0][0].data.pacFail).toBe(0);
+  });
+
   it('409s while a still-valid certification exists', async () => {
     db.jobCertification.findFirst.mockResolvedValue(activeCert());
     await expect(certifyJob('job-1', input())).rejects.toMatchObject({ statusCode: 409, code: 'ALREADY_CERTIFIED' });

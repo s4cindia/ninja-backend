@@ -196,6 +196,35 @@ describe('confirmJobPacReportUpload', () => {
     await expect(confirmJobPacReportUpload('job-1', baseInput)).rejects.toMatchObject({ statusCode: 400 });
     expect(mockPrisma.jobExternalPacReport.upsert).not.toHaveBeenCalled();
   });
+
+  it('stores the per-category counts on create and on re-upload', async () => {
+    mockPrisma.job.findUnique.mockResolvedValue({ id: 'job-1' });
+    (s3Client.send as ReturnType<typeof vi.fn>).mockResolvedValue({ ContentLength: 1 });
+    mockPrisma.jobExternalPacReport.upsert.mockResolvedValue({ id: 'report-1' });
+    const categories = [
+      { key: 'fonts' as const, passed: 8, warned: 1, failed: 2 },
+      { key: 'structure_tree' as const, passed: 30, warned: 0, failed: 0 },
+    ];
+
+    await confirmJobPacReportUpload('job-1', { ...baseInput, summary: { ...baseInput.summary, categories } });
+
+    const args = mockPrisma.jobExternalPacReport.upsert.mock.calls[0][0];
+    expect(args.create.categories).toEqual(categories);
+    expect(args.update.categories).toEqual(categories);
+    expect(args.create.fail).toBe(2);
+  });
+
+  it('a confirm without categories clears the categories of any earlier report', async () => {
+    mockPrisma.job.findUnique.mockResolvedValue({ id: 'job-1' });
+    (s3Client.send as ReturnType<typeof vi.fn>).mockResolvedValue({ ContentLength: 1 });
+    mockPrisma.jobExternalPacReport.upsert.mockResolvedValue({ id: 'report-1' });
+
+    await confirmJobPacReportUpload('job-1', baseInput);
+
+    const args = mockPrisma.jobExternalPacReport.upsert.mock.calls[0][0];
+    expect(args.create.categories).toBe(Prisma.DbNull);
+    expect(args.update.categories).toBe(Prisma.DbNull);
+  });
 });
 
 describe('getJobPacReport', () => {

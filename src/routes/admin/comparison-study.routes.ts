@@ -8,6 +8,7 @@
 
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
+import { pacCategoriesSchema } from '../../schemas/pac-categories.schemas';
 import { authenticate } from '../../middleware/auth.middleware';
 import { AppError } from '../../utils/app-error';
 import {
@@ -292,6 +293,7 @@ const pacReportConfirmBodySchema = z.object({
       untested: z.number().int().nonnegative().optional(),
       humanRequired: z.number().int().nonnegative().optional(),
       notApplicable: z.number().int().nonnegative().optional(),
+      categories: pacCategoriesSchema.optional(),
     })
     .default({}),
 });
