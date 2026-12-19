@@ -1,4 +1,5 @@
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { logger } from '../../../lib/logger';
 import type { PageTextBoxes, TextBox } from './reading-order';
 
 // Seam C -- glyph boxes for reading order's column gutters (reading-order.ts,
@@ -30,13 +31,38 @@ export function textBoxesFromItems(items: readonly unknown[], view: readonly num
   return out;
 }
 
+/** Per-page limits on the text pass. A page over either is left out: reading order falls back to zone gaps there. */
+export interface PageTextLimits {
+  /** Most text items a page may have (per-glyph text, OCR layers, dense tables). */
+  maxItemsPerPage: number;
+  /** Longest a page's text extraction may take, ms. */
+  pageTimeoutMs: number;
+}
+
+export const DEFAULT_PAGE_TEXT_LIMITS: PageTextLimits = { maxItemsPerPage: 20_000, pageTimeoutMs: 5_000 };
+
+const TIMED_OUT = Symbol('timed out');
+
+async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  work.catch(() => undefined); // a late rejection after the timeout must not go unhandled
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<typeof TIMED_OUT>((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), ms); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * Upright glyph boxes for every page of a PDF, keyed by 1-based page number.
- * A page whose text cannot be read gets no entry (reading order then falls
- * back to zone gaps on that page).
+ * A page whose text cannot be read, or that exceeds `limits`, gets no entry
+ * (reading order then falls back to zone gaps on that page); each such page
+ * is logged.
  */
-export async function collectPageTextBoxes(pdfBuffer: Uint8Array): Promise<PageTextBoxes> {
+export async function collectPageTextBoxes(pdfBuffer: Uint8Array, limits: PageTextLimits = DEFAULT_PAGE_TEXT_LIMITS): Promise<PageTextBoxes> {
   const out = new Map<number, TextBox[]>();
+  const skipped: string[] = [];
+  // pdfjs may transfer (detach) the buffer it is given; the caller still needs its copy.
   const doc = await pdfjsLib.getDocument({
     data: new Uint8Array(pdfBuffer),
     useWorkerFetch: false,
@@ -48,16 +74,25 @@ export async function collectPageTextBoxes(pdfBuffer: Uint8Array): Promise<PageT
     for (let n = 1; n <= doc.numPages; n++) {
       const page = await doc.getPage(n);
       try {
-        const content = await page.getTextContent();
-        out.set(n, textBoxesFromItems(content.items, page.view));
-      } catch {
-        // leave the page out
+        const content = await withTimeout(page.getTextContent(), limits.pageTimeoutMs);
+        if (content === TIMED_OUT) {
+          skipped.push(`${n} (over ${limits.pageTimeoutMs} ms)`);
+        } else if (content.items.length > limits.maxItemsPerPage) {
+          skipped.push(`${n} (${content.items.length} text items)`);
+        } else {
+          out.set(n, textBoxesFromItems(content.items, page.view));
+        }
+      } catch (err) {
+        logger.debug(`[SeamC] page ${n}: text unreadable for column gutters, ordering by zone gaps: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         page.cleanup();
       }
     }
   } finally {
     await doc.destroy();
+  }
+  if (skipped.length > 0) {
+    logger.warn(`[SeamC] column gutters skipped on ${skipped.length} page(s) over the text limits, ordering by zone gaps: ${skipped.slice(0, 20).join(', ')}${skipped.length > 20 ? ', ...' : ''}`);
   }
   return out;
 }

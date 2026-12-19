@@ -116,20 +116,33 @@ function orderPage<T extends OrderableZone>(zones: T[], config: OrderConfig, tex
   return xyCut(zones, config, text);
 }
 
-/** Total length of the union of [a, b] intervals. */
-function unionLength(intervals: Array<[number, number]>): number {
-  const s = intervals.filter(([a, b]) => b > a).sort((p, q) => p[0] - q[0]);
-  let total = 0;
-  let curA = -Infinity;
-  let curB = -Infinity;
-  for (const [a, b] of s) {
-    if (a > curB) { if (curB > curA) total += curB - curA; curA = a; curB = b; } else curB = Math.max(curB, b);
-  }
-  if (curB > curA) total += curB - curA;
-  return total;
-}
+/** Vertical resolution of the text-height bookkeeping, points. */
+const HEIGHT_CELL = 0.25;
 
-const heightOf = (boxes: readonly TextBox[]): number => unionLength(boxes.map((t) => [t.y0, t.y1]));
+/**
+ * The height (union of y-extents) of a changing set of glyph boxes, on a
+ * HEIGHT_CELL grid: adding or removing a box costs its own height in cells,
+ * whatever else is in the set.
+ */
+class HeightCover {
+  private readonly counts: Int32Array;
+  private covered = 0;
+  constructor(private readonly top: number, bottom: number) {
+    this.counts = new Int32Array(Math.max(1, Math.ceil((bottom - top) / HEIGHT_CELL)));
+  }
+  private cells(t: TextBox): [number, number] {
+    return [Math.max(0, Math.floor((t.y0 - this.top) / HEIGHT_CELL)), Math.min(this.counts.length, Math.ceil((t.y1 - this.top) / HEIGHT_CELL))];
+  }
+  add(t: TextBox): void {
+    const [a, b] = this.cells(t);
+    for (let i = a; i < b; i++) if (this.counts[i]++ === 0) this.covered++;
+  }
+  remove(t: TextBox): void {
+    const [a, b] = this.cells(t);
+    for (let i = a; i < b; i++) if (--this.counts[i] === 0) this.covered--;
+  }
+  get height(): number { return this.covered * HEIGHT_CELL; }
+}
 
 /** A vertical band free of text, [x0, x1] in the zones' frame. */
 export interface Gutter { x0: number; x1: number }
@@ -181,55 +194,112 @@ function gutterInRegion(rx0: number, rx1: number, ry0: number, ry1: number, text
   const boxes = text.filter((t) => {
     const cx = (t.x0 + t.x1) / 2;
     const cy = (t.y0 + t.y1) / 2;
-    return cx >= rx0 && cx <= rx1 && cy >= ry0 && cy <= ry1;
+    return cx >= rx0 && cx <= rx1 && cy >= ry0 && cy <= ry1 && t.y1 > t.y0;
   });
-  if (boxes.length < GUTTER_MIN_BOXES) return null;
-  const totalH = heightOf(boxes);
+  const n = boxes.length;
+  if (n < GUTTER_MIN_BOXES) return null;
+  const top = Math.min(...boxes.map((t) => t.y0));
+  const bottom = Math.max(...boxes.map((t) => t.y1));
+  const cover = (): HeightCover => new HeightCover(top, bottom);
+  const all = cover();
+  for (const t of boxes) all.add(t);
+  const totalH = all.height;
   if (!(totalH > 0)) return null;
-  const heights = boxes.map((t) => t.y1 - t.y0).sort((a, b) => a - b);
-  const minWidth = Math.max(GUTTER_MIN_WIDTH, GUTTER_MIN_WIDTH_EM * heights[heights.length >> 1]);
+  const heights = boxes.map((t) => t.y1 - t.y0).sort((p, q) => p - q);
+  const minWidth = Math.max(GUTTER_MIN_WIDTH, GUTTER_MIN_WIDTH_EM * heights[n >> 1]);
   const textX0 = Math.min(...boxes.map((t) => t.x0));
   const textX1 = Math.max(...boxes.map((t) => t.x1));
   const minSideWidth = Math.max(GUTTER_MIN_SIDE_WIDTH, GUTTER_MIN_SIDE_WIDTH_FRAC * (textX1 - textX0));
-  const crossing = (a: number, b: number): number => heightOf(boxes.filter((t) => t.x0 < b && t.x1 > a));
   const maxCross = GUTTER_MAX_CROSSING * totalH;
+  const minSideH = GUTTER_MIN_SIDE_HEIGHT * totalH;
+  const tol = GUTTER_EDGE_TOLERANCE;
 
-  // Runs of elementary x-intervals (between consecutive box edges) that few glyphs cross.
-  const edges = [...new Set(boxes.flatMap((t) => [t.x0, t.x1]))].sort((a, b) => a - b);
-  const runs: Gutter[] = [];
-  let run: Gutter | null = null;
-  for (let i = 0; i + 1 < edges.length; i++) {
-    const a = edges[i];
-    const b = edges[i + 1];
-    if (crossing(a, b) <= maxCross) {
-      if (run && run.x1 === a) run.x1 = b; else { run = { x0: a, x1: b }; runs.push(run); }
+  const edges = [...new Set(boxes.flatMap((t) => [t.x0, t.x1]))].sort((p, q) => p - q);
+  const e = edges.length;
+  const byX0 = [...boxes].sort((p, q) => p.x0 - q.x0);
+  const byX1 = [...boxes].sort((p, q) => p.x1 - q.x1);
+
+  // Text wholly left of each edge (x1 <= edge + tol): its height and leftmost start. One pass, ascending.
+  const leftH = new Float64Array(e);
+  const leftStart = new Float64Array(e);
+  {
+    const c = cover();
+    let k = 0;
+    let start = Infinity;
+    for (let i = 0; i < e; i++) {
+      while (k < n && byX1[k].x1 <= edges[i] + tol) { c.add(byX1[k]); start = Math.min(start, byX1[k].x0); k++; }
+      leftH[i] = c.height;
+      leftStart[i] = start;
+    }
+  }
+  // Text wholly right of each edge (x0 >= edge - tol): its height and rightmost end. One pass, descending.
+  const rightH = new Float64Array(e);
+  const rightEnd = new Float64Array(e);
+  {
+    const c = cover();
+    let k = n - 1;
+    let end = -Infinity;
+    for (let i = e - 1; i >= 0; i--) {
+      while (k >= 0 && byX0[k].x0 >= edges[i] - tol) { c.add(byX0[k]); end = Math.max(end, byX0[k].x1); k--; }
+      rightH[i] = c.height;
+      rightEnd[i] = end;
     }
   }
 
+  // Sliding window [edges[i], edges[j]] over the sorted edges: the boxes crossing it
+  // (x0 < edges[j] and x1 > edges[i]) enter once as j advances and leave once as i
+  // advances, so the whole sweep touches each box twice. For each right end, the
+  // widest window whose crossing text stays within maxCross is a candidate.
+  const crossing = cover();
+  const inWindow = new Uint8Array(n);
+  const idx = new Map(boxes.map((t, k) => [t, k]));
   let best: Gutter | null = null;
-  for (const g of runs) {
-    if (g.x1 - g.x0 < minWidth || g.x0 <= textX0 || g.x1 >= textX1) continue;
-    if (crossing(g.x0, g.x1) > maxCross) continue;
-    const left = boxes.filter((t) => t.x1 <= g.x0 + GUTTER_EDGE_TOLERANCE);
-    const right = boxes.filter((t) => t.x0 >= g.x1 - GUTTER_EDGE_TOLERANCE);
-    if (heightOf(left) < GUTTER_MIN_SIDE_HEIGHT * totalH || heightOf(right) < GUTTER_MIN_SIDE_HEIGHT * totalH) continue;
-    if (g.x0 - Math.min(...left.map((t) => t.x0)) < minSideWidth) continue;
-    if (Math.max(...right.map((t) => t.x1)) - g.x1 < minSideWidth) continue;
-    if (!best || g.x1 - g.x0 > best.x1 - best.x0) best = g;
+  let i = 0;
+  let pa = 0;
+  let pr = 0;
+  for (let j = 1; j < e; j++) {
+    while (pa < n && byX0[pa].x0 < edges[j]) {
+      const t = byX0[pa++];
+      if (t.x1 > edges[i]) { crossing.add(t); inWindow[idx.get(t) as number] = 1; }
+    }
+    while (i < j && crossing.height > maxCross) {
+      i++;
+      while (pr < n && byX1[pr].x1 <= edges[i]) {
+        const t = byX1[pr++];
+        const k = idx.get(t) as number;
+        if (inWindow[k]) { crossing.remove(t); inWindow[k] = 0; }
+      }
+    }
+    if (i >= j) continue;
+    const g0 = edges[i];
+    const g1 = edges[j];
+    if (g1 - g0 < minWidth || g0 <= textX0 || g1 >= textX1) continue;
+    if (best && g1 - g0 <= best.x1 - best.x0) continue;
+    if (leftH[i] < minSideH || rightH[j] < minSideH) continue;
+    if (g0 - leftStart[i] < minSideWidth || rightEnd[j] - g1 < minSideWidth) continue;
+    best = { x0: g0, x1: g1 };
   }
   return best;
 }
 
 /**
- * Which side of a text gutter a zone reads on: by its own text when it has
- * some (a padded zone box may reach into the gutter or past it), else by
- * its box. 'span' only when its text runs right across the gutter (starts
- * left of it and ends right of it) -- a column line that merely reaches into
- * the band stays in its column -- or, with no text, its box covers a quarter
- * of its width on each side.
+ * Which side of a text gutter a zone reads on. 'span' when its box covers
+ * at least SPAN_BOX_SHARE of its width on each side (a full-width figure,
+ * whatever text it holds), or its own text runs right across the gutter
+ * (starts left of it and ends right of it) -- a column line that merely
+ * reaches into the band stays in its column. Otherwise the side of its own
+ * text (a padded zone box may reach into the gutter or past it), or with no
+ * text, of its box's centre.
  */
+const SPAN_BOX_SHARE = 0.25;
 function sideOfGutter(zone: OrderableZone, g: Gutter, text: readonly TextBox[]): 'left' | 'right' | 'span' {
   const b = zone.bbox;
+  // A box reaching well into both sides spans whatever text it holds: a full-width figure
+  // whose only text is a short label on one side is still a barrier between bands. Padding
+  // (a few points into or past the gutter) is far short of SPAN_BOX_SHARE of the box.
+  const leftPart = Math.max(0, Math.min(b.x + b.w, g.x0) - b.x);
+  const rightPart = Math.max(0, b.x + b.w - Math.max(b.x, g.x1));
+  if (leftPart >= SPAN_BOX_SHARE * b.w && rightPart >= SPAN_BOX_SHARE * b.w) return 'span';
   const own = text.filter((t) => {
     const cx = (t.x0 + t.x1) / 2;
     const cy = (t.y0 + t.y1) / 2;
@@ -242,9 +312,6 @@ function sideOfGutter(zone: OrderableZone, g: Gutter, text: readonly TextBox[]):
     if (start >= g.x0 - GUTTER_EDGE_TOLERANCE) return 'right';
     return 'span';
   }
-  const leftPart = Math.max(0, Math.min(b.x + b.w, g.x0) - b.x);
-  const rightPart = Math.max(0, b.x + b.w - Math.max(b.x, g.x1));
-  if (leftPart >= 0.25 * b.w && rightPart >= 0.25 * b.w) return 'span';
   return b.x + b.w / 2 < (g.x0 + g.x1) / 2 ? 'left' : 'right';
 }
 

@@ -3,7 +3,7 @@
  * text, not between (padded) zone boxes. Synthetic geometry only.
  */
 import { describe, it, expect } from 'vitest';
-import { synthesizeReadingOrder, type OrderableZone, type TextBox } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
+import { synthesizeReadingOrder, findColumnGutters, type OrderableZone, type TextBox } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
 import { textBoxesFromItems } from '../../../../../src/services/zone-extractor/seam-c/page-text-boxes';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
 
@@ -94,6 +94,49 @@ describe('synthesizeReadingOrder with text gutters', () => {
       text.push({ x0: 49, x1: 54, y0: top, y1: top + 9 }, { x0: 62, x1: 540, y0: top, y1: top + 9 }, { x0: 62, x1: 400, y0: top + 11, y1: top + 20 });
     }
     expect(order({ zones, text })).toEqual(Array.from({ length: 6 }, (_, i) => [`lbl${i}`, `item${i}`]).flat());
+  });
+
+  it('a full-width figure whose only text is a label on one side still splits the columns above and below it', () => {
+    // Paragraphs starting at y >= 170 move down whole (zone and their own lines), leaving a clean band for the figure.
+    const { paras, page } = twoColumns(12, 2, { startTop: 100 });
+    const moved = new Set(paras.filter((p) => p.top >= 170).map((p) => p.id));
+    const above = paras.filter((p) => !moved.has(p.id));
+    const figTop = Math.max(...above.map((p) => p.top + (p.lines - 1) * LEAD + GLYPH_H)) + 6;
+    const shift = figTop + 140 - Math.min(...paras.filter((p) => moved.has(p.id)).map((p) => p.top));
+    for (const z of page.zones) if (moved.has(z.id)) z.bbox.y += shift;
+    const ofMoved = (t: TextBox): boolean =>
+      paras.some((p) => moved.has(p.id) && t.x0 === p.x && t.y0 >= p.top && t.y0 < p.top + p.lines * LEAD);
+    for (const t of page.text.filter(ofMoved)) { t.y0 += shift; t.y1 += shift; }
+    page.zones.push(zone('figure', 46, figTop, 496, 130, 'figure'));
+    page.text.push({ x0: 60, x1: 90, y0: figTop + 50, y1: figTop + 58 }); // a short label inside the drawing, left of the gutter
+    const got = order(page);
+    const fig = got.indexOf('figure');
+    expect(got.slice(0, fig).sort()).toEqual(above.map((p) => p.id).sort());
+    expect(got.slice(0, fig).findIndex((id) => id.startsWith('R'))).toBe(above.filter((p) => p.id[0] === 'L').length);
+    expect(got.slice(fig + 1)).toEqual([...moved].sort((a, b) => (a[0] === b[0] ? Number(a.slice(1)) - Number(b.slice(1)) : a < b ? -1 : 1)));
+  });
+
+  it('10,000 per-glyph text items on one page are ordered well within a second', () => {
+    // Two columns, a 12 pt gutter at most, 100 lines each of 50 one-glyph items: 10,000 boxes.
+    const lead = 7;
+    const zones: Array<OrderableZone & { id: string }> = [];
+    const text: TextBox[] = [];
+    for (const [col, x] of [['L', 48], ['R', 300]] as const) {
+      for (let line = 0; line < 100; line++) {
+        const top = 40 + line * lead;
+        // Per-line shift and varying glyph widths, as real per-glyph text has: ~20,000 distinct x edges.
+        let gx = x + ((line * 37) % 11) * 0.137;
+        for (let g = 0; g < 50; g++) { const w = 3.6 + ((line * 7 + g * 13) % 9) * 0.1; text.push({ x0: gx, x1: gx + w, y0: top, y1: top + 6 }); gx += w + 0.35; }
+      }
+      for (let para = 0; para < 10; para++) zones.push(zone(`${col}${para}`, x - 2, 40 + para * 10 * lead - 2, 244, 10 * lead + 2));
+    }
+    const started = performance.now();
+    const got = synthesizeReadingOrder(zones, undefined, new Map([[1, text]])).map((o) => (o.zone as OrderableZone & { id: string }).id);
+    const gutters = findColumnGutters(text);
+    const ms = performance.now() - started;
+    expect(got).toEqual([...Array.from({ length: 10 }, (_, i) => `L${i}`), ...Array.from({ length: 10 }, (_, i) => `R${i}`)]);
+    expect(gutters).toHaveLength(1);
+    expect(ms).toBeLessThan(1000);
   });
 
   it('without glyph boxes the zone-gap cut is unchanged (12 pt gutter still interleaves)', () => {

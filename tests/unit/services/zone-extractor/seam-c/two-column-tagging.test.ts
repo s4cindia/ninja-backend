@@ -150,6 +150,14 @@ describe('Seam-C tagging of two-column pages', () => {
   });
 });
 
+describe('page text limits', () => {
+  it('a page over the text-item cap is left out of the glyph boxes', async () => {
+    const { bytes } = await build({ gutter: 12 });
+    expect((await collectPageTextBoxes(bytes)).get(1)?.length).toBeGreaterThan(40);
+    expect((await collectPageTextBoxes(bytes, { maxItemsPerPage: 10, pageTimeoutMs: 5_000 })).has(1)).toBe(false);
+  });
+});
+
 describe('unzoned lines drawn across two columns', () => {
   it('findUnzonedTextLines does not join shows on one baseline either side of a column gutter', () => {
     const content = `BT\n/F1 9 Tf\n1 0 0 1 48 600 Tm (left words here) Tj\n1 0 0 1 300 600 Tm (right words here) Tj\nET`;
