@@ -648,6 +648,37 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect(result.rootEmptied).toBe(true);
   });
 
+  /**
+   * Codex finding on PR #1086: getParentTreeNums returns null for a
+   * ParentTree split into /Kids (PDF32000-1:2008 7.9.7) -- a real,
+   * spec-legal shape, just not one this module's own clearOwnSlots knows
+   * how to clear a slot in. A prior version of this sweep proceeded with
+   * removals anyway, silently skipping the reverse-mapping clear -- a
+   * struct element gone from /K while its ParentTree leaf still points at
+   * it, a real forward/reverse structural inconsistency. The whole sweep
+   * must decline instead, the same way it declines for every other
+   * unresolvable shape.
+   */
+  it('declines every removal when the ParentTree is split into /Kids instead of a flat Nums', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC EMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    const kidRef = doc.context.register(doc.context.obj({ Nums: doc.context.obj([PDFNumber.of(0), doc.context.obj([doc.context.obj({})])]) }));
+    const parentTreeRef = doc.context.register(doc.context.obj({ Kids: doc.context.obj([kidRef]) }));
+    const rootRef = doc.context.register(doc.context.obj({
+      Type: PDFName.of('StructTreeRoot'),
+      K: doc.context.obj([leafRef]),
+      ParentTree: parentTreeRef,
+    }));
+    doc.catalog.set(PDFName.of('StructTreeRoot'), rootRef);
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+    expect(getK(doc, rootRef)).toEqual([leafRef]);
+  });
+
   it('does not surface rootEmptied when at least one top-level struct element survives', async () => {
     const { doc, page1Ref } = await buildDoc();
     writePageContent(doc, 1, '/P <</MCID 0>> BDC (Real)Tj EMC\n');

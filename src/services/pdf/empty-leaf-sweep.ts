@@ -448,6 +448,21 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
   const namedPropsBdcByPage = new Map<number, boolean>();
   const visited = new Set<PDFDict>();
   const parentTreeNums = getParentTreeNums(doc);
+  // getParentTreeNums returns null for anything other than the flat
+  // Nums-on-the-root shape this module knows how to clear a slot in --
+  // including a real, spec-legal ParentTree split into /Kids (PDF32000-1:2008
+  // 7.9.7), used by pdf-structure-writer.service.ts's own
+  // findParentTreeLeafNums for exactly this shape, just not ported here.
+  // Every removal/unwrap below needs clearOwnSlots to actually clear the
+  // struct element's own reverse-mapping entry -- proceeding anyway when it
+  // silently can't leaves the ParentTree pointing at a struct element that
+  // no longer exists in /K, a real forward/reverse structural inconsistency,
+  // not merely a missed cleanup. Declining the whole sweep (not just the
+  // slot-clearing) is the same conservative default this module already
+  // uses for every other unresolvable shape. Confirmed real (Codex review,
+  // PR #1086); never exercised by any real title seen so far (every one
+  // validated against to date already has a flat Nums ParentTree).
+  if (!parentTreeNums) return { removals, rootEmptied: false };
 
   // A top-level struct element's own /P (PDF32000-1:2008 14.7.2) points at
   // the struct tree root itself, not at another struct element -- same
