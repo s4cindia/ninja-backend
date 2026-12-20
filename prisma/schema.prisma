@@ -345,6 +345,7 @@ model Job {
   epubReleaseEvents        JobEpubReleaseEvent[]
   epubBuilds               EpubBuild[]
   figureAltEdits           FigureAltEdit[]
+  figureImageClassifications FigureImageClassification[]
 
   @@index([tenantId])
   @@index([status])
@@ -3174,6 +3175,26 @@ model FigureAltEdit {
 
   @@index([jobId])
   @@index([jobId, elementRef])
+}
+
+/// Ninja's image-type classification of a figure (image-type-classifier.ts),
+/// stored when alt-text drafting classifies it, so the alt-text audit can
+/// judge the alt's length by it without an AI call of its own: a diagram or
+/// chart's alt may run to DIAGRAM_OR_CHART_ALT_MAX characters. Keyed by the
+/// image's extractor id ("img_p{page}_{index}_{name}"), stable across
+/// rounds; re-classifying a figure overwrites its row.
+model FigureImageClassification {
+  id           String   @id @default(cuid())
+  jobId        String
+  job          Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  imageId      String
+  /// bar-chart | line-chart | pie-chart | equation | circuit | diagram | photo | illustration | other
+  type         String
+  /// simple | complex
+  complexity   String
+  classifiedAt DateTime @default(now()) @updatedAt
+
+  @@unique([jobId, imageId])
 }
 
 /// Ninja-side remediation timing for a ComparisonTrial's job. Structural

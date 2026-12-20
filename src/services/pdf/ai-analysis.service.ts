@@ -51,6 +51,8 @@ import {
 import { fontToUnicodeService } from './font-tounicode.service';
 import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from './pdf-content-stream-io';
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
+import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, DIAGRAM_OR_CHART_ALT_MAX, classifyImageType } from './image-type-classifier';
+import { recordFigureClassification } from './figure-image-classification-store';
 import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from './pdf-contrast-writer.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
@@ -293,12 +295,12 @@ const ALWAYS_MANUAL_IMAGE_TYPES = new Set(['equation', 'circuit']);
 // Image types that require manual review only when complex
 // The real values classifyImageType's own schema actually returns for a
 // chart -- 'chart' itself is never one of them (see the doc comment above).
-const CHART_TYPES = new Set(['bar-chart', 'line-chart', 'pie-chart']);
 const MANUAL_IF_COMPLEX_IMAGE_TYPES = new Set(['diagram', ...CHART_TYPES]);
-// Shared with the structural vision prompt below (axes/quadrants/flow/grid)
-// -- any diagram or chart benefits from that guidance, whether or not this
-// particular instance ends up routed to manual review.
-const DIAGRAM_OR_CHART_TYPES = new Set(['diagram', ...CHART_TYPES]);
+// DIAGRAM_OR_CHART_TYPES (image-type-classifier.ts) is shared with the
+// structural vision prompt below (axes/quadrants/flow/grid) -- any diagram
+// or chart benefits from that guidance, whether or not this particular
+// instance ends up routed to manual review -- and with the alt-text audit,
+// which allows such a figure's alt up to DIAGRAM_OR_CHART_ALT_MAX.
 
 /**
  * Terminal AiAnalysis status for a suggestion that has nothing to apply
@@ -2256,18 +2258,8 @@ const TableStructSummaryResult = TableSummaryResult.extend({
 // finishReason:"MAX_TOKENS" on "type":"diagram"/"line-chart" responses) until
 // it was brought in line with every other schema-constrained call in this
 // file.
-const IMAGE_CLASSIFICATION_SCHEMA: Schema = {
-  type: SchemaType.OBJECT,
-  properties: {
-    type: { type: SchemaType.STRING },
-    complexity: { type: SchemaType.STRING },
-  },
-  required: ['type', 'complexity'],
-};
-const ImageClassificationResult = z.object({
-  type: z.enum(['bar-chart', 'line-chart', 'pie-chart', 'equation', 'circuit', 'diagram', 'photo', 'illustration', 'other']),
-  complexity: z.enum(['simple', 'complex']),
-});
+// IMAGE_CLASSIFICATION_SCHEMA and ImageClassificationResult live in
+// image-type-classifier.ts, shared with the alt-text audit.
 
 const ALT_TEXT_SCHEMA: Schema = {
   type: SchemaType.OBJECT,
@@ -2295,7 +2287,7 @@ const AltTextResult = z.object({
 // only the post-validation Zod cap differs.
 const DiagramChartAltTextResult = z.object({
   isDecorative: z.boolean(),
-  altText: z.string().trim().max(300).optional(),
+  altText: z.string().trim().max(DIAGRAM_OR_CHART_ALT_MAX).optional(),
   confidence: z.number().min(0).max(1),
   rationale: z.string(),
 }).refine(data => data.isDecorative || !!data.altText, {
@@ -4168,7 +4160,7 @@ class AiAnalysisService {
       const targetLanguage = languageInstruction(effectiveLanguage) ? effectiveLanguage : undefined;
       return this.generateWithLanguageEnforcement(
         targetLanguage,
-        (forceStrong) => this.analyzeAltTextImprovement(issue, imgWithBase64, config.altTextMode, effectiveLanguage, forceStrong)
+        (forceStrong) => this.analyzeAltTextImprovement(issue, imgWithBase64, config.altTextMode, effectiveLanguage, forceStrong, jobId)
       );
     }
 
@@ -5262,30 +5254,16 @@ class AiAnalysisService {
    */
   private async classifyImageType(
     base64: string,
-    mimeType: string
+    mimeType: string,
+    figure?: { jobId: string; imageId: string }
   ): Promise<{ type: string; complexity: 'simple' | 'complex'; usage?: { promptTokens: number; completionTokens: number } } | null> {
-    const prompt =
-      'Classify this image.\n' +
-      '"type" is one of: bar-chart, line-chart, pie-chart, equation, circuit, diagram, photo, illustration, other.\n' +
-      '"complexity" is simple or complex -- complex means: multi-series charts, compound diagrams, multi-variable equations, detailed circuit schematics.';
-    try {
-      const { data, usage: responseUsage } = await geminiService.analyzeImageWithSchema(
-        base64,
-        mimeType,
-        prompt,
-        ImageClassificationResult,
-        { model: 'flash', maxOutputTokens: 2048, responseSchema: IMAGE_CLASSIFICATION_SCHEMA }
-      );
-      return {
-        ...data,
-        usage: responseUsage
-          ? { promptTokens: responseUsage.promptTokens, completionTokens: responseUsage.completionTokens }
-          : undefined,
-      };
-    } catch {
-      return null;
-    }
+    const classification = await classifyImageType(base64, mimeType);
+    // Stored per figure so the alt-text audit can judge the alt's length by
+    // it without an AI call of its own (figure-image-classification-store.ts).
+    if (classification && figure) await recordFigureClassification(figure.jobId, figure.imageId, classification);
+    return classification;
   }
+
 
   /**
    * Best-effort fallback for a manual-review alt-text issue: calls the
@@ -5743,7 +5721,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
     forceStrongLanguageInstruction = false
   ): Promise<AiSuggestionResult | null> {
     // Check if this image type requires a subject matter expert before attempting AI alt text
-    const classification = await this.classifyImageType(image.base64!, image.mimeType);
+    const classification = await this.classifyImageType(
+      image.base64!, image.mimeType, issue.element ? { jobId, imageId: issue.element } : undefined
+    );
     if (classification) {
       const alwaysManual = ALWAYS_MANUAL_IMAGE_TYPES.has(classification.type);
       const manualIfComplex = MANUAL_IF_COMPLEX_IMAGE_TYPES.has(classification.type) && classification.complexity === 'complex';
@@ -6184,10 +6164,13 @@ markdown code fences. Your response must start with "{" and contain nothing else
     image: ImageInfo,
     mode: 'apply-to-pdf' | 'guidance-only',
     documentLanguage?: string,
-    forceStrongLanguageInstruction = false
+    forceStrongLanguageInstruction = false,
+    jobId?: string
   ): Promise<AiSuggestionResult | null> {
     // Check for manual-review-required image types before attempting improvement
-    const classification = await this.classifyImageType(image.base64!, image.mimeType);
+    const classification = await this.classifyImageType(
+      image.base64!, image.mimeType, jobId && issue.element ? { jobId, imageId: issue.element } : undefined
+    );
     if (classification) {
       const needsManual =
         ALWAYS_MANUAL_IMAGE_TYPES.has(classification.type) ||
