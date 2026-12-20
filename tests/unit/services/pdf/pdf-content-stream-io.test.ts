@@ -525,6 +525,31 @@ describe('extractMcidText -- an odd-length hex string operand (PDF32000-1:2008 7
   });
 });
 
+describe('extractMcidText -- a NUL byte between a text operand and its operator (PDF32000-1:2008 Table 1)', () => {
+  /**
+   * Codex finding on PR #1086: PDF32000-1:2008 Table 1 defines NUL (0x00)
+   * as legal whitespace alongside space/tab/CR/LF/FF, but JavaScript's
+   * `\s` does not include it, so a NUL-separated operand/operator pair
+   * (legal, if unusual) failed the match entirely -- a confirmed span with
+   * empty extracted text. I reproduced the leaf being removed and
+   * rootEmptied becoming true.
+   */
+  it('still extracts text when a NUL byte separates the literal-string operand from Tj', () => {
+    const content = '/P <</MCID 0>> BDC\n(Real text)\x00Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('Real text');
+  });
+
+  it('still extracts text when a NUL byte separates the hex-string operand from Tj', () => {
+    const content = '/P <</MCID 0>> BDC\n<41>\x00Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('A');
+  });
+
+  it('still extracts text when a NUL byte separates a TJ array from its operator', () => {
+    const content = '/P <</MCID 0>> BDC\n[(Real text)]\x00TJ\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('Real text');
+  });
+});
+
 describe('mcidHasImageOrVectorContent -- the sh shading-paint operator (PDF32000-1:2008 8.7.4.3)', () => {
   /**
    * Codex finding on PR #1086: `sh` paints a shading pattern directly --

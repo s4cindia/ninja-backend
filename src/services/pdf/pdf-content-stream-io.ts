@@ -431,17 +431,22 @@ const TEXT_SHOW_RE_BASE =
 // Every `\s*` right before an operator above (not the `\s` INSIDE the hex-
 // string character classes, which this replace leaves untouched -- it only
 // matches the literal 3-character run `\s*`) is widened from "whitespace
-// only" to "whitespace or a comment": PDF32000-1:2008 7.2 treats both as a
-// token separator, so a conforming stream can legally place a comment
-// between a string operand and the operator that shows it, e.g.
-// `(Real text) % producer comment\n Tj`. A bare `\s*` can't consume the
-// comment text, so the whole match fails at that position and
-// extractMcidText returns no text at all for it. Confirmed real and
-// destructive (Codex review, PR #1086): reproduced with an inline MCID,
-// including the leaf being removed and rootEmptied becoming true. Built by
-// substituting into TEXT_SHOW_RE_BASE's own already-correct source, not by
-// hand-re-escaping the whole dense pattern a second time.
-const TEXT_SHOW_RE = new RegExp(TEXT_SHOW_RE_BASE.source.replace(/\\s\*/g, '(?:\\s|%[^\\r\\n]*)*'), 'gs');
+// only" to "PDF whitespace (including NUL) or a comment": PDF32000-1:2008
+// 7.2 treats a comment as a token separator just like whitespace, so a
+// conforming stream can legally place a comment between a string operand
+// and the operator that shows it, e.g. `(Real text) % producer comment\n
+// Tj`. A bare `\s*` can't consume the comment text, so the whole match
+// fails at that position and extractMcidText returns no text at all for
+// it. Confirmed real and destructive (Codex review, PR #1086): reproduced
+// with an inline MCID, including the leaf being removed and rootEmptied
+// becoming true. Separately, PDF32000-1:2008 Table 1 defines NUL (0x00) as
+// legal whitespace alongside space/tab/CR/LF/FF -- JavaScript's `\s` does
+// not include it, so a NUL-separated operand/operator pair (legal, if
+// unusual) failed this match the exact same way. Also confirmed real and
+// destructive (Codex review, PR #1086). Built by substituting into
+// TEXT_SHOW_RE_BASE's own already-correct source, not by hand-re-escaping
+// the whole dense pattern a second time.
+const TEXT_SHOW_RE = new RegExp(TEXT_SHOW_RE_BASE.source.replace(/\\s\*/g, '(?:[\\s\\x00]|%[^\\r\\n]*)*'), 'gs');
 
 /** Decodes a PDF literal string's own backslash escapes (PDF32000-1:2008
  *  7.3.4.2, Table 3) to the actual character/byte each one represents --
