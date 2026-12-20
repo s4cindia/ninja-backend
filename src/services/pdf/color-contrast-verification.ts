@@ -18,6 +18,7 @@
  */
 
 import { createCanvas } from '@napi-rs/canvas';
+import { SOFT_MASK_LOAD_OPTIONS } from './pdfjs-soft-mask-support';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { pdfContrastValidator, RgbColor, FLAT_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
 import { logger } from '../../lib/logger';
@@ -126,7 +127,7 @@ export async function verifyContrastInRegionImpl(
     // pdf-parser.service.ts's loadWithPdfjs and tagged-pdf-extractor.ts
     // already use elsewhere in this codebase. All 3 getDocument calls in
     // this file need it, not just this one.
-    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
+    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true, ...SOFT_MASK_LOAD_OPTIONS }).promise;
     const page = await pdfjsDoc.getPage(pageNumber);
     const viewport = page.getViewport({ scale: RENDER_SCALE });
 
@@ -258,7 +259,7 @@ export async function verifyStillNoDetectableInkImpl(
 ): Promise<boolean | null> {
   let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
-    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
+    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true, ...SOFT_MASK_LOAD_OPTIONS }).promise;
     const page = await pdfjsDoc.getPage(pageNumber);
     const viewport = page.getViewport({ scale: RENDER_SCALE });
 
@@ -336,7 +337,7 @@ export async function verifyBackplateContrastImpl(
 ): Promise<ContrastVerificationResult | null> {
   let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
-    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
+    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true, ...SOFT_MASK_LOAD_OPTIONS }).promise;
     const page = await pdfjsDoc.getPage(pageNumber);
     const viewport = page.getViewport({ scale: RENDER_SCALE });
 
@@ -478,7 +479,7 @@ export async function measureAgainstSurroundingsImpl(
 ): Promise<Array<SurroundingsMeasurement | null> | null> {
   let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
-    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
+    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true, ...SOFT_MASK_LOAD_OPTIONS }).promise;
     const page = await pdfjsDoc.getPage(pageNumber);
     const viewport = page.getViewport({ scale: RENDER_SCALE });
     const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));

@@ -166,6 +166,15 @@ const SQUARE_CAP_REACH = Math.SQRT2;
  * white page. Any transparency on the page (ca/CA < 1, a non-Normal blend
  * mode, a soft mask, a transparency group) returns null outright.
  *
+ * With `text` (the operator indices of the run's first and last text show),
+ * only what can affect this run counts. Transparency anywhere else on the
+ * page no longer matters: a paint under transparency, or inside a
+ * transparency group, makes the background unknown only if it overlaps
+ * `core`, and the run's own shows drawn under transparency return null.
+ * Anything painted over `core` from the run's first show on (between its
+ * shows or after them, over the text) also returns null: it is not the
+ * background, and it may cover the text.
+ *
  * Clipping: a fill painted under a clip that does not wholly contain `core`
  * (any clip path that is not one rectangle containing it, or a Form XObject
  * whose /BBox does not) makes the background unknown if the fill touches
@@ -175,7 +184,8 @@ const SQUARE_CAP_REACH = Math.SQRT2;
  */
 export function solidBackgroundFromOperatorList(
   ops: PageOperatorList,
-  core: Box
+  core: Box,
+  text?: { first: number; last: number }
 ): SolidBackground | null {
   let ctm: Mat = [1, 0, 0, 1, 0, 0];
   let fill: string | null = '#000000';
@@ -185,9 +195,21 @@ export function solidBackgroundFromOperatorList(
   // True while a clip that may cut into `core` is in effect.
   let clipped = false;
   let pendingClip = false;
-  const stack: Array<{ ctm: Mat; fill: string | null; lineWidth: number; miterLimit: number; lineJoin: number; clipped: boolean }> = [];
-  const push = (): void => { stack.push({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped }); };
-  const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped } = g); };
+  // Scoped mode only (`text` given): true while paint is composited with
+  // transparency (ca/CA < 1, a blend mode, a soft mask, a group).
+  let transparent = false;
+  const stack: Array<{ ctm: Mat; fill: string | null; lineWidth: number; miterLimit: number; lineJoin: number; clipped: boolean; transparent: boolean }> = [];
+  const push = (): void => { stack.push({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped, transparent }); };
+  const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped, transparent } = g); };
+  // Scoped mode: a paint whose extent overlaps `core`. Over the text, or
+  // composited with transparency, it leaves no single known background.
+  // Returns 'stop' (no measurement), 'unknown' (background unknown from
+  // here) or 'paint' (handle as an opaque paint under the text).
+  const scopedPaint = (i: number): 'stop' | 'unknown' | 'paint' => {
+    if (!text) return 'paint';
+    if (i >= text.first) return 'stop';
+    return transparent ? 'unknown' : 'paint';
+  };
   const clipContainsCore = (subpaths: Subpath[] | null): boolean =>
     subpaths !== null && subpaths.length === 1 && subpaths[0].isRect && contains(subpaths[0].box, core);
   // The page itself (white) until a fill covers the text.
@@ -202,6 +224,9 @@ export function solidBackgroundFromOperatorList(
   for (let i = 0; i < ops.fnArray.length; i++) {
     const fn = ops.fnArray[i];
     const a = ops.argsArray[i] as unknown[] | null;
+    // The run's own shows, composited with transparency: its colour on the
+    // page is not the fill colour.
+    if (text && transparent && i >= text.first && i <= text.last && SHOW_TEXT_OPS.has(fn)) return null;
     switch (fn) {
       case OPS.save: push(); break;
       case OPS.restore: pop(); break;
@@ -242,9 +267,12 @@ export function solidBackgroundFromOperatorList(
       case OPS.setGState: {
         for (const entry of ((a?.[0] as unknown[]) ?? []) as Array<[string, unknown]>) {
           const [key, value] = entry;
-          if ((key === 'ca' || key === 'CA') && typeof value === 'number' && value < 1) return null;
-          if (key === 'BM' && value !== 'source-over') return null;
-          if (key === 'SMask' && value) return null;
+          const isTransparent = ((key === 'ca' || key === 'CA') && typeof value === 'number' && value < 1)
+            || (key === 'BM' && value !== 'source-over')
+            || (key === 'SMask' && !!value);
+          if (isTransparent && !text) return null;
+          // Stays set until the graphics state is restored (conservative).
+          if (isTransparent) transparent = true;
           if (key === 'LW' && typeof value === 'number') lineWidth = value;
           if (key === 'ML' && typeof value === 'number') miterLimit = value;
           if (key === 'LJ' && typeof value === 'number') lineJoin = value;
@@ -252,7 +280,13 @@ export function solidBackgroundFromOperatorList(
         break;
       }
       case OPS.beginGroup:
-        return null;
+        if (!text) return null;
+        push();
+        transparent = true;
+        break;
+      case OPS.endGroup:
+        if (text) pop();
+        break;
       case OPS.constructPath: {
         const paintOp = a?.[0];
         if (pendingClip) {
@@ -272,7 +306,10 @@ export function solidBackgroundFromOperatorList(
             const p1 = apply(ctm, mm[0], mm[1]);
             const p2 = apply(ctm, mm[2], mm[3]);
             const ext: Box = [Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])];
-            if (overlaps(ext, core)) bg = null;
+            if (overlaps(ext, core)) {
+              if (scopedPaint(i) === 'stop') return null;
+              bg = null;
+            }
           }
           break;
         }
@@ -309,11 +346,17 @@ export function solidBackgroundFromOperatorList(
             const inner: Box = [s.box[0] + hx, s.box[1] + hy, s.box[2] - hx, s.box[3] - hy];
             return !(rightAngled && inner[0] < inner[2] && inner[1] < inner[3] && strictlyInside(inner, core));
           });
-          if (strokeCoversCore) bg = null;
+          if (strokeCoversCore) {
+            if (scopedPaint(i) === 'stop') return null;
+            bg = null;
+          }
         }
         if (isFill) {
           const touching = subpaths.filter((s) => overlaps(s.box, core));
           if (touching.length === 0) break;
+          const scoped = scopedPaint(i);
+          if (scoped === 'stop') return null;
+          if (scoped === 'unknown') { bg = null; fromFill = true; break; }
           const rgb = fill ? hexToUnit(fill) : null;
           bg = !strokeCoversCore && !clipped && touching.length === 1 && touching[0].isRect && contains(touching[0].box, core) && rgb ? rgb : null;
           fromFill = true;
@@ -324,14 +367,19 @@ export function solidBackgroundFromOperatorList(
       case OPS.paintInlineImageXObject:
       case OPS.paintImageMaskXObject:
       case OPS.paintSolidColorImageMask:
-        if (overlaps(unitBox(), core)) bg = null;
+        if (overlaps(unitBox(), core)) {
+          if (scopedPaint(i) === 'stop') return null;
+          bg = null;
+        }
         break;
       case OPS.shadingFill:
       case OPS.paintImageXObjectRepeat:
       case OPS.paintImageMaskXObjectRepeat:
       case OPS.paintImageMaskXObjectGroup:
       case OPS.paintInlineImageXObjectGroup:
-        bg = null; // extent not tracked here: assume it reaches the text
+        // Extent not tracked here: assume it reaches the text.
+        if (scopedPaint(i) === 'stop') return null;
+        bg = null;
         break;
       default: break;
     }
@@ -364,6 +412,22 @@ export function textShowFillColors(ops: PageOperatorList): Array<[number, number
     else if (fn === OPS.setFillRGBColor) fill = typeof a?.[0] === 'string' ? (a[0] as string) : null;
     else if (fn === OPS.setFillColorN || fn === OPS.setFillTransparent) fill = null;
     else if (SHOW_TEXT_OPS.has(fn) && formDepth === 0) out.push(fill ? hexToUnit(fill) : null);
+  }
+  return out;
+}
+
+/**
+ * The operator-list index of each text show textShowFillColors reports, in
+ * the same order (the page's own shows, not those inside Form XObjects).
+ */
+export function textShowOpIndices(ops: PageOperatorList): number[] {
+  const out: number[] = [];
+  let formDepth = 0;
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i];
+    if (fn === OPS.paintFormXObjectBegin) formDepth++;
+    else if (fn === OPS.paintFormXObjectEnd) formDepth = Math.max(0, formDepth - 1);
+    else if (SHOW_TEXT_OPS.has(fn) && formDepth === 0) out.push(i);
   }
   return out;
 }

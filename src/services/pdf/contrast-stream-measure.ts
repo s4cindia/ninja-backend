@@ -9,21 +9,33 @@
  *
  * Only what can be judged exactly is measured: runs drawn in fill mode
  * (Tr 0) in known colours, over a background that is one known solid
- * colour. Anything else (images, shadings, patterns, transparency, clipped
- * or stroked text) gives no measurement here and stays with the pixel
- * sampler.
+ * colour. Anything else under the text (images, shadings, patterns,
+ * transparency), anything painted over it, text drawn with transparency,
+ * and clipped or stroked text give no measurement here and stay with the
+ * pixel sampler. Transparency elsewhere on the page does not matter: each
+ * run's background is read from what is painted under it before its own
+ * text shows.
  */
 import type { TextRunMatch } from './contrast-content-stream';
 import { findRunsInItemBoxes, textRenderModesInRange, textShowOpStarts } from './contrast-content-stream';
-import { glyphCoreBox, solidBackgroundFromOperatorList, textShowFillColors, type PageOperatorList } from './contrast-solid-background';
+import { glyphCoreBox, solidBackgroundFromOperatorList, textShowFillColors, textShowOpIndices, type PageOperatorList } from './contrast-solid-background';
 
 /** A text item's position in PDF user space: left edge, baseline, advance width, font size. */
 export interface StreamItemBox { x: number; baselineY: number; width: number; height: number }
 
-/** The worst-contrast run of one text item, by page colours. Colours as #rrggbb. */
-export interface StreamContrast { ratio: number; text: string; background: string }
+/**
+ * The worst-contrast run of one text item, by page colours. Colours as
+ * #rrggbb. `complete` when the reading covers the whole item: every run
+ * found in it was measured, and the first starts at the item's left edge
+ * (an item can begin part-way through a run anchored further left, whose
+ * text is then not among the runs found).
+ */
+export interface StreamContrast { ratio: number; text: string; background: string; complete: boolean }
 
 type Rgb = [number, number, number];
+
+/** How far (PDF units) the first run may start right of the item's left edge and still cover it. */
+const LEFT_EDGE_TOLERANCE = 1;
 
 const toHex = (c: Rgb): string =>
   '#' + c.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0')).join('');
@@ -71,6 +83,7 @@ export function measureItemsByStream(
   const shows = textShowOpStarts(content);
   const colors = textShowFillColors(ops);
   if (shows.length === 0 || colors.length !== shows.length) return none;
+  const showOps = textShowOpIndices(ops);
   const modes = textRenderModesInRange(content, 0, content.length);
   if (modes.length !== shows.length) return none;
 
@@ -79,10 +92,13 @@ export function measureItemsByStream(
   const out: Array<StreamContrast | null> = [...none];
 
   present.forEach(({ it, i }, k) => {
-    const runs = runsPerItem[k].filter((r) => r.anchorX !== undefined && r.lastShowEnd !== undefined);
+    const found = runsPerItem[k];
+    const runs = found.filter((r) => r.anchorX !== undefined && r.lastShowEnd !== undefined);
     if (runs.length === 0) return;
     const boxes = runBoxes(runs, it);
-    let worst: StreamContrast | null = null;
+    let worst: { ratio: number; text: string; background: string } | null = null;
+    let measuredRuns = 0;
+    let leftmostMeasured = Infinity;
     runs.forEach((run, r) => {
       const idx: number[] = [];
       for (let s = 0; s < shows.length; s++) if (shows[s] >= run.start && shows[s] < run.lastShowEnd!) idx.push(s);
@@ -94,14 +110,19 @@ export function measureItemsByStream(
       if (runColours.some((c) => c === null)) return;
       // glyphCoreBox takes y = pageHeight - baseline; any consistent page height works.
       const core = glyphCoreBox({ x: boxes[r].x, y: -it.baselineY, width: boxes[r].width, height: it.height, pageHeight: 0 });
-      const bg = solidBackgroundFromOperatorList(ops, core);
+      // Scoped to this run's own shows: transparency elsewhere on the page
+      // does not matter, and paint over the text gives no measurement.
+      const bg = solidBackgroundFromOperatorList(ops, core, { first: showOps[idx[0]], last: showOps[idx[idx.length - 1]] });
       if (!bg) return;
+      measuredRuns++;
+      leftmostMeasured = Math.min(leftmostMeasured, boxes[r].x);
       for (const c of runColours as Rgb[]) {
         const ratio = contrastRatioOfRgb(c, bg.rgb);
         if (!worst || ratio < worst.ratio) worst = { ratio, text: toHex(c), background: toHex(bg.rgb) };
       }
     });
-    out[i] = worst;
+    const fromLeftEdge = leftmostMeasured <= it.x + LEFT_EDGE_TOLERANCE;
+    if (worst) out[i] = { ...(worst as { ratio: number; text: string; background: string }), complete: measuredRuns === found.length && fromLeftEdge };
   });
   return out;
 }

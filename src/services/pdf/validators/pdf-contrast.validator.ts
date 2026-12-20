@@ -10,6 +10,7 @@
  */
 
 import { createCanvas } from '@napi-rs/canvas';
+import { SOFT_MASK_LOAD_OPTIONS } from '../pdfjs-soft-mask-support';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument } from 'pdf-lib';
 import { logger } from '../../../lib/logger';
@@ -28,7 +29,9 @@ import { colorContrastRenderWorkerPool } from '../render-worker-pool.service';
 // the whole file), and must match these exactly or page rendering could
 // subtly differ (font substitution, eval support) between the two,
 // which would show up as a real contrast-measurement regression.
-const PDFJS_LOAD_OPTIONS = { useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true };
+// SOFT_MASK_LOAD_OPTIONS: soft-masked artwork is drawn masked, as in a
+// viewer, not as its whole rectangle over the text beside it.
+const PDFJS_LOAD_OPTIONS = { useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true, ...SOFT_MASK_LOAD_OPTIONS };
 
 /**
  * RGB color representation
@@ -729,6 +732,12 @@ export class PdfContrastValidator {
         failure = { noInk: byColours.background };
       } else if (byColours && byColours.ratio < threshold) {
         failure = { ratio: byColours.ratio, foreground: byColours.text, background: byColours.background, measuredBy: 'page-colours' };
+      } else if (byColours?.complete) {
+        // Every run of the item measured by page colours, and all pass: the
+        // text's own colour on the solid fill directly under it. That is
+        // exact where the pixel reading is not: a backplate drawn behind
+        // light text reads to the pixel sampler as dark "ink" on whatever
+        // surrounds the plate.
       } else if (pixel && pixel.ratio < threshold) {
         failure = { ratio: pixel.ratio, foreground: this.rgbToHex(pixel.text), background: this.rgbToHex(pixel.background), measuredBy: 'pixels' };
       }
