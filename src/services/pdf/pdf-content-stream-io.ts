@@ -336,6 +336,21 @@ export function findMcidContentSpan(content: string, mcid: number): { start: num
       i = close < 0 ? content.length : close + 1;
       continue;
     }
+    if (ch === '/') {
+      // A PDF name token (PDF32000-1:2008 7.3.5): "/" followed by regular
+      // characters up to the next whitespace/delimiter. "BDC"/"BMC"/"EMC"
+      // is a word-boundary match for the bare regex below regardless of
+      // what precedes it, so a resource name like "/EMC" (a font, e.g.
+      // "/EMC 12 Tf") was indistinguishable from the real EMC operator --
+      // the word boundary only requires a non-word char before "E", and
+      // "/" qualifies just as well as whitespace does. Confirmed real and
+      // destructive (Codex review, PR #1086): reproduced with a page
+      // using a font resource literally named /EMC, closing the span (and
+      // authorizing removal) before the real text it was invoked to draw.
+      i++;
+      while (i < content.length && !/[\s()<>[\]{}/%]/.test(content[i])) i++;
+      continue;
+    }
     if (ch === 'B' || ch === 'E') {
       re.lastIndex = i;
       const match = re.exec(content);
@@ -587,7 +602,18 @@ const TAG_BDC_BMC_RE = /\/([^\s/<>()[\]]+)\s*(?:<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*
  *  destructive for the literal-string case: `(/Artifact BMC) Tj` --
  *  ordinary displayed text, not an operator -- was misread as a real
  *  nested Artifact BMC, which then had its surrounding real text wrongly
- *  excluded (Codex review, PR #1086). */
+ *  excluded (Codex review, PR #1086).
+ *  Deliberately does NOT treat a `/name` token as a skippable span the
+ *  same way -- a name token is often the START of a REAL tag match
+ *  (`/Artifact ... BDC`), and TAG_BDC_BMC_RE's own match for that real tag
+ *  begins at the same position a name-token span would cover; skipping it
+ *  here would make tagSkip below discard the real tag match outright.
+ *  The one real gap a name token creates (a resource name exactly spelled
+ *  "BDC"/"BMC"/"EMC", e.g. a font named /EMC, which MARKED_CONTENT_OPEN_
+ *  CLOSE_RE's bare \b...\b match can't tell from the real operator since
+ *  "/" is as much a non-word character as whitespace) is fixed at the
+ *  point of that match instead -- see stripNestedMarkedContent's own
+ *  comment and findMcidContentSpan's identical `/` handling. */
 function nonOperatorSpans(body: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
   let i = 0;
@@ -666,6 +692,17 @@ function stripNestedMarkedContent(body: string): string {
   let m: RegExpExecArray | null;
   while ((m = re.exec(body)) !== null) {
     if (opSkip(m.index)) continue;
+    // A PDF name token (e.g. a font resource literally named "/EMC") makes
+    // the bare \b(BDC|BMC|EMC)\b match indistinguishable from a real
+    // operator -- "/" is as much a non-word character as whitespace, so
+    // the leading \b is satisfied either way. Checked here, not via
+    // nonOperatorSpans/tagSkip above: a name token is routinely the START
+    // of a REAL tag match too (`/Artifact ... BDC`), so treating the whole
+    // token as a skippable span the way a literal string or comment is
+    // would make tagSkip discard that real tag's own match. Confirmed real
+    // and destructive (Codex review, PR #1086): reproduced with a font
+    // resource literally named /EMC closing a nested region early.
+    if (body[m.index - 1] === '/') continue;
     if (m[1] === 'EMC') {
       const popped = stack.pop();
       // Only an EMC that actually CHANGES one of the counters (closing a

@@ -477,6 +477,30 @@ describe('stripNestedMarkedContent -- displayed text that looks like marked-cont
     expect(text).toContain('After');
     expect(text).not.toContain('Dropped');
   });
+
+  /**
+   * Codex finding on PR #1086: a PDF name token (e.g. a font resource
+   * literally named "/EMC") was not recognized as a token distinct from a
+   * real EMC operator -- "EMC" is a word-boundary match for the bare
+   * MARKED_CONTENT_OPEN_CLOSE_RE regex regardless of what precedes it, and
+   * "/" qualifies as a non-word character just as well as whitespace does.
+   * I reproduced findMcidContentSpan closing the span (and the sweep
+   * removing the paragraph, rootEmptied: true) right before the real text
+   * a "/EMC 12 Tf" font-selection operand was invoked to draw.
+   */
+  it('does not mistake "EMC" inside a resource name for a real close', () => {
+    const content = '/P <</MCID 0>> BDC\nBT /EMC 12 Tf (Real text) Tj ET\nEMC\n';
+    expect(extractMcidText(content, 0)).toContain('Real text');
+    expect(mcidHasDrawableContent(content, 0)).toBe(true);
+  });
+
+  it('does not mistake "BDC"/"BMC" inside a resource name for a real nested open, corrupting the depth count', () => {
+    const content = '/P <</MCID 0>> BDC\n(Kept) Tj\n/Artifact <</Type /Artifact>> BDC\n/BMC 12 Tf (Dropped) Tj\nEMC\n(After) Tj\nEMC\n';
+    const text = extractMcidText(content, 0);
+    expect(text).toContain('Kept');
+    expect(text).toContain('After');
+    expect(text).not.toContain('Dropped');
+  });
 });
 
 describe('extractMcidText -- a comment between a text operand and its operator (PDF32000-1:2008 7.2)', () => {

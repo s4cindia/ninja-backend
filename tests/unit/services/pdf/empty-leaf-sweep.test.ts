@@ -194,6 +194,23 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
   });
 
+  it('never removes a leaf whose real text follows a font resource literally named /EMC', async () => {
+    // Round-9 fix (Codex review, PR #1086): "/EMC" (e.g. a font resource
+    // "/EMC 12 Tf") is a word-boundary match for the bare BDC/BMC/EMC
+    // closer-scan regardless of what precedes it -- "/" qualifies as a
+    // non-word character just as well as whitespace does. The span closed
+    // before the real text the font-selection operand was invoked to draw.
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC\nBT /EMC 12 Tf (Real text) Tj ET\nEMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
   it('never removes a leaf whose MCID span cannot be located, such as a comment separating the properties dict from BDC', async () => {
     // Round-7 strict mode (Codex review, PR #1086): a `%` comment between a
     // BDC properties dict's `>>` and the BDC keyword makes the reader's span
