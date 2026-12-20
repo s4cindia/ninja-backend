@@ -7,6 +7,7 @@ import {
   orderedPageContentMcids,
   mcidHasImageOrVectorContent,
   extractMcidText,
+  mcidHasDrawableContent,
 } from '../../../../src/services/pdf/pdf-content-stream-io';
 
 // Regression coverage for the exact decode/write logic previously inlined in
@@ -405,5 +406,50 @@ describe('mcidHasImageOrVectorContent -- text is not an operator', () => {
   });
   it('still sees an image Do after a dictionary operand', () => {
     expect(mcidHasImageOrVectorContent('/Figure <</MCID 0>> BDC q 10 0 0 10 0 0 cm /Im0 Do Q EMC', 0)).toBe(true);
+  });
+});
+
+describe('extractMcidText -- the "\\"" text-show operator (PDF32000-1:2008 9.4.3, Table 109)', () => {
+  /**
+   * Codex finding on PR #1086: `"` takes THREE operands (`aw ac string "`,
+   * setting word/char spacing then showing `string`) -- previously
+   * unrecognized by TEXT_SHOW_RE, which only looked for a trailing `Tj`/`'`.
+   * Pre-existing gap, newly destructive via sweepEmptyStructuralLeaves:
+   * real text shown only this way read as no text at all.
+   */
+  it('still extracts text shown via the double-quote operator', () => {
+    const content = '/P <</MCID 0>> BDC\n0.1 0.2 (Real text) "\nEMC\n';
+    expect(extractMcidText(content, 0)).toContain('Real text');
+  });
+
+  it('still extracts text shown via the double-quote operator with a hex string operand', () => {
+    const content = '/P <</MCID 0>> BDC\n0.1 0.2 <41>"\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('A');
+  });
+});
+
+describe('mcidHasDrawableContent -- named property-list BDC (PDF32000-1:2008 7.8.3.2, Table 320)', () => {
+  /**
+   * Codex finding on PR #1086: a BDC's own properties operand can be a NAME
+   * (resolved via the page's /Resources /Properties), not only an inline
+   * dict -- e.g. `/P /P0 BDC`. findBdcTagSpanForMcid/findMcidContentSpan
+   * can't locate a span for an MCID opened this way at all (documented,
+   * previously-accepted gap). Confirmed real and destructive: without this
+   * guard, sweepEmptyStructuralLeaves reads "no span found" as proof of
+   * emptiness and removes a leaf whose real content lives behind one.
+   */
+  it('treats an MCID as having content when its own page has a named property-list BDC, even though no span can be located for it', () => {
+    const content = '/P /P0 BDC\n(Real text) Tj\nEMC\n';
+    expect(mcidHasDrawableContent(content, 0)).toBe(true);
+  });
+
+  it('still reports no content when the page has no named property-list BDC at all', () => {
+    const content = '/P <</MCID 5>> BDC\nEMC\n';
+    expect(mcidHasDrawableContent(content, 5)).toBe(false);
+  });
+
+  it('still finds real content normally when the MCID is inline-tagged, even on a page that also has an unrelated named property-list BDC', () => {
+    const content = '/Artifact /P0 BDC\nEMC\n/P <</MCID 0>> BDC\n(Real text) Tj\nEMC\n';
+    expect(mcidHasDrawableContent(content, 0)).toBe(true);
   });
 });

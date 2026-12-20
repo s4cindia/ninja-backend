@@ -90,7 +90,10 @@ export function writePageContent(doc: PDFDocument, pageNumber: number, content: 
 //     before this fallback existed (a missed opportunity, not a wrong
 //     answer -- resolvesToPageViaMcid's caller already treats "no MCID
 //     evidence" as "can't help", not as a false negative on some other
-//     path).
+//     path). mcidHasDrawableContent below has its own, separate guard
+//     against this same gap, needed because IT has a destructive caller
+//     (sweepEmptyStructuralLeaves) that this function's original callers
+//     never did -- see NAMED_PROPS_BDC_RE's own comment.
 // A correct, general fix needs an actual content-stream tokenizer (proper
 // string/dict/array lexing) plus Resources-aware Properties resolution --
 // real, valuable, out of scope for this fallback's purpose (recovering an
@@ -313,8 +316,17 @@ const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 // the TJ array's real boundary at all -- the same "whole operand silently
 // fails to match" failure mode as the dotAll bug above, just triggered by
 // a different byte.
+// `"` (PDF32000-1:2008 9.4.3, Table 109) takes THREE operands -- `aw ac
+// string "` -- setting word/char spacing then showing `string`, same text
+// content as a bare `Tj`. Previously unrecognized here (this reader only
+// looked for a trailing `Tj`/`'`), pre-dating this sweep -- a real gap, but
+// harmless while every caller only READ text for non-destructive purposes
+// (alt-text drafting, etc; a miss there just under-counts a hint). Now
+// destructive via sweepEmptyStructuralLeaves (mcidHasDrawableContent): a
+// leaf whose only text-show uses `"` reads as empty and gets removed.
+// Confirmed real and destructive, not theoretical (Codex review, PR #1086).
 const TEXT_SHOW_RE =
-  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|')|<([0-9A-Fa-f\s]*)>\s*(?:Tj|')|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\])*)\]\s*TJ/gs;
+  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\])*)\]\s*TJ/gs;
 
 /** Decodes a PDF literal string's own backslash escapes just enough to
  *  tell whether it's whitespace-only -- \\n/\\t/\\r/\\( etc. all collapse
@@ -565,9 +577,29 @@ export function extractMcidText(content: string, mcid: number, decodeLiteral: (s
  * whether vision or grounded-text alt-drafting applies) is the
  * caller's own job via the two functions above, not this one.
  */
+// PDF32000-1:2008 7.8.3.2 (Table 320): a BDC's own properties operand can be
+// a NAME (resolved via the page's own /Resources /Properties dict), not
+// only an inline dict -- e.g. `/P /P0 BDC`. BDC_PROPS_RE above only ever
+// recognizes the inline-dict form (its own header comment already
+// documents this as an accepted gap for its ORIGINAL, non-destructive
+// callers). findMcidContentSpan/findBdcTagSpanForMcid can't locate a span
+// for an MCID opened this way at all -- indistinguishable here from the
+// MCID genuinely not existing. No `g` flag: used with a stateless `.test()`
+// per call below, never advancing between calls the way a global regex's
+// own lastIndex would.
+const NAMED_PROPS_BDC_RE = /\/[^\s/<>()[\]]+\s+\/[^\s/<>()[\]]+\s+BDC\b/;
+
 export function mcidHasDrawableContent(content: string, mcid: number): boolean {
   if (mcidHasImageOrVectorContent(content, mcid)) return true;
-  return extractMcidText(content, mcid).trim().length > 0;
+  if (extractMcidText(content, mcid).trim().length > 0) return true;
+  // Can't tell a genuinely empty MCID from one whose real content lives
+  // behind a named-property-list BDC this reader can't resolve. Confirmed
+  // real and destructive via sweepEmptyStructuralLeaves, which otherwise
+  // reads "no span found" as proof of emptiness and removes the struct
+  // leaf (Codex review, PR #1086). Conservative: if the page has ANY such
+  // occurrence at all, this MCID might be one of them -- treat it as
+  // having content rather than guess.
+  return NAMED_PROPS_BDC_RE.test(content);
 }
 
 // A job/author/figure-code production slug -- 3+ slash-delimited tokens,
