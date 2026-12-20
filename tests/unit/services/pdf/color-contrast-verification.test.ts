@@ -154,10 +154,9 @@ describe('verifyContrastInRegion', () => {
     //
     // The hint here ('#ffffff') is, like the first test in this file,
     // deliberately accurate -- proving the algorithm correctly uses tier 2+
-    // when it has a trustworthy hint to check candidates against. See the
-    // KNOWN LIMITATION test directly below for why this fixture's *real*
-    // hint (from actually running detection against it) is not, in fact,
-    // trustworthy -- the honest, load-bearing finding of this round.
+    // when it has a trustworthy hint to check candidates against. (The test
+    // directly below shows detection itself now measures text on such a
+    // band by page colours, so it no longer hands the fix a wrong hint.)
     const src = await PDFDocument.create();
     const page = src.addPage([400, 600]);
     page.drawRectangle({ x: 90, y: 450, width: 310, height: 35, color: rgb(0.1, 0.1, 0.1) });
@@ -172,29 +171,14 @@ describe('verifyContrastInRegion', () => {
     expect(result!.ratio).toBeGreaterThan(15); // found true white at tier 2+, not the band
   });
 
-  it('KNOWN LIMITATION: the same wide band also fools detection, so its real hint cannot rescue it either -- widening the search alone does not fix this class of failure', async () => {
-    // The load-bearing finding from this round: a band wide/tall enough
-    // to swallow tiers 0-1 is, for the same reason as the narrower static
-    // fill documented above, ALSO wide enough to swallow detection's own
-    // tier-0-only strip -- confirmed here by running the real pipeline and
-    // getting contrastData.background === the band's own color, not white.
-    // Widening fix-time's search doesn't help when the hint it's handed is
-    // itself already wrong: the hint-based tie-break correctly prefers
-    // whichever flat candidate matches the (wrong) hint, which is the band
-    // itself, at any tier.
-    //
-    // This matters beyond just this fixture: it means the "recurring wide
-    // page-template element" hypothesis -- offered as the likely
-    // explanation for the live document's continued failures after the
-    // narrower hint fix shipped -- does NOT actually predict those
-    // failures resolving here either, once checked rigorously (both this
-    // fixture and the earlier static-fill one collapse into the same
-    // detection-is-equally-fooled limitation the moment a *static* element
-    // is involved). The real mechanism behind those live failures remains
-    // unconfirmed; this widened search is left in as a genuine, tested
-    // improvement for cases where the hint IS trustworthy and reaches
-    // beyond tier 1 (see the test above), not as a claimed fix for the
-    // specific live document.
+  it('a wide band no longer fools detection: text on a solid fill is measured by page colours', async () => {
+    // This fixture once documented a known limitation: a band wide and tall
+    // enough to swallow the pixel sampler's search was read as the
+    // background around a grey "ink", so detection reported a failure that
+    // no fix could clear. Detection now measures text on a solid fill by
+    // the page's own colours (the text's fill colour against the fill
+    // under it), and a complete reading that passes stands. Mid grey on
+    // near-black is about 6:1, a pass, so nothing is reported.
     const src = await PDFDocument.create();
     const page = src.addPage([400, 600]);
     page.drawRectangle({ x: 90, y: 450, width: 310, height: 35, color: rgb(0.1, 0.1, 0.1) });
@@ -202,13 +186,7 @@ describe('verifyContrastInRegion', () => {
     const buffer = Buffer.from(await src.save());
 
     const report = await pdfAuditService.runAuditFromBuffer(buffer, 'known-limitation-wide-band', 'test.pdf', 'custom', ['contrast']);
-    const issue = report.issues.find(i => i.code === 'COLOR-CONTRAST')!;
-    expect(issue.contrastData!.background).not.toBe('#ffffff'); // detection itself was fooled by the band
-
-    const result = await verifyContrastInRegion(buffer, 1, issue.boundingBox!, 4.5, issue.contrastData!.background);
-
-    expect(result).toBeTruthy();
-    expect(result!.passes).toBe(false); // the fix (if attempted) would still fail here -- a known, accepted gap
+    expect(report.issues.filter(i => i.code === 'COLOR-CONTRAST')).toEqual([]);
   });
 
   it('without a background hint, a same-band flat-but-wrong surface (the fill itself) can still win', async () => {
