@@ -477,6 +477,48 @@ describe('stripNestedMarkedContent -- displayed text that looks like marked-cont
   });
 });
 
+describe('extractMcidText -- a comment between a text operand and its operator (PDF32000-1:2008 7.2)', () => {
+  /**
+   * Codex finding on PR #1086: whitespace AND a `%`-to-EOL comment both
+   * count as a token separator, so a conforming stream can legally place
+   * a comment between a string/hex-string/TJ-array operand and the
+   * operator that shows it. A bare `\s*` can't consume the comment text,
+   * so the whole match failed and extractMcidText returned no text at
+   * all. I reproduced the leaf being removed and rootEmptied becoming
+   * true for an inline MCID shaped like this.
+   */
+  it('still extracts text when a comment separates the literal-string operand from Tj', () => {
+    const content = '/P <</MCID 0>> BDC\n(Real text) % producer comment\n Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('Real text');
+  });
+
+  it('still extracts text when a comment separates the hex-string operand from Tj', () => {
+    const content = '/P <</MCID 0>> BDC\n<41> % comment\n Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('A');
+  });
+
+  it('still extracts text when a comment separates a TJ array from its operator', () => {
+    const content = '/P <</MCID 0>> BDC\n[(Real text)] % comment\n TJ\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('Real text');
+  });
+});
+
+describe('mcidHasImageOrVectorContent -- the sh shading-paint operator (PDF32000-1:2008 8.7.4.3)', () => {
+  /**
+   * Codex finding on PR #1086: `sh` paints a shading pattern directly --
+   * real, visible drawn content, same as a fill/stroke -- but was missing
+   * from IMAGE_OR_VECTOR_OPERATOR_RE. An MCID whose only content was a
+   * shading-paint invocation (no Do, no fill/stroke path) read as having
+   * no image/vector content at all, and (having no text either) got
+   * removed by sweepEmptyStructuralLeaves.
+   */
+  it('recognizes a bare shading-paint invocation as drawable content', () => {
+    const content = '/P <</MCID 0>> BDC\n/Sh0 sh\nEMC\n';
+    expect(mcidHasImageOrVectorContent(content, 0)).toBe(true);
+    expect(mcidHasDrawableContent(content, 0)).toBe(true);
+  });
+});
+
 describe('extractMcidText -- the "\\"" text-show operator (PDF32000-1:2008 9.4.3, Table 109)', () => {
   /**
    * Codex finding on PR #1086: `"` takes THREE operands (`aw ac string "`,

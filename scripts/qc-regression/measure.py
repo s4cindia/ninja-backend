@@ -282,7 +282,7 @@ class PageScan:
                 state, m = self._state(stack)
                 if m is not None:
                     self.mcid[m]["image"] += 1
-            elif o in ("f", "F", "f*", "B", "B*", "b", "b*", "S", "s"):
+            elif o in ("f", "F", "f*", "B", "B*", "b", "b*", "S", "s", "sh"):
                 state, m = self._state(stack)
                 if m is not None:
                     self.mcid[m]["vector"] += 1

@@ -286,8 +286,14 @@ export function findMcidContentSpan(content: string, mcid: number): { start: num
 // Same operator set measure.py's own PageScan._scan uses to classify a
 // Figure's content (scripts/qc-regression/measure.py) -- kept in sync
 // deliberately, so the production invariant below and the corpus's own
-// figures_content_empty metric agree on what "has content" means.
-const IMAGE_OR_VECTOR_OPERATOR_RE = /\b(Do|BI|f\*?|F|B\*?|b\*?|S|s)\b/;
+// figures_content_empty metric agree on what "has content" means. `sh`
+// (PDF32000-1:2008 8.7.4.3) paints a shading pattern directly -- real,
+// visible drawn content, same as a fill/stroke -- but was missing from
+// both this regex and measure.py's own tuple (now added to both). An
+// MCID whose only content was a shading-paint invocation (no Do, no
+// fill/stroke path) read as having no image/vector content at all and
+// got removed (Codex review, PR #1086).
+const IMAGE_OR_VECTOR_OPERATOR_RE = /\b(Do|BI|f\*?|F|B\*?|b\*?|S|s|sh)\b/;
 // A single string-show operand, either form PDF32000 §7.3.4/7.3.4.3 allows:
 // a literal string "(...)" or a hex string "<...>" -- pdf-lib (confirmed
 // live, 2026-11-25) emits the hex form for ordinary Latin text, not just
@@ -347,8 +353,23 @@ const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 // hang a worker. Confirmed real (claude-review, PR #1086), fixed by making
 // every `(`/`<` always resolve through the atomic alternative, never the
 // fallback, removing the ambiguity outright.
-const TEXT_SHOW_RE =
-  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\(<])*)\]\s*TJ/gs;
+const TEXT_SHOW_RE_BASE =
+  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\(<])*)\]\s*TJ/;
+//
+// Every `\s*` right before an operator above (not the `\s` INSIDE the hex-
+// string character classes, which this replace leaves untouched -- it only
+// matches the literal 3-character run `\s*`) is widened from "whitespace
+// only" to "whitespace or a comment": PDF32000-1:2008 7.2 treats both as a
+// token separator, so a conforming stream can legally place a comment
+// between a string operand and the operator that shows it, e.g.
+// `(Real text) % producer comment\n Tj`. A bare `\s*` can't consume the
+// comment text, so the whole match fails at that position and
+// extractMcidText returns no text at all for it. Confirmed real and
+// destructive (Codex review, PR #1086): reproduced with an inline MCID,
+// including the leaf being removed and rootEmptied becoming true. Built by
+// substituting into TEXT_SHOW_RE_BASE's own already-correct source, not by
+// hand-re-escaping the whole dense pattern a second time.
+const TEXT_SHOW_RE = new RegExp(TEXT_SHOW_RE_BASE.source.replace(/\\s\*/g, '(?:\\s|%[^\\r\\n]*)*'), 'gs');
 
 /** Decodes a PDF literal string's own backslash escapes (PDF32000-1:2008
  *  7.3.4.2, Table 3) to the actual character/byte each one represents --
