@@ -679,6 +679,50 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect(getK(doc, rootRef)).toEqual([leafRef]);
   });
 
+  /**
+   * Codex finding on PR #1086: when a node's own /K is a SINGLE indirect
+   * reference rather than an array, kEntries used to resolve it first and
+   * wrap the resolved DICT, not the original ref -- silently dropping its
+   * ref-ness. classifyEntries's own 'child' case trusts whatever identity
+   * it's handed as already correct, true for an array's own elements but
+   * not here. A descendant being unwrapped later then triggers this
+   * node's own ensureSelfRef, which (seeing a bare dict, not a ref)
+   * registers a SECOND, different ref for the same object -- while
+   * whatever ELSE still points at the ORIGINAL ref (here, the grandparent's
+   * own /K entry) keeps pointing at it, now orphaned from the live tree.
+   */
+  it('preserves a child\'s own ref identity when its parent\'s /K is a single indirect reference, not an array', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/Span <</MCID 0>> BDC EMC\n/P <</MCID 1>> BDC (Real)Tj EMC\n');
+    const itemRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(1) }));
+    // wrapperRef carries BOTH its own (empty) MCID 0 AND a real struct
+    // child (itemRef) -- the shape that gets unwrapped, splicing itemRef
+    // into list's own /K and triggering list's own rebuildK/ensureSelfRef.
+    const wrapperRef = doc.context.register(doc.context.obj({
+      S: PDFName.of('Span'),
+      Pg: page1Ref,
+      K: doc.context.obj([PDFNumber.of(0), itemRef]),
+    }));
+    const listRef = doc.context.register(doc.context.obj({ S: PDFName.of('L'), K: doc.context.obj([wrapperRef]) }));
+    // sectRef's own /K is a BARE ref to listRef, not wrapped in an array --
+    // the exact shape this fix is for.
+    const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: listRef }));
+    registerStructTree(doc, [sectRef], new Map([[0, [wrapperRef]], [1, [itemRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toEqual([{ role: 'Span', page: 1, mcids: [0], action: 'unwrapped' }]);
+    // sectRef's own /K is untouched -- still the SAME listRef, never
+    // replaced by a bare dict or a second, newly-registered ref.
+    const sectDict = doc.context.lookup(sectRef) as PDFDict;
+    expect(sectDict.get(PDFName.of('K'))).toEqual(listRef);
+    // itemRef's own /P points at listRef's REAL identity (set when list's
+    // own /K was rebuilt to splice itemRef in place of the unwrapped
+    // wrapper), not some other ref registered for the same dict.
+    const itemDict = doc.context.lookup(itemRef) as PDFDict;
+    expect(itemDict.get(PDFName.of('P'))).toEqual(listRef);
+  });
+
   it('does not surface rootEmptied when at least one top-level struct element survives', async () => {
     const { doc, page1Ref } = await buildDoc();
     writePageContent(doc, 1, '/P <</MCID 0>> BDC (Real)Tj EMC\n');

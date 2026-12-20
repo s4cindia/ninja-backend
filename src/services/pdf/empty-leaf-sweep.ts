@@ -250,7 +250,22 @@ function processNode(
 
   const kRaw = node.get(PDFName.of('K'));
   const kResolved = lookup(doc, kRaw);
-  const kEntries = kResolved instanceof PDFArray ? kResolved.asArray() : kResolved !== undefined ? [kResolved] : [];
+  // Falls back to `[kRaw]`, not `[kResolved]`, when /K isn't an array:
+  // kResolved is only needed here to tell whether /K IS an array (which
+  // might itself be reached through a ref) -- for a single INDIRECT
+  // reference /K (not wrapped in an array), kResolved is already the
+  // resolved TARGET dict, and wrapping that instead of the original ref
+  // silently drops its ref-ness. classifyEntries's own 'child' case
+  // below trusts whatever identity it's handed as already correct ("the
+  // ref itself when this child is indirect") -- true for an array's own
+  // elements (.asArray() returns them unresolved), but was false here.
+  // Downstream, an unwrap can then call ensureSelfRef on a child whose
+  // nodeId is now a bare dict instead of its real ref, registering a
+  // SECOND, different ref for the same object while the ParentTree's own
+  // Nums slot still holds the first -- confirmed real (Codex review, PR
+  // #1086): reproduced a surviving element's ref changing after save,
+  // while its ParentTree leaf still pointed at the original one.
+  const kEntries = kResolved instanceof PDFArray ? kResolved.asArray() : kRaw !== undefined ? [kRaw] : [];
   const classified = classifyEntries(doc, kEntries, effectivePage, pageByRef);
 
   // Recurse into struct children first (post-order), tracking each entry's replacement.
@@ -320,7 +335,13 @@ function processNode(
     ownMcidEntries.some((e) => {
       if (!contentCache.has(e.page)) contentCache.set(e.page, decodePageContent(doc, e.page));
       const content = contentCache.get(e.page) ?? null;
-      if (content === null) return false;
+      // A page whose content stream couldn't be decoded at all is exactly
+      // the kind of shape this module can't classify -- treating that as
+      // proof of emptiness (a prior version of this check did) is the
+      // reverse of the conservative default used everywhere else here
+      // (/Stm, named-property BDC, an unrecognized /K shape): "unknown"
+      // must keep, never remove. Confirmed real (claude-review, PR #1086).
+      if (content === null) return true;
       if (mcidHasDrawableContent(content, e.mcid)) return true;
       // Can't tell a genuinely empty MCID from one whose real content lives
       // behind a named-property-list BDC this reader can't resolve at all
@@ -480,7 +501,11 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
 
   const rootKRaw = structRoot.get(PDFName.of('K'));
   const rootKResolved = lookup(doc, rootKRaw);
-  const rootEntries = rootKResolved instanceof PDFArray ? rootKResolved.asArray() : rootKResolved !== undefined ? [rootKResolved] : [];
+  // Falls back to `[rootKRaw]`, not `[rootKResolved]`, for the same reason
+  // kEntries does inside processNode above: a single INDIRECT top-level
+  // child (not wrapped in an array) must stay a ref here, not get
+  // silently replaced by its resolved dict (Codex review, PR #1086).
+  const rootEntries = rootKResolved instanceof PDFArray ? rootKResolved.asArray() : rootKRaw !== undefined ? [rootKRaw] : [];
 
   const newRootEntries: unknown[] = [];
   for (const entry of rootEntries) {
