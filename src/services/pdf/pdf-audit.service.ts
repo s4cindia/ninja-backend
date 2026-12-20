@@ -43,6 +43,7 @@ import { pdfTableInParagraphValidator } from './validators/pdf-table-in-paragrap
 import { pdfHeadingInParagraphValidator } from './validators/pdf-heading-in-paragraph.validator';
 import { pdfHeadingPlanPlausibilityValidator } from './validators/pdf-heading-plan-plausibility.validator';
 import { peekHeadingPlan } from './heading-plan-store';
+import { loadFigureAltContext, type FigureAltContext } from './figure-image-classification-store';
 import type { HeadingPlan } from './heading-plan';
 import { pdfDuplicateFigureTilesValidator } from './validators/pdf-duplicate-figure-tiles.validator';
 import { pdfHyphenatedLineBreakValidator } from './validators/pdf-hyphenated-line-break.validator';
@@ -339,7 +340,12 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // to look one up with (keeps every existing call site unaffected):
     // pdfHeadingPlanPlausibilityValidator treats a missing plan as "nothing
     // to compare against", same as no outline at all.
-    headingPlan?: HeadingPlan | null
+    headingPlan?: HeadingPlan | null,
+    // The job's stored figure classifications and long descriptions
+    // (loadFigureAltContext), so the alt-text audit can judge a complex
+    // figure's alt length without an AI call. Undefined without a jobId:
+    // the normal length rule applies.
+    figureAltContext?: FigureAltContext
   ): Promise<PdfValidationResult> {
     logger.info(`[PdfAudit] Running validators...`);
 
@@ -841,7 +847,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             // re-audit. Only the 4th arg (draftSuggestionsForMissingAltText)
             // is gated: see pdf-alttext.validator.ts's own doc comment on
             // validate() for the CodeRabbit finding this fixes.
-            const altTextResult = await pdfAltTextValidator.validate(parsedPdf, true, onAltTextImageProgress, !altTextDetectOnly);
+            const altTextResult = await pdfAltTextValidator.validate(parsedPdf, true, onAltTextImageProgress, !altTextDetectOnly, figureAltContext);
             result.altTextIssues.push(...altTextResult.issues);
             result.issues.push(...altTextResult.issues);
             logger.info(`[PdfAudit] PdfAltTextValidator found ${altTextResult.issues.length} issues`);
@@ -2094,7 +2100,9 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // header comment. peekHeadingPlan already catches internally and
         // never rejects, so no .catch() needed here.
         const headingPlan = await peekHeadingPlan(jobId);
-        const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress, altTextDetectOnly, headingPlan);
+        // Database reads only, never throws (empty on any failure).
+        const figureAltContext = await loadFigureAltContext(jobId);
+        const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress, altTextDetectOnly, headingPlan, figureAltContext);
         logger.info(`[PdfAudit] Validation complete`);
 
         // Generate report

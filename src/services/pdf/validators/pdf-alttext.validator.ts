@@ -16,6 +16,8 @@ import { geminiService } from '../../ai/gemini.service';
 import { GeminiBlockedResponseError } from '../../ai/gemini-errors';
 import { logger } from '../../../lib/logger';
 import { pdfConfig } from '../../../config/pdf.config';
+import { DIAGRAM_OR_CHART_TYPES, DIAGRAM_OR_CHART_ALT_MAX } from '../image-type-classifier';
+import { EMPTY_FIGURE_ALT_CONTEXT, type FigureAltContext } from '../figure-image-classification-store';
 
 // Gemini-side schema (forces valid JSON matching this shape — no markdown
 // fences, no preamble, no truncated-before-closing-brace responses) plus a
@@ -156,6 +158,14 @@ class PDFAltTextValidator {
   private readonly MIN_ALT_TEXT_LENGTH = 3;
   private readonly MAX_ALT_TEXT_LENGTH = 150;
   private readonly RECOMMENDED_MAX_LENGTH = 125;
+  /**
+   * An alt that is a Ninja long description (an operator's long description,
+   * which /Alt then holds verbatim, or the AI-drafted extended alt): /Alt is
+   * read as one unbroken string, with no headings, lists or way to skip, so
+   * past about 1000 characters (some 150-200 words, most of a minute of
+   * speech) the detail belongs in the document text instead.
+   */
+  private readonly LONG_DESCRIPTION_ALT_MAX = 1000;
 
   /**
    * Validate PDF alt text from file path
@@ -211,7 +221,12 @@ class PDFAltTextValidator {
     // verify, so nothing is lost by skipping that call). Quality
     // verification for images that DO have alt text always runs as long
     // as the outer useAI is true, regardless of this flag.
-    draftSuggestionsForMissingAltText: boolean = true
+    draftSuggestionsForMissingAltText: boolean = true,
+    // What Ninja already knows about the job's figures (stored image-type
+    // classifications, long descriptions), read from the database by the
+    // caller. The audit makes no AI call of its own to classify a figure:
+    // with nothing stored, the normal length rule applies.
+    figureAltContext: FigureAltContext = EMPTY_FIGURE_ALT_CONTEXT
   ): Promise<AltTextValidationResult> {
     this.issueCounter = 0;
     const issues: AuditIssue[] = [];
@@ -334,7 +349,7 @@ class PDFAltTextValidator {
         const i = nextIndex++;
         if (i >= allImages.length) return;
         const { image, pageSize, groupImageIds, groupImages, pageImageOrdinal } = allImages[i];
-        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds, draftSuggestionsForMissingAltText, pageImageOrdinal, groupImages);
+        resultsByIndex[i] = await this.validateImage(image, useAI, pageSize, groupImageIds, draftSuggestionsForMissingAltText, pageImageOrdinal, groupImages, figureAltContext);
         // +groupImageIds.length, not +1 -- a merged shared-Figure entry is
         // one work unit but covers several real images, and totalImages
         // above is the real per-image count (documentImages.totalImages),
@@ -409,7 +424,8 @@ class PDFAltTextValidator {
     groupImageIds: string[] = [image.id],
     draftSuggestionsForMissingAltText: boolean = true,
     pageImageOrdinal: number = image.index + 1,
-    groupImages: ImageInfo[] = [image]
+    groupImages: ImageInfo[] = [image],
+    figureAltContext: FigureAltContext = EMPTY_FIGURE_ALT_CONTEXT
   ): Promise<AuditIssue[]> {
     const issues: AuditIssue[] = [];
 
@@ -557,7 +573,7 @@ class PDFAltTextValidator {
     // !writeTargetUnresolved -- an AI-drafted replacement would only be
     // discarded below in favor of WRITE_TARGET_UNRESOLVED_NOTE anyway, so
     // skip the call rather than spend it for nothing.
-    const quality = await this.assessAltTextQuality(image, useAI && !isShared && !image.writeTargetUnresolved);
+    const quality = await this.assessAltTextQuality(image, useAI && !isShared && !image.writeTargetUnresolved, figureAltContext);
 
     // See WRITE_TARGET_UNRESOLVED_NOTE's own comment: applies to every code
     // below, not just the no-alt-text case above, since all of them write
@@ -664,7 +680,8 @@ class PDFAltTextValidator {
    */
   private async assessAltTextQuality(
     image: ImageInfo,
-    useAI: boolean
+    useAI: boolean,
+    figureAltContext: FigureAltContext = EMPTY_FIGURE_ALT_CONTEXT
   ): Promise<AltTextQualityAssessment> {
     const altText = image.altText || '';
     const altTextLower = altText.toLowerCase().trim();
@@ -680,13 +697,17 @@ class PDFAltTextValidator {
       altTextLower.startsWith(prefix)
     );
 
-    // Check length appropriateness
+    // Check length appropriateness. Simple images keep the 150-character
+    // guideline; a complex figure's alt may run longer (altLengthAllowance).
+    const allowance = this.altLengthAllowance(image, altText, figureAltContext);
     const isAppropriateLength =
       altText.length >= this.MIN_ALT_TEXT_LENGTH &&
-      altText.length <= this.MAX_ALT_TEXT_LENGTH;
+      altText.length <= (allowance?.max ?? this.MAX_ALT_TEXT_LENGTH);
 
     if (altText.length < this.MIN_ALT_TEXT_LENGTH) {
       issues.push('too short');
+    } else if (allowance) {
+      if (altText.length > allowance.max) issues.push(allowance.overMessage);
     } else if (altText.length > this.MAX_ALT_TEXT_LENGTH) {
       issues.push('too long (over 150 characters)');
     } else if (altText.length > this.RECOMMENDED_MAX_LENGTH) {
@@ -990,6 +1011,38 @@ Respond with ONLY the alt text, no additional explanation.`;
    * @param quality - Quality assessment
    * @returns Improvement suggestion
    */
+  /**
+   * The longer alt a complex figure may carry, or null for the normal
+   * 150-character rule. From what Ninja stored, never a new AI call:
+   * - the alt is one of the job's Ninja long descriptions: up to
+   *   LONG_DESCRIPTION_ALT_MAX;
+   * - the figure is a multi-panel group, or drafting classified it as a
+   *   diagram or chart: up to DIAGRAM_OR_CHART_ALT_MAX (300), the length
+   *   Ninja's own drafting allows such a figure for a structural
+   *   description (axes, regions, flow, grid); more than that belongs in a
+   *   long description.
+   */
+  private altLengthAllowance(
+    image: ImageInfo,
+    altText: string,
+    context: FigureAltContext
+  ): { max: number; overMessage: string } | null {
+    if (context.longDescriptions.has(altText.trim())) {
+      return {
+        max: this.LONG_DESCRIPTION_ALT_MAX,
+        overMessage: `too long even for a long description (over ${this.LONG_DESCRIPTION_ALT_MAX} characters)`,
+      };
+    }
+    const storedType = context.typeByImageId.get(image.id);
+    if (image.multiPanelGroup || (storedType && DIAGRAM_OR_CHART_TYPES.has(storedType))) {
+      return {
+        max: DIAGRAM_OR_CHART_ALT_MAX,
+        overMessage: `too long for a diagram, chart or multi-panel figure (over ${DIAGRAM_OR_CHART_ALT_MAX} characters)`,
+      };
+    }
+    return null;
+  }
+
   private getQualityImprovementSuggestion(quality: AltTextQualityAssessment): string {
     const suggestions: string[] = [];
 
@@ -998,6 +1051,10 @@ Respond with ONLY the alt text, no additional explanation.`;
     }
     if (quality.issues.includes('too long (over 150 characters)')) {
       suggestions.push('Shorten the alt text to under 150 characters');
+    } else if (quality.issues.some((i) => i.startsWith('too long for a diagram'))) {
+      suggestions.push(`Keep the alt text under ${DIAGRAM_OR_CHART_ALT_MAX} characters and move the remaining detail into a long description`);
+    } else if (quality.issues.some((i) => i.startsWith('too long even for a long description'))) {
+      suggestions.push('Move the detail into the document text (a caption or a paragraph after the figure) and keep a shorter description');
     } else if (quality.issues.includes('longer than recommended (over 125 characters)')) {
       suggestions.push('Consider shortening the alt text to under 125 characters');
     }
