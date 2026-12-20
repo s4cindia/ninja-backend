@@ -487,13 +487,19 @@ function collapseEscapes(s: string): string {
  *  byte, matching decodePageContent's own latin1 round-trip, not a real
  *  PDFDocEncoding/UTF-16BE decoder; good enough for a whitespace/pattern
  *  check on the result, which is this module's only use for it). An odd
- *  number of hex digits (a malformed string) drops the final unpaired one
- *  rather than throwing. */
+ *  number of hex digits is not malformed -- PDF32000-1:2008 7.3.4.3
+ *  requires the missing final digit to be assumed 0, i.e. "<4>" is the
+ *  single byte 0x40, not nothing. Confirmed real and destructive (Codex
+ *  review, PR #1086): the previous version silently dropped the unpaired
+ *  trailing digit instead of padding it, so a leaf whose only text was an
+ *  odd-length hex string read as empty and got removed along with its
+ *  ParentTree slot. */
 function decodeHexString(hex: string): string {
   const digits = hex.replace(/\s+/g, '');
   let out = '';
-  for (let i = 0; i + 1 < digits.length; i += 2) {
-    out += String.fromCharCode(parseInt(digits.slice(i, i + 2), 16));
+  for (let i = 0; i < digits.length; i += 2) {
+    const pair = i + 1 < digits.length ? digits.slice(i, i + 2) : digits[i] + '0';
+    out += String.fromCharCode(parseInt(pair, 16));
   }
   return out;
 }

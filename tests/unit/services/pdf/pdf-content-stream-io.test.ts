@@ -505,6 +505,26 @@ describe('extractMcidText -- a comment between a text operand and its operator (
   });
 });
 
+describe('extractMcidText -- an odd-length hex string operand (PDF32000-1:2008 7.3.4.3)', () => {
+  /**
+   * Codex finding on PR #1086: a missing final hex digit is defined by the
+   * spec as an implicit trailing 0, not a malformed/empty operand -- "<4>"
+   * is the single byte 0x40, not nothing. The decoder used to pair digits
+   * two at a time and silently drop an unpaired trailing one, so a leaf
+   * whose only text was an odd-length hex string read as empty. I
+   * reproduced the leaf being removed and rootEmptied becoming true.
+   */
+  it('pads a single trailing hex digit with an implicit 0 rather than dropping it', () => {
+    const content = '/P <</MCID 0>> BDC\n<4> Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('@');
+  });
+
+  it('still decodes the preceding full byte pairs when the final digit is unpaired', () => {
+    const content = '/P <</MCID 0>> BDC\n<41424> Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('AB@');
+  });
+});
+
 describe('mcidHasImageOrVectorContent -- the sh shading-paint operator (PDF32000-1:2008 8.7.4.3)', () => {
   /**
    * Codex finding on PR #1086: `sh` paints a shading pattern directly --
