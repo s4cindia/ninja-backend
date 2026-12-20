@@ -410,6 +410,73 @@ describe('mcidHasImageOrVectorContent -- text is not an operator', () => {
   });
 });
 
+describe('extractMcidText -- visible escaped punctuation (PDF32000-1:2008 7.3.4.2, Table 3)', () => {
+  /**
+   * Codex finding on PR #1086: collapseEscapes used to replace EVERY
+   * backslash escape with a generic space, including `\(`, `\)`, and `\\`,
+   * which decode to visible, non-whitespace characters. A paragraph whose
+   * only text-show is an escaped punctuation character (e.g. `(\() Tj`,
+   * displaying a single open-paren) read as whitespace-only and got
+   * removed by sweepEmptyStructuralLeaves. Confirmed real and destructive
+   * via a direct repro.
+   */
+  it('still reads an escaped open-paren as real, non-whitespace content', () => {
+    const content = '/P <</MCID 0>> BDC\n(\\() Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('(');
+    expect(mcidHasDrawableContent(content, 0)).toBe(true);
+  });
+
+  it('still reads an escaped close-paren and backslash as real content', () => {
+    const content = '/P <</MCID 0>> BDC\n(\\)\\\\) Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe(')\\');
+  });
+
+  it('decodes a whitespace escape to real whitespace, not a generic placeholder', () => {
+    const content = '/P <</MCID 0>> BDC\n(a\\nb) Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('a\nb');
+  });
+
+  it('decodes an octal escape to the byte it represents', () => {
+    const content = '/P <</MCID 0>> BDC\n(\\101) Tj\nEMC\n'; // octal 101 = 'A'
+    expect(extractMcidText(content, 0)).toBe('A');
+  });
+
+  it('still reads a string with ONLY whitespace escapes as whitespace-only (no regression)', () => {
+    const content = '/P <</MCID 0>> BDC\n(\\n\\t\\r) Tj\nEMC\n';
+    expect(mcidHasDrawableContent(content, 0)).toBe(false);
+  });
+});
+
+describe('stripNestedMarkedContent -- displayed text that looks like marked-content syntax', () => {
+  /**
+   * Codex finding on PR #1086: stripNestedMarkedContent's own BDC/BMC/EMC
+   * scans didn't skip over literal strings or comments, so a string
+   * operand whose TEXT happens to read like a tag (e.g. the word "BMC"
+   * inside a sentence) was misread as a real nested Artifact BDC/BMC and
+   * had its surrounding real text wrongly excluded. I reproduced
+   * `extractMcidText` returning empty for a paragraph literally reading
+   * "/Artifact BMC" aloud.
+   */
+  it('does not mistake a literal string containing marked-content syntax for a real nested tag', () => {
+    const content = '/P <</MCID 0>> BDC\n(/Artifact BMC) Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toContain('/Artifact BMC');
+    expect(mcidHasDrawableContent(content, 0)).toBe(true);
+  });
+
+  it('does not mistake "EMC" inside a comment for a real close, or exclude content after it', () => {
+    const content = '/P <</MCID 0>> BDC\n% mentions EMC in a comment\n(Real text) Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toContain('Real text');
+  });
+
+  it('still correctly excludes a REAL nested Artifact BDC, unaffected by the string/comment skip', () => {
+    const content = '/P <</MCID 0>> BDC\n(Kept) Tj\n/Artifact <</Type /Artifact>> BDC\n(Dropped) Tj\nEMC\n(After) Tj\nEMC\n';
+    const text = extractMcidText(content, 0);
+    expect(text).toContain('Kept');
+    expect(text).toContain('After');
+    expect(text).not.toContain('Dropped');
+  });
+});
+
 describe('extractMcidText -- the "\\"" text-show operator (PDF32000-1:2008 9.4.3, Table 109)', () => {
   /**
    * Codex finding on PR #1086: `"` takes THREE operands (`aw ac string "`,

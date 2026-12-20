@@ -350,14 +350,43 @@ const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 const TEXT_SHOW_RE =
   /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\(<])*)\]\s*TJ/gs;
 
-/** Decodes a PDF literal string's own backslash escapes just enough to
- *  tell whether it's whitespace-only -- \\n/\\t/\\r/\\( etc. all collapse
- *  to a single non-informative char here, which is all isWhitespaceOnly
- *  below needs; this is NOT a general PDF string→Unicode decoder. `s`
- *  (dotAll) for the same raw-CR/LF line-continuation reason as
- *  STRING_OPERAND_RE/TEXT_SHOW_RE above. */
+/** Decodes a PDF literal string's own backslash escapes (PDF32000-1:2008
+ *  7.3.4.2, Table 3) to the actual character/byte each one represents --
+ *  `\(`, `\)`, `\\` to themselves, `\n`/`\r`/`\t`/`\b`/`\f` to their real
+ *  control codes, `\ddd` (1-3 octal digits) to that byte, a backslash
+ *  immediately followed by a raw CR and/or LF (line-continuation) to
+ *  nothing, and any other escaped character to itself (the backslash is
+ *  simply dropped, same as a real PDF reader). Not a general PDF
+ *  string->Unicode decoder (this module treats strings as Latin1-ish,
+ *  same convention as decodeHexString's own byte-per-char round-trip),
+ *  but every escape is decoded to its real value, not a generic
+ *  placeholder -- a PRIOR version of this function collapsed every
+ *  escape to a single space, which made a string consisting entirely of
+ *  visible escaped punctuation (e.g. `\(`, displaying one open-paren)
+ *  read as whitespace-only. Confirmed real and destructive via
+ *  sweepEmptyStructuralLeaves, which removed a leaf whose only text-show
+ *  used exactly this escape (Codex review, PR #1086). */
 function collapseEscapes(s: string): string {
-  return s.replace(/\\(.)/gs, ' ');
+  return s.replace(/\\(\r\n|\r|\n|[0-7]{1,3}|.)/g, (_m, esc: string) => {
+    switch (esc) {
+      case '\r\n':
+      case '\r':
+      case '\n':
+        return '';
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      case 'b':
+        return '\b';
+      case 'f':
+        return '\f';
+      default:
+        return /^[0-7]{1,3}$/.test(esc) ? String.fromCharCode(parseInt(esc, 8) & 0xff) : esc;
+    }
+  });
 }
 
 /** Hex string "<41 42>" -> "AB" (strips whitespace the spec allows between
@@ -440,11 +469,84 @@ const TAG_BDC_BMC_RE = /\/([^\s/<>()[\]]+)\s*(?:<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*
  * nearest real MCID underneath) -- this now matches it exactly instead of
  * excluding every nested tag on sight.
  */
+/** Every literal-string (`(...)`), hex-string (`<...>`), and comment
+ *  (`%`-to-EOL) span in `body` -- displayed TEXT or a comment, never a
+ *  real operator -- so a BDC/BMC/EMC-shaped run of characters occurring
+ *  inside one (e.g. displayed text literally reading "/Artifact BMC") can
+ *  be told apart from a real operator by stripNestedMarkedContent below.
+ *  Same manual-scan discipline as findMcidContentSpan/blankStringOperands
+ *  above: balanced parens with backslash-escape awareness, `<<` passed
+ *  through untouched (a dict open, not a hex string -- treating its
+ *  second `<` as its own hex-string open, the way a naive port of
+ *  findMcidContentSpan's own `<` check would, walks to the wrong `>` and
+ *  corrupts everything after), `%` to end of line. Confirmed real and
+ *  destructive for the literal-string case: `(/Artifact BMC) Tj` --
+ *  ordinary displayed text, not an operator -- was misread as a real
+ *  nested Artifact BMC, which then had its surrounding real text wrongly
+ *  excluded (Codex review, PR #1086). */
+function nonOperatorSpans(body: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === '(') {
+      const start = i;
+      let depth = 1;
+      i++;
+      while (i < body.length && depth > 0) {
+        const d = body[i];
+        if (d === '\\') { i += 2; continue; }
+        if (d === '(') depth++;
+        else if (d === ')') depth--;
+        i++;
+      }
+      spans.push([start, i]);
+      continue;
+    }
+    if (c === '<' && body[i + 1] !== '<') {
+      const start = i;
+      const end = body.indexOf('>', i + 1);
+      i = end < 0 ? body.length : end + 1;
+      spans.push([start, i]);
+      continue;
+    }
+    if (c === '<') {
+      i += 2; // dict open `<<` -- not a span, just pass both chars
+      continue;
+    }
+    if (c === '%') {
+      const start = i;
+      while (i < body.length && body[i] !== '\n' && body[i] !== '\r') i++;
+      spans.push([start, i]);
+      continue;
+    }
+    i++;
+  }
+  return spans;
+}
+
+/** Stateful monotonic lookup into `spans` (as produced by
+ *  nonOperatorSpans) -- correct only when called with non-decreasing
+ *  `pos` across calls, true for both scans in stripNestedMarkedContent
+ *  below (a global regex's own lastIndex only moves forward). O(matches +
+ *  spans) total, not O(matches * spans). */
+function makeSpanSkipper(spans: Array<[number, number]>): (pos: number) => boolean {
+  let idx = 0;
+  return (pos: number): boolean => {
+    while (idx < spans.length && spans[idx][1] <= pos) idx++;
+    return idx < spans.length && pos >= spans[idx][0] && pos < spans[idx][1];
+  };
+}
+
 function stripNestedMarkedContent(body: string): string {
+  const spans = nonOperatorSpans(body);
+
   const tagRe = new RegExp(TAG_BDC_BMC_RE.source, TAG_BDC_BMC_RE.flags);
   const classifyByEnd = new Map<number, 'artifact' | 'mcid' | 'other'>();
+  const tagSkip = makeSpanSkipper(spans);
   let tm: RegExpExecArray | null;
   while ((tm = tagRe.exec(body)) !== null) {
+    if (tagSkip(tm.index)) continue;
     const isArtifact = tm[1] === 'Artifact';
     const isMcid = !isArtifact && tm[3] === 'BDC' && tm[2] !== undefined && MCID_ATTR_RE.test(tm[2]);
     classifyByEnd.set(tm.index + tm[0].length, isArtifact ? 'artifact' : isMcid ? 'mcid' : 'other');
@@ -456,8 +558,10 @@ function stripNestedMarkedContent(body: string): string {
   const stack: Array<'artifact' | 'mcid' | 'other'> = [];
   let artifactDepth = 0;
   let mcidDepth = 0;
+  const opSkip = makeSpanSkipper(spans);
   let m: RegExpExecArray | null;
   while ((m = re.exec(body)) !== null) {
+    if (opSkip(m.index)) continue;
     if (m[1] === 'EMC') {
       const popped = stack.pop();
       // Only an EMC that actually CHANGES one of the counters (closing a
