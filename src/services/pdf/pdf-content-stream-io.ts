@@ -202,29 +202,32 @@ export function pageContentMcids(doc: PDFDocument, pageNumber: number): Set<numb
 /**
  * True if the MCID's own BDC properties dict -- the inline `<<...>>`
  * operand itself, not the structure element's own attributes -- carries an
- * /ActualText entry. PDF32000-1:2008 14.9.4 (Table 349): ActualText MAY be
- * attached directly to a marked-content sequence's own property list
- * instead of (or as well as) a structure element, and conveys replacement
- * content to assistive technology independent of whatever the content
- * stream actually draws there -- the same principle empty-leaf-sweep.ts's
- * own conveysContentToAT already applies at the structure-element level,
- * extended here to the one other place the spec allows it to live. Confirmed
- * real and destructive (Codex review, PR #1086): a leaf whose only MCID
- * carries its own ActualText this way, with otherwise-blank drawn content,
- * read as empty and both it and its ParentTree slot were removed.
- * A NAMED property list's own ActualText (as opposed to this inline one)
- * is already covered by the broader, page-wide pageHasNamedPropertyListBdc
+ * /ActualText, /Alt or /E entry. PDF32000-1:2008 14.9.4 (Table 349):
+ * ActualText MAY be attached directly to a marked-content sequence's own
+ * property list instead of (or as well as) a structure element, and conveys
+ * replacement content to assistive technology independent of whatever the
+ * content stream actually draws there -- the same principle empty-leaf-
+ * sweep.ts's own conveysContentToAT already applies at the structure-element
+ * level, extended here to the one other place the spec allows it (and /Alt,
+ * /E alongside it) to live. Confirmed real and destructive (Codex review,
+ * PR #1086): a leaf whose only MCID carries its own ActualText this way,
+ * with otherwise-blank drawn content, read as empty and both it and its
+ * ParentTree slot were removed.
+ * A NAMED property list's own entries (as opposed to this inline one) are
+ * already covered by the broader, page-wide pageHasNamedPropertyListBdc
  * conservative default below -- this reader can't resolve a named
  * properties dict's contents at all, so it never reaches this check.
  * Conservative like every other MCID-scoped lookup here: false, not a
  * guess, when no BDC opens this exact MCID.
  */
-export function mcidHasActualTextProperty(content: string, mcid: number): boolean {
+export function mcidHasAccessibilityOverrideProperty(content: string, mcid: number): boolean {
   BDC_PROPS_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = BDC_PROPS_RE.exec(content)) !== null) {
     const mcidMatch = MCID_ATTR_RE.exec(m[1]);
-    if (mcidMatch && Number(mcidMatch[1]) === mcid) return /\/ActualText\b/.test(m[1]);
+    if (mcidMatch && Number(mcidMatch[1]) === mcid) {
+      return /\/ActualText\b/.test(m[1]) || /\/Alt\b/.test(m[1]) || /\/E\b/.test(m[1]);
+    }
   }
   return false;
 }

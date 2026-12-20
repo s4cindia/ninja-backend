@@ -9,7 +9,7 @@ import {
   mcidHasImageOrVectorContent,
   extractMcidText,
   mcidHasDrawableContent,
-  mcidHasActualTextProperty,
+  mcidHasAccessibilityOverrideProperty,
   pageHasNamedPropertyListBdc,
 } from '../../../../src/services/pdf/pdf-content-stream-io';
 
@@ -632,25 +632,35 @@ describe('mcidHasDrawableContent -- nested balanced parentheses (PDF32000-1:2008
   });
 });
 
-describe('mcidHasActualTextProperty -- ActualText on the MCID\'s own properties dict (PDF32000-1:2008 14.9.4)', () => {
+describe('mcidHasAccessibilityOverrideProperty -- ActualText/Alt/E on the MCID\'s own properties dict (PDF32000-1:2008 14.9.4/14.9.5)', () => {
   it('recognizes ActualText attached directly to the BDC properties dict', () => {
     const content = '/P <</MCID 0 /ActualText (Replacement)>> BDC\n( ) Tj\nEMC\n';
-    expect(mcidHasActualTextProperty(content, 0)).toBe(true);
+    expect(mcidHasAccessibilityOverrideProperty(content, 0)).toBe(true);
   });
 
-  it('returns false when the MCID has no ActualText of its own', () => {
+  it('recognizes Alt attached directly to the BDC properties dict', () => {
+    const content = '/Figure <</MCID 0 /Alt (A description)>> BDC\nEMC\n';
+    expect(mcidHasAccessibilityOverrideProperty(content, 0)).toBe(true);
+  });
+
+  it('recognizes E (abbreviation expansion) attached directly to the BDC properties dict', () => {
+    const content = '/Span <</MCID 0 /E (et cetera)>> BDC\n(etc.) Tj\nEMC\n';
+    expect(mcidHasAccessibilityOverrideProperty(content, 0)).toBe(true);
+  });
+
+  it('returns false when the MCID has none of ActualText/Alt/E of its own', () => {
     const content = '/P <</MCID 0>> BDC\n( ) Tj\nEMC\n';
-    expect(mcidHasActualTextProperty(content, 0)).toBe(false);
+    expect(mcidHasAccessibilityOverrideProperty(content, 0)).toBe(false);
   });
 
   it('returns false when no BDC opens the given MCID at all', () => {
     const content = '/P <</MCID 1 /ActualText (Other)>> BDC\nEMC\n';
-    expect(mcidHasActualTextProperty(content, 0)).toBe(false);
+    expect(mcidHasAccessibilityOverrideProperty(content, 0)).toBe(false);
   });
 
-  it('does not match a longer property name that merely starts with ActualText', () => {
-    const content = '/P <</MCID 0 /ActualTextFoo (Not it)>> BDC\n( ) Tj\nEMC\n';
-    expect(mcidHasActualTextProperty(content, 0)).toBe(false);
+  it('does not match longer property names that merely start with ActualText, Alt or E', () => {
+    const content = '/P <</MCID 0 /ActualTextFoo (Not it) /Altitude (Not it either) /Encoding (Nope)>> BDC\n( ) Tj\nEMC\n';
+    expect(mcidHasAccessibilityOverrideProperty(content, 0)).toBe(false);
   });
 });
 

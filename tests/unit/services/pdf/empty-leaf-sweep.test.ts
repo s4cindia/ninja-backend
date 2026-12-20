@@ -145,11 +145,60 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
   });
 
+  it('never removes a leaf whose text-show operand decodes to whitespace, since a remapped font encoding could render it visibly', async () => {
+    // Round-7 strict mode (Codex review, PR #1086): a font whose /Differences
+    // remaps a normally-whitespace code to a visible glyph makes `( ) Tj`
+    // real, visible text that this module's font-blind decoding cannot
+    // distinguish from a genuinely blank placeholder. Any non-empty decoded
+    // string is kept, regardless of which characters it contains.
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC\n( ) Tj\nEMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
+  it('never removes a leaf whose MCID span cannot be located, such as a comment separating the properties dict from BDC', async () => {
+    // Round-7 strict mode (Codex review, PR #1086): a `%` comment between a
+    // BDC properties dict's `>>` and the BDC keyword makes the reader's span
+    // finder miss the MCID entirely, which used to read identically to a
+    // confirmed-empty MCID. "Confirmed present" is now required before
+    // "drawing nothing" is ever even asked -- an MCID the reader can't
+    // locate at all is unresolved, not confirmed empty.
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> % producer comment\nBDC\n(Real text) Tj\nEMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
   it('never removes a leaf whose content stream is empty if the struct element itself carries /Alt', async () => {
     const { doc, page1Ref } = await buildDoc();
     writePageContent(doc, 1, '/Figure <</MCID 0>> BDC EMC\n');
     const leafRef = doc.context.register(
       doc.context.obj({ S: PDFName.of('Figure'), Pg: page1Ref, K: PDFNumber.of(0), Alt: 'A description' }),
+    );
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
+  it('never removes a leaf whose content stream is empty if the struct element itself carries /E (abbreviation expansion)', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/Span <</MCID 0>> BDC EMC\n');
+    const leafRef = doc.context.register(
+      doc.context.obj({ S: PDFName.of('Span'), Pg: page1Ref, K: PDFNumber.of(0), E: 'et cetera' }),
     );
     registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
 

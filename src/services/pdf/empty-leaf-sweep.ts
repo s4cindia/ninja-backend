@@ -46,8 +46,10 @@
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
 import {
   decodePageContent,
+  findMcidContentSpan,
+  extractMcidText,
   mcidHasDrawableContent,
-  mcidHasActualTextProperty,
+  mcidHasAccessibilityOverrideProperty,
   pageContentDecodeIncomplete,
   pageHasNamedPropertyListBdc,
 } from './pdf-content-stream-io';
@@ -199,9 +201,15 @@ function classifyEntries(
  *  glyph is a blank placeholder, but the attribute is the real content.
  *  Removing a node like this because its glyph stream looks empty would
  *  delete the only thing actually conveying that content to AT -- the
- *  opposite of this sweep's job. */
+ *  opposite of this sweep's job. /E (abbreviation expansion, PDF32000-1:2008
+ *  14.9.5) carries the same kind of AT-facing replacement content and is
+ *  checked alongside /Alt and /ActualText for the same reason. */
 function conveysContentToAT(node: PDFDict): boolean {
-  return node.get(PDFName.of('Alt')) !== undefined || node.get(PDFName.of('ActualText')) !== undefined;
+  return (
+    node.get(PDFName.of('Alt')) !== undefined ||
+    node.get(PDFName.of('ActualText')) !== undefined ||
+    node.get(PDFName.of('E')) !== undefined
+  );
 }
 
 /** Post-order: recurses into children first, then decides this node's own fate.
@@ -359,14 +367,49 @@ function processNode(
       // (Codex review, PR #1086).
       if (!decodeIncompleteByPage.has(e.page)) decodeIncompleteByPage.set(e.page, pageContentDecodeIncomplete(doc, e.page));
       if (decodeIncompleteByPage.get(e.page)) return true;
+      // Strict whitelist, not a blacklist of known-ambiguous shapes: an MCID
+      // is only ever confirmed empty when its own BDC...EMC span was
+      // actually located in the page's content stream. A regex gap in the
+      // reader (a `%` comment between the properties dict and BDC, a
+      // property dict the reader otherwise can't parse) makes the span
+      // unfindable, not confirmed-empty -- those are two different things
+      // this used to conflate: mcidHasDrawableContent/extractMcidText both
+      // return their "nothing here" value for either case, so a span the
+      // reader simply failed to find read exactly like a genuinely empty
+      // one and got removed. Confirmed real and destructive (Codex review,
+      // PR #1086, reproduced with a comment between a real BDC properties
+      // dict and its BDC keyword). "Confirmed present" per the user's own
+      // round-7 directive: find the span itself, not just the MCID number
+      // (already known from this node's own /K, structurally, regardless
+      // of whether the content stream ever actually opens it).
+      const span = findMcidContentSpan(content, e.mcid);
+      if (!span) return true;
       if (mcidHasDrawableContent(content, e.mcid)) return true;
-      // PDF32000-1:2008 14.9.4: /ActualText MAY be attached directly to an
-      // MCID's own BDC properties dict instead of the structure element --
-      // conveysContentToAT above only checks the latter. Confirmed real and
-      // destructive (Codex review, PR #1086): a leaf whose only MCID carries
-      // its own inline ActualText this way, with otherwise-blank drawn
-      // content, read as empty and got removed along with its ParentTree slot.
-      if (mcidHasActualTextProperty(content, e.mcid)) return true;
+      // mcidHasDrawableContent's own text half trims the extracted string
+      // before checking length, i.e. whitespace-only text reads as empty --
+      // correct for every OTHER caller, but not safe here: the extractor
+      // decodes raw bytes with no knowledge of the active font's own
+      // /Encoding. A font whose /Differences remaps a normally-whitespace
+      // code (e.g. 0x20) to a visible glyph makes `( ) Tj` real, visible
+      // text that trims away to nothing under this module's font-blind
+      // decoding. Confirmed real and destructive (Codex review, PR #1086,
+      // reproduced with a Differences-remapped space). Any non-empty
+      // decoded string, regardless of which characters it contains, is
+      // content under some possible encoding -- only a literally
+      // zero-length operand is content-free no matter how the font remaps
+      // codepoints. Scoped here, not inside the shared mcidHasDrawableContent
+      // itself, for the same reason the named-property-list check below is:
+      // that would change the (already-correct, trim-based) answer for
+      // every other caller of that function too.
+      if (extractMcidText(content, e.mcid).length > 0) return true;
+      // PDF32000-1:2008 14.9.4/14.9.5: /ActualText, /Alt or /E MAY be
+      // attached directly to an MCID's own BDC properties dict instead of
+      // the structure element -- conveysContentToAT above only checks the
+      // latter. Confirmed real and destructive (Codex review, PR #1086): a
+      // leaf whose only MCID carries its own inline ActualText this way,
+      // with otherwise-blank drawn content, read as empty and got removed
+      // along with its ParentTree slot.
+      if (mcidHasAccessibilityOverrideProperty(content, e.mcid)) return true;
       // Can't tell a genuinely empty MCID from one whose real content lives
       // behind a named-property-list BDC this reader can't resolve at all
       // (pdf-content-stream-io.ts's own pageHasNamedPropertyListBdc doc
