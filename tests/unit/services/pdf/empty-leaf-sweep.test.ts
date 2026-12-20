@@ -127,6 +127,24 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
   });
 
+  /**
+   * Codex finding on PR #1086: PDF32000-1:2008 14.9.4 (Table 349) lets
+   * /ActualText live directly on an MCID's own BDC properties dict
+   * instead of (or as well as) the structure element's own attributes --
+   * conveysContentToAT above only ever checks the latter.
+   */
+  it('never removes a leaf whose only MCID carries its own inline ActualText in the BDC properties dict', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0 /ActualText (Replacement)>> BDC\n( ) Tj\nEMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
   it('never removes a leaf whose content stream is empty if the struct element itself carries /Alt', async () => {
     const { doc, page1Ref } = await buildDoc();
     writePageContent(doc, 1, '/Figure <</MCID 0>> BDC EMC\n');
@@ -721,6 +739,27 @@ describe('sweepEmptyStructuralLeaves', () => {
     // wrapper), not some other ref registered for the same dict.
     const itemDict = doc.context.lookup(itemRef) as PDFDict;
     expect(itemDict.get(PDFName.of('P'))).toEqual(listRef);
+  });
+
+  /**
+   * Codex finding on PR #1086: decodePageContent's own null return only
+   * covers the outer exception path (e.g. an out-of-range page) -- a
+   * /Contents reference pdf-lib can't resolve to anything (far more
+   * common in practice than an outright throw) makes decodePageContent
+   * return an empty string instead, which the plain `=== null` check
+   * can't tell apart from a genuinely empty page.
+   */
+  it('never removes a leaf on a page whose /Contents reference fails to resolve, not just when decoding throws outright', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+    const page1 = doc.getPage(0);
+    page1.node.set(PDFName.of('Contents'), PDFRef.of(99999, 0));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
   });
 
   it('does not surface rootEmptied when at least one top-level struct element survives', async () => {

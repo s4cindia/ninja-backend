@@ -9,12 +9,18 @@
 
 import { PDFDocument, PDFName, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
 
-/**
- * Decode a page's content stream(s) to a single latin1 string (1:1
- * byte↔char correspondence — required for byte-offset math on the result),
- * or null if the page/stream can't be read.
- */
-export function decodePageContent(doc: PDFDocument, pageNumber: number): string | null {
+interface PageContentDecodeResult {
+  content: string;
+  /** False when at least one /Contents stream segment failed to decode
+   *  (unsupported filter, corrupted stream, a dangling reference inside
+   *  the array, ...). `content` still accumulates whatever DID decode, so
+   *  a partial failure silently narrows toward a shorter or empty string
+   *  that reads exactly like a genuinely short/empty page -- nothing in
+   *  the string itself tells the two apart. */
+  complete: boolean;
+}
+
+function decodePageContentDetailed(doc: PDFDocument, pageNumber: number): PageContentDecodeResult | null {
   try {
     const page = doc.getPage(pageNumber - 1);
     const raw = page.node.get(PDFName.of('Contents'));
@@ -24,6 +30,7 @@ export function decodePageContent(doc: PDFDocument, pageNumber: number): string 
       ? Array.from({ length: c.size() }, (_, i) => resolve(c.get(i)))
       : [c];
     let out = '';
+    let complete = true;
     for (const s of streams) {
       let bytes: Uint8Array | null = null;
       const anyS = s as { decode?: () => Uint8Array };
@@ -48,12 +55,44 @@ export function decodePageContent(doc: PDFDocument, pageNumber: number): string 
         // real non-conforming shape.
         if (out.length > 0) out += '\n';
         out += Buffer.from(bytes).toString('latin1');
+      } else {
+        complete = false;
       }
     }
-    return out;
+    return { content: out, complete };
   } catch {
     return null;
   }
+}
+
+/**
+ * Decode a page's content stream(s) to a single latin1 string (1:1
+ * byte↔char correspondence — required for byte-offset math on the result),
+ * or null if the page/stream can't be read. Behavior-preserving: a stream
+ * segment that fails to decode (unsupported filter, corrupted data, ...)
+ * is silently skipped here exactly as before, same as every existing
+ * caller already expects — pageContentDecodeIncomplete below is the one
+ * to call when that distinction actually matters to the caller.
+ */
+export function decodePageContent(doc: PDFDocument, pageNumber: number): string | null {
+  const result = decodePageContentDetailed(doc, pageNumber);
+  return result === null ? null : result.content;
+}
+
+/**
+ * True if the page/stream couldn't be read at all, OR at least one
+ * /Contents stream segment failed to decode. Codex review, PR #1086:
+ * decodePageContent's own null return only covers the OUTER exception
+ * path (e.g. an out-of-range page) -- a per-segment decode failure (an
+ * unsupported filter, a corrupted stream, a dangling reference inside a
+ * /Contents array) is swallowed internally and silently narrows `content`
+ * toward empty, which a caller treating "no content" as proof of
+ * emptiness can't tell apart from a genuinely empty page. This is the
+ * check that actually protects against that, not `=== null`.
+ */
+export function pageContentDecodeIncomplete(doc: PDFDocument, pageNumber: number): boolean {
+  const result = decodePageContentDetailed(doc, pageNumber);
+  return result === null || !result.complete;
 }
 
 /**
@@ -158,6 +197,36 @@ export function pageContentMcids(doc: PDFDocument, pageNumber: number): Set<numb
     if (mcidMatch) mcids.add(Number(mcidMatch[1]));
   }
   return mcids;
+}
+
+/**
+ * True if the MCID's own BDC properties dict -- the inline `<<...>>`
+ * operand itself, not the structure element's own attributes -- carries an
+ * /ActualText entry. PDF32000-1:2008 14.9.4 (Table 349): ActualText MAY be
+ * attached directly to a marked-content sequence's own property list
+ * instead of (or as well as) a structure element, and conveys replacement
+ * content to assistive technology independent of whatever the content
+ * stream actually draws there -- the same principle empty-leaf-sweep.ts's
+ * own conveysContentToAT already applies at the structure-element level,
+ * extended here to the one other place the spec allows it to live. Confirmed
+ * real and destructive (Codex review, PR #1086): a leaf whose only MCID
+ * carries its own ActualText this way, with otherwise-blank drawn content,
+ * read as empty and both it and its ParentTree slot were removed.
+ * A NAMED property list's own ActualText (as opposed to this inline one)
+ * is already covered by the broader, page-wide pageHasNamedPropertyListBdc
+ * conservative default below -- this reader can't resolve a named
+ * properties dict's contents at all, so it never reaches this check.
+ * Conservative like every other MCID-scoped lookup here: false, not a
+ * guess, when no BDC opens this exact MCID.
+ */
+export function mcidHasActualTextProperty(content: string, mcid: number): boolean {
+  BDC_PROPS_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = BDC_PROPS_RE.exec(content)) !== null) {
+    const mcidMatch = MCID_ATTR_RE.exec(m[1]);
+    if (mcidMatch && Number(mcidMatch[1]) === mcid) return /\/ActualText\b/.test(m[1]);
+  }
+  return false;
 }
 
 export interface PositionedMcid {

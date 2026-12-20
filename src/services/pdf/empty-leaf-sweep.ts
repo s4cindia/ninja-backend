@@ -44,7 +44,13 @@
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
-import { decodePageContent, mcidHasDrawableContent, pageHasNamedPropertyListBdc } from './pdf-content-stream-io';
+import {
+  decodePageContent,
+  mcidHasDrawableContent,
+  mcidHasActualTextProperty,
+  pageContentDecodeIncomplete,
+  pageHasNamedPropertyListBdc,
+} from './pdf-content-stream-io';
 
 export interface EmptyLeafRemoval {
   role: string;
@@ -213,6 +219,7 @@ function processNode(
   structParentsByPage: Map<number, number>,
   removals: EmptyLeafRemoval[],
   namedPropsBdcByPage: Map<number, boolean>,
+  decodeIncompleteByPage: Map<number, boolean>,
   visited: Set<PDFDict>,
 ): NodeId[] {
   const node = nodeId instanceof PDFRef ? lookup(doc, nodeId) : nodeId;
@@ -274,7 +281,7 @@ function processNode(
   for (let i = 0; i < classified.length; i++) {
     const entry = classified[i];
     if (entry.kind === 'child') {
-      const replacement = processNode(doc, entry.raw, effectivePage, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals, namedPropsBdcByPage, visited);
+      const replacement = processNode(doc, entry.raw, effectivePage, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals, namedPropsBdcByPage, decodeIncompleteByPage, visited);
       replacementByIndex.set(i, replacement);
     } else if (entry.kind === 'other') {
       anyOther = true;
@@ -342,7 +349,24 @@ function processNode(
       // (/Stm, named-property BDC, an unrecognized /K shape): "unknown"
       // must keep, never remove. Confirmed real (claude-review, PR #1086).
       if (content === null) return true;
+      // decodePageContent's own null return only covers the OUTER exception
+      // path -- a /Contents stream segment that fails to decode internally
+      // (unsupported filter, corrupted data, a dangling reference inside a
+      // /Contents array) is swallowed there and silently narrows `content`
+      // toward empty, reading exactly like a genuinely empty page. The
+      // `=== null` check above does nothing for that far more common real
+      // failure shape; this is the one that actually protects against it
+      // (Codex review, PR #1086).
+      if (!decodeIncompleteByPage.has(e.page)) decodeIncompleteByPage.set(e.page, pageContentDecodeIncomplete(doc, e.page));
+      if (decodeIncompleteByPage.get(e.page)) return true;
       if (mcidHasDrawableContent(content, e.mcid)) return true;
+      // PDF32000-1:2008 14.9.4: /ActualText MAY be attached directly to an
+      // MCID's own BDC properties dict instead of the structure element --
+      // conveysContentToAT above only checks the latter. Confirmed real and
+      // destructive (Codex review, PR #1086): a leaf whose only MCID carries
+      // its own inline ActualText this way, with otherwise-blank drawn
+      // content, read as empty and got removed along with its ParentTree slot.
+      if (mcidHasActualTextProperty(content, e.mcid)) return true;
       // Can't tell a genuinely empty MCID from one whose real content lives
       // behind a named-property-list BDC this reader can't resolve at all
       // (pdf-content-stream-io.ts's own pageHasNamedPropertyListBdc doc
@@ -467,6 +491,7 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
 
   const contentCache = new Map<number, string | null>();
   const namedPropsBdcByPage = new Map<number, boolean>();
+  const decodeIncompleteByPage = new Map<number, boolean>();
   const visited = new Set<PDFDict>();
   const parentTreeNums = getParentTreeNums(doc);
   // getParentTreeNums returns null for anything other than the flat
@@ -517,7 +542,7 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
       // above) handles either identity the same way, recursing into it and
       // returning it UNCHANGED when nothing under it changes -- no need to
       // promote it to an indirect object just to reach it.
-      const replacement = processNode(doc, entry, null, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals, namedPropsBdcByPage, visited);
+      const replacement = processNode(doc, entry, null, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals, namedPropsBdcByPage, decodeIncompleteByPage, visited);
       // Same /P fix-up as rebuildK's own 'child' case: an unwrap directly
       // under the struct root splices a grandchild (or several) in here,
       // in place of the top-level child that used to hold them -- their

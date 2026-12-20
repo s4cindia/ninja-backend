@@ -1,13 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFRef, StandardFonts } from 'pdf-lib';
 import {
   decodePageContent,
+  pageContentDecodeIncomplete,
   writePageContent,
   pageContentMcids,
   orderedPageContentMcids,
   mcidHasImageOrVectorContent,
   extractMcidText,
   mcidHasDrawableContent,
+  mcidHasActualTextProperty,
   pageHasNamedPropertyListBdc,
 } from '../../../../src/services/pdf/pdf-content-stream-io';
 
@@ -627,5 +629,53 @@ describe('mcidHasDrawableContent -- nested balanced parentheses (PDF32000-1:2008
   it('still finds real content normally for an unnested string, unaffected by the new guard', () => {
     const content = '/P <</MCID 0>> BDC\n(Real text) Tj\nEMC\n';
     expect(mcidHasDrawableContent(content, 0)).toBe(true);
+  });
+});
+
+describe('mcidHasActualTextProperty -- ActualText on the MCID\'s own properties dict (PDF32000-1:2008 14.9.4)', () => {
+  it('recognizes ActualText attached directly to the BDC properties dict', () => {
+    const content = '/P <</MCID 0 /ActualText (Replacement)>> BDC\n( ) Tj\nEMC\n';
+    expect(mcidHasActualTextProperty(content, 0)).toBe(true);
+  });
+
+  it('returns false when the MCID has no ActualText of its own', () => {
+    const content = '/P <</MCID 0>> BDC\n( ) Tj\nEMC\n';
+    expect(mcidHasActualTextProperty(content, 0)).toBe(false);
+  });
+
+  it('returns false when no BDC opens the given MCID at all', () => {
+    const content = '/P <</MCID 1 /ActualText (Other)>> BDC\nEMC\n';
+    expect(mcidHasActualTextProperty(content, 0)).toBe(false);
+  });
+
+  it('does not match a longer property name that merely starts with ActualText', () => {
+    const content = '/P <</MCID 0 /ActualTextFoo (Not it)>> BDC\n( ) Tj\nEMC\n';
+    expect(mcidHasActualTextProperty(content, 0)).toBe(false);
+  });
+});
+
+describe('pageContentDecodeIncomplete -- a /Contents segment that fails to decode (Codex review, PR #1086)', () => {
+  it('is false for a page whose content decodes fully', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    writePageContent(doc, 1, '(Real text) Tj\n');
+    expect(pageContentDecodeIncomplete(doc, 1)).toBe(false);
+  });
+
+  it('is true when /Contents is a dangling reference, even though decodePageContent itself returns an empty string rather than null', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([400, 600]);
+    const danglingRef = PDFRef.of(99999, 0);
+    page.node.set(PDFName.of('Contents'), danglingRef);
+
+    expect(decodePageContent(doc, 1)).toBe('');
+    expect(pageContentDecodeIncomplete(doc, 1)).toBe(true);
+  });
+
+  it('is true when the page itself is out of range, matching decodePageContent\'s own null return', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]);
+    expect(decodePageContent(doc, 2)).toBe(null);
+    expect(pageContentDecodeIncomplete(doc, 2)).toBe(true);
   });
 });
