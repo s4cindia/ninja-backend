@@ -9,12 +9,18 @@
 
 import { PDFDocument, PDFName, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
 
-/**
- * Decode a page's content stream(s) to a single latin1 string (1:1
- * byte↔char correspondence — required for byte-offset math on the result),
- * or null if the page/stream can't be read.
- */
-export function decodePageContent(doc: PDFDocument, pageNumber: number): string | null {
+interface PageContentDecodeResult {
+  content: string;
+  /** False when at least one /Contents stream segment failed to decode
+   *  (unsupported filter, corrupted stream, a dangling reference inside
+   *  the array, ...). `content` still accumulates whatever DID decode, so
+   *  a partial failure silently narrows toward a shorter or empty string
+   *  that reads exactly like a genuinely short/empty page -- nothing in
+   *  the string itself tells the two apart. */
+  complete: boolean;
+}
+
+function decodePageContentDetailed(doc: PDFDocument, pageNumber: number): PageContentDecodeResult | null {
   try {
     const page = doc.getPage(pageNumber - 1);
     const raw = page.node.get(PDFName.of('Contents'));
@@ -24,6 +30,7 @@ export function decodePageContent(doc: PDFDocument, pageNumber: number): string 
       ? Array.from({ length: c.size() }, (_, i) => resolve(c.get(i)))
       : [c];
     let out = '';
+    let complete = true;
     for (const s of streams) {
       let bytes: Uint8Array | null = null;
       const anyS = s as { decode?: () => Uint8Array };
@@ -48,12 +55,44 @@ export function decodePageContent(doc: PDFDocument, pageNumber: number): string 
         // real non-conforming shape.
         if (out.length > 0) out += '\n';
         out += Buffer.from(bytes).toString('latin1');
+      } else {
+        complete = false;
       }
     }
-    return out;
+    return { content: out, complete };
   } catch {
     return null;
   }
+}
+
+/**
+ * Decode a page's content stream(s) to a single latin1 string (1:1
+ * byte↔char correspondence — required for byte-offset math on the result),
+ * or null if the page/stream can't be read. Behavior-preserving: a stream
+ * segment that fails to decode (unsupported filter, corrupted data, ...)
+ * is silently skipped here exactly as before, same as every existing
+ * caller already expects — pageContentDecodeIncomplete below is the one
+ * to call when that distinction actually matters to the caller.
+ */
+export function decodePageContent(doc: PDFDocument, pageNumber: number): string | null {
+  const result = decodePageContentDetailed(doc, pageNumber);
+  return result === null ? null : result.content;
+}
+
+/**
+ * True if the page/stream couldn't be read at all, OR at least one
+ * /Contents stream segment failed to decode. Codex review, PR #1086:
+ * decodePageContent's own null return only covers the OUTER exception
+ * path (e.g. an out-of-range page) -- a per-segment decode failure (an
+ * unsupported filter, a corrupted stream, a dangling reference inside a
+ * /Contents array) is swallowed internally and silently narrows `content`
+ * toward empty, which a caller treating "no content" as proof of
+ * emptiness can't tell apart from a genuinely empty page. This is the
+ * check that actually protects against that, not `=== null`.
+ */
+export function pageContentDecodeIncomplete(doc: PDFDocument, pageNumber: number): boolean {
+  const result = decodePageContentDetailed(doc, pageNumber);
+  return result === null || !result.complete;
 }
 
 /**
@@ -90,7 +129,10 @@ export function writePageContent(doc: PDFDocument, pageNumber: number, content: 
 //     before this fallback existed (a missed opportunity, not a wrong
 //     answer -- resolvesToPageViaMcid's caller already treats "no MCID
 //     evidence" as "can't help", not as a false negative on some other
-//     path).
+//     path). mcidHasDrawableContent below has its own, separate guard
+//     against this same gap, needed because IT has a destructive caller
+//     (sweepEmptyStructuralLeaves) that this function's original callers
+//     never did -- see NAMED_PROPS_BDC_RE's own comment.
 // A correct, general fix needs an actual content-stream tokenizer (proper
 // string/dict/array lexing) plus Resources-aware Properties resolution --
 // real, valuable, out of scope for this fallback's purpose (recovering an
@@ -120,7 +162,13 @@ export function writePageContent(doc: PDFDocument, pageNumber: number, content: 
 // digits/whitespace + `>`) consume as ONE atomic alternative before the
 // general character-by-character rule applies -- a hex string's own `>`
 // can then never be mistaken for the dict's.
-const BDC_PROPS_RE = /<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*)>>\s*BDC/g;
+// `s` (dotAll) here too -- a raw CR/LF byte inside the property dict body
+// (outside any hex-string token) is otherwise unmatched by the generic
+// `(?!>>).` fallback, the same way it broke STRING_OPERAND_RE/TEXT_SHOW_RE
+// above, which would make a perfectly real BDC tag invisible to every
+// function in this file built on top of it (findBdcTagSpanForMcid,
+// pageContentMcids, ...), reading as no tag at all rather than an empty one.
+const BDC_PROPS_RE = /<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*)>>\s*BDC/gs;
 const MCID_ATTR_RE = /\/MCID\s+(\d+)/;
 
 /**
@@ -149,6 +197,39 @@ export function pageContentMcids(doc: PDFDocument, pageNumber: number): Set<numb
     if (mcidMatch) mcids.add(Number(mcidMatch[1]));
   }
   return mcids;
+}
+
+/**
+ * True if the MCID's own BDC properties dict -- the inline `<<...>>`
+ * operand itself, not the structure element's own attributes -- carries an
+ * /ActualText, /Alt or /E entry. PDF32000-1:2008 14.9.4 (Table 349):
+ * ActualText MAY be attached directly to a marked-content sequence's own
+ * property list instead of (or as well as) a structure element, and conveys
+ * replacement content to assistive technology independent of whatever the
+ * content stream actually draws there -- the same principle empty-leaf-
+ * sweep.ts's own conveysContentToAT already applies at the structure-element
+ * level, extended here to the one other place the spec allows it (and /Alt,
+ * /E alongside it) to live. Confirmed real and destructive (Codex review,
+ * PR #1086): a leaf whose only MCID carries its own ActualText this way,
+ * with otherwise-blank drawn content, read as empty and both it and its
+ * ParentTree slot were removed.
+ * A NAMED property list's own entries (as opposed to this inline one) are
+ * already covered by the broader, page-wide pageHasNamedPropertyListBdc
+ * conservative default below -- this reader can't resolve a named
+ * properties dict's contents at all, so it never reaches this check.
+ * Conservative like every other MCID-scoped lookup here: false, not a
+ * guess, when no BDC opens this exact MCID.
+ */
+export function mcidHasAccessibilityOverrideProperty(content: string, mcid: number): boolean {
+  BDC_PROPS_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = BDC_PROPS_RE.exec(content)) !== null) {
+    const mcidMatch = MCID_ATTR_RE.exec(m[1]);
+    if (mcidMatch && Number(mcidMatch[1]) === mcid) {
+      return /\/ActualText\b/.test(m[1]) || /\/Alt\b/.test(m[1]) || /\/E\b/.test(m[1]);
+    }
+  }
+  return false;
 }
 
 export interface PositionedMcid {
@@ -189,7 +270,16 @@ export function orderedPageContentMcids(content: string): PositionedMcid[] {
  * if the content is malformed enough to have none).
  */
 export function findBdcTagSpanForMcid(content: string, mcid: number): { start: number; end: number } | null {
-  const re = new RegExp(BDC_PROPS_RE.source, 'g');
+  // BDC_PROPS_RE.flags, not a hardcoded 'g': dropping its `s` (dotAll) flag
+  // here (as a prior version of this clone did) silently breaks a multi-line
+  // property dict the SAME way BDC_PROPS_RE's own header comment already
+  // documents for the generic fallback -- `.` in `(?!>>).` stops matching a
+  // raw CR/LF, so the whole BDC is invisible to this function specifically,
+  // even though pageContentMcids (which uses BDC_PROPS_RE directly, flags
+  // intact) finds it fine. Confirmed real and destructive: a leaf whose BDC
+  // dict spans a line break reads as having no span at all here, and the
+  // sweep removes it (Codex review, PR #1086).
+  const re = new RegExp(BDC_PROPS_RE.source, BDC_PROPS_RE.flags);
   let m: RegExpExecArray | null;
   while ((m = re.exec(content)) !== null) {
     const mcidMatch = MCID_ATTR_RE.exec(m[1]);
@@ -246,6 +336,21 @@ export function findMcidContentSpan(content: string, mcid: number): { start: num
       i = close < 0 ? content.length : close + 1;
       continue;
     }
+    if (ch === '/') {
+      // A PDF name token (PDF32000-1:2008 7.3.5): "/" followed by regular
+      // characters up to the next whitespace/delimiter. "BDC"/"BMC"/"EMC"
+      // is a word-boundary match for the bare regex below regardless of
+      // what precedes it, so a resource name like "/EMC" (a font, e.g.
+      // "/EMC 12 Tf") was indistinguishable from the real EMC operator --
+      // the word boundary only requires a non-word char before "E", and
+      // "/" qualifies just as well as whitespace does. Confirmed real and
+      // destructive (Codex review, PR #1086): reproduced with a page
+      // using a font resource literally named /EMC, closing the span (and
+      // authorizing removal) before the real text it was invoked to draw.
+      i++;
+      while (i < content.length && !/[\s()<>[\]{}/%]/.test(content[i])) i++;
+      continue;
+    }
     if (ch === 'B' || ch === 'E') {
       re.lastIndex = i;
       const match = re.exec(content);
@@ -268,26 +373,142 @@ export function findMcidContentSpan(content: string, mcid: number): { start: num
 // Same operator set measure.py's own PageScan._scan uses to classify a
 // Figure's content (scripts/qc-regression/measure.py) -- kept in sync
 // deliberately, so the production invariant below and the corpus's own
-// figures_content_empty metric agree on what "has content" means.
-const IMAGE_OR_VECTOR_OPERATOR_RE = /\b(Do|BI|f\*?|F|B\*?|b\*?|S|s)\b/;
+// figures_content_empty metric agree on what "has content" means. `sh`
+// (PDF32000-1:2008 8.7.4.3) paints a shading pattern directly -- real,
+// visible drawn content, same as a fill/stroke -- but was missing from
+// both this regex and measure.py's own tuple (now added to both). An
+// MCID whose only content was a shading-paint invocation (no Do, no
+// fill/stroke path) read as having no image/vector content at all and
+// got removed (Codex review, PR #1086).
+const IMAGE_OR_VECTOR_OPERATOR_RE = /\b(Do|BI|f\*?|F|B\*?|b\*?|S|s|sh)\b/;
 // A single string-show operand, either form PDF32000 §7.3.4/7.3.4.3 allows:
 // a literal string "(...)" or a hex string "<...>" -- pdf-lib (confirmed
 // live, 2026-11-25) emits the hex form for ordinary Latin text, not just
 // for genuinely binary/non-Latin1 content, so both forms are load-bearing
 // here, not just a defensive extra case.
-const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/g;
+// `s` (dotAll) is load-bearing on both regexes below, not cosmetic: PDF32000-1:2008
+// §7.3.4.2 (Table 3) lets a literal string contain a bare REVERSE SOLIDUS + end-of-line
+// as a zero-width line-continuation escape (`\` followed directly by a raw CR and/or
+// LF byte, not the two-character "\n"/"\r" escapes). Without dotAll, `.` in `\\.` can't
+// match that raw CR/LF, so `\\.` fails at that byte; since the OTHER alternative
+// (`[^()\\]`) also excludes `\`, the whole captured group's match halts right before
+// it, leaving the required closing `\)`/`\]` unmatched against what's actually a
+// backslash next -- the whole string-show operand silently fails to match, and a
+// perfectly real, drawn piece of text reads as having none. Confirmed real and
+// destructive, not theoretical: with no dotAll, sweepEmptyStructuralLeaves
+// (empty-leaf-sweep.ts) wrongly flagged 103 content-bearing leaves as empty on a real
+// 805-page trial document, every one a string broken across source lines this way.
+const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 // Tj/'/" each take exactly one string operand; TJ takes a bracketed array
 // mixing string operands with plain numbers (kerning adjustments) -- only
 // the strings carry text, so this only needs to find the array body, not
 // parse the numbers out of it.
-const TEXT_SHOW_RE = /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|')|<([0-9A-Fa-f\s]*)>\s*(?:Tj|')|\[((?:\\.|[^[\]\\])*)\]\s*TJ/g;
+//
+// The TJ alternative's captured group treats a COMPLETE parenthesized string
+// (its own balanced-paren/escape handling, same as the Tj alternative above)
+// and a complete hex string as single atomic units, each consumed whole,
+// rather than inspecting their bytes one at a time the way the fallback
+// `[^[\]\\]` does. Load-bearing, not defensive: a literal, unescaped `[` or
+// `]` INSIDE a nested string's own text is ordinary PDF32000 §7.3.4.2 string
+// content (only `(`, `)`, `\` are special inside a literal string) -- e.g.
+// `[(Appendix [3)20 (Notes], continued)]TJ`, confirmed real (same trial
+// document as the dotAll fix above). Treating every `[`/`]`
+// as array-structural, unconditionally, made the regex misread the
+// string's OWN bracket as the array's closer (or opener), failing to find
+// the TJ array's real boundary at all -- the same "whole operand silently
+// fails to match" failure mode as the dotAll bug above, just triggered by
+// a different byte.
+// `"` (PDF32000-1:2008 9.4.3, Table 109) takes THREE operands -- `aw ac
+// string "` -- setting word/char spacing then showing `string`, same text
+// content as a bare `Tj`. Previously unrecognized here (this reader only
+// looked for a trailing `Tj`/`'`), pre-dating this sweep -- a real gap, but
+// harmless while every caller only READ text for non-destructive purposes
+// (alt-text drafting, etc; a miss there just under-counts a hint). Now
+// destructive via sweepEmptyStructuralLeaves (mcidHasDrawableContent): a
+// leaf whose only text-show uses `"` reads as empty and gets removed.
+// Confirmed real and destructive, not theoretical (Codex review, PR #1086).
+//
+// The TJ alternative's fallback excludes `(`, `<` and `%`, not just `[`/`]`/`\`:
+// without that, a bare `(` can be consumed EITHER by the atomic string
+// alternative (`\((?:\\.|[^()\\])*\)`) OR one byte at a time by the fallback
+// itself -- ambiguous for the regex engine, and for an array body that never
+// finds a valid close (an unterminated string, or a real one this regex
+// can't fully match -- see hasNestedLiteralString below), that ambiguity is
+// exponential-backtracking shaped: every possible split between the two
+// alternatives gets tried. Runs on untrusted, uploaded PDF content, in the
+// request path, per MCID -- a crafted or merely malformed TJ array could
+// hang a worker. Confirmed real (claude-review, PR #1086), fixed by making
+// every `(`/`<` always resolve through the atomic alternative, never the
+// fallback, removing the ambiguity outright. `%` gets the same treatment
+// for the same reason, via its own atomic `%[^\r\n]*` alternative: without
+// it, a `%` comment inside a TJ array (e.g. `[(Real text) % ] producer
+// comment\n] TJ`) is consumed one byte at a time by the fallback, which
+// excludes `]` to protect the array's OWN closing bracket -- so the
+// fallback can never get past the comment's own embedded `]`, the overall
+// match fails at the array's real close, and extractMcidText returns no
+// text at all for it. Confirmed real and destructive (Codex review, PR
+// #1086): reproduced with a comment containing a `]` inside a TJ array,
+// including the leaf being removed and rootEmptied becoming true.
+const TEXT_SHOW_RE_BASE =
+  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|%[^\r\n]*|\\.|[^[\]\\(<%])*)\]\s*TJ/;
+//
+// Every `\s*` right before an operator above (not the `\s` INSIDE the hex-
+// string character classes, which this replace leaves untouched -- it only
+// matches the literal 3-character run `\s*`) is widened from "whitespace
+// only" to "PDF whitespace (including NUL) or a comment": PDF32000-1:2008
+// 7.2 treats a comment as a token separator just like whitespace, so a
+// conforming stream can legally place a comment between a string operand
+// and the operator that shows it, e.g. `(Real text) % producer comment\n
+// Tj`. A bare `\s*` can't consume the comment text, so the whole match
+// fails at that position and extractMcidText returns no text at all for
+// it. Confirmed real and destructive (Codex review, PR #1086): reproduced
+// with an inline MCID, including the leaf being removed and rootEmptied
+// becoming true. Separately, PDF32000-1:2008 Table 1 defines NUL (0x00) as
+// legal whitespace alongside space/tab/CR/LF/FF -- JavaScript's `\s` does
+// not include it, so a NUL-separated operand/operator pair (legal, if
+// unusual) failed this match the exact same way. Also confirmed real and
+// destructive (Codex review, PR #1086). Built by substituting into
+// TEXT_SHOW_RE_BASE's own already-correct source, not by hand-re-escaping
+// the whole dense pattern a second time.
+const TEXT_SHOW_RE = new RegExp(TEXT_SHOW_RE_BASE.source.replace(/\\s\*/g, '(?:[\\s\\x00]|%[^\\r\\n]*)*'), 'gs');
 
-/** Decodes a PDF literal string's own backslash escapes just enough to
- *  tell whether it's whitespace-only -- \\n/\\t/\\r/\\( etc. all collapse
- *  to a single non-informative char here, which is all isWhitespaceOnly
- *  below needs; this is NOT a general PDF string→Unicode decoder. */
+/** Decodes a PDF literal string's own backslash escapes (PDF32000-1:2008
+ *  7.3.4.2, Table 3) to the actual character/byte each one represents --
+ *  `\(`, `\)`, `\\` to themselves, `\n`/`\r`/`\t`/`\b`/`\f` to their real
+ *  control codes, `\ddd` (1-3 octal digits) to that byte, a backslash
+ *  immediately followed by a raw CR and/or LF (line-continuation) to
+ *  nothing, and any other escaped character to itself (the backslash is
+ *  simply dropped, same as a real PDF reader). Not a general PDF
+ *  string->Unicode decoder (this module treats strings as Latin1-ish,
+ *  same convention as decodeHexString's own byte-per-char round-trip),
+ *  but every escape is decoded to its real value, not a generic
+ *  placeholder -- a PRIOR version of this function collapsed every
+ *  escape to a single space, which made a string consisting entirely of
+ *  visible escaped punctuation (e.g. `\(`, displaying one open-paren)
+ *  read as whitespace-only. Confirmed real and destructive via
+ *  sweepEmptyStructuralLeaves, which removed a leaf whose only text-show
+ *  used exactly this escape (Codex review, PR #1086). */
 function collapseEscapes(s: string): string {
-  return s.replace(/\\(.)/g, ' ');
+  return s.replace(/\\(\r\n|\r|\n|[0-7]{1,3}|.)/g, (_m, esc: string) => {
+    switch (esc) {
+      case '\r\n':
+      case '\r':
+      case '\n':
+        return '';
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      case 'b':
+        return '\b';
+      case 'f':
+        return '\f';
+      default:
+        return /^[0-7]{1,3}$/.test(esc) ? String.fromCharCode(parseInt(esc, 8) & 0xff) : esc;
+    }
+  });
 }
 
 /** Hex string "<41 42>" -> "AB" (strips whitespace the spec allows between
@@ -295,13 +516,19 @@ function collapseEscapes(s: string): string {
  *  byte, matching decodePageContent's own latin1 round-trip, not a real
  *  PDFDocEncoding/UTF-16BE decoder; good enough for a whitespace/pattern
  *  check on the result, which is this module's only use for it). An odd
- *  number of hex digits (a malformed string) drops the final unpaired one
- *  rather than throwing. */
+ *  number of hex digits is not malformed -- PDF32000-1:2008 7.3.4.3
+ *  requires the missing final digit to be assumed 0, i.e. "<4>" is the
+ *  single byte 0x40, not nothing. Confirmed real and destructive (Codex
+ *  review, PR #1086): the previous version silently dropped the unpaired
+ *  trailing digit instead of padding it, so a leaf whose only text was an
+ *  odd-length hex string read as empty and got removed along with its
+ *  ParentTree slot. */
 function decodeHexString(hex: string): string {
   const digits = hex.replace(/\s+/g, '');
   let out = '';
-  for (let i = 0; i + 1 < digits.length; i += 2) {
-    out += String.fromCharCode(parseInt(digits.slice(i, i + 2), 16));
+  for (let i = 0; i < digits.length; i += 2) {
+    const pair = i + 1 < digits.length ? digits.slice(i, i + 2) : digits[i] + '0';
+    out += String.fromCharCode(parseInt(pair, 16));
   }
   return out;
 }
@@ -318,49 +545,201 @@ function decodeTJArrayBody(body: string, decodeLiteral: (s: string) => string = 
   return out;
 }
 
+// Classifies a BDC/BMC occurrence's tag name and (for BDC) its own /MCID,
+// in one pass, for stripNestedMarkedContent below. `(?:<<...>>\s*)?` is
+// optional: a BDC's properties operand can be a named /Resources/Properties
+// reference instead of an inline dict (the same documented, accepted gap as
+// BDC_PROPS_RE above -- this falls back to classifying it as a plain
+// untagged wrapper, same conservative default this file already uses
+// elsewhere for a shape it can't fully resolve). `s` (dotAll) for the same
+// raw-CR/LF reason as the regexes above (a tag name is never split across a
+// line this way in practice, but the properties dict it may carry can be).
+const TAG_BDC_BMC_RE = /\/([^\s/<>()[\]]+)\s*(?:<<((?:<[0-9A-Fa-f\s]*>|(?!>>).)*)>>\s*)?(BDC|BMC)\b/gs;
+
 /**
- * Removes every NESTED marked-content region (any BDC or BMC, regardless
- * of tag, depth-tracked so an inner span's own nested EMC never
- * prematurely closes an outer one) from `body` -- leaving only the
- * content directly inside the OUTER mcid's own span, not anything
- * belonging to a nested child struct element or Artifact instead.
- * Matches measure.py's own _state() semantics (the INNERMOST open
- * marked-content region on the stack claims content, never an
- * ancestor's).
+ * Removes every NESTED marked-content region that's either tagged
+ * /Artifact or carries its own /MCID (depth-tracked so an inner span's own
+ * nested EMC never prematurely closes an outer one) from `body` -- leaving
+ * only the content directly inside the OUTER mcid's own span, not anything
+ * belonging to a nested child struct element or Artifact instead. Mirrors
+ * measure.py's own _state() exactly: an /Artifact anywhere in the open
+ * stack excludes unconditionally (even one nested inside a real MCID);
+ * otherwise, the innermost MCID-bearing entry claims the content; a nested
+ * BDC/BMC with NEITHER (a plain /OC, or a /Span carrying only /ActualText
+ * with no /MCID of its own) is transparent -- it opens and closes on the
+ * stack like anything else, but doesn't change who owns the content inside
+ * it, which keeps falling through to whatever (real MCID or none) is
+ * further down.
  *
- * Real bug this closes, 2026-11-25: without this, a Figure whose own
- * drawable content is ENTIRELY nested inside e.g. an /Artifact BMC reads
- * as "has content" to the two functions below, when nothing is actually
- * exposed as the Figure's own. Confirmed live: T4's own page-90 Figure
- * (MCID 8) opens, then immediately opens a nested `/Artifact BMC` whose
- * matching EMC doesn't appear until AFTER a real image Do and a page's
- * worth of vector-art strokes -- every bit of that drawing is Artifact
- * content, correctly excluded by measure.py's figures_content_empty
- * metric (which is how this Figure was found to still be "empty" despite
- * visibly containing an image and vector paint), but NOT excluded by
- * mcidHasImageOrVectorContent/extractMcidText before this fix -- so alt
- * text dispatch (ai-analysis.service.ts) saw "real content" and sent it
- * to vision, which duly hallucinated a description for a region with
- * nothing actually exposed to describe.
+ * Real bug this closes, 2026-11-25: without ANY exclusion at all, a Figure
+ * whose own drawable content is ENTIRELY nested inside e.g. an /Artifact
+ * BMC read as "has content" to the two functions below, when nothing is
+ * actually exposed as the Figure's own. Confirmed live: T4's own page-90
+ * Figure (MCID 8) opens, then immediately opens a nested `/Artifact BMC`
+ * whose matching EMC doesn't appear until AFTER a real image Do and a
+ * page's worth of vector-art strokes -- every bit of that drawing is
+ * Artifact content, correctly excluded by measure.py's figures_content_empty
+ * metric, but NOT excluded by mcidHasImageOrVectorContent/extractMcidText
+ * before that first fix -- so alt text dispatch (ai-analysis.service.ts)
+ * saw "real content" and sent it to vision, which duly hallucinated a
+ * description for a region with nothing actually exposed to describe.
+ *
+ * Second real bug this closes, 2026-12-19 (same trial document as the
+ * dotAll/bracket fixes above, found by sweepEmptyStructuralLeaves's own
+ * validation): excluding EVERY nested BDC/BMC unconditionally -- the
+ * original, cruder version of this function -- wrongly excluded a
+ * /Span<</ActualText<...>>> wrapper with NO /MCID of its own, discarding
+ * real drawn text (a sentence with no other struct element to belong to)
+ * that had nowhere else to go, making the ENCLOSING LBody/P read as empty
+ * and get wrongly removed.
+ * measure.py's own _state() never excludes for a wrapper like that
+ * (reversed(stack) skips straight past a non-int "other" entry to the
+ * nearest real MCID underneath) -- this now matches it exactly instead of
+ * excluding every nested tag on sight.
  */
+/** Every literal-string (`(...)`), hex-string (`<...>`), and comment
+ *  (`%`-to-EOL) span in `body` -- displayed TEXT or a comment, never a
+ *  real operator -- so a BDC/BMC/EMC-shaped run of characters occurring
+ *  inside one (e.g. displayed text literally reading "/Artifact BMC") can
+ *  be told apart from a real operator by stripNestedMarkedContent below.
+ *  Same manual-scan discipline as findMcidContentSpan/blankStringOperands
+ *  above: balanced parens with backslash-escape awareness, `<<` passed
+ *  through untouched (a dict open, not a hex string -- treating its
+ *  second `<` as its own hex-string open, the way a naive port of
+ *  findMcidContentSpan's own `<` check would, walks to the wrong `>` and
+ *  corrupts everything after), `%` to end of line. Confirmed real and
+ *  destructive for the literal-string case: `(/Artifact BMC) Tj` --
+ *  ordinary displayed text, not an operator -- was misread as a real
+ *  nested Artifact BMC, which then had its surrounding real text wrongly
+ *  excluded (Codex review, PR #1086).
+ *  Deliberately does NOT treat a `/name` token as a skippable span the
+ *  same way -- a name token is often the START of a REAL tag match
+ *  (`/Artifact ... BDC`), and TAG_BDC_BMC_RE's own match for that real tag
+ *  begins at the same position a name-token span would cover; skipping it
+ *  here would make tagSkip below discard the real tag match outright.
+ *  The one real gap a name token creates (a resource name exactly spelled
+ *  "BDC"/"BMC"/"EMC", e.g. a font named /EMC, which MARKED_CONTENT_OPEN_
+ *  CLOSE_RE's bare \b...\b match can't tell from the real operator since
+ *  "/" is as much a non-word character as whitespace) is fixed at the
+ *  point of that match instead -- see stripNestedMarkedContent's own
+ *  comment and findMcidContentSpan's identical `/` handling. */
+function nonOperatorSpans(body: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === '(') {
+      const start = i;
+      let depth = 1;
+      i++;
+      while (i < body.length && depth > 0) {
+        const d = body[i];
+        if (d === '\\') { i += 2; continue; }
+        if (d === '(') depth++;
+        else if (d === ')') depth--;
+        i++;
+      }
+      spans.push([start, i]);
+      continue;
+    }
+    if (c === '<' && body[i + 1] !== '<') {
+      const start = i;
+      const end = body.indexOf('>', i + 1);
+      i = end < 0 ? body.length : end + 1;
+      spans.push([start, i]);
+      continue;
+    }
+    if (c === '<') {
+      i += 2; // dict open `<<` -- not a span, just pass both chars
+      continue;
+    }
+    if (c === '%') {
+      const start = i;
+      while (i < body.length && body[i] !== '\n' && body[i] !== '\r') i++;
+      spans.push([start, i]);
+      continue;
+    }
+    i++;
+  }
+  return spans;
+}
+
+/** Stateful monotonic lookup into `spans` (as produced by
+ *  nonOperatorSpans) -- correct only when called with non-decreasing
+ *  `pos` across calls, true for both scans in stripNestedMarkedContent
+ *  below (a global regex's own lastIndex only moves forward). O(matches +
+ *  spans) total, not O(matches * spans). */
+function makeSpanSkipper(spans: Array<[number, number]>): (pos: number) => boolean {
+  let idx = 0;
+  return (pos: number): boolean => {
+    while (idx < spans.length && spans[idx][1] <= pos) idx++;
+    return idx < spans.length && pos >= spans[idx][0] && pos < spans[idx][1];
+  };
+}
+
 function stripNestedMarkedContent(body: string): string {
+  const spans = nonOperatorSpans(body);
+
+  const tagRe = new RegExp(TAG_BDC_BMC_RE.source, TAG_BDC_BMC_RE.flags);
+  const classifyByEnd = new Map<number, 'artifact' | 'mcid' | 'other'>();
+  const tagSkip = makeSpanSkipper(spans);
+  let tm: RegExpExecArray | null;
+  while ((tm = tagRe.exec(body)) !== null) {
+    if (tagSkip(tm.index)) continue;
+    const isArtifact = tm[1] === 'Artifact';
+    const isMcid = !isArtifact && tm[3] === 'BDC' && tm[2] !== undefined && MCID_ATTR_RE.test(tm[2]);
+    classifyByEnd.set(tm.index + tm[0].length, isArtifact ? 'artifact' : isMcid ? 'mcid' : 'other');
+  }
+
   const re = new RegExp(MARKED_CONTENT_OPEN_CLOSE_RE.source, 'g');
   let out = '';
   let copyFrom = 0;
-  let depth = 0;
+  const stack: Array<'artifact' | 'mcid' | 'other'> = [];
+  let artifactDepth = 0;
+  let mcidDepth = 0;
+  const opSkip = makeSpanSkipper(spans);
   let m: RegExpExecArray | null;
   while ((m = re.exec(body)) !== null) {
+    if (opSkip(m.index)) continue;
+    // A PDF name token (e.g. a font resource literally named "/EMC") makes
+    // the bare \b(BDC|BMC|EMC)\b match indistinguishable from a real
+    // operator -- "/" is as much a non-word character as whitespace, so
+    // the leading \b is satisfied either way. Checked here, not via
+    // nonOperatorSpans/tagSkip above: a name token is routinely the START
+    // of a REAL tag match too (`/Artifact ... BDC`), so treating the whole
+    // token as a skippable span the way a literal string or comment is
+    // would make tagSkip discard that real tag's own match. Confirmed real
+    // and destructive (Codex review, PR #1086): reproduced with a font
+    // resource literally named /EMC closing a nested region early.
+    if (body[m.index - 1] === '/') continue;
     if (m[1] === 'EMC') {
-      if (depth > 0) {
-        depth--;
-        if (depth === 0) copyFrom = m.index + m[0].length;
+      const popped = stack.pop();
+      // Only an EMC that actually CHANGES one of the counters (closing a
+      // real artifact or mcid region) can mark a new resume point. Closing
+      // a transparent 'other' wrapper while both counters are already 0
+      // must NOT touch copyFrom -- content pending since the last real
+      // transition (e.g. text drawn directly inside that 'other' wrapper,
+      // with no mcid of its own) has to keep accumulating toward the next
+      // flush, not be silently skipped over.
+      if (popped === 'artifact') {
+        artifactDepth--;
+        if (artifactDepth === 0 && mcidDepth === 0) copyFrom = m.index + m[0].length;
+      } else if (popped === 'mcid') {
+        mcidDepth--;
+        if (artifactDepth === 0 && mcidDepth === 0) copyFrom = m.index + m[0].length;
       }
     } else {
-      if (depth === 0) out += body.slice(copyFrom, m.index);
-      depth++;
+      const kind = classifyByEnd.get(m.index + m[0].length) ?? 'other';
+      if (artifactDepth === 0 && mcidDepth === 0) {
+        out += body.slice(copyFrom, m.index);
+        copyFrom = m.index;
+      }
+      stack.push(kind);
+      if (kind === 'artifact') artifactDepth++;
+      else if (kind === 'mcid') mcidDepth++;
     }
   }
-  if (depth === 0) out += body.slice(copyFrom);
+  if (artifactDepth === 0 && mcidDepth === 0) out += body.slice(copyFrom);
   return out;
 }
 
@@ -474,9 +853,85 @@ export function extractMcidText(content: string, mcid: number, decodeLiteral: (s
  * whether vision or grounded-text alt-drafting applies) is the
  * caller's own job via the two functions above, not this one.
  */
+// PDF32000-1:2008 7.8.3.2 (Table 320): a BDC's own properties operand can be
+// a NAME (resolved via the page's own /Resources /Properties dict), not
+// only an inline dict -- e.g. `/P /P0 BDC`. BDC_PROPS_RE above only ever
+// recognizes the inline-dict form (its own header comment already
+// documents this as an accepted gap for its ORIGINAL, non-destructive
+// callers). findMcidContentSpan/findBdcTagSpanForMcid can't locate a span
+// for an MCID opened this way at all -- indistinguishable here from the
+// MCID genuinely not existing. No `g` flag: used with a stateless `.test()`
+// per call below, never advancing between calls the way a global regex's
+// own lastIndex would.
+const NAMED_PROPS_BDC_RE = /\/[^\s/<>()[\]]+\s+\/[^\s/<>()[\]]+\s+BDC\b/;
+
+/**
+ * True if `content` (a whole page's own content stream) has ANY named-
+ * property-list BDC anywhere in it -- see NAMED_PROPS_BDC_RE's own comment.
+ * Deliberately page-wide, NOT per-MCID: this reader has no way to tell
+ * which MCID (if any) a named-property BDC it can't resolve at all belongs
+ * to. A caller choosing to treat that as "this page is ambiguous, don't
+ * trust an empty reading from it" makes that call explicitly, at the
+ * caller's own scope -- this is NOT baked into mcidHasDrawableContent
+ * itself (a PRIOR version of this fix put it there; claude-review, PR
+ * #1086, correctly flagged that as changing the answer for every OTHER
+ * caller of that shared function too -- struct-tree-builder's tagging-time
+ * guard and alt-text dispatch among them -- most of which have nothing to
+ * do with removing content and shouldn't have their own behavior silently
+ * widened by a destructive caller's own needs).
+ */
+export function pageHasNamedPropertyListBdc(content: string): boolean {
+  return NAMED_PROPS_BDC_RE.test(content);
+}
+
+/**
+ * True if `body` contains a literal string with its own nested, balanced,
+ * unescaped parentheses -- e.g. `(Real (nested) text)`, legal per
+ * PDF32000-1:2008 7.3.4.2 (only UNBALANCED parens need escaping). Neither
+ * STRING_OPERAND_RE nor TEXT_SHOW_RE's own literal-string alternative can
+ * express unbounded nesting depth (not a regular-language feature) --
+ * `[^()\\]` simply can't consume the inner `(`, so the captured group stops
+ * short and the required closing `)` is never found where expected, same
+ * "whole operand silently fails to match" shape as the dotAll/bracket bugs
+ * above. Scoped to whatever span the caller passes (an MCID's own content,
+ * never a whole page) -- unlike NAMED_PROPS_BDC_RE's necessarily page-wide
+ * default above, this one doesn't need to be: nesting is a property of the
+ * TEXT itself, so checking only the specific span in question is already
+ * exactly as precise as this reader can be.
+ */
+function hasNestedLiteralString(body: string): boolean {
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '(') {
+      let depth = 1;
+      i++;
+      while (i < body.length && depth > 0) {
+        const d = body[i];
+        if (d === '\\') { i += 2; continue; }
+        if (d === '(') return true; // nested, balanced '(' before this string's own close
+        if (d === ')') depth--;
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
 export function mcidHasDrawableContent(content: string, mcid: number): boolean {
   if (mcidHasImageOrVectorContent(content, mcid)) return true;
-  return extractMcidText(content, mcid).trim().length > 0;
+  if (extractMcidText(content, mcid).trim().length > 0) return true;
+  // Can't tell a genuinely empty MCID from one whose real text is there but
+  // unreadable by this regex-based extractor because of its own nested
+  // parentheses. Confirmed real and destructive via sweepEmptyStructuralLeaves
+  // (Codex review, PR #1086): a leaf like this reads as having no text at
+  // all and gets removed.
+  const span = findMcidContentSpan(content, mcid);
+  if (span && hasNestedLiteralString(stripNestedMarkedContent(content.slice(span.start, span.end)))) return true;
+  return false;
 }
 
 // A job/author/figure-code production slug -- 3+ slash-delimited tokens,

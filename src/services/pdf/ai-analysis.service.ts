@@ -24,6 +24,7 @@ import { aiConfig } from '../../config/ai.config';
 import { pdfConfig } from '../../config/pdf.config';
 import { fileStorageService } from '../storage/file-storage.service';
 import { commitRemediatedSave, promotePendingRemediatedSave } from './remediated-save';
+import { sweepEmptyStructuralLeaves } from './empty-leaf-sweep';
 import { PDFArray, PDFDict, PDFName, PDFRef, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
@@ -9946,15 +9947,61 @@ markdown code fences. Your response must start with "{" and contain nothing else
       }
     }
 
+    // Final structural sweep: after every fixer above has had its turn this
+    // cycle (including, for the auto loop, its very last round -- this runs
+    // on every cycle's save, which necessarily covers that one too), remove
+    // or unwrap any struct leaf whose MCID(s) no longer resolve to drawable
+    // content. Catches content a fixer stripped or moved without telling the
+    // struct tree, same as struct-tree-builder.ts's own tagging-time guard,
+    // just re-applied after the whole cycle's edits instead of only once at
+    // initial tagging. See empty-leaf-sweep.ts's own header for the real
+    // incident (458 present-but-empty leaves surviving into a job's output).
+    // A backstop's own bug must never be able to fail the cycle it's
+    // backstopping -- that would make a safety net strictly more dangerous
+    // than having none, the opposite of its purpose -- so a throw here is
+    // caught, logged, and the cycle proceeds to save exactly as it would
+    // have without this sweep at all.
+    let sweepRemovedCount = 0;
+    let sweepUnwrappedCount = 0;
+    try {
+      const sweepResult = sweepEmptyStructuralLeaves(doc);
+      sweepRemovedCount = sweepResult.removals.filter((r) => r.action === 'removed').length;
+      sweepUnwrappedCount = sweepResult.removals.filter((r) => r.action === 'unwrapped').length;
+      if (sweepResult.removals.length > 0) {
+        logger.info(
+          `[AiAnalysis] applyApprovedSuggestions: empty-leaf sweep for job ${jobId} cycle ${cycleNumber} -- removed=${sweepRemovedCount} unwrapped=${sweepUnwrappedCount}`,
+        );
+      }
+      if (sweepResult.rootEmptied) {
+        logger.warn(
+          `[AiAnalysis] applyApprovedSuggestions: empty-leaf sweep pruned every top-level struct element for job ${jobId} cycle ${cycleNumber} -- StructTreeRoot's /K is now empty`,
+        );
+      }
+    } catch (sweepError) {
+      logger.error(
+        `[AiAnalysis] applyApprovedSuggestions: empty-leaf sweep threw for job ${jobId} cycle ${cycleNumber} -- continuing without it: ${sweepError instanceof Error ? sweepError.message : String(sweepError)}`,
+      );
+    }
+
     const saveStartedAt = Date.now();
     const modifiedBuffer = await pdfModifierService.savePDF(doc);
     const saveMs = Date.now() - saveStartedAt;
     // [atomic-save] Stage to remediated/cycle-<n>/, commit with ONE job.output
     // write (remediatedFileUrl + postRemediationStatus 'pending' +
-    // remediatedSave {cycleNumber}), then promote to the canonical key. The
-    // job.output write is the commit point; it re-fetches job.output right
-    // before writing, as the code this replaced did. See remediated-save.ts.
-    await commitRemediatedSave({ jobId, cycleNumber, fileName, buffer: modifiedBuffer, fallbackOutput: job.output });
+    // remediatedSave {cycleNumber} + the running empty-leaf-sweep total), then
+    // promote to the canonical key. The job.output write is the commit point;
+    // it re-fetches job.output right before writing, as the code this
+    // replaced did. See remediated-save.ts.
+    await commitRemediatedSave({
+      jobId,
+      cycleNumber,
+      fileName,
+      buffer: modifiedBuffer,
+      fallbackOutput: job.output,
+      emptyLeafSweepDelta: sweepRemovedCount > 0 || sweepUnwrappedCount > 0
+        ? { removed: sweepRemovedCount, unwrapped: sweepUnwrappedCount }
+        : undefined,
+    });
     // [/atomic-save]
 
     applyEventLoopDelay.disable();
