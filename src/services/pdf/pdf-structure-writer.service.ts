@@ -10425,17 +10425,24 @@ export class PdfStructureWriterService {
 
     const allEdits: Array<{ offset: number; deleteThrough: number; text: string }> = [];
     const planned: PlannedFigure[] = [];
-    let pageProps: Map<string, number | null> | null = null;
+    // Named-form sequences (`/Tag /Name BDC`) get their MCID from the page's
+    // /Properties. If that can't be read, a tagged block would look
+    // untagged, so decline rather than risk nesting its content.
+    let pageProps: Map<string, number | null>;
     try {
       pageProps = pagePropertyMcids(doc, pageNumber);
-    } catch {
-      pageProps = null;
+    } catch (err) {
+      return {
+        issueId: issue.id, success: false, before: 'unknown', after: 'unchanged',
+        error: `Could not read page ${pageNumber}'s /Properties (${err instanceof Error ? err.message : String(err)}) -- ` +
+          'declining: a /PlacedPDF block tagged through named property lists would look untagged',
+      };
     }
     let leftTagged = 0;
     let taggedInside = 0;
 
     for (const span of spans) {
-      const held = placedPdfSpanContent(originalContent, span, name => pageProps?.get(name) ?? null);
+      const held = placedPdfSpanContent(originalContent, span, name => pageProps.get(name) ?? null);
       if (held.taggedSequences > 0) {
         leftTagged++;
         taggedInside += held.taggedSequences;

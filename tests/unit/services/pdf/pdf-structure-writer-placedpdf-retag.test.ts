@@ -208,6 +208,23 @@ describe('retagPlacedPdfAsFigure', () => {
     expect(countNestedMcidSequences(fixed).nestedCount).toBe(0);
   });
 
+  it('declines the page, unchanged, when its /Properties cannot be read', async () => {
+    const content =
+      `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+      PLACED_ART +
+      `/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n`;
+    const { doc, flowParentRef } = await buildDoc(content);
+    // A /Resources entry that isn't a dictionary: reading /Properties throws.
+    doc.getPage(0).node.set(PDFName.of('Resources'), doc.context.obj([1, 2]));
+
+    const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Could not read page 1's \/Properties/);
+    expect(decodePageContent(doc, 1)).toBe(content);
+    expect(kidsOf(doc, flowParentRef)).toHaveLength(2);
+  });
+
   it('declines cleanly when the issue has no pageNumber', async () => {
     const { doc } = await buildDoc(PLACED_ART);
     const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(undefined));
