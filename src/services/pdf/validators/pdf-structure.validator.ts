@@ -18,6 +18,8 @@ import { decodePageContent } from '../pdf-content-stream-io';
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
+import { placedPdfSpanContent } from '../placed-pdf-content';
+import { pagePropertyMcids } from '../table-content-tagger';
 import { findPdfXClaims, PDFX_CLAIM_CODE } from '../pdfx-claim';
 import { findNestedListsInItems, LIST_NESTED_L_IN_LI_CODE } from '../list-structure-legality';
 
@@ -1083,6 +1085,13 @@ class PDFStructureValidator {
    * untagged-content shapes in this file -- PAC itself reports this shape
    * identically to bare content, since the root cause (unreachable from
    * the structure tree) is the same.
+   *
+   * Only blocks with untagged drawable content are reported. A block whose
+   * contents already include MCID-tagged content (an auto-tagger tagged the
+   * text of a placed text panel, leaving the wrapper) is not: retagging it
+   * as a Figure would nest every one of those sequences inside the Figure's
+   * own MCID. A block whose drawing all sits under a nested /Artifact, or
+   * that draws nothing, is not untagged either. See placed-pdf-content.ts.
    */
   private validatePlacedPdfContent(parsedPdf: ParsedPDF): AuditIssue[] {
     const issues: AuditIssue[] = [];
@@ -1104,7 +1113,18 @@ class PDFStructureValidator {
       }
       if (!content) continue;
 
-      const spans = findPlacedPdfSpans(content);
+      const found = findPlacedPdfSpans(content);
+      if (found.length === 0) continue;
+      let props: Map<string, number | null> | null = null;
+      try {
+        props = pagePropertyMcids(parsedPdf.pdfLibDoc, pageNumber);
+      } catch (err) {
+        logger.debug(`[PDFStructureValidator] Could not read page ${pageNumber} /Properties for /PlacedPDF check: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const spans = found.filter(span => {
+        const held = placedPdfSpanContent(content, span, name => props?.get(name) ?? null);
+        return held.taggedSequences === 0 && held.untaggedDrawableOps > 0;
+      });
       if (spans.length === 0) continue;
 
       issues.push(this.createIssue({
