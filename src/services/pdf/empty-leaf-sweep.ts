@@ -44,7 +44,7 @@
  */
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
-import { decodePageContent, mcidHasDrawableContent } from './pdf-content-stream-io';
+import { decodePageContent, mcidHasDrawableContent, pageHasNamedPropertyListBdc } from './pdf-content-stream-io';
 
 export interface EmptyLeafRemoval {
   role: string;
@@ -212,9 +212,24 @@ function processNode(
   parentTreeNums: PDFArray | null,
   structParentsByPage: Map<number, number>,
   removals: EmptyLeafRemoval[],
+  namedPropsBdcByPage: Map<number, boolean>,
+  visited: Set<PDFDict>,
 ): NodeId[] {
   const node = nodeId instanceof PDFRef ? lookup(doc, nodeId) : nodeId;
   if (!(node instanceof PDFDict)) return [nodeId];
+
+  // A struct tree's /K should never form a cycle (or share one node between
+  // two parents -- /P is required to be a single real parent) -- but if a
+  // malformed or crafted one ever does, recursing into an already-visited
+  // node unconditionally would blow the stack (RangeError), which
+  // applyApprovedSuggestions's own try/catch then silently swallows,
+  // leaving behind whatever partial /K/`/P`/ParentTree mutations had
+  // already happened. Confirmed as a real risk (claude-review, PR #1086).
+  // Same "can't classify, don't touch" discipline as every other
+  // unresolvable shape in this module: never recurse into a node already
+  // being processed higher up, and never guess at its own fate either.
+  if (visited.has(node)) return [nodeId];
+  visited.add(node);
 
   // This node's own identity, as returned to whichever caller places it (or
   // whatever survives it) into a /K array. Stays nodeId unless a splice
@@ -244,7 +259,7 @@ function processNode(
   for (let i = 0; i < classified.length; i++) {
     const entry = classified[i];
     if (entry.kind === 'child') {
-      const replacement = processNode(doc, entry.raw, effectivePage, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals);
+      const replacement = processNode(doc, entry.raw, effectivePage, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals, namedPropsBdcByPage, visited);
       replacementByIndex.set(i, replacement);
     } else if (entry.kind === 'other') {
       anyOther = true;
@@ -305,7 +320,16 @@ function processNode(
     ownMcidEntries.some((e) => {
       if (!contentCache.has(e.page)) contentCache.set(e.page, decodePageContent(doc, e.page));
       const content = contentCache.get(e.page) ?? null;
-      return content !== null && mcidHasDrawableContent(content, e.mcid);
+      if (content === null) return false;
+      if (mcidHasDrawableContent(content, e.mcid)) return true;
+      // Can't tell a genuinely empty MCID from one whose real content lives
+      // behind a named-property-list BDC this reader can't resolve at all
+      // (pdf-content-stream-io.ts's own pageHasNamedPropertyListBdc doc
+      // comment). Deliberately scoped HERE, per page, not inside the shared
+      // mcidHasDrawableContent itself -- that would change the answer for
+      // every OTHER caller of that function too (claude-review, PR #1086).
+      if (!namedPropsBdcByPage.has(e.page)) namedPropsBdcByPage.set(e.page, pageHasNamedPropertyListBdc(content));
+      return namedPropsBdcByPage.get(e.page) ?? false;
     });
 
   if (hasOwnContent) {
@@ -421,6 +445,8 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
   });
 
   const contentCache = new Map<number, string | null>();
+  const namedPropsBdcByPage = new Map<number, boolean>();
+  const visited = new Set<PDFDict>();
   const parentTreeNums = getParentTreeNums(doc);
 
   // A top-level struct element's own /P (PDF32000-1:2008 14.7.2) points at
@@ -451,7 +477,7 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
       // above) handles either identity the same way, recursing into it and
       // returning it UNCHANGED when nothing under it changes -- no need to
       // promote it to an indirect object just to reach it.
-      const replacement = processNode(doc, entry, null, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals);
+      const replacement = processNode(doc, entry, null, pageByRef, contentCache, parentTreeNums, structParentsByPage, removals, namedPropsBdcByPage, visited);
       // Same /P fix-up as rebuildK's own 'child' case: an unwrap directly
       // under the struct root splices a grandchild (or several) in here,
       // in place of the top-level child that used to hold them -- their

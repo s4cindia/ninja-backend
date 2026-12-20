@@ -610,4 +610,53 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect(result.removals).toHaveLength(0);
     expect(getK(doc, leafRef)).toEqual(doc.context.lookup(mysteryRef));
   });
+
+  /**
+   * claude-review finding on PR #1086: a struct tree's /K should never form
+   * a cycle (or share one node between two parents -- /P is required to be
+   * a single real parent), but a malformed or crafted one could. Recursing
+   * into an already-visited node unconditionally would blow the stack
+   * (RangeError), which applyApprovedSuggestions's own try/catch then
+   * silently swallows, leaving behind whatever partial mutations had
+   * already happened. This node's own /K points back at itself.
+   */
+  it('does not recurse forever on a cyclic struct tree', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC (Real)Tj EMC\n');
+    const cyclicRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    const cyclicDict = doc.context.lookup(cyclicRef) as PDFDict;
+    cyclicDict.set(PDFName.of('K'), doc.context.obj([PDFNumber.of(0), cyclicRef]));
+    registerStructTree(doc, [cyclicRef], new Map([[0, [cyclicRef]]]));
+
+    expect(() => sweepEmptyStructuralLeaves(doc)).not.toThrow();
+  });
+
+  /**
+   * claude-review finding on PR #1086: the sweep pruning every one of
+   * StructTreeRoot's top-level children leaves /K empty -- a valid but
+   * useless tag tree. Surfaced as a flag instead of staying silent.
+   */
+  it('surfaces rootEmptied when the sweep prunes every top-level struct element', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC EMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toEqual([{ role: 'P', page: 1, mcids: [0], action: 'removed' }]);
+    expect(result.rootEmptied).toBe(true);
+  });
+
+  it('does not surface rootEmptied when at least one top-level struct element survives', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC (Real)Tj EMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(result.rootEmptied).toBe(false);
+  });
 });

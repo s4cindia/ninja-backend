@@ -107,9 +107,12 @@ export async function commitRemediatedSave(params: {
         remediatedSave: record,
         ...(params.emptyLeafSweepDelta
           ? {
+              // `?? 0` guards against a malformed/legacy job.output.emptyLeafSweep
+              // value (claude-review, PR #1086) -- a running total should never
+              // go NaN just because an earlier write stored something unexpected.
               emptyLeafSweep: {
-                removed: priorSweep.removed + params.emptyLeafSweepDelta.removed,
-                unwrapped: priorSweep.unwrapped + params.emptyLeafSweepDelta.unwrapped,
+                removed: (priorSweep.removed ?? 0) + params.emptyLeafSweepDelta.removed,
+                unwrapped: (priorSweep.unwrapped ?? 0) + params.emptyLeafSweepDelta.unwrapped,
               },
             }
           : {}),
