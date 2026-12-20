@@ -9977,6 +9977,11 @@ markdown code fences. Your response must start with "{" and contain nothing else
           `[AiAnalysis] applyApprovedSuggestions: empty-leaf sweep for job ${jobId} cycle ${cycleNumber} -- removed=${sweepRemovedCount} unwrapped=${sweepUnwrappedCount}`,
         );
       }
+      if (sweepResult.rootEmptied) {
+        logger.warn(
+          `[AiAnalysis] applyApprovedSuggestions: empty-leaf sweep pruned every top-level struct element for job ${jobId} cycle ${cycleNumber} -- StructTreeRoot's /K is now empty`,
+        );
+      }
     } catch (sweepError) {
       logger.error(
         `[AiAnalysis] applyApprovedSuggestions: empty-leaf sweep threw for job ${jobId} cycle ${cycleNumber} -- continuing without it: ${sweepError instanceof Error ? sweepError.message : String(sweepError)}`,

@@ -56,6 +56,12 @@ export interface EmptyLeafRemoval {
 
 export interface EmptyLeafSweepResult {
   removals: EmptyLeafRemoval[];
+  /** True when the sweep itself pruned every one of StructTreeRoot's top-level
+   *  children, leaving /K empty -- a valid but useless tag tree (claude-review,
+   *  PR #1086). Never seen on a real title; surfaced so the caller can log it
+   *  rather than this module silently producing a structurally-intact-but-empty
+   *  result. */
+  rootEmptied: boolean;
 }
 
 function getStructTreeRoot(doc: PDFDocument): PDFDict | undefined {
@@ -320,6 +326,27 @@ function processNode(
 
   if (survivingChildRefs.length > 0) {
     clearOwnSlots();
+    // PDF32000-1:2008 14.7.2 (Table 323, /Pg): optional on a struct element --
+    // when absent, a reader resolves a bare-integer /K entry's page by walking
+    // UP the struct tree to the nearest ancestor that DOES have one. Unwrapping
+    // `node` splices a surviving child straight into the grandparent's /K; if
+    // that child has no /Pg of its own and was relying on `node`'s own explicit
+    // /Pg (not merely inherited further up, same as `ownPgRaw` below), the
+    // nearest ancestor-with-/Pg after the splice is the grandparent instead --
+    // a different page, or none. Confirmed as a real risk (claude-review,
+    // PR #1086); never exercised by any real title seen so far (every real
+    // removal/unwrap seen to date was already page-unambiguous), so fixed
+    // defensively. Propagating `node`'s own OWN /Pg (not its inherited
+    // `effectivePage`) preserves exactly what the child was already resolving
+    // to, no more and no less.
+    if (ownPgRaw !== undefined) {
+      for (const child of survivingChildRefs) {
+        const childDict = child instanceof PDFRef ? lookup(doc, child) : child;
+        if (childDict instanceof PDFDict && childDict.get(PDFName.of('Pg')) === undefined) {
+          childDict.set(PDFName.of('Pg'), ownPgRaw as never);
+        }
+      }
+    }
     removals.push({ role: roleOf(node), page: effectivePage, mcids: ownMcidEntries.map((e) => e.mcid), action: 'unwrapped' });
     return survivingChildRefs;
   }
@@ -383,7 +410,7 @@ function rebuildK(
 export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResult {
   const removals: EmptyLeafRemoval[] = [];
   const structRoot = getStructTreeRoot(doc);
-  if (!structRoot) return { removals };
+  if (!structRoot) return { removals, rootEmptied: false };
 
   const pageByRef = new Map<string, number>();
   const structParentsByPage = new Map<number, number>();
@@ -443,5 +470,10 @@ export function sweepEmptyStructuralLeaves(doc: PDFDocument): EmptyLeafSweepResu
     structRoot.set(PDFName.of('K'), doc.context.obj(newRootEntries as never[]));
   }
 
-  return { removals };
+  // claude-review, PR #1086: a valid-but-useless tag tree (StructTreeRoot's own
+  // /K pruned down to nothing) is surfaced, never silently returned as if
+  // nothing were wrong -- the caller decides whether/how loudly to log it.
+  const rootEmptied = rootEntries.length > 0 && newRootEntries.length === 0;
+
+  return { removals, rootEmptied };
 }

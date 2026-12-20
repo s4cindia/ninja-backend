@@ -475,6 +475,65 @@ describe('sweepEmptyStructuralLeaves', () => {
   });
 
   /**
+   * claude-review finding on PR #1086: a struct element with no own /Pg
+   * relies on walking up the tree to the nearest ancestor that has one
+   * (PDF32000-1:2008 14.7.2, Table 323). Splicing it into a grandparent on
+   * an unwrap changes which ancestor that is -- if the grandparent sits on a
+   * different page than the node being unwrapped did, a child that was
+   * correctly resolving to the unwrapped node's page would silently start
+   * resolving to the grandparent's page instead, unless the unwrapped
+   * node's own /Pg is propagated onto it first.
+   */
+  it('propagates the unwrapped node\'s own /Pg onto a spliced child with none, instead of letting it inherit the grandparent\'s page', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    const page2 = doc.addPage([400, 600]);
+    page2.node.set(PDFName.of('StructParents'), PDFNumber.of(1));
+    writePageContent(doc, 1, '/Span <</MCID 0>> BDC EMC\n/P <</MCID 1>> BDC (Real)Tj EMC\n');
+    // No own /Pg -- relies on inheriting one from an ancestor.
+    const childRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), K: PDFNumber.of(1) }));
+    const wrapperRef = doc.context.register(doc.context.obj({
+      S: PDFName.of('Span'),
+      Pg: page1Ref,
+      K: doc.context.obj([PDFNumber.of(0), childRef]),
+    }));
+    // Grandparent sits on a DIFFERENT page than the wrapper -- the bug this
+    // guards against would have the child end up resolving to this page.
+    const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), Pg: page2.ref, K: doc.context.obj([wrapperRef]) }));
+    registerStructTree(doc, [sectRef], new Map([[0, [wrapperRef, childRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toEqual([{ role: 'Span', page: 1, mcids: [0], action: 'unwrapped' }]);
+    expect(childRefs(doc, sectRef)).toEqual([childRef]);
+    const childDict = doc.context.lookup(childRef) as PDFDict;
+    expect(childDict.get(PDFName.of('Pg'))).toEqual(page1Ref);
+  });
+
+  it('leaves a spliced child\'s own /Pg untouched when it already has one', async () => {
+    const { doc, page1Ref } = await buildDoc();
+    const page2 = doc.addPage([400, 600]);
+    page2.node.set(PDFName.of('StructParents'), PDFNumber.of(1));
+    // Wrapper's own (empty) span on page 1; the child's own real content is
+    // on page 2, matching the child's own explicit /Pg below.
+    writePageContent(doc, 1, '/Span <</MCID 0>> BDC EMC\n');
+    writePageContent(doc, 2, '/P <</MCID 1>> BDC (Real)Tj EMC\n');
+    const childRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page2.ref, K: PDFNumber.of(1) }));
+    const wrapperRef = doc.context.register(doc.context.obj({
+      S: PDFName.of('Span'),
+      Pg: page1Ref,
+      K: doc.context.obj([PDFNumber.of(0), childRef]),
+    }));
+    const sectRef = doc.context.register(doc.context.obj({ S: PDFName.of('Sect'), K: doc.context.obj([wrapperRef]) }));
+    registerStructTree(doc, [sectRef], new Map([[0, [wrapperRef]], [1, [childRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toEqual([{ role: 'Span', page: 1, mcids: [0], action: 'unwrapped' }]);
+    const childDict = doc.context.lookup(childRef) as PDFDict;
+    expect(childDict.get(PDFName.of('Pg'))).toEqual(page2.ref);
+  });
+
+  /**
    * Codex finding on PR #1086: an MCR dict's own /Stm (PDF32000-1:2008
    * 14.7.4.3, Table 324) means this MCID's content lives in THAT stream (a
    * Form XObject's, typically), not the page's /Contents -- this module
