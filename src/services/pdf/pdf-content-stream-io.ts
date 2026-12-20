@@ -428,7 +428,7 @@ const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 // leaf whose only text-show uses `"` reads as empty and gets removed.
 // Confirmed real and destructive, not theoretical (Codex review, PR #1086).
 //
-// The TJ alternative's fallback excludes `(` and `<`, not just `[`/`]`/`\`:
+// The TJ alternative's fallback excludes `(`, `<` and `%`, not just `[`/`]`/`\`:
 // without that, a bare `(` can be consumed EITHER by the atomic string
 // alternative (`\((?:\\.|[^()\\])*\)`) OR one byte at a time by the fallback
 // itself -- ambiguous for the regex engine, and for an array body that never
@@ -439,9 +439,18 @@ const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 // request path, per MCID -- a crafted or merely malformed TJ array could
 // hang a worker. Confirmed real (claude-review, PR #1086), fixed by making
 // every `(`/`<` always resolve through the atomic alternative, never the
-// fallback, removing the ambiguity outright.
+// fallback, removing the ambiguity outright. `%` gets the same treatment
+// for the same reason, via its own atomic `%[^\r\n]*` alternative: without
+// it, a `%` comment inside a TJ array (e.g. `[(Real text) % ] producer
+// comment\n] TJ`) is consumed one byte at a time by the fallback, which
+// excludes `]` to protect the array's OWN closing bracket -- so the
+// fallback can never get past the comment's own embedded `]`, the overall
+// match fails at the array's real close, and extractMcidText returns no
+// text at all for it. Confirmed real and destructive (Codex review, PR
+// #1086): reproduced with a comment containing a `]` inside a TJ array,
+// including the leaf being removed and rootEmptied becoming true.
 const TEXT_SHOW_RE_BASE =
-  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\(<])*)\]\s*TJ/;
+  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|%[^\r\n]*|\\.|[^[\]\\(<%])*)\]\s*TJ/;
 //
 // Every `\s*` right before an operator above (not the `\s` INSIDE the hex-
 // string character classes, which this replace leaves untouched -- it only

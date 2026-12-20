@@ -211,6 +211,24 @@ describe('sweepEmptyStructuralLeaves', () => {
     expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
   });
 
+  it('never removes a leaf whose only text is a TJ array with a "]" inside a comment in its own body', async () => {
+    // Round-10 fix (Codex review, PR #1086): a `%` comment inside a TJ
+    // array's own body is consumed one byte at a time by the array's
+    // generic fallback, which excludes `]` to protect the array's real
+    // closing bracket -- so the fallback can never get past a `]` embedded
+    // in the comment's own text, and the whole match fails at the array's
+    // real close.
+    const { doc, page1Ref } = await buildDoc();
+    writePageContent(doc, 1, '/P <</MCID 0>> BDC\n[(Real text) % ] producer comment\n] TJ\nEMC\n');
+    const leafRef = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page1Ref, K: PDFNumber.of(0) }));
+    registerStructTree(doc, [leafRef], new Map([[0, [leafRef]]]));
+
+    const result = sweepEmptyStructuralLeaves(doc);
+
+    expect(result.removals).toHaveLength(0);
+    expect(getK(doc, leafRef)).toEqual(PDFNumber.of(0));
+  });
+
   it('never removes a leaf whose MCID span cannot be located, such as a comment separating the properties dict from BDC', async () => {
     // Round-7 strict mode (Codex review, PR #1086): a `%` comment between a
     // BDC properties dict's `>>` and the BDC keyword makes the reader's span

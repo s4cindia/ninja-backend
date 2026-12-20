@@ -527,6 +527,22 @@ describe('extractMcidText -- a comment between a text operand and its operator (
     const content = '/P <</MCID 0>> BDC\n[(Real text)] % comment\n TJ\nEMC\n';
     expect(extractMcidText(content, 0)).toBe('Real text');
   });
+
+  /**
+   * Codex finding on PR #1086: a `%` comment appearing INSIDE a TJ array's
+   * own body (not just between the array and its operator) is consumed
+   * one byte at a time by the array's generic fallback alternative, which
+   * deliberately excludes `]` to protect the array's own closing bracket
+   * from being swallowed as ordinary content. That means the fallback can
+   * never get past a `]` embedded inside the comment's own text, so the
+   * overall match fails at the array's real close and extractMcidText
+   * returns no text at all. I reproduced the leaf being removed and
+   * rootEmptied becoming true.
+   */
+  it('still extracts text when a comment containing "]" appears inside a TJ array body', () => {
+    const content = '/P <</MCID 0>> BDC\n[(Real text) % ] producer comment\n] TJ\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe('Real text');
+  });
 });
 
 describe('extractMcidText -- an odd-length hex string operand (PDF32000-1:2008 7.3.4.3)', () => {
