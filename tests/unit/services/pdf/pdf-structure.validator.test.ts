@@ -10,6 +10,7 @@ import { pdfStructureValidator } from '../../../../src/services/pdf/validators/p
 import { structureAnalyzerService, DocumentStructure, TableCell } from '../../../../src/services/pdf/structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
 // Mock dependencies
 vi.mock('../../../../src/services/pdf/structure-analyzer.service');
@@ -854,6 +855,62 @@ describe('PDFStructureValidator', () => {
       const issues = result.issues.filter(i => i.code === 'PLACEDPDF-NOT-TAGGED');
       expect(issues).toHaveLength(1);
       expect(issues[0].message).toContain('2 /PlacedPDF region');
+    });
+
+    async function placedPdfIssues(content: string, properties?: Record<string, number>): Promise<AuditIssue[]> {
+      const pdfLibDoc = await validateWithRealPage(content);
+      if (properties) {
+        const props = pdfLibDoc.context.obj({});
+        for (const [name, mcid] of Object.entries(properties)) props.set(PDFName.of(name), pdfLibDoc.context.obj({ MCID: mcid }));
+        pdfLibDoc.getPage(0).node.Resources()!.set(PDFName.of('Properties'), props);
+      }
+      const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc };
+      const mockStructure = createMockStructure({
+        isTaggedPDF: true, hasProperHeadingHierarchy: true, hasDocumentLanguage: true, hasLogicalReadingOrder: true,
+      });
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+      const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+      return result.issues.filter(i => i.code === 'PLACEDPDF-NOT-TAGGED');
+    }
+
+    it('does not flag a placed block whose text is already tagged with MCIDs', async () => {
+      // A boxed text panel: its frame is drawn untagged, but its text was
+      // tagged inside the wrapper. Retagging the block as a Figure would
+      // nest those sequences inside the Figure's MCID.
+      const content =
+        '/PlacedPDF /MC0 BDC\n0 0 m\n10 10 l\nf\n' +
+        '/P <</MCID 0 >>BDC\nBT (Panel text)Tj ET\nEMC\n' +
+        '/LI <</MCID 1 >>BDC\nBT (Panel item)Tj ET\nEMC\n' +
+        'EMC\n';
+      expect(await placedPdfIssues(content)).toHaveLength(0);
+    });
+
+    it('does not flag a placed block tagged through named property lists', async () => {
+      const content = '/PlacedPDF /MC0 BDC\n/P /MC1 BDC\nBT (Panel text)Tj ET\nEMC\nEMC\n';
+      expect(await placedPdfIssues(content, { MC1: 0 })).toHaveLength(0);
+    });
+
+    it('still flags a placed block holding only an image', async () => {
+      const content = '/PlacedPDF /MC0 BDC\nq 100 0 0 50 0 0 cm /Im0 Do Q\nEMC\n';
+      const issues = await placedPdfIssues(content);
+      expect(issues).toHaveLength(1);
+      expect(issues[0].message).toContain('1 /PlacedPDF region');
+    });
+
+    it('does not flag a placed block that draws nothing, or draws only under a nested /Artifact', async () => {
+      expect(await placedPdfIssues('/PlacedPDF /MC0 BDC\nq 1 0 0 1 5 5 cm Q\nEMC\n')).toHaveLength(0);
+      expect(await placedPdfIssues('/PlacedPDF /MC0 BDC\n/Artifact BMC\n0 0 m\n10 10 l\nf\nEMC\nEMC\n')).toHaveLength(0);
+    });
+
+    it('counts only the untagged blocks on a page that has both kinds', async () => {
+      const content =
+        '/PlacedPDF /MC0 BDC\n/P <</MCID 0 >>BDC\nBT (Panel text)Tj ET\nEMC\nEMC\n' +
+        '/PlacedPDF /MC1 BDC\n0 0 m\n10 10 l\nf\nEMC\n';
+      const issues = await placedPdfIssues(content);
+      expect(issues).toHaveLength(1);
+      expect(issues[0].message).toContain('1 /PlacedPDF region');
     });
   });
 

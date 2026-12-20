@@ -85,6 +85,7 @@ import {
   type InsertedSpan,
   type CellCoverageResult,
 } from './table-content-tagger';
+import { placedPdfSpanContent } from './placed-pdf-content';
 import type { TableCell, TableInfo } from './structure-analyzer.service';
 import {
   locateXObjectInvocation, findNearestMcidCandidatesForPosition,
@@ -10356,6 +10357,13 @@ export class PdfStructureWriterService {
    *
    * All-or-nothing per page, same rollback convention as every other
    * content-stream-plus-struct-tree fix in this file.
+   *
+   * A block whose contents already include MCID-tagged content is left
+   * unchanged (the audit doesn't report it; this is the safety net if it is
+   * reached anyway): its new Figure MCID would enclose those sequences, so
+   * that content would belong to two structure elements. The page is
+   * declined when every block on it is such a block; otherwise the result
+   * records how many were left.
    */
   retagPlacedPdfAsFigure(doc: PDFDocument, issue: AuditIssue): FixResult {
     if (!issue.pageNumber) {
@@ -10417,8 +10425,22 @@ export class PdfStructureWriterService {
 
     const allEdits: Array<{ offset: number; deleteThrough: number; text: string }> = [];
     const planned: PlannedFigure[] = [];
+    let pageProps: Map<string, number | null> | null = null;
+    try {
+      pageProps = pagePropertyMcids(doc, pageNumber);
+    } catch {
+      pageProps = null;
+    }
+    let leftTagged = 0;
+    let taggedInside = 0;
 
     for (const span of spans) {
+      const held = placedPdfSpanContent(originalContent, span, name => pageProps?.get(name) ?? null);
+      if (held.taggedSequences > 0) {
+        leftTagged++;
+        taggedInside += held.taggedSequences;
+        continue;
+      }
       const leftCandidate = [...positionedMcids].reverse().find((p) => p.start < span.tagStart);
       const rightCandidate = positionedMcids.find((p) => p.start > span.closeOpEnd);
       const leftEntry = resolveEntry(leftCandidate?.mcid);
@@ -10459,6 +10481,17 @@ export class PdfStructureWriterService {
       allEdits.push(buildPlacedPdfRetagEdit(span, mcid));
       planned.push({ mcid, flowParent, anchorRef, anchorBefore });
       nextMcid++;
+    }
+
+    if (planned.length === 0) {
+      return {
+        issueId: issue.id,
+        success: false,
+        before: `${spans.length} /PlacedPDF span(s), all already containing MCID-tagged content`,
+        after: 'unchanged',
+        error: `Every /PlacedPDF block on this page already contains MCID-tagged content (${taggedInside} sequence(s)) -- ` +
+          'declining: a Figure MCID around them would give that content two owners (nested MCIDs)',
+      };
     }
 
     allEdits.sort((a, b) => b.offset - a.offset);
@@ -10508,11 +10541,14 @@ export class PdfStructureWriterService {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) };
     }
 
+    const leftNote = leftTagged > 0
+      ? `; ${leftTagged} block(s) left unchanged because they already contain MCID-tagged content`
+      : '';
     return {
       issueId: issue.id,
       success: true,
-      before: `${spans.length} /PlacedPDF span(s) with no real MCID, unreachable from the structure tree`,
-      after: `${spans.length} span(s) retagged as /Figure with a real MCID, wired into the document flow (alt text to follow via the normal missing-alt-text pipeline)`,
+      before: `${planned.length} /PlacedPDF span(s) with no real MCID, unreachable from the structure tree`,
+      after: `${planned.length} span(s) retagged as /Figure with a real MCID, wired into the document flow (alt text to follow via the normal missing-alt-text pipeline)${leftNote}`,
     };
   }
 

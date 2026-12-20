@@ -13,6 +13,7 @@ import { PDFDocument, PDFName, PDFRef, PDFDict, PDFArray } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
+import { countNestedMcidSequences } from '../../../../src/services/pdf/nested-marked-content';
 
 function issueForPage(pageNumber: number | undefined): AuditIssue {
   return {
@@ -69,6 +70,26 @@ async function buildDoc(content: string): Promise<{
 }
 
 const PLACED_ART = '/PlacedPDF /MC0 BDC\n0 0 m\n10 10 l\n10 0 l\nh\nf\nEMC\n';
+
+/** A page whose MCIDs 0..count-1 are each owned by their own /P under one /Document. */
+async function buildDocWithOwners(content: string, count: number): Promise<{ doc: PDFDocument; flowParentRef: PDFRef }> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  page.node.set(PDFName.of('StructParents'), doc.context.obj(0));
+  writePageContent(doc, 1, content);
+  const owners = Array.from({ length: count }, (_, mcid) =>
+    doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('P'), Pg: page.ref, K: mcid })));
+  const flowParentRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Document'), K: owners }));
+  for (const ref of owners) doc.context.lookup(ref, PDFDict).set(PDFName.of('P'), flowParentRef);
+  const structTreeRootRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [flowParentRef] }));
+  doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+  setFlatParentTree(doc, structTreeRootRef, owners);
+  return { doc, flowParentRef };
+}
+
+// A boxed text panel whose text was tagged inside the placed wrapper (MCID 1).
+const PLACED_TAGGED_PANEL =
+  '/PlacedPDF /MC0 BDC\n0 0 m\n10 10 l\nf\n/P <</MCID 1 >>BDC\nBT (Panel text)Tj ET\nEMC\nEMC\n';
 
 describe('retagPlacedPdfAsFigure', () => {
   it('retags a /PlacedPDF span as a /Figure with a real MCID, wired into the document flow', async () => {
@@ -135,6 +156,56 @@ describe('retagPlacedPdfAsFigure', () => {
     expect(kids).toHaveLength(5);
     const sTypes = kids.map((k) => doc.context.lookup(k, PDFDict).get(PDFName.of('S'))?.toString());
     expect(sTypes).toEqual(['/P', '/Figure', '/P', '/Figure', '/P']);
+  });
+
+  it('leaves a placed block with tagged text inside unchanged: no Figure, no nesting', async () => {
+    const content =
+      `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+      PLACED_TAGGED_PANEL +
+      `/P <</MCID 2 >>BDC\n(After)Tj\nEMC\n`;
+    const { doc, flowParentRef } = await buildDocWithOwners(content, 3);
+
+    const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/already contains MCID-tagged content \(1 sequence/);
+    expect(decodePageContent(doc, 1)).toBe(content);
+    const sTypes = kidsOf(doc, flowParentRef).map((k) => doc.context.lookup(k as PDFRef, PDFDict).get(PDFName.of('S'))?.toString());
+    expect(sTypes).toEqual(['/P', '/P', '/P']);
+  });
+
+  it('retags a placed block holding only an image, as before', async () => {
+    const content =
+      `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+      '/PlacedPDF /MC0 BDC\nq 100 0 0 50 0 0 cm /Im0 Do Q\nEMC\n' +
+      `/P <</MCID 1 >>BDC\n(After)Tj\nEMC\n`;
+    const { doc } = await buildDoc(content);
+
+    const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+    expect(result.success).toBe(true);
+    expect(result.after).toContain('1 span(s) retagged as /Figure');
+    expect(result.after).not.toContain('left unchanged');
+    expect(decodePageContent(doc, 1)).toContain('/Figure <</MCID 2>> BDC \nq 100 0 0 50 0 0 cm /Im0 Do Q');
+  });
+
+  it('on a page with both kinds, retags only the untagged block and records the one left', async () => {
+    const content =
+      `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n` +
+      PLACED_TAGGED_PANEL +
+      `/P <</MCID 2 >>BDC\n(After)Tj\nEMC\n` +
+      PLACED_ART;
+    const { doc } = await buildDocWithOwners(content, 3);
+
+    const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+    expect(result.success).toBe(true);
+    expect(result.after).toContain('1 span(s) retagged as /Figure');
+    expect(result.after).toContain('1 block(s) left unchanged because they already contain MCID-tagged content');
+    const fixed = decodePageContent(doc, 1)!;
+    expect(fixed.match(/\/Figure/g)).toHaveLength(1);
+    expect(fixed).toContain('/PlacedPDF /MC0 BDC\n0 0 m\n10 10 l\nf\n/P <</MCID 1 >>BDC');
+    expect(countNestedMcidSequences(fixed).nestedCount).toBe(0);
   });
 
   it('declines cleanly when the issue has no pageNumber', async () => {
