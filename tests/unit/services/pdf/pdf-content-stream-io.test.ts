@@ -8,6 +8,7 @@ import {
   mcidHasImageOrVectorContent,
   extractMcidText,
   mcidHasDrawableContent,
+  pageHasNamedPropertyListBdc,
 } from '../../../../src/services/pdf/pdf-content-stream-io';
 
 // Regression coverage for the exact decode/write logic previously inlined in
@@ -428,28 +429,94 @@ describe('extractMcidText -- the "\\"" text-show operator (PDF32000-1:2008 9.4.3
   });
 });
 
-describe('mcidHasDrawableContent -- named property-list BDC (PDF32000-1:2008 7.8.3.2, Table 320)', () => {
+describe('extractMcidText -- BDC property dict spanning a line break', () => {
+  /**
+   * Codex finding on PR #1086: findBdcTagSpanForMcid cloned BDC_PROPS_RE
+   * with a hardcoded `'g'`, discarding its own `s` (dotAll) flag -- the
+   * SAME multi-line-dict bug BDC_PROPS_RE's own header comment already
+   * documents for its generic fallback, just reintroduced by this specific
+   * clone. `pageContentMcids` (which uses BDC_PROPS_RE directly, flags
+   * intact) was never affected; only the span-locating path
+   * (findMcidContentSpan, used by extractMcidText/mcidHasDrawableContent)
+   * was. Confirmed real and destructive: a leaf whose own BDC property dict
+   * spans a line break reads as having no span at all, and the sweep
+   * removes it.
+   */
+  it('still extracts text when the BDC property dict itself spans a line break', () => {
+    const content = '/P <<\n/MCID 0\n>> BDC\n(Real text) Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toContain('Real text');
+  });
+});
+
+describe('extractMcidText -- catastrophic backtracking guard in TEXT_SHOW_RE\'s TJ alternative', () => {
+  /**
+   * claude-review finding on PR #1086: the TJ alternative's fallback
+   * `[^[\]\\]` also matched `(` and `<`, so an unterminated or otherwise
+   * unmatchable literal string inside a TJ array could be consumed either
+   * atomically (the real string alternative) or one byte at a time (the
+   * fallback) -- ambiguous, and exponential-backtracking shaped when no
+   * valid `]TJ` close is ever found. Runs on untrusted, uploaded PDF
+   * content, per MCID, in the request path. Fixed by excluding `(`/`<` from
+   * the fallback, so every one always resolves through the atomic
+   * alternative, removing the ambiguity outright.
+   */
+  it('does not hang on a TJ array with many unterminated literal strings', () => {
+    const pathological = '/P <</MCID 0>> BDC\n[' + '('.repeat(30) + '\nEMC\n';
+    const start = Date.now();
+    extractMcidText(pathological, 0);
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+});
+
+describe('pageHasNamedPropertyListBdc (PDF32000-1:2008 7.8.3.2, Table 320)', () => {
   /**
    * Codex finding on PR #1086: a BDC's own properties operand can be a NAME
    * (resolved via the page's /Resources /Properties), not only an inline
    * dict -- e.g. `/P /P0 BDC`. findBdcTagSpanForMcid/findMcidContentSpan
    * can't locate a span for an MCID opened this way at all (documented,
-   * previously-accepted gap). Confirmed real and destructive: without this
-   * guard, sweepEmptyStructuralLeaves reads "no span found" as proof of
-   * emptiness and removes a leaf whose real content lives behind one.
+   * previously-accepted gap). Deliberately page-wide and exported on its
+   * own, NOT folded into mcidHasDrawableContent -- claude-review, PR #1086,
+   * flagged a prior version that lived inside that shared function as
+   * changing the answer for every OTHER caller too (struct-tree-builder's
+   * tagging guard, alt-text dispatch). The sweep (empty-leaf-sweep.ts) is
+   * the only caller that opts into this page-wide conservative default.
    */
-  it('treats an MCID as having content when its own page has a named property-list BDC, even though no span can be located for it', () => {
-    const content = '/P /P0 BDC\n(Real text) Tj\nEMC\n';
-    expect(mcidHasDrawableContent(content, 0)).toBe(true);
+  it('is true when the page has a named property-list BDC', () => {
+    expect(pageHasNamedPropertyListBdc('/P /P0 BDC\n(Real text) Tj\nEMC\n')).toBe(true);
   });
 
-  it('still reports no content when the page has no named property-list BDC at all', () => {
-    const content = '/P <</MCID 5>> BDC\nEMC\n';
-    expect(mcidHasDrawableContent(content, 5)).toBe(false);
+  it('is false when the page has none', () => {
+    expect(pageHasNamedPropertyListBdc('/P <</MCID 5>> BDC\nEMC\n')).toBe(false);
   });
 
-  it('still finds real content normally when the MCID is inline-tagged, even on a page that also has an unrelated named property-list BDC', () => {
-    const content = '/Artifact /P0 BDC\nEMC\n/P <</MCID 0>> BDC\n(Real text) Tj\nEMC\n';
+  it('is false for an ordinary inline-dict BDC, even with other names nearby', () => {
+    expect(pageHasNamedPropertyListBdc('/P <</MCID 0>> BDC\n(Real text) Tj\nEMC\n')).toBe(false);
+  });
+});
+
+describe('mcidHasDrawableContent -- nested balanced parentheses (PDF32000-1:2008 7.3.4.2)', () => {
+  /**
+   * Codex finding on PR #1086: a literal string can legally contain its own
+   * balanced, unescaped parentheses -- e.g. `(Real (nested) text)`. Neither
+   * STRING_OPERAND_RE nor TEXT_SHOW_RE's own literal-string alternative can
+   * express unbounded nesting depth, so `extractMcidText` returns no text
+   * for a span shaped like this -- confirmed real and destructive: without
+   * this guard, sweepEmptyStructuralLeaves reads it as empty and removes
+   * the leaf.
+   */
+  it('treats an MCID as having content when its own text has nested balanced parens, even though extractMcidText can\'t read it', () => {
+    const content = '/P <</MCID 0>> BDC\n(Real (nested) text) Tj\nEMC\n';
+    expect(extractMcidText(content, 0)).toBe(''); // the known limitation, still present
+    expect(mcidHasDrawableContent(content, 0)).toBe(true); // but not read as empty
+  });
+
+  it('still reports no content for a genuinely empty MCID with no nested parens anywhere', () => {
+    const content = '/P <</MCID 0>> BDC\nEMC\n';
+    expect(mcidHasDrawableContent(content, 0)).toBe(false);
+  });
+
+  it('still finds real content normally for an unnested string, unaffected by the new guard', () => {
+    const content = '/P <</MCID 0>> BDC\n(Real text) Tj\nEMC\n';
     expect(mcidHasDrawableContent(content, 0)).toBe(true);
   });
 });

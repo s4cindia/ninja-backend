@@ -198,7 +198,16 @@ export function orderedPageContentMcids(content: string): PositionedMcid[] {
  * if the content is malformed enough to have none).
  */
 export function findBdcTagSpanForMcid(content: string, mcid: number): { start: number; end: number } | null {
-  const re = new RegExp(BDC_PROPS_RE.source, 'g');
+  // BDC_PROPS_RE.flags, not a hardcoded 'g': dropping its `s` (dotAll) flag
+  // here (as a prior version of this clone did) silently breaks a multi-line
+  // property dict the SAME way BDC_PROPS_RE's own header comment already
+  // documents for the generic fallback -- `.` in `(?!>>).` stops matching a
+  // raw CR/LF, so the whole BDC is invisible to this function specifically,
+  // even though pageContentMcids (which uses BDC_PROPS_RE directly, flags
+  // intact) finds it fine. Confirmed real and destructive: a leaf whose BDC
+  // dict spans a line break reads as having no span at all here, and the
+  // sweep removes it (Codex review, PR #1086).
+  const re = new RegExp(BDC_PROPS_RE.source, BDC_PROPS_RE.flags);
   let m: RegExpExecArray | null;
   while ((m = re.exec(content)) !== null) {
     const mcidMatch = MCID_ATTR_RE.exec(m[1]);
@@ -325,8 +334,21 @@ const STRING_OPERAND_RE = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]*)>/gs;
 // destructive via sweepEmptyStructuralLeaves (mcidHasDrawableContent): a
 // leaf whose only text-show uses `"` reads as empty and gets removed.
 // Confirmed real and destructive, not theoretical (Codex review, PR #1086).
+//
+// The TJ alternative's fallback excludes `(` and `<`, not just `[`/`]`/`\`:
+// without that, a bare `(` can be consumed EITHER by the atomic string
+// alternative (`\((?:\\.|[^()\\])*\)`) OR one byte at a time by the fallback
+// itself -- ambiguous for the regex engine, and for an array body that never
+// finds a valid close (an unterminated string, or a real one this regex
+// can't fully match -- see hasNestedLiteralString below), that ambiguity is
+// exponential-backtracking shaped: every possible split between the two
+// alternatives gets tried. Runs on untrusted, uploaded PDF content, in the
+// request path, per MCID -- a crafted or merely malformed TJ array could
+// hang a worker. Confirmed real (claude-review, PR #1086), fixed by making
+// every `(`/`<` always resolve through the atomic alternative, never the
+// fallback, removing the ambiguity outright.
 const TEXT_SHOW_RE =
-  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\])*)\]\s*TJ/gs;
+  /\(((?:\\.|[^()\\])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]*)>\s*(?:Tj|'|")|\[((?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>|\\.|[^[\]\\(<])*)\]\s*TJ/gs;
 
 /** Decodes a PDF literal string's own backslash escapes just enough to
  *  tell whether it's whitespace-only -- \\n/\\t/\\r/\\( etc. all collapse
@@ -589,17 +611,73 @@ export function extractMcidText(content: string, mcid: number, decodeLiteral: (s
 // own lastIndex would.
 const NAMED_PROPS_BDC_RE = /\/[^\s/<>()[\]]+\s+\/[^\s/<>()[\]]+\s+BDC\b/;
 
+/**
+ * True if `content` (a whole page's own content stream) has ANY named-
+ * property-list BDC anywhere in it -- see NAMED_PROPS_BDC_RE's own comment.
+ * Deliberately page-wide, NOT per-MCID: this reader has no way to tell
+ * which MCID (if any) a named-property BDC it can't resolve at all belongs
+ * to. A caller choosing to treat that as "this page is ambiguous, don't
+ * trust an empty reading from it" makes that call explicitly, at the
+ * caller's own scope -- this is NOT baked into mcidHasDrawableContent
+ * itself (a PRIOR version of this fix put it there; claude-review, PR
+ * #1086, correctly flagged that as changing the answer for every OTHER
+ * caller of that shared function too -- struct-tree-builder's tagging-time
+ * guard and alt-text dispatch among them -- most of which have nothing to
+ * do with removing content and shouldn't have their own behavior silently
+ * widened by a destructive caller's own needs).
+ */
+export function pageHasNamedPropertyListBdc(content: string): boolean {
+  return NAMED_PROPS_BDC_RE.test(content);
+}
+
+/**
+ * True if `body` contains a literal string with its own nested, balanced,
+ * unescaped parentheses -- e.g. `(Real (nested) text)`, legal per
+ * PDF32000-1:2008 7.3.4.2 (only UNBALANCED parens need escaping). Neither
+ * STRING_OPERAND_RE nor TEXT_SHOW_RE's own literal-string alternative can
+ * express unbounded nesting depth (not a regular-language feature) --
+ * `[^()\\]` simply can't consume the inner `(`, so the captured group stops
+ * short and the required closing `)` is never found where expected, same
+ * "whole operand silently fails to match" shape as the dotAll/bracket bugs
+ * above. Scoped to whatever span the caller passes (an MCID's own content,
+ * never a whole page) -- unlike NAMED_PROPS_BDC_RE's necessarily page-wide
+ * default above, this one doesn't need to be: nesting is a property of the
+ * TEXT itself, so checking only the specific span in question is already
+ * exactly as precise as this reader can be.
+ */
+function hasNestedLiteralString(body: string): boolean {
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '(') {
+      let depth = 1;
+      i++;
+      while (i < body.length && depth > 0) {
+        const d = body[i];
+        if (d === '\\') { i += 2; continue; }
+        if (d === '(') return true; // nested, balanced '(' before this string's own close
+        if (d === ')') depth--;
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
 export function mcidHasDrawableContent(content: string, mcid: number): boolean {
   if (mcidHasImageOrVectorContent(content, mcid)) return true;
   if (extractMcidText(content, mcid).trim().length > 0) return true;
-  // Can't tell a genuinely empty MCID from one whose real content lives
-  // behind a named-property-list BDC this reader can't resolve. Confirmed
-  // real and destructive via sweepEmptyStructuralLeaves, which otherwise
-  // reads "no span found" as proof of emptiness and removes the struct
-  // leaf (Codex review, PR #1086). Conservative: if the page has ANY such
-  // occurrence at all, this MCID might be one of them -- treat it as
-  // having content rather than guess.
-  return NAMED_PROPS_BDC_RE.test(content);
+  // Can't tell a genuinely empty MCID from one whose real text is there but
+  // unreadable by this regex-based extractor because of its own nested
+  // parentheses. Confirmed real and destructive via sweepEmptyStructuralLeaves
+  // (Codex review, PR #1086): a leaf like this reads as having no text at
+  // all and gets removed.
+  const span = findMcidContentSpan(content, mcid);
+  if (span && hasNestedLiteralString(stripNestedMarkedContent(content.slice(span.start, span.end)))) return true;
+  return false;
 }
 
 // A job/author/figure-code production slug -- 3+ slash-delimited tokens,
