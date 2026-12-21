@@ -16,9 +16,11 @@
  * certification evidence): every upload gets its own staging key
  * (uploads/<uploadId>/<name>). Confirm copies exactly the version it HEADed
  * (CopySourceIfMatch on its ETag) to an immutable confirmed key
- * (confirmed/<uploadId>.<ext>) that no upload URL ever targets, so neither
- * a replacement upload nor a re-PUT through a still-valid presigned URL can
- * change confirmed evidence. The record switches only after that; the
+ * (confirmed/<uploadId>/<confirmId>.<ext>) that no upload URL ever targets.
+ * The confirmId is fresh for every confirm, so no copy ever overwrites an
+ * object a record already points at: a re-PUT through a still-valid
+ * presigned URL followed by a second confirm of the same uploadId writes a
+ * new key, and each record's key and counts come from the same request. The record switches only after that; the
  * staging object and the previous confirmed object are then deleted.
  *
  * Transitional: a confirm without uploadId (a client from before the split)
@@ -87,10 +89,15 @@ function buildStagingKey(jobId: string, uploadId: string, filename: string, slot
   return `${JOB_PAC_REPORT_PREFIX}/${jobId}/${SLOT_FOLDER[slot]}/uploads/${uploadId}/${sanitiseFileName(filename)}`;
 }
 
-/** Where confirmed bytes live. No upload URL is ever issued under this prefix. */
+/**
+ * Where confirmed bytes live. No upload URL is ever issued under this
+ * prefix, and each confirm gets its own key (a fresh confirmId), so the
+ * bytes behind a stored record -- and a certification pinned to its key --
+ * can never be replaced in place.
+ */
 function buildConfirmedKey(jobId: string, uploadId: string, filename: string, slot: PacReportKind = 'pdfua'): string {
   const ext = /\.([a-z0-9]{1,8})$/.exec(sanitiseFileName(filename))?.[1] ?? 'bin';
-  return `${JOB_PAC_REPORT_PREFIX}/${jobId}/${SLOT_FOLDER[slot]}/confirmed/${uploadId}.${ext}`;
+  return `${JOB_PAC_REPORT_PREFIX}/${jobId}/${SLOT_FOLDER[slot]}/confirmed/${uploadId}/${randomUUID()}.${ext}`;
 }
 
 /** Larger than any PAC report; such a file is not read (and so is unreadable), never loaded whole. */

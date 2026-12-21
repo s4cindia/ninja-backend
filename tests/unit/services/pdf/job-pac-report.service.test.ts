@@ -367,7 +367,8 @@ describe('confirmJobPacReportUpload -- certification evidence', () => {
 describe('confirmJobPacReportUpload -- staging/confirmed split', () => {
   const UPLOAD_ID = '6f1c2b0e-3d4a-4b5c-8d9e-0f1a2b3c4d5e';
   const STAGING = `job-storage/job-1/external-pac-report/uploads/${UPLOAD_ID}/pac-report-final.pdf`;
-  const CONFIRMED = `job-storage/job-1/external-pac-report/confirmed/${UPLOAD_ID}.pdf`;
+  const CONFIRMED_RE = new RegExp(`^job-storage/job-1/external-pac-report/confirmed/${UPLOAD_ID}/[0-9a-f-]{36}\\.pdf$`);
+  const CONFIRMED = expect.stringMatching(CONFIRMED_RE);
   const input = {
     uploadId: UPLOAD_ID,
     originalFileName: 'PAC Report Final.pdf',
@@ -458,7 +459,20 @@ describe('confirmJobPacReportUpload -- staging/confirmed split', () => {
     mockPrisma.jobExternalPacReport.findUnique.mockResolvedValue(null);
     await confirmJobPacReportUpload('job-1', { ...input, originalFileName: 'report' });
     expect(mockPrisma.jobExternalPacReport.upsert.mock.calls[0][0].create.s3Key)
-      .toBe(`job-storage/job-1/external-pac-report/confirmed/${UPLOAD_ID}.bin`);
+      .toMatch(new RegExp(`^job-storage/job-1/external-pac-report/confirmed/${UPLOAD_ID}/[0-9a-f-]{36}\\.bin$`));
+  });
+
+  it('confirming the same upload twice writes two different confirmed keys, never replacing bytes a record points at', async () => {
+    mockPrisma.jobExternalPacReport.findUnique.mockResolvedValue(null);
+    await confirmJobPacReportUpload('job-1', input);
+    await confirmJobPacReportUpload('job-1', input);
+
+    const copies = commands().filter((c) => c.name === 'CopyObjectCommand').map((c) => c.input.Key as string);
+    const recorded = mockPrisma.jobExternalPacReport.upsert.mock.calls.map((c) => c[0].create.s3Key as string);
+    expect(copies).toHaveLength(2);
+    expect(copies[0]).not.toBe(copies[1]);
+    // Each record points at the key its own copy wrote.
+    expect(recorded).toEqual(copies);
   });
 });
 
@@ -486,7 +500,7 @@ describe('deleteJobPacReport -- S3 cleanup', () => {
 describe('PAC WCAG report slot', () => {
   const UPLOAD_ID = '7a2d3c1f-4e5b-4c6d-9e0f-1a2b3c4d5e6f';
   const STAGING = `job-storage/job-1/external-pac-wcag-report/uploads/${UPLOAD_ID}/pac-wcag.pdf`;
-  const CONFIRMED = `job-storage/job-1/external-pac-wcag-report/confirmed/${UPLOAD_ID}.pdf`;
+  const CONFIRMED = expect.stringMatching(new RegExp(`^job-storage/job-1/external-pac-wcag-report/confirmed/${UPLOAD_ID}/[0-9a-f-]{36}\\.pdf$`));
   const input = { uploadId: UPLOAD_ID, originalFileName: 'PAC WCAG.pdf', mimeType: 'application/pdf', uploadedById: 'user-1' };
   const send = s3Client.send as ReturnType<typeof vi.fn>;
   const commands = () => send.mock.calls.map((c) => ({ name: c[0].constructor.name, input: c[0].input }));
