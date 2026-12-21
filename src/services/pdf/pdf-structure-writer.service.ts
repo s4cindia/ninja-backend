@@ -258,6 +258,28 @@ export const NINJA_OUTLINE_MARK = PDFName.of('NinjaGenerated');
 export const DECORATIVE_FIGURE_HAS_TEXT = 'Figure has text of its own';
 export const isDecorativeFigureHasText = (error: string | undefined): boolean =>
   error?.startsWith(DECORATIVE_FIGURE_HAS_TEXT) ?? false;
+
+/** Marks a Figure retagPlacedPdfAsFigure created from a /PlacedPDF span, so
+ *  retagDecorativeFigureAsArtifact can tell it apart from an ordinary
+ *  image-based Figure and decline to revert it back to /Artifact on a
+ *  decorative verdict -- a /PlacedPDF span has no image XObject an AI
+ *  decorative check can actually see, so that verdict is judging content the
+ *  model never looked at, and reverting would make the span invisible to the
+ *  structure tree again exactly the way it was before the fix that exposed
+ *  it. A private key, not a registered developer-prefixed name: PDF readers
+ *  ignore dictionary keys they do not know. */
+export const NINJA_PLACEDPDF_FIGURE_MARK = PDFName.of('NinjaPlacedPdfFigure');
+
+/** retagDecorativeFigureAsArtifact's error prefix for the PlacedPDF-origin
+ *  decline above. Callers check it the same way as isDecorativeFigureHasText,
+ *  so this falls through to the same "leave it tagged, let the alt-text
+ *  pipeline judge it" outcome rather than applySuggestion's generic
+ *  empty-/Alt fallback for an ordinary decorative-retag failure -- an empty
+ *  /Alt marks a Figure decorative just as surely as an /Artifact would, which
+ *  is exactly the outcome this fix exists to avoid for this shape. */
+export const DECORATIVE_FIGURE_PLACEDPDF_ORIGIN = 'Figure came from a /PlacedPDF span';
+export const isDecorativeFigurePlacedPdfOrigin = (error: string | undefined): boolean =>
+  error?.startsWith(DECORATIVE_FIGURE_PLACEDPDF_ORIGIN) ?? false;
 /** Title of the bookmark that covers front matter before the first heading,
  *  when the document has no real title of its own. */
 const FRONT_MATTER_TITLE = 'Front Matter';
@@ -4902,6 +4924,16 @@ export class PdfStructureWriterService {
     if (!figureDict) {
       return { issueId, success: false, before: 'unknown', after: 'unknown', error: `No Figure element found for image "${imageId}"` };
     }
+    if (figureDict.get(NINJA_PLACEDPDF_FIGURE_MARK) !== undefined) {
+      return {
+        issueId, success: false, before: 'unknown', after: 'unknown',
+        // Carries both isDecorativeFigurePlacedPdfOrigin's own prefix (so the
+        // alt-text-decorative dispatcher skips its empty-/Alt fallback) and
+        // ai-analysis.service.ts's isDeclinedExistingOverwrite marker (so
+        // both apply paths end the suggestion not-applicable, not failed).
+        error: `${DECORATIVE_FIGURE_PLACEDPDF_ORIGIN} (retagPlacedPdfAsFigure), with no image XObject for a decorative verdict to have actually judged, so it is kept tagged for manual alt-text review (declining to overwrite automatically)`,
+      };
+    }
 
     const kRaw = figureDict.get(PDFName.of('K'));
     if (!(kRaw instanceof PDFNumber)) {
@@ -4912,7 +4944,11 @@ export class PdfStructureWriterService {
     }
     const mcid = kRaw.asNumber();
 
-    const pageMatch = imageId.match(/^img_p(\d+)_/);
+    // img_p{page}_... (image-extraction-derived) or figure_p{page}_...
+    // (struct-tree-native, from pdf-figure-structtree.validator.ts) -- same
+    // two id shapes resolveFigureForImage above already resolved the
+    // Figure itself from.
+    const pageMatch = imageId.match(/^img_p(\d+)_/) ?? imageId.match(/^figure_p(\d+)_/);
     const pageNumber = pageMatch ? parseInt(pageMatch[1], 10) : null;
     if (pageNumber === null) {
       return { issueId, success: false, before: 'unknown', after: 'unknown', error: `Could not parse page number from image id "${imageId}"` };
@@ -5022,7 +5058,7 @@ export class PdfStructureWriterService {
    */
   figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string } {
     const none = { hasText: false, text: '' };
-    const pageMatch = imageId.match(/^img_p(\d+)_/);
+    const pageMatch = imageId.match(/^img_p(\d+)_/) ?? imageId.match(/^figure_p(\d+)_/);
     if (!pageMatch) return none;
     const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId);
     if (!figureDict) return none;
@@ -10534,6 +10570,7 @@ export class PdfStructureWriterService {
 
         const figureDict = doc.context.lookup(figureRef, PDFDict);
         figureDict?.set(PDFName.of('P'), p.flowParent);
+        figureDict?.set(NINJA_PLACEDPDF_FIGURE_MARK, PDFBool.True);
 
         parentTreeEntries.push({ mcid: p.mcid, structElementRef: figureRef });
       }

@@ -16,7 +16,7 @@ import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
-import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined } from '../services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined } from '../services/pdf/pdf-structure-writer.service';
 import { isNoDataCellsDecline } from '../services/pdf/table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, type DeclineKind, type TableManualReview } from '../services/pdf/table-nested-mcid-decline';
 import { fontToUnicodeService } from '../services/pdf/font-tounicode.service';
@@ -828,9 +828,11 @@ export class PdfAiAnalysisController {
           modification = ALREADY_TAGGED_NOOP;
         } else if (retag.success) {
           modification = { success: true, description: retag.after };
-        } else if (isDecorativeFigureHasText(retag.error)) {
-          // The Figure has text of its own: an empty /Alt would hide it just
-          // as an Artifact would -- leave it for real alt text.
+        } else if (isDecorativeFigureHasText(retag.error) || isDecorativeFigurePlacedPdfOrigin(retag.error)) {
+          // The Figure has text of its own, or came from a /PlacedPDF span
+          // with no image XObject a decorative verdict could have actually
+          // judged: either way an empty /Alt would hide it just as an
+          // Artifact would -- leave it for real alt text.
           modification = { success: false, error: retag.error };
         } else {
           // Hardcoded '' rather than the stored value — '' is falsy and

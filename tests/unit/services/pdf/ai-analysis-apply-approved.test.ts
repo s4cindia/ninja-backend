@@ -43,7 +43,7 @@ import prisma from '../../../../src/lib/prisma';
 import { aiAnalysisService, buildIssueFingerprint } from '../../../../src/services/pdf/ai-analysis.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
-import { pdfStructureWriterService, isDecorativeFigureHasText, isLinkFixDeclined } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { fontToUnicodeService } from '../../../../src/services/pdf/font-tounicode.service';
@@ -285,6 +285,31 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
       data: expect.objectContaining({ status: 'not-applicable', issueFingerprint: null, lastErrorReason: expect.stringContaining('linkAutoPlacement switch is now off') }),
     }));
     delete (prisma as unknown as { tenant?: unknown }).tenant;
+  });
+
+  it('ends a decorative retag refused for a Figure that came from a /PlacedPDF span as not-applicable, without writing an empty /Alt', async () => {
+    const reason = 'Figure came from a /PlacedPDF span (retagPlacedPdfAsFigure), with no image XObject for a decorative verdict to have actually judged, so it is kept tagged for manual alt-text review (declining to overwrite automatically)';
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'issue-1', suggestionType: 'alt-text-decorative', value: null, element: 'img_p22_0_Im0' },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+    // The module is auto-mocked; these predicates need their real behavior.
+    vi.mocked(isDecorativeFigureHasText).mockImplementation((e) => e?.startsWith('Figure has text of its own') ?? false);
+    vi.mocked(isDecorativeFigurePlacedPdfOrigin).mockImplementation((e) => e?.startsWith('Figure came from a /PlacedPDF span') ?? false);
+    vi.mocked(pdfStructureWriterService.retagDecorativeFigureAsArtifact).mockReturnValue(
+      { issueId: 'issue-1', success: false, before: 'unknown', after: 'unknown', error: reason } as any,
+    );
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+    expect(pdfModifierService.setAltText).not.toHaveBeenCalled();
+    expect(result.failed).toBe(0);
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+      data: expect.objectContaining({ status: 'not-applicable', lastErrorReason: reason }),
+    }));
   });
 
   it('applies suggestions in deterministic page order (by issueFingerprint), regardless of the order the DB query returned them in', async () => {

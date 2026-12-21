@@ -32,7 +32,7 @@ import { getHeadingPlan } from './heading-plan-store';
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
-import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
+import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -9696,9 +9696,11 @@ markdown code fences. Your response must start with "{" and contain nothing else
           const retag = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, issueId, elementId);
           if (retag.success) {
             modification = { success: true, description: retag.after };
-          } else if (isDecorativeFigureHasText(retag.error)) {
-            // The Figure has text of its own: an empty /Alt would hide it
-            // just as an Artifact would -- leave it for real alt text.
+          } else if (isDecorativeFigureHasText(retag.error) || isDecorativeFigurePlacedPdfOrigin(retag.error)) {
+            // The Figure has text of its own, or came from a /PlacedPDF span
+            // with no image XObject a decorative verdict could have actually
+            // judged: either way an empty /Alt would hide it just as an
+            // Artifact would -- leave it for real alt text.
             modification = { success: false, error: retag.error };
           } else {
             // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
