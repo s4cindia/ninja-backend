@@ -3431,3 +3431,157 @@ describe('startAutoLoop resuming an interrupted run', () => {
     expect(resume.clearInterruptFields).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * A round whose fixes create Figures with no alt text: their drafts only
+ * come from the next round's analysis, so a stall stop right after that
+ * round left them undrafted. One more round runs instead, within the round
+ * limit, once per Figure (keyed by page and box) per run.
+ */
+describe('extra round for Figures a stalled round created without alt text', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ autoEscalateOnStallDefault: false } as any);
+  });
+
+  function figureNoAlt(id: string, x = 100, page = 3) {
+    return {
+      id, code: 'MATTERHORN-13-001', severity: 'critical', message: 'Figure has no alternative text',
+      category: 'alt-text', pageNumber: page, element: id,
+      boundingBox: { x, y: 200, width: 120, height: 80, pageWidth: 600, pageHeight: 800 },
+    };
+  }
+
+  /** A re-audit with no net progress; `newly` are this round's newly revealed issues, `remaining` its remaining ones. */
+  function stalledReaudit(newly: unknown[] = [], remaining: unknown[] = []) {
+    return {
+      success: true, jobId: 'job-1', originalAuditId: 'job-1', reauditId: 'job-1-reaudit', fileName: 'doc.pdf',
+      comparison: { resolved: [], remaining, regressions: newly, trueRegressions: [], newlyRevealed: newly },
+      metrics: {
+        totalOriginal: 948, totalNew: 948 + newly.length, resolvedCount: 0, remainingCount: 948,
+        regressionCount: newly.length, trueRegressionCount: 0, newlyRevealedCount: newly.length, resolutionRate: 0,
+      },
+      reauditReport: { issues: [] } as any,
+    } as any;
+  }
+
+  function mockRounds(maxRounds: number, reaudits: unknown[]) {
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoMaxRounds: maxRounds }) as any);
+    mockLockAcquired();
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValue({ analyzed: 1, skipped: 0 } as any);
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValue(948);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 948 } as any);
+    vi.mocked(aiAnalysisService.applyApprovedSuggestions).mockResolvedValue({
+      applied: 2, failed: 0, errors: [], modifiedBuffer: Buffer.from('pdf'), fileName: 'doc.pdf',
+    });
+    for (const r of reaudits) vi.mocked(pdfReauditService.reauditAndCompare).mockResolvedValueOnce(r as any);
+    vi.mocked(pdfReauditService.reauditAndCompare).mockResolvedValue(stalledReaudit());
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', tenantId: 'tenant-1', output: {} } as any);
+  }
+
+  const extraRoundEvents = () =>
+    vi.mocked(remediationCycleHistoryService.logEvent).mock.calls.filter(([e]) => e.action === 'extra_round_new_figures');
+
+  const stoppedWith = (reason: string) =>
+    expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
+      where: { id: 'trial-1' },
+      data: { autoStatus: 'stopped', autoStopReason: reason, autoStopRequested: false, autoStoppedAt: expect.any(Date) },
+    });
+
+  it('runs one more drafting round when the stalling round created a Figure with no alt text, and records why', async () => {
+    mockRounds(10, [stalledReaudit(), stalledReaudit([figureNoAlt('figure-new')])]);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    // Round 2 stalls (the stall limit) but created a Figure: round 3 runs, stalls with nothing new, and stops.
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(3);
+    const events = extraRoundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0][0]).toMatchObject({
+      source: 'auto_loop',
+      status: 'completed',
+      newlyRevealedByCode: { 'MATTERHORN-13-001': 1 },
+    });
+    expect(events[0][0].errorMessage).toMatch(/^1 Figure\(s\) created by round 2 have no alt text; one more drafting round .*figure-new/);
+    stoppedWith('stalled');
+  });
+
+  it('does not count a Figure already there at the round start (declined or held), which the re-audit reports as remaining', async () => {
+    mockRounds(10, [stalledReaudit(), stalledReaudit([figureNoAlt('figure-new')], [figureNoAlt('figure-held', 300)])]);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    // Only the new Figure earns the extra round; the held one is not in its count or list.
+    const events = extraRoundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0][0].errorMessage).toMatch(/^1 Figure\(s\) created by round 2/);
+    expect(events[0][0].errorMessage).not.toMatch(/figure-held/);
+    stoppedWith('stalled');
+  });
+
+  it('runs no extra round for a Figure that is still there after its extra round (its draft was declined or held)', async () => {
+    mockRounds(10, [
+      stalledReaudit(),
+      stalledReaudit([figureNoAlt('figure-new')]),
+      stalledReaudit([], [figureNoAlt('figure-new')]),
+    ]);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(3);
+    expect(extraRoundEvents()).toHaveLength(1);
+    stoppedWith('stalled');
+  });
+
+  it('gives one Figure (same page and box, even under a new id) at most one extra round per run', async () => {
+    mockRounds(10, [
+      stalledReaudit(),
+      stalledReaudit([figureNoAlt('figure-a')]),
+      // Its draft was declined; renumbering gave it a new id, and it shows as new again.
+      stalledReaudit([figureNoAlt('figure-a-renumbered')]),
+    ]);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(3);
+    expect(extraRoundEvents()).toHaveLength(1);
+    stoppedWith('stalled');
+  });
+
+  it('never runs the extra round past the round limit', async () => {
+    // Round 3 is the last the limit allows: its own new Figure gets no fourth round.
+    mockRounds(3, [
+      stalledReaudit(),
+      stalledReaudit([figureNoAlt('figure-a')]),
+      stalledReaudit([figureNoAlt('figure-b', 300)]),
+    ]);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(3);
+    expect(extraRoundEvents()).toHaveLength(1);
+  });
+
+  it('leaves a converged stop unchanged: the next round\'s analysis has already drafted the new Figures', async () => {
+    mockRounds(10, [
+      stalledReaudit(),
+      stalledReaudit([figureNoAlt('figure-a')]),
+      // The extra round makes real progress and creates another Figure; the next analysis finds nothing to apply.
+      {
+        ...stalledReaudit([figureNoAlt('figure-b', 300)]),
+        metrics: {
+          totalOriginal: 948, totalNew: 849, resolvedCount: 100, remainingCount: 848,
+          regressionCount: 1, trueRegressionCount: 0, newlyRevealedCount: 1, resolutionRate: 10.5,
+        },
+      },
+    ]);
+    vi.mocked(prisma.aiAnalysis.count).mockReset()
+      .mockResolvedValueOnce(948).mockResolvedValueOnce(948).mockResolvedValueOnce(948).mockResolvedValue(0);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(4);
+    expect(extraRoundEvents()).toHaveLength(1);
+    stoppedWith('converged');
+  });
+});
