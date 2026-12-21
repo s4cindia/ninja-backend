@@ -1151,9 +1151,25 @@ export class PdfAiAnalysisController {
       const originalIssue = auditIssues.find((i) => i.id === issueId);
       if (!originalIssue) throw AppError.notFound('Issue not found in this job\'s current audit report');
 
-      const existing = await prisma.aiAnalysis.findUnique({
+      // issueId is a per-audit sequential counter (buildIssueFingerprint's
+      // own doc comment) -- a row sitting at this exact id can describe a
+      // completely different finding than originalIssue after a re-audit
+      // reshuffles ids. Only trust a row found at this id if its own
+      // fingerprint matches; otherwise fall back to the job-wide
+      // fingerprint lookup (the same two-step convention analyzeJob's own
+      // upsert uses) to find this finding's real row, wherever its id
+      // currently sits.
+      const issueFingerprint = buildIssueFingerprint(originalIssue);
+      const existingById = await prisma.aiAnalysis.findUnique({
         where: { jobId_issueId: { jobId, issueId } },
       });
+      let existing = existingById && existingById.issueFingerprint === issueFingerprint ? existingById : null;
+      if (!existing) {
+        existing = await prisma.aiAnalysis.findFirst({
+          where: { jobId, issueFingerprint },
+          orderBy: { updatedAt: 'desc' },
+        });
+      }
 
       if (!canReviewIssue(existing, originalIssue.code)) {
         throw AppError.badRequest(
@@ -1164,31 +1180,42 @@ export class PdfAiAnalysisController {
       }
 
       const now = new Date();
-      const updated = existing
-        ? await prisma.aiAnalysis.update({
-            where: { jobId_issueId: { jobId, issueId } },
-            data: { reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
-          })
-        : await prisma.aiAnalysis.create({
-            data: {
-              jobId,
-              issueId,
-              // No AI suggestion exists for this issue type at all (see
-              // AI_DISPATCH_UNCOVERED_CODES) -- this row exists purely to
-              // carry the review decision, never to be applied.
-              suggestionType: 'manual-review-only',
-              confidence: 0,
-              rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
-              model: 'none',
-              applyMode: 'guidance-only',
-              requiresManualReview: false,
-              issueFingerprint: buildIssueFingerprint(originalIssue),
-              reviewedAt: now,
-              reviewedBy: req.user.id,
-              reviewReason: reason,
-              reviewDecision: decision,
-            },
-          });
+      let updated;
+      if (existing) {
+        updated = await prisma.aiAnalysis.update({
+          where: { id: existing.id },
+          data: { reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
+        });
+      } else if (existingById) {
+        // A row already occupies this exact (jobId, issueId) but for an
+        // unrelated finding (reassigned to this id this same round) --
+        // can't create a second row at the same composite key, and writing
+        // onto the unrelated row would corrupt it. Vanishingly narrow (the
+        // audit report would have to have been re-run between this
+        // request's own read and this write); surfaced rather than risked.
+        throw AppError.conflict('This issue was just reanalyzed under a different id; refresh and try again.');
+      } else {
+        updated = await prisma.aiAnalysis.create({
+          data: {
+            jobId,
+            issueId,
+            // No AI suggestion exists for this issue type at all (see
+            // AI_DISPATCH_UNCOVERED_CODES) -- this row exists purely to
+            // carry the review decision, never to be applied.
+            suggestionType: 'manual-review-only',
+            confidence: 0,
+            rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
+            model: 'none',
+            applyMode: 'guidance-only',
+            requiresManualReview: false,
+            issueFingerprint,
+            reviewedAt: now,
+            reviewedBy: req.user.id,
+            reviewReason: reason,
+            reviewDecision: decision,
+          },
+        });
+      }
 
       const reviewerNames = await resolveReviewerNames([req.user.id]);
       res.json({ success: true, data: { ...updated, reviewedByName: reviewerNames.get(req.user.id) ?? null } });

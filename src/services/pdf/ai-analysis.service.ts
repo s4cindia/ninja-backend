@@ -1526,6 +1526,72 @@ export async function clearStaleRowForReusedId(jobId: string, issue: Pick<AuditI
   });
 }
 
+/**
+ * "Mark reviewed" companion to clearStaleRowForReusedId, called from the
+ * same dispatchIssue `!suggestion` branch -- the only path through
+ * analyzeJob's dispatch loop that never reaches the main upsert below (and
+ * so never reaches resolveCarriedReviewFields either). An issue outside AI
+ * dispatch coverage (isIssueCodeOutsideAiCoverage) always takes this
+ * branch, so a human review recorded on it would otherwise be silently
+ * dropped the moment a re-audit reshuffles issue.id: clearStaleRowForReusedId
+ * has already removed any mismatched-fingerprint row squatting at THIS id
+ * by the time this runs, and the dispatch loop's own post-pass
+ * (staleSuggestionPruneWhere, keyed on the fresh issue-id set) would then
+ * delete the review-only row sitting at the OLD id -- even though the
+ * underlying finding, by fingerprint, never changed.
+ *
+ * No-ops immediately for any code dispatchIssue can actually produce a
+ * suggestion for -- a transient dispatch failure (e.g. a missing parsed
+ * PDF) on an otherwise-covered code must NOT get a 'manual-review-only'
+ * placeholder row; the next successful dispatch upserts the real
+ * suggestion there and carries review fields forward itself.
+ */
+export async function carryForwardReviewOnlyRow(
+  jobId: string,
+  issue: Pick<AuditIssue, 'id' | 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>
+): Promise<void> {
+  if (!isIssueCodeOutsideAiCoverage(issue.code)) return;
+
+  const issueFingerprint = buildIssueFingerprint(issue);
+  const atCurrentId = await prisma.aiAnalysis.findUnique({
+    where: { jobId_issueId: { jobId, issueId: issue.id } },
+  });
+  // Already correctly placed (clearStaleRowForReusedId just confirmed any
+  // mismatched row at this id was removed) -- nothing to re-key.
+  if (atCurrentId && atCurrentId.issueFingerprint === issueFingerprint) return;
+
+  const byFingerprint = await prisma.aiAnalysis.findFirst({
+    where: { jobId, issueFingerprint, reviewedAt: { not: null } },
+    orderBy: { updatedAt: 'desc' },
+  });
+  if (!byFingerprint) return; // nothing reviewed exists for this finding
+
+  if (atCurrentId) {
+    // A row already occupies the current id for an unrelated finding
+    // (reassigned this same round) -- left alone rather than overwritten;
+    // same narrow race the controller's own review lookup tolerates.
+    return;
+  }
+
+  await prisma.aiAnalysis.create({
+    data: {
+      jobId,
+      issueId: issue.id,
+      suggestionType: 'manual-review-only',
+      confidence: 0,
+      rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
+      model: 'none',
+      applyMode: 'guidance-only',
+      requiresManualReview: false,
+      issueFingerprint,
+      reviewedAt: byFingerprint.reviewedAt,
+      reviewedBy: byFingerprint.reviewedBy,
+      reviewReason: byFingerprint.reviewReason,
+      reviewDecision: byFingerprint.reviewDecision,
+    },
+  });
+}
+
 /** Overlap area divided by the SMALLER of the two boxes' own area -- a
  * fraction close to 1 means one box is nearly entirely inside the other
  * (a real overlaid label/caption); a small fraction means the two boxes
@@ -3739,6 +3805,10 @@ class AiAnalysisService {
             // QC brief Theme A -- see clearStaleRowForReusedId's own doc comment.
             await clearStaleRowForReusedId(jobId, issue).catch((err) => {
               logger.warn(`[AiAnalysis] Failed to clear a stale row for reused issue id ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+            });
+            // "Mark reviewed" -- see carryForwardReviewOnlyRow's own doc comment.
+            await carryForwardReviewOnlyRow(jobId, issue).catch((err) => {
+              logger.warn(`[AiAnalysis] Failed to carry forward a review-only row for issue ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
             });
             return;
           }

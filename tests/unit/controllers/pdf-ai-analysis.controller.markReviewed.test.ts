@@ -12,7 +12,7 @@ import { Request, Response, NextFunction } from 'express';
 
 vi.mock('../../../src/lib/prisma', () => ({
   default: {
-    aiAnalysis: { findUnique: vi.fn(), update: vi.fn(), create: vi.fn() },
+    aiAnalysis: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), create: vi.fn() },
     user: { findMany: vi.fn() },
   },
 }));
@@ -22,6 +22,7 @@ vi.mock('../../../src/lib/logger', () => ({
 
 import prisma from '../../../src/lib/prisma';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
+import { buildIssueFingerprint } from '../../../src/services/pdf/ai-analysis.service';
 
 function makeRes(): Response {
   const res: any = {};
@@ -49,17 +50,21 @@ function makeReq(overrides: { body?: unknown; issues?: unknown[] } = {}): Reques
 describe('PdfAiAnalysisController.markReviewed', () => {
   let next: NextFunction;
 
+  const defaultIssueFingerprint = buildIssueFingerprint({ code: 'ALT-TEXT-MISSING', pageNumber: 3 } as any);
+
   beforeEach(() => {
     vi.clearAllMocks();
     next = vi.fn();
     vi.mocked(prisma.user.findMany).mockResolvedValue([
       { id: 'user-1', firstName: 'Ada', lastName: 'Lovelace', email: 'ada@example.com' },
     ] as any);
+    vi.mocked(prisma.aiAnalysis.findFirst).mockResolvedValue(null);
   });
 
   it('marks an existing guidance-only row reviewed and resolves reviewedByName', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
-      jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint,
     } as any);
     vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({
       jobId: 'job-1', issueId: 'issue-1', reviewedAt: new Date(), reviewedBy: 'user-1',
@@ -70,8 +75,9 @@ describe('PdfAiAnalysisController.markReviewed', () => {
     await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
 
     expect(next).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.findFirst).not.toHaveBeenCalled();
     expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
-      where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+      where: { id: 'row-1' },
       data: {
         reviewedAt: expect.any(Date), reviewedBy: 'user-1',
         reviewReason: 'Reviewed, no further action needed', reviewDecision: 'acknowledged',
@@ -86,7 +92,8 @@ describe('PdfAiAnalysisController.markReviewed', () => {
 
   it('marks an existing requiresManualReview row reviewed even if apply-to-pdf', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
-      jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: true,
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: true,
+      issueFingerprint: defaultIssueFingerprint,
     } as any);
     vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
     const res = makeRes();
@@ -99,7 +106,8 @@ describe('PdfAiAnalysisController.markReviewed', () => {
 
   it('rejects with 400 when the existing row is neither guidance-only nor requiresManualReview', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
-      jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: false,
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint,
     } as any);
     const res = makeRes();
 
@@ -107,6 +115,49 @@ describe('PdfAiAnalysisController.markReviewed', () => {
 
     expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+  });
+
+  it('falls back to a job-wide fingerprint lookup when the row at this id belongs to a different, reassigned finding', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-stale', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: false,
+      issueFingerprint: 'SOME-OTHER-CODE:9:0:0',
+    } as any);
+    vi.mocked(prisma.aiAnalysis.findFirst).mockResolvedValue({
+      id: 'row-real', jobId: 'job-1', issueId: 'issue-99', applyMode: 'guidance-only', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint,
+    } as any);
+    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.findFirst).toHaveBeenCalledWith({
+      where: { jobId: 'job-1', issueFingerprint: defaultIssueFingerprint },
+      orderBy: { updatedAt: 'desc' },
+    });
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+      where: { id: 'row-real' },
+      data: expect.objectContaining({ reviewedBy: 'user-1' }),
+    });
+  });
+
+  it('rejects with 409 when the row at this id belongs to a different finding and no row for the real finding exists anywhere', async () => {
+    // Code outside AI coverage, so canReviewIssue(null, code) -- the null
+    // being "no row found for this finding by fingerprint" -- is still
+    // eligible, reaching the create-vs-conflict branch below.
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-stale', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: false,
+      issueFingerprint: 'SOME-OTHER-CODE:9:0:0',
+    } as any);
+    const res = makeRes();
+    const req = makeReq({ issues: [{ id: 'issue-1', code: 'HEADING-IN-PARAGRAPH-MANUAL', pageNumber: 5 }] });
+
+    await pdfAiAnalysisController.markReviewed(req, res, next);
+
+    expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.create).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
   });
 
   it('creates a new row when none exists and the issue code is outside AI dispatch coverage', async () => {
