@@ -2,7 +2,7 @@ import {
   PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject,
   decodePDFRawStream,
 } from 'pdf-lib';
-import { synthesizeReadingOrder, findColumnGutters, type OrderableZone, type PageTextBoxes } from './reading-order';
+import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, type OrderableZone, type PageTextBoxes } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
 import { tagContentStream, findUnzonedTextLines, zoneTexts, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
@@ -39,6 +39,10 @@ export interface BuildResult {
   unzonedParagraphZones: number;
   /** Section-header zones in a page band whose text recurs as a running head, tagged as Artifacts. */
   runningHeadZones: number;
+  /** Text zones in a page band holding only a page number, tagged as Artifacts. */
+  pageNumberZones?: number;
+  /** Extra zones made by splitting text zones at a column gutter (splitZonesAtTextGutters). */
+  zonesSplitAtGutters?: number;
   /** Figure zones holding body-text prose and no image, tagged P instead. */
   proseFigures: number;
   /** Section-header zones whose text is body prose, tagged P. */
@@ -330,6 +334,95 @@ export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone
   return out;
 }
 
+/** Zone types a page number can arrive as when the detector labels no header/footer. List items are never
+ *  candidates (a numbered item's number is content), nor is a zone inside a table, figure, list item,
+ *  formula or TOC zone (PAGE_NUMBER_CONTAINER_TYPES). */
+const PAGE_NUMBER_ZONE_TYPES: ReadonlySet<string> = new Set(['paragraph', 'section-header', 'caption', 'footnote']);
+/** Zones whose content a page number zone inside them belongs to. */
+const PAGE_NUMBER_CONTAINER_TYPES: ReadonlySet<string> = new Set(['table', 'figure', 'list-item', 'formula', 'toci']);
+/** A page number: up to four digits, or a well-formed roman numeral from i to lxxxix (front matter), in one
+ *  case, alone. A lone letter that is not such a numeral (a figure's "c") is not one. */
+const ROMAN_1_TO_89 = '(?=[ivxl])(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})';
+const PAGE_NUMBER_TEXT = new RegExp(`^\\s*(?:\\d{1,4}|${ROMAN_1_TO_89}|${ROMAN_1_TO_89.toUpperCase()})\\s*$`);
+/** Pages a band's numbers must run on, in step with the page index, to be pagination. */
+const PAGE_NUMBER_MIN_PAGES = 3;
+
+/** The value of a page-number text (digits or a roman numeral PAGE_NUMBER_TEXT accepted). */
+function pageNumberValue(text: string): number {
+  const s = text.trim().toLowerCase();
+  if (/^\d+$/.test(s)) return Number(s);
+  const v: Record<string, number> = { i: 1, v: 5, x: 10, l: 50 };
+  let n = 0;
+  for (let k = 0; k < s.length; k++) {
+    const cur = v[s[k]];
+    const next = k + 1 < s.length ? v[s[k + 1]] : 0;
+    n += cur < next ? -cur : cur;
+  }
+  return n;
+}
+
+/**
+ * Text zones that hold only a page number in the page's top or bottom band
+ * (RUNNING_HEAD_BANDS, judged by the zone's text as recurringBandHeadingZones
+ * does): pagination, tagged as an Artifact. The detector labels no
+ * header/footer on some titles, so a page number arrives as a paragraph and
+ * would otherwise be read in the page's text (between two paragraphs, or in a
+ * column's flow).
+ *
+ * A number alone in a band is not enough: a chapter opening's "1", or a lone
+ * "I", is content. A candidate counts only when the same band holds such
+ * numbers on at least PAGE_NUMBER_MIN_PAGES pages whose values run in step
+ * with the page index (value minus page index the same on each): a running
+ * page number. Arabic and roman numbering are matched separately, as their
+ * offsets differ. The text is read from the shows' bytes, so a page number in
+ * a two-byte (CID) font is not recognised and is left as it is.
+ */
+export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<OrderableZone, 'header' | 'footer'> {
+  const out = new Map<OrderableZone, 'header' | 'footer'>();
+  const found: Array<{ zone: OrderableZone; region: 'header' | 'footer'; key: string; page: number }> = [];
+  const pages = doc.getPages();
+  const byPage = new Map<number, OrderableZone[]>();
+  for (const z of zones) {
+    const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
+  }
+  for (const [pageNumber, pageZones] of byPage) {
+    const page = pages[pageNumber - 1];
+    if (!page) continue;
+    const crop = page.getCropBox();
+    const top = crop.y + crop.height;
+    const headerFloor = top - RUNNING_HEAD_BANDS.header * crop.height;
+    const footerCeiling = crop.y + RUNNING_HEAD_BANDS.footer * crop.height;
+    const candidates: number[] = [];
+    const bands: ZoneBand[] = pageZones.map((z, index) => {
+      const d = zoneToDevice(page, z.bbox);
+      const cx = z.bbox.x + z.bbox.w / 2;
+      const cy = z.bbox.y + z.bbox.h / 2;
+      const inside = pageZones.some((o) => o !== z && PAGE_NUMBER_CONTAINER_TYPES.has(o.zoneType)
+        && cx >= o.bbox.x && cx <= o.bbox.x + o.bbox.w && cy >= o.bbox.y && cy <= o.bbox.y + o.bbox.h);
+      if (PAGE_NUMBER_ZONE_TYPES.has(z.zoneType) && !inside && (d.yTop + 2 >= headerFloor || d.yBottom - 2 <= footerCeiling)) candidates.push(index);
+      return { zoneIndex: index, tag: 'P', ...d };
+    });
+    if (candidates.length === 0) continue;
+    const content = pageContent(doc, page.node);
+    if (content === null) continue;
+    const texts = zoneTexts(content, bands);
+    for (const index of candidates) {
+      const t = texts.get(index);
+      if (!t || !PAGE_NUMBER_TEXT.test(t.bytes)) continue;
+      const region = t.yMin >= headerFloor ? 'header' : t.yMax <= footerCeiling ? 'footer' : null;
+      if (!region) continue;
+      const roman = !/\d/.test(t.bytes);
+      found.push({ zone: pageZones[index], region, page: pageNumber, key: `${region}:${roman ? 'r' : 'a'}:${pageNumberValue(t.bytes) - pageNumber}` });
+    }
+  }
+  const pagesByKey = new Map<string, Set<number>>();
+  for (const f of found) {
+    const s = pagesByKey.get(f.key); if (s) s.add(f.page); else pagesByKey.set(f.key, new Set([f.page]));
+  }
+  for (const f of found) if ((pagesByKey.get(f.key)?.size ?? 0) >= PAGE_NUMBER_MIN_PAGES) out.set(f.zone, f.region);
+  return out;
+}
+
 /** The document's body font size: the size most of its text runs are set in (0.5 pt bins). */
 function documentBodySize(doc: PDFDocument): number {
   const hist = new Map<number, number>();
@@ -415,10 +508,14 @@ export function buildStructTreeFromZones(
   // A section-header that is really a running head becomes a header/footer
   // zone, so it is tagged as an Artifact rather than a heading.
   const runningHeads = recurringBandHeadingZones(doc, detectedZones);
-  const zones = detectedZones.map((z) => {
-    const region = runningHeads.get(z);
+  // A page number the detector labelled as text is pagination too.
+  const pageNumbers = pageNumberZones(doc, detectedZones.filter((z) => !runningHeads.has(z)));
+  // Then a text zone holding a line from each column is split at the gutter.
+  const retyped = detectedZones.map((z) => {
+    const region = runningHeads.get(z) ?? pageNumbers.get(z);
     return region ? { ...z, zoneType: region } : z;
   });
+  const zones = splitZonesAtTextGutters(retyped, pageText);
 
   const unzoned = paragraphZonesForUnzonedText(doc, zones, pageText);
   const unzonedSet = new Set<OrderableZone>(unzoned);
@@ -729,5 +826,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, proseFigures: proseFigureZones.size, proseHeadings: proseHeadingZones.size };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size, proseHeadings: proseHeadingZones.size };
 }
