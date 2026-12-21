@@ -4944,7 +4944,11 @@ export class PdfStructureWriterService {
     }
     const mcid = kRaw.asNumber();
 
-    const pageMatch = imageId.match(/^img_p(\d+)_/);
+    // img_p{page}_... (image-extraction-derived) or figure_p{page}_...
+    // (struct-tree-native, from pdf-figure-structtree.validator.ts) -- same
+    // two id shapes resolveFigureForImage above already resolved the
+    // Figure itself from.
+    const pageMatch = imageId.match(/^img_p(\d+)_/) ?? imageId.match(/^figure_p(\d+)_/);
     const pageNumber = pageMatch ? parseInt(pageMatch[1], 10) : null;
     if (pageNumber === null) {
       return { issueId, success: false, before: 'unknown', after: 'unknown', error: `Could not parse page number from image id "${imageId}"` };
@@ -5054,7 +5058,7 @@ export class PdfStructureWriterService {
    */
   figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string } {
     const none = { hasText: false, text: '' };
-    const pageMatch = imageId.match(/^img_p(\d+)_/);
+    const pageMatch = imageId.match(/^img_p(\d+)_/) ?? imageId.match(/^figure_p(\d+)_/);
     if (!pageMatch) return none;
     const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId);
     if (!figureDict) return none;

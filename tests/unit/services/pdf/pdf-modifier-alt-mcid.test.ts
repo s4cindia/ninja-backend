@@ -161,8 +161,11 @@ describe('setAltText — MCID-exact figure targeting', () => {
       doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), Pg: page2.ref, K: mcid }),
     );
     const structTreeRootRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [figureRef] }));
+    doc.context.lookup(figureRef, PDFDict).set(PDFName.of('P'), structTreeRootRef);
     doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
-    const pageArr = doc.context.obj([figureRef]);
+    const slots = new Array(mcid + 1).fill(null);
+    slots[mcid] = figureRef;
+    const pageArr = doc.context.obj(slots);
     doc.context.lookup(structTreeRootRef, PDFDict).set(PDFName.of('ParentTree'), doc.context.obj({ Nums: [0, pageArr] }));
 
     return { doc, figureRef };
@@ -179,15 +182,22 @@ describe('setAltText — MCID-exact figure targeting', () => {
   });
 
   it('retagDecorativeFigureAsArtifact resolves the same id shape and can therefore reach its PlacedPDF-origin/has-text guards', async () => {
-    const { doc } = await buildFigureOnPage2(9);
+    const { doc, figureRef } = await buildFigureOnPage2(9);
     const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
 
     const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', 'figure_p2_mc9');
 
-    // Whatever the verdict, it must be reached via the real Figure on page 2
-    // -- not "No Figure element found", which is what an unresolved id
-    // produces regardless of which guard (if any) would otherwise apply.
-    expect(result.error).not.toMatch(/No Figure element found/);
+    // An ordinary, unmarked Figure with no drawn text and a single bare MCID
+    // -- neither guard applies, so this must actually succeed (not merely
+    // "not fail with No Figure element found", which an unresolved id would
+    // also satisfy regardless of whether any guard fired).
+    expect(result.success).toBe(true);
+    // Retagging orphans the struct element (/K and /P removed, dropped from
+    // its parent's /K) rather than rewriting its own /S -- the content
+    // stream's own BDC tag is what actually becomes /Artifact.
+    const figureDict = doc.context.lookup(figureRef, PDFDict);
+    expect(figureDict.get(PDFName.of('K'))).toBeUndefined();
+    expect(figureDict.get(PDFName.of('P'))).toBeUndefined();
   });
 
   it('declines a decorative verdict for a struct-tree-native (figure_pN_mcK) Figure marked as PlacedPDF-origin, rather than reverting it', async () => {
