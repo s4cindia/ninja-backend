@@ -3193,6 +3193,11 @@ model FigureImageClassification {
   /// simple | complex
   complexity   String
   classifiedAt DateTime @default(now()) @updatedAt
+  /// The AI-drafted short alt for this figure, kept after the AiAnalysis
+  /// row is pruned so the Figures panel can still show it.
+  draftShortAlt        String?
+  /// The AI-drafted long description (diagram, chart, multi-panel), kept the same way.
+  draftLongDescription String?
 
   @@unique([jobId, imageId])
 }
