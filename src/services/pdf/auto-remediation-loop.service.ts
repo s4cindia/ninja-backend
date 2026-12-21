@@ -236,6 +236,27 @@ const STALL_MIN_NET_PROGRESS_FLOOR = 5;
  * ("Regressions this round: CODE@pN, ..."), never persisted or surfaced in
  * the UI. Shared by both reaudit logEvent call sites below.
  */
+/**
+ * Issue codes the audit raises for a Figure (or image) with no alt text at
+ * all: MATTERHORN-13-001 from pdf-alttext.validator.ts and
+ * pdf-figure-structtree.validator.ts, and PDF-IMAGE-NO-ALT from
+ * pdf-audit.service.ts's fallback validators. Generic or poor alt text
+ * (MATTERHORN-13-004, ALT-TEXT-QUALITY) is not "no alt text".
+ */
+const FIGURE_NO_ALT_CODES: ReadonlySet<string> = new Set(['MATTERHORN-13-001', 'PDF-IMAGE-NO-ALT']);
+
+/**
+ * A Figure's identity across rounds for the extra-round rule: its page and
+ * its box, rounded to whole points. Not its element id, which changes when
+ * a later fix renumbers the page's MCIDs.
+ */
+function figureKey(issue: AuditIssue): string {
+  const b = issue.boundingBox;
+  return b
+    ? `p${issue.pageNumber ?? '?'}:${Math.round(b.x)},${Math.round(b.y)},${Math.round(b.width)},${Math.round(b.height)}`
+    : `p${issue.pageNumber ?? '?'}:${issue.element ?? issue.id}`;
+}
+
 function tallyByCode(issues: AuditIssue[]): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const issue of issues) {
@@ -1658,6 +1679,9 @@ class AutoRemediationLoopService {
     // rounds later, purely because escalatedThisRun was still true from 3
     // rounds earlier.
     let justEscalated = false;
+    // Figures (figureKey) that have already earned an extra round this run:
+    // each one earns at most one, whatever happens to its draft.
+    const extraRoundFigureKeys = new Set<string>();
     // Every issue this run has resolved so far, across all its rounds --
     // used only to tell a true regression (a fix broke something this run
     // already fixed) apart from an issue the fixes merely revealed (see
@@ -1755,7 +1779,7 @@ class AutoRemediationLoopService {
         }
 
         stageRef.current = `round_${roundsCompleted + 1}_starting`;
-        const { actionableFound, resolvedCount, trueRegressionCount, remainingAtRoundStart, resolvedIssues } = await this.runRound(
+        const { actionableFound, resolvedCount, trueRegressionCount, remainingAtRoundStart, resolvedIssues, newFiguresWithoutAlt } = await this.runRound(
           jobId,
           cycleNumber,
           tenantId,
@@ -1869,6 +1893,35 @@ class AutoRemediationLoopService {
                 consecutiveStalls = 0;
                 continue;
               }
+            }
+            // Figures this round's own fixes created, still without alt
+            // text: the next round's analysis would draft them, so a stall
+            // here would leave them undrafted. One more round, within the
+            // round limit, and only for Figures not seen before this run.
+            // A declined or held Figure was already in this round's
+            // starting audit, so the re-audit never reports it as newly
+            // revealed. The stall count is left as it is: if that round
+            // stalls too and creates no new Figures, the run stops.
+            const freshFigures = (newFiguresWithoutAlt ?? []).filter((i) => !extraRoundFigureKeys.has(figureKey(i)));
+            if (freshFigures.length > 0 && roundsCompleted < state.autoMaxRounds) {
+              for (const f of freshFigures) extraRoundFigureKeys.add(figureKey(f));
+              const ids = freshFigures.slice(0, 10).map((f) => f.id).join(', ');
+              const reason =
+                `${freshFigures.length} Figure(s) created by round ${roundsCompleted} have no alt text; ` +
+                `one more drafting round instead of stopping 'stalled' (${ids}${freshFigures.length > 10 ? ', ...' : ''})`;
+              logger.info(`[AutoRemediationLoop] ${driver.describe()}: ${reason}`);
+              await remediationCycleHistoryService.logEvent({
+                jobId,
+                cycleNumber,
+                action: 'extra_round_new_figures',
+                source: 'auto_loop',
+                status: 'completed',
+                errorMessage: reason,
+                newlyRevealedByCode: tallyByCode(freshFigures),
+                triggeredBy: AUTO_MODE_ACTOR,
+                startedAt: new Date(),
+              });
+              continue;
             }
             stopReason = 'stalled';
             break;
@@ -2130,6 +2183,12 @@ class AutoRemediationLoopService {
      *  onto its cross-round resolvedHistory accumulator. Empty on every
      *  early return below (no re-audit ran, nothing resolved). */
     resolvedIssues: AuditIssue[];
+    /** This round's re-audit issues for a Figure with no alt text
+     *  (FIGURE_NO_ALT_CODES) that are newly revealed: absent from the
+     *  round's starting audit and not something this run resolved earlier,
+     *  so Figures this round's fixes created. Empty on every early return.
+     *  Optional for older test mocks. */
+    newFiguresWithoutAlt?: AuditIssue[];
   }> {
     const roundStartedAt = new Date();
     stageRef.current = `cycle${cycleNumber}_ai_analysis`;
@@ -2538,6 +2597,7 @@ class AutoRemediationLoopService {
       trueRegressionCount,
       remainingAtRoundStart: totalOriginal,
       resolvedIssues: comparison.comparison.resolved,
+      newFiguresWithoutAlt: (comparison.comparison.newlyRevealed ?? []).filter((i) => FIGURE_NO_ALT_CODES.has(i.code)),
     };
   }
 }
