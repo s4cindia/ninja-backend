@@ -31,14 +31,11 @@ import {
   ParseSpeeds, decodePDFRawStream, PDFRawStream, PDFBool,
 } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import path from 'path';
-import { pathToFileURL } from 'url';
 import { pdfParserService } from '../pdf/pdf-parser.service';
 import { createYielder, yieldToEventLoop } from '../../utils/event-loop-lag';
+import { PDFJS_LEGACY_WORKER_URL } from '../../lib/pdfjs-paths';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(
-  path.join(process.cwd(), 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.mjs'),
-).href;
+pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_LEGACY_WORKER_URL;
 
 const YIELD_EVERY_ELEMENTS = 200;
 const MAX_DEPTH = 200;

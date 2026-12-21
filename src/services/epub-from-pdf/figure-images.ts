@@ -36,14 +36,13 @@ import sharp from 'sharp';
 import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import path from 'path';
-import { pathToFileURL } from 'url';
 import type { Block, BookModel, ConversionIssue, ImageRef, IssueSeverity } from './book-model';
 import { ensureCanvasFontAliases } from '../../lib/canvas-font-aliases';
 import { epubFromPdfConfig } from '../../config/epub-from-pdf.config';
 import { yieldToEventLoop } from '../../utils/event-loop-lag';
+import { PDFJS_ROOT, PDFJS_LEGACY_WORKER_URL } from '../../lib/pdfjs-paths';
 
-const PDFJS_ROOT = path.join(process.cwd(), 'node_modules', 'pdfjs-dist');
-pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(path.join(PDFJS_ROOT, 'legacy', 'build', 'pdf.worker.mjs')).href;
+pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_LEGACY_WORKER_URL;
 
 /** pdfjs's data folders, as it wants them: forward slashes and a trailing slash, on Windows too. */
 const pdfjsDataDir = (name: string) => `${path.join(PDFJS_ROOT, name).split(path.sep).join('/')}/`;
