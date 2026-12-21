@@ -455,6 +455,39 @@ export async function operatorListOf(buffer: Buffer): Promise<PageOperatorList |
   }
 }
 
+/** One pdfjs text item: left edge and baseline (PDF points, bottom-left origin), width, and font size. */
+export interface PageTextItem { x: number; baselineY: number; width: number; height: number }
+
+/**
+ * Every non-blank pdfjs text item on page 1 of a one-page PDF buffer, or null
+ * on any failure. Positions are read from each item's transform as is, so
+ * they are right for an unrotated page only.
+ */
+export async function textItemsOf(buffer: Buffer): Promise<PageTextItem[] | null> {
+  let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  try {
+    pdfjsDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer), ...PDFJS_LOAD_OPTIONS }).promise;
+    const page = await pdfjsDoc.getPage(1);
+    try {
+      const text = await page.getTextContent();
+      const out: PageTextItem[] = [];
+      for (const raw of text.items) {
+        if (!('str' in raw) || !raw.str.trim()) continue;
+        const t = raw.transform as number[];
+        out.push({ x: t[4], baselineY: t[5], width: raw.width, height: Math.hypot(t[2], t[3]) });
+      }
+      return out;
+    } finally {
+      page.cleanup();
+    }
+  } catch (err) {
+    logger.debug(`[ContrastSolidBackground] text content failed (treated as unknown): ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  } finally {
+    if (pdfjsDoc) await pdfjsDoc.destroy().catch(() => undefined);
+  }
+}
+
 /**
  * The solid fill under a text run on page 1 of `singlePageBuffer`, or null
  * when it is not one known solid, opaque fill (see

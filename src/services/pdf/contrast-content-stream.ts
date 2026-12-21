@@ -1408,6 +1408,207 @@ function runsInItemBox(
   return runs;
 }
 
+/** One visual line of a label: its text runs in stream order, with anchors. */
+export interface LabelLine {
+  baselineY: number;
+  runs: TextRunMatch[];
+}
+
+/** The label a flagged text item belongs to, inside its own text object (findLabelLines). */
+export interface LabelLines {
+  /**
+   * The flagged line's runs inside the item's box that have the flagged
+   * run's colour, in stream order (runs showing only whitespace left out).
+   */
+  flagged: LabelLine;
+  /**
+   * False when those runs cannot be recoloured as one span: a run of
+   * another colour sits between them, or the colour changes inside them.
+   */
+  flaggedMergeable: boolean;
+  /**
+   * Neighbouring lines that meet every structural rule, nearest first: the
+   * lines just before the flagged one in the stream, and just after it.
+   * Whether each one also fails contrast is for the caller to measure.
+   */
+  before: LabelLine[];
+  after: LabelLine[];
+}
+
+/** A label is at most this many lines, the flagged one included. */
+export const LABEL_MAX_LINES = 6;
+/**
+ * Most a label's next line's baseline can be from the previous one's, in font
+ * sizes: diagram labels are often set looser than body text (a gap of about
+ * 1.53 font sizes has been seen), and a line joins only if it also fails.
+ */
+const LABEL_LINE_GAP_EM = 1.6;
+
+/**
+ * The label a flagged text item belongs to, from the content stream alone.
+ * A diagram label is often drawn piece by piece (each piece placed by its own
+ * Td) and over several lines, all in one text object with its colour set
+ * once: pdfjs reports each line as one item and the audit raises one issue
+ * per line, but every piece shares the same defect.
+ *
+ * The flagged line's pieces are the runs whose anchor lies in the item's box
+ * (findRunsInItemBox) and that have the colour of the run at `matchStart`.
+ * A neighbouring line joins only when it is the next line of the same text
+ * object in the stream (so nothing is painted between them), all its text
+ * has that same colour with no colour change before it, its baseline is
+ * within 1.6 font sizes of the previous line's, and it overlaps the item's
+ * box horizontally (its anchors, plus one font size of text). At most
+ * LABEL_MAX_LINES - 1 neighbours are returned; the search in each direction
+ * stops at the first line that fails a rule. The caller still measures
+ * whether each neighbour fails contrast on its own.
+ *
+ * Null when `matchStart` is not in a text run, or that run's own colour
+ * changes inside it.
+ */
+export function findLabelLines(
+  content: string,
+  matchStart: number,
+  box: { x: number; baselineY: number; width: number; height: number }
+): LabelLines | null {
+  const tokens = tokenizeContent(content);
+  const units = findTextUnits(tokens);
+  const mi = units.findIndex((u) => u.start <= matchStart && matchStart < u.end);
+  if (mi < 0 || units[mi].anchorX === null || units[mi].anchorY === null) return null;
+
+  // The text object holding the flagged run: [after BT, before ET).
+  let objStart = -1;
+  let objEnd = -1;
+  let open = -1;
+  for (const tk of tokens) {
+    if (tk.t !== 'op') continue;
+    if (tk.v === 'BT') open = tk.end;
+    else if (tk.v === 'ET' && open >= 0) {
+      if (open <= units[mi].start && units[mi].start < tk.start) { objStart = open; objEnd = tk.start; break; }
+      open = -1;
+    }
+  }
+  if (objStart < 0) return null;
+  const inObject = units
+    .map((u, i) => ({ u, i }))
+    .filter(({ u }) => u.start >= objStart && u.start < objEnd && u.anchorX !== null && u.anchorY !== null && u.lastShowEnd !== null);
+
+  // Each run's colour: the key of every paint op in it, when they agree.
+  const keys = fillColorKeysAtPaintOps(content);
+  const keyOf = (u: TextUnit): string | null => {
+    const inRun = keys.filter((k) => k.start >= u.start && k.start < u.lastShowEnd!).map((k) => k.key);
+    return inRun.length > 0 && inRun.every((k) => k === inRun[0]) ? inRun[0] : null;
+  };
+  const refKey = keyOf(units[mi]);
+  if (refKey === null) return null;
+
+  const toMatch = (u: TextUnit): TextRunMatch => ({
+    start: u.start, end: u.end, confidence: 1, ambiguous: false, lastShowEnd: u.lastShowEnd!, anchorX: u.anchorX!, anchorY: u.anchorY!,
+  });
+  const blank = (u: TextUnit): boolean => isWhitespaceOnlyRun(content, { start: u.start, end: u.end });
+  // No colour change, and fill-mode text only, in [from, to).
+  const clean = (from: number, to: number): boolean =>
+    findFillColorOps(tokens, from, to).length === 0 && textRenderModesInRange(content, from, to).every((m) => m === 0);
+
+  // Lines in stream order: consecutive runs on one baseline.
+  const tol = Math.max(1, box.height * 0.25);
+  const lines: Array<Array<{ u: TextUnit; i: number }>> = [];
+  for (const e of inObject) {
+    const cur = lines[lines.length - 1];
+    if (cur && Math.abs(cur[0].u.anchorY! - e.u.anchorY!) <= tol) cur.push(e);
+    else lines.push([e]);
+  }
+  const li = lines.findIndex((l) => l.some((e) => e.i === mi));
+  if (li < 0) return null;
+  const line = lines[li];
+
+  const inBox = (u: TextUnit): boolean => u.anchorX! >= box.x - 2 && u.anchorX! < box.x + box.width - 0.5;
+  const pieces = line.filter((e) => (e.i === mi || inBox(e.u)) && !blank(e.u) && keyOf(e.u) === refKey);
+  const firstPos = line.findIndex((e) => e.i === pieces[0].i);
+  const lastPos = line.findIndex((e) => e.i === pieces[pieces.length - 1].i);
+  const between = line.slice(firstPos, lastPos + 1);
+  const flaggedMergeable =
+    between.every((e) => blank(e.u) || (keyOf(e.u) === refKey && (e.i === mi || inBox(e.u)))) &&
+    (pieces.length === 1 || clean(firstShowStart(tokens, line[firstPos].u), line[lastPos].u.lastShowEnd!));
+
+  const flagged: LabelLine = { baselineY: units[mi].anchorY!, runs: pieces.map((e) => toMatch(e.u)) };
+  const result: LabelLines = { flagged, flaggedMergeable, before: [], after: [] };
+  if (!flaggedMergeable) return result;
+
+  const overlapsBox = (l: Array<{ u: TextUnit }>): boolean => {
+    const xs = l.map((e) => e.u.anchorX!);
+    return Math.min(...xs) <= box.x + box.width && Math.max(...xs) + box.height >= box.x;
+  };
+  const lineOk = (l: Array<{ u: TextUnit }>, prevBaseline: number): boolean => {
+    const text = l.filter((e) => !blank(e.u));
+    if (text.length === 0 || !text.every((e) => keyOf(e.u) === refKey)) return false;
+    const gap = Math.abs(l[0].u.anchorY! - prevBaseline);
+    return gap > tol && gap <= LABEL_LINE_GAP_EM * box.height && overlapsBox(l);
+  };
+  const budget = LABEL_MAX_LINES - 1;
+
+  // Before: only when the label starts at the flagged line's first text.
+  if (line.slice(0, firstPos).every((e) => blank(e.u))) {
+    let prevBaseline = flagged.baselineY;
+    // Up to the next line's first show: its lead-in is inside the label once this line joins.
+    let nextShow = firstShowStart(tokens, line[firstPos].u);
+    for (let k = li - 1; k >= 0 && result.before.length < budget; k--) {
+      const l = lines[k];
+      if (!lineOk(l, prevBaseline) || !clean(firstShowStart(tokens, l[0].u), nextShow)) break;
+      result.before.push({ baselineY: l[0].u.anchorY!, runs: l.filter((e) => !blank(e.u)).map((e) => toMatch(e.u)) });
+      prevBaseline = l[0].u.anchorY!;
+      nextShow = firstShowStart(tokens, l[0].u);
+    }
+  }
+  // After: only when the label ends at the flagged line's last text.
+  if (line.slice(lastPos + 1).every((e) => blank(e.u))) {
+    let prevBaseline = flagged.baselineY;
+    let prevEnd = line[line.length - 1].u.lastShowEnd!;
+    for (let k = li + 1; k < lines.length && result.after.length < budget; k++) {
+      const l = lines[k];
+      if (!lineOk(l, prevBaseline) || !clean(prevEnd, l[l.length - 1].u.lastShowEnd!)) break;
+      result.after.push({ baselineY: l[0].u.anchorY!, runs: l.filter((e) => !blank(e.u)).map((e) => toMatch(e.u)) });
+      prevBaseline = l[0].u.anchorY!;
+      prevEnd = l[l.length - 1].u.lastShowEnd!;
+    }
+  }
+  return result;
+}
+
+/** Start of the first text-show operator at or after `u.start`: what precedes it in a run is lead-in (colour, font, position). */
+function firstShowStart(tokens: readonly Token[], u: TextUnit): number {
+  const show = tokens.find((t) => t.start >= u.start && t.t === 'op' && (t.v === 'Tj' || t.v === 'TJ' || t.v === "'" || t.v === '"'));
+  return show ? show.start : u.start;
+}
+
+/**
+ * One run spanning a label's pieces, from `first`'s start to the end of
+ * `last`'s last show, for the contrast writer to recolour as a unit: one
+ * colour op set at the start, the original colour restored after the last
+ * show. Null when the span cannot take one colour: a fill-colour operator
+ * after its first show (the colour changes between pieces), more than one
+ * before it, or text not drawn in fill mode. A single colour op in the first
+ * piece's own lead-in is the span's internalFillColorOp.
+ */
+export function mergeLabelSpan(content: string, first: TextRunMatch, last: TextRunMatch): TextRunMatch | null {
+  const tokens = tokenizeContent(content);
+  const end = last.lastShowEnd;
+  const firstShow = tokens.find((t) => t.start >= first.start && t.t === 'op' && (t.v === 'Tj' || t.v === 'TJ' || t.v === "'" || t.v === '"'));
+  if (!firstShow || firstShow.start >= end) return null;
+  const ops = findFillColorOps(tokens, first.start, end);
+  if (ops.length > 1 || ops.some((op) => op.start >= firstShow.start)) return null;
+  if (!textRenderModesInRange(content, first.start, end).every((m) => m === 0)) return null;
+  return {
+    start: first.start,
+    end: last.end,
+    confidence: 1,
+    ambiguous: false,
+    internalFillColorOp: ops[0],
+    lastShowEnd: end,
+    anchorX: first.anchorX,
+    anchorY: first.anchorY,
+  };
+}
+
 /** The fill-colour operator kind in effect at `beforePos`: 'g' | 'rg' | 'k' | 'sc' | 'scn' | 'cs' | null (never set). */
 export function fillColorOpKindAt(content: string, beforePos: number): string | null {
   const state = walkFillColorState(content, beforePos);
