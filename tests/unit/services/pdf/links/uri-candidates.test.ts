@@ -63,9 +63,72 @@ describe('findUriCandidates', () => {
     expect(c[0].confidence).toBe('guidance');
   });
 
-  it('a wrapped non-DOI web address is never auto-joined', () => {
+  it('a web address wrapped once after "/" is joined and auto when a new entry follows', () => {
     const c = findUriCandidates(onePage(['Online at https://example.com/some/', 'deeper/path/page', 'Roe, B. Next.']));
+    expect(c[0]).toMatchObject({ url: 'https://example.com/some/deeper/path/page', confidence: 'auto', reason: 'web-joined' });
+    expect(c[0].fragments.map((f) => f.text)).toEqual(['https://example.com/some/', 'deeper/path/page']);
+  });
+
+  it('a web address wrapped over three lines stays in guidance', () => {
+    const c = findUriCandidates(onePage(['Online at https://example.com/some/', 'deeper/path/', 'page/more', 'Roe, B. Next.']));
     expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'web-join-needs-review' });
+  });
+
+  it('a www address ending its line before an all-capitals word is complete', () => {
+    const c = findUriCandidates(onePage(['12 Example Road, Sometown', 'www.example.org', 'ISBN-13: see the back cover (paperback)']));
+    expect(c[0]).toMatchObject({ url: 'https://www.example.org', confidence: 'auto', reason: 'complete-before-upper' });
+  });
+
+  it('an address ending its line at "/" before a capital stays in guidance (it may continue)', () => {
+    const c = findUriCandidates(onePage(['Online at https://example.com/reports/', 'ANNUAL 2020 edition']));
+    expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'unclear-continuation' });
+  });
+
+  it('a wrapped address in brackets, closed by ")." on the next line, is joined and auto', () => {
+    const after = findUriCandidates(onePage(['as reported (https://www.example.', 'com/news/stories/item-one/).', 'More text follows here.']));
+    expect(after[0]).toMatchObject({ url: 'https://www.example.com/news/stories/item-one/', confidence: 'auto', reason: 'web-joined' });
+    expect(after[0].fragments.map((f) => f.text)).toEqual(['https://www.example.', 'com/news/stories/item-one/']);
+    const slash = findUriCandidates(onePage(['as reported (https://example.net/surveys/', 'item-two-survey-2022).', 'more text follows here.']));
+    expect(slash[0]).toMatchObject({ url: 'https://example.net/surveys/item-two-survey-2022', confidence: 'auto', reason: 'web-joined' });
+  });
+
+  it('a closing bracket with no "(" before the address is not taken as the end', () => {
+    const c = findUriCandidates(onePage(['as reported at https://example.net/surveys/', 'item-two-survey-2022).', 'more text follows here.']));
+    expect(c[0].confidence).toBe('guidance');
+    expect(c[0].url).toBe('https://example.net/surveys/');
+  });
+
+  it('a web join broken at a hyphen stays in guidance', () => {
+    const c = findUriCandidates(onePage(['as reported (https://example.net/surveys-', 'item-two-survey-2022).', 'More text follows here.']));
+    expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'web-join-needs-review' });
+  });
+
+  it('a web join with no evidence of its end stays in guidance', () => {
+    const c = findUriCandidates(onePage(['Online at https://example.com/some/', 'deeper/path/page', 'and more lower-case text']));
+    expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'web-join-unclear-end' });
+  });
+
+  it('an address on the last line of a page is complete when the next page starts a new entry', () => {
+    const page = onePage(['Doe, A. 2019. Title. Journal 23 (4): 645-662.', 'Pages 1-2. https://doi.org/10.1234/abcd.5678.']);
+    const next = onePage(['Roe, B. 2020. Next title.']).lines[0];
+    expect(findUriCandidates(page, next)[0]).toMatchObject({ url: 'https://doi.org/10.1234/abcd.5678', confidence: 'auto', reason: 'complete-before-next-page-entry' });
+  });
+
+  it('an address on the last line of a page stays in guidance without a new entry on the next page', () => {
+    const page = onePage(['Doe, A. 2019. Title.', 'Pages 1-2. https://doi.org/10.1234/abcd.5678.']);
+    expect(findUriCandidates(page)[0]).toMatchObject({ confidence: 'guidance', reason: 'last-line-of-column' });
+    expect(findUriCandidates(page, null)[0].confidence).toBe('guidance');
+    expect(findUriCandidates(page, onePage(['continued text in lower case']).lines[0])[0].confidence).toBe('guidance');
+    expect(findUriCandidates(page, onePage(['Chapter Five']).lines[0])[0].confidence).toBe('guidance');
+  });
+
+  it('the next-page rule does not apply to the last line of the left column', () => {
+    const left = Array.from({ length: 12 }, (_, i) => item(`left line ${i} text`, 40, 700 - i * 14));
+    left.push(item('Pages 1-2. https://doi.org/10.1234/abcd.5678.', 40, 700 - 12 * 14));
+    const right = Array.from({ length: 12 }, (_, i) => item(`right line ${i} text`, 320, 700 - i * 14));
+    const page = buildPageText(mc(0, ...left, ...right), 600);
+    const next = onePage(['Roe, B. 2020. Next title.']).lines[0];
+    expect(findUriCandidates(page, next)[0]).toMatchObject({ confidence: 'guidance', reason: 'last-line-of-column' });
   });
 
   it('a DOI cut before its suffix goes to guidance, never to an auto link', () => {

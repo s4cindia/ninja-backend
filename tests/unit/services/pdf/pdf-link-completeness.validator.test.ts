@@ -153,6 +153,33 @@ describe('PdfLinkCompletenessValidator', () => {
   });
 });
 
+describe('PdfLinkCompletenessValidator -- address on the last line of a page', () => {
+  async function twoPageIssues(secondPageFirstLine: string) {
+    const src = await PDFDocument.create();
+    const font = await src.embedFont(StandardFonts.Helvetica);
+    const p1 = src.addPage([500, 300]);
+    p1.drawText('Doe, A. 2019. Title. Journal 23 (4): 645-662.', { x: 40, y: 220, size: 10, font, color: rgb(0, 0, 0) });
+    p1.drawText('Pages 1-2. https://doi.org/10.1234/abcd.5678.', { x: 40, y: 206, size: 10, font, color: rgb(0, 0, 0) });
+    const p2 = src.addPage([500, 300]);
+    p2.drawText(secondPageFirstLine, { x: 40, y: 220, size: 10, font, color: rgb(0, 0, 0) });
+    const buffer = Buffer.from(await src.save());
+    const report = await pdfAuditService.runAuditFromBuffer(buffer, `link-next-page-${Date.now()}-${Math.random()}`, 'test.pdf', 'custom', ['links']);
+    return report.issues.filter((i) => i.code === 'LINK-MISSING-ANNOTATION');
+  }
+
+  it('reads the next page: a new reference entry there makes the address complete', async () => {
+    const issues = await twoPageIssues('Roe, B. 2020. Next title.');
+    expect(issues).toHaveLength(1);
+    expect(issues[0].pageNumber).toBe(1);
+    expect(issues[0].linkCompletenessData).toMatchObject({ url: 'https://doi.org/10.1234/abcd.5678', confidence: 'auto', reason: 'complete-before-next-page-entry' });
+  });
+
+  it('anything else on the next page leaves it in guidance', async () => {
+    const issues = await twoPageIssues('continued text in lower case');
+    expect(issues[0].linkCompletenessData).toMatchObject({ confidence: 'guidance', reason: 'last-line-of-column' });
+  });
+});
+
 describe('PdfLinkCompletenessValidator -- cross-reference detection', () => {
   async function crossRefIssuesFor(text: string): Promise<import('../../../../src/services/audit/base-audit.service').AuditIssue[]> {
     const src = await PDFDocument.create();

@@ -39,7 +39,7 @@ import { AuditIssue } from '../../audit/base-audit.service';
 import { PdfParseResult, PdfLink } from '../pdf-comprehensive-parser.service';
 import { pdfModifierService } from '../pdf-modifier.service';
 import { logger } from '../../../lib/logger';
-import { buildPageText, type PdfjsContentItem } from '../links/page-lines';
+import { buildPageText, type PageText, type PdfjsContentItem } from '../links/page-lines';
 import { findUriCandidates, type UriCandidate } from '../links/uri-candidates';
 
 // Printed web addresses are found by links/uri-candidates.ts (column-aware
@@ -172,11 +172,36 @@ class PdfLinkCompletenessValidator {
     let indexEntriesWithPageRefs = 0;
     const indexExamples: IndexPageRefExample[] = [];
 
-    for (const page of parsed.pages) {
-      try {
-        const { items, contentItems, viewport } = await this.getTextItems(pdfjsDoc, page.pageNumber);
+    // One page of lookahead: an address on the last line of a page is
+    // complete when the next page starts a new reference entry. Each page's
+    // text is still read once; the next page's is kept for its own turn.
+    type PageTextItems = Awaited<ReturnType<typeof this.getTextItems>> & { pageText: PageText };
+    const readPage = async (pageNumber: number): Promise<PageTextItems> => {
+      const t = await this.getTextItems(pdfjsDoc, pageNumber);
+      return { ...t, pageText: buildPageText(t.contentItems, t.viewport.width) };
+    };
+    let lookahead: { pageNumber: number; read: Promise<PageTextItems> } | null = null;
 
-        const candidates = findUriCandidates(buildPageText(contentItems, viewport.width));
+    for (const [pageIndex, page] of parsed.pages.entries()) {
+      try {
+        const current = lookahead?.pageNumber === page.pageNumber ? lookahead.read : readPage(page.pageNumber);
+        lookahead = null;
+        const { items, viewport, pageText } = await current;
+
+        const following = parsed.pages[pageIndex + 1];
+        let nextPageFirstLine = null;
+        if (following && following.pageNumber === page.pageNumber + 1) {
+          const read = readPage(following.pageNumber);
+          read.catch(() => { /* reported on that page's own turn */ });
+          lookahead = { pageNumber: following.pageNumber, read };
+          // Only when the address sits on this page's last line.
+          const lastLine = pageText.lines[pageText.lines.length - 1];
+          if (lastLine && /(?:https?:\/\/|www\.)/i.test(lastLine.text)) {
+            nextPageFirstLine = await read.then((r) => r.pageText.lines[0] ?? null, () => null);
+          }
+        }
+
+        const candidates = findUriCandidates(pageText, nextPageFirstLine);
         for (const c of candidates) {
           const boxes = c.fragments.map((f) => this.rectToBox(f.rect, viewport.height));
           const covering = page.links.find((l) => boxes.some((b) => this.boxesOverlap(b, l.position)));

@@ -5,14 +5,19 @@
  * has one fragment per printed line (a wrapped address has 2-4), the target
  * URL, and a confidence:
  *
- *   auto      the address is complete as printed (ends mid-line, or ends a
+ *   auto      the address is complete as printed (ends mid-line; ends a
  *             line that is followed by a new reference entry or a
- *             capitalised word), or it is a DOI joined over its wrap that
- *             passes every DOI join check below;
- *   guidance  anything else: a joined non-DOI address, a DOI join that
+ *             capitalised word; ends in a letter or digit before a line
+ *             starting with a capital; or is the last line of the page and
+ *             the next page starts a new reference entry), or it is a DOI
+ *             joined over its wrap that passes every DOI join check below,
+ *             or a web address joined over one wrap that passes the web
+ *             join checks (see webJoinCheck);
+ *   guidance  anything else: any other joined address, a DOI join that
  *             fails a check, a line end followed by lower-case or other
- *             text, the last line of a column or page, or text drawn
- *             rotated or skewed (its rectangle would miss the glyphs).
+ *             text, the last line of a column or page with no new entry
+ *             after it, or text drawn rotated or skewed (its rectangle
+ *             would miss the glyphs).
  *
  * A wrong link is worse than none, so every rule that is not measured to be
  * exact sends the candidate to guidance with its reason.
@@ -62,6 +67,11 @@ const ENTRY_START_RE = /^[A-Z][A-Za-zÀ-ɏ'’-]+(?:[ -][A-Z][A-Za-zÀ-ɏ'’-]+
 const CAPITALISED_WORD_RE = /^[A-Z][a-zß-ɏ]/;
 
 const URL_CHAR_RE = /[^\s)\]}>"'<]/;
+/** A closing bracket then sentence punctuation at the end of a continuation line, e.g. ")." */
+const CLOSING_TAIL_RE = /[)\]][.,;:)\]]*$/;
+/** An address ending its line in a letter or digit, not at a break point such as "/", "." or "-". */
+const ENDS_IN_WORD_CHAR_RE = /[A-Za-z0-9]$/;
+const STARTS_UPPER_RE = /^[A-Z]/;
 
 /**
  * URL_RE stops at ")" so a closing parenthesis after an address is not
@@ -99,16 +109,48 @@ export function isDoiUrl(url: string): boolean {
   return DOI_HOST_RE.test(url);
 }
 
-/** The whole next line as one URL continuation token, or null. */
-export function continuationToken(line: PageLine | undefined): { text: string; start: number } | null {
+/**
+ * The whole next line as one URL continuation token, or null.
+ *
+ * `closed` is set when the token is followed by a closing bracket and then
+ * sentence punctuation, e.g. "path/)." -- the bracket ends the address. The
+ * caller accepts such a token only when the address opened with "(" right
+ * before it, so a bracket that belongs to the address is never cut off.
+ */
+export function continuationToken(line: PageLine | undefined): { text: string; start: number; closed: boolean } | null {
   if (!line) return null;
   const t = line.text.trim();
   if (!t || /\s/.test(t)) return null;
-  const f = t.replace(/[,;:)\]]+$/, '');
+  let f = t.replace(/[,;:)\]]+$/, '');
+  let closed = false;
+  if ((!f || !CONTINUATION_CHARS_RE.test(f)) && CLOSING_TAIL_RE.test(t)) {
+    f = t.replace(CLOSING_TAIL_RE, '');
+    closed = true;
+  }
   if (!f || !CONTINUATION_CHARS_RE.test(f)) return null;
   if (/^(?:https?:|www\.)/i.test(f)) return null;
   if (!URL_PUNCT_RE.test(f.replace(/\.$/, ''))) return null;
-  return { text: f, start: line.text.indexOf(t) };
+  return { text: f, start: line.text.indexOf(t), closed };
+}
+
+/** True when the address at `start` is opened by "(" right before it. */
+export function openedByParen(line: PageLine, start: number): boolean {
+  return line.text.slice(0, start).trimEnd().endsWith('(');
+}
+
+/**
+ * The web (non-DOI) join rule: a join is auto only when it can be read one
+ * way. Exactly one continuation line; the first line breaks right after
+ * "/" or "." (a break at "-" may be a typesetter's hyphen, and a break
+ * between letters is not where addresses are wrapped); and the end is
+ * confirmed, by a closing ")" that matches a "(" before the address or by
+ * the next line clearly starting something new (joinEndCheck).
+ */
+export function webJoinCheck(first: string, pieces: number, closedByParen: boolean, endFail: string | null): string | null {
+  if (pieces !== 1) return 'web-join-needs-review';
+  if (!/[/.]$/.test(first)) return 'web-join-needs-review';
+  if (!closedByParen && endFail) return 'web-join-unclear-end';
+  return null;
 }
 
 /**
@@ -133,7 +175,13 @@ export function normaliseUrl(printed: string): string {
   return /^www\./i.test(printed) ? `https://${printed}` : printed;
 }
 
-export function findUriCandidates(page: PageText): UriCandidate[] {
+/**
+ * `nextPageFirstLine`: the first line of the following page, when there is
+ * one. An address on the last line of this page is complete when that line
+ * starts a new reference entry; anything else there (a running head drawn
+ * as text, a continuation) leaves it in guidance.
+ */
+export function findUriCandidates(page: PageText, nextPageFirstLine?: PageLine | null): UriCandidate[] {
   const out: UriCandidate[] = [];
   const lines = page.lines;
   for (const line of lines) {
@@ -158,14 +206,18 @@ export function findUriCandidates(page: PageText): UriCandidate[] {
         const next = lines[line.index + 1];
         const sameColumn = next && next.column === line.column;
         let k = line.index;
+        let closedByParen = false;
         while (pieces.length < MAX_JOIN_LINES) {
           const n = lines[k + 1];
           if (!n || n.column !== line.column) break;
           const tok = continuationToken(n);
           if (!tok) break;
+          // A closing bracket ends the address only when "(" opened it.
+          if (tok.closed && !openedByParen(line, start)) break;
           pieces.push({ line: n, start: tok.start, end: tok.start + tok.text.length });
           joined += tok.text;
           k++;
+          if (tok.closed) { closedByParen = true; break; }
         }
         if (pieces.length > 0) {
           const target = joined.replace(TRAILING_PUNCT_RE, '');
@@ -174,9 +226,13 @@ export function findUriCandidates(page: PageText): UriCandidate[] {
             reason = fail ?? 'doi-joined';
             confidence = fail ? 'guidance' : 'auto';
           } else {
-            reason = 'web-join-needs-review';
-            confidence = 'guidance';
+            const fail = webJoinCheck(raw, pieces.length, closedByParen, joinEndCheck(lines, k, line.column));
+            reason = fail ?? 'web-joined';
+            confidence = fail ? 'guidance' : 'auto';
           }
+        } else if (!next && nextPageFirstLine && ENTRY_START_RE.test(nextPageFirstLine.text.trimStart())) {
+          reason = 'complete-before-next-page-entry';
+          confidence = 'auto';
         } else if (!next || !sameColumn) {
           reason = 'last-line-of-column';
           confidence = 'guidance';
@@ -184,6 +240,7 @@ export function findUriCandidates(page: PageText): UriCandidate[] {
           const first = next.text.trimStart();
           if (ENTRY_START_RE.test(first)) { reason = 'complete-before-entry'; confidence = 'auto'; }
           else if (CAPITALISED_WORD_RE.test(first)) { reason = 'complete-before-capital'; confidence = 'auto'; }
+          else if (ENDS_IN_WORD_CHAR_RE.test(raw) && STARTS_UPPER_RE.test(first)) { reason = 'complete-before-upper'; confidence = 'auto'; }
           else { reason = 'unclear-continuation'; confidence = 'guidance'; }
         }
       }
