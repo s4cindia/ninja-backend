@@ -87,6 +87,7 @@ import {
 } from './table-content-tagger';
 import { placedPdfSpanContent } from './placed-pdf-content';
 import type { TableCell, TableInfo } from './structure-analyzer.service';
+import { planLayoutTableRows } from './layout-table-rows';
 import {
   locateXObjectInvocation, findNearestMcidCandidatesForPosition,
   xObjectInvocationStacks, markedContentStackAt, innermostMcid, markedContentOpenings, effectiveMcid, type OpenMarkedContent,
@@ -7090,7 +7091,15 @@ export class PdfStructureWriterService {
       //     separate work not worth building here (CodeRabbit/Codex finding
       //     on PR #552) -- preventing the mutation from ever starting for an
       //     entry that can't complete is simpler and just as correct.
-      type ValidEntry = { entryIndex: number; e: { issue: AuditIssue; table: TableInfo }; targetRef: PDFRef; parentRaw: PDFRef };
+      // `e.table` is the table as built: for a table whose entries wrap over
+      // several printed lines (planLayoutTableRows), its lines regrouped into
+      // one row per entry. `outside` holds text built as paragraphs instead
+      // of cells: the lines before such a table, or, in 'paragraphs' mode
+      // (the rows do not line up), all of it. `layout` is the detected table.
+      type ValidEntry = {
+        entryIndex: number; e: { issue: AuditIssue; table: TableInfo }; targetRef: PDFRef; parentRaw: PDFRef;
+        layout: TableInfo; outside: TableCell[]; mode: 'table' | 'paragraphs'; regroupNote: string;
+      };
       const validEntries: ValidEntry[] = [];
       pageEntries.forEach((e, entryIndex) => {
         const target = preResolvedTargets?.get(e.issue.id) ?? this.findTargetTable(doc, structRoot, e.issue.element);
@@ -7112,7 +7121,22 @@ export class PdfStructureWriterService {
           results.push({ issueId: e.issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Positioning anchor\'s /P (parent) does not list it in its /K' });
           return;
         }
-        validEntries.push({ entryIndex, e, targetRef: target.ref, parentRaw });
+        const rows = planLayoutTableRows(e.table);
+        if (rows.kind === 'table') {
+          validEntries.push({
+            entryIndex, e: { issue: e.issue, table: rows.table }, targetRef: target.ref, parentRaw,
+            layout: e.table, outside: rows.before, mode: 'table',
+            regroupNote: `; wrapped lines grouped into one row per entry (${rows.printedLines} printed lines, ${rows.table.rowCount} rows)` +
+              (rows.before.length > 0 ? `; ${rows.before.length} paragraph(s) of text before the table kept outside it` : ''),
+          });
+        } else if (rows.kind === 'paragraphs') {
+          validEntries.push({
+            entryIndex, e: { issue: e.issue, table: { ...e.table, cells: [] } }, targetRef: target.ref, parentRaw,
+            layout: e.table, outside: rows.paragraphs, mode: 'paragraphs', regroupNote: rows.reason,
+          });
+        } else {
+          validEntries.push({ entryIndex, e, targetRef: target.ref, parentRaw, layout: e.table, outside: [], mode: 'table', regroupNote: '' });
+        }
       });
 
       if (validEntries.length === 0) continue;
@@ -7148,16 +7172,18 @@ export class PdfStructureWriterService {
         continue;
       }
 
-      type CellPlan = { entryIndex: number; cellIndex: number; cell: TableCell; coverage: CellCoverageResult };
+      // `outside`: a paragraph, built next to the table rather than in it.
+      type CellPlan = { entryIndex: number; cellIndex: number; cell: TableCell; coverage: CellCoverageResult; outside: boolean };
       let cellPlans: CellPlan[] = [];
       let requests: RangeInsertionRequest[] = [];
       const planRequests = (content: string): void => {
         cellPlans = [];
         requests = [];
         for (const ve of validEntries) {
-          ve.e.table.cells.forEach((cell, cellIndex) => {
+          const cellCountInTable = ve.e.table.cells.length;
+          [...ve.e.table.cells, ...ve.outside].forEach((cell, cellIndex) => {
             const coverage = matchCellRanges(content, cell);
-            cellPlans.push({ entryIndex: ve.entryIndex, cellIndex, cell, coverage });
+            cellPlans.push({ entryIndex: ve.entryIndex, cellIndex, cell, coverage, outside: cellIndex >= cellCountInTable });
             coverage.ranges.forEach((range, rangeIndex) => {
               requests.push({ range, id: `${ve.entryIndex}:${cellIndex}:${rangeIndex}` });
             });
@@ -7184,7 +7210,9 @@ export class PdfStructureWriterService {
       const emptyCells = new Map<number, string>();
       for (const cp of cellPlans) {
         if (emptyCells.has(cp.entryIndex) || cp.coverage.totalItemCount === 0 || cp.coverage.ranges.length > 0) continue;
-        emptyCells.set(cp.entryIndex, `cell (row ${cp.cell.row}, column ${cp.cell.column}) has no text located in the content stream, so it would be built empty`);
+        emptyCells.set(cp.entryIndex, cp.outside
+          ? `paragraph ${cp.cell.row + 1} of the text built outside the table has no text located in the content stream, so it would be built empty`
+          : `cell (row ${cp.cell.row}, column ${cp.cell.column}) has no text located in the content stream, so it would be built empty`);
       }
       if (emptyCells.size > 0) {
         declineEntries(emptyCells, emptyCellDeclineError, 'cell text not located');
@@ -7326,22 +7354,42 @@ export class PdfStructureWriterService {
       // failure path (below) retag each newly-built Table rather than
       // leaving it dangling as a structurally-complete-looking but
       // ParentTree-orphaned table (CodeRabbit finding on PR #552).
-      const pageTableRefsByEntry = new Map<number, PDFRef>();
+      const pageTableRefsByEntry = new Map<number, PDFRef[]>();
 
       for (const ve of validEntries) {
         const { entryIndex, e, targetRef, parentRaw } = ve;
         try {
-          // /A/BBox (Layout): the detected table's extent, from its cells'
-          // own text in native PDF space -- including text the rebuild could
-          // not place, so the TABLE-TEXT-OUTSIDE-CELLS audit check sees it.
-          const layoutBox = tableLayoutBBox(e.table);
-          const tableObj = doc.context.obj({
-            Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: parentRaw, Pg: pageRef,
-            ...(layoutBox && { A: doc.context.obj({ O: PDFName.of('Layout'), BBox: doc.context.obj(layoutBox), Placement: PDFName.of('Block') }) }),
+          // Built in reading order where the anchor sits in its parent's /K:
+          // the paragraphs of text before the table (or, in 'paragraphs'
+          // mode, every paragraph), then the table.
+          const created: PDFRef[] = [];
+          pageTableRefsByEntry.set(entryIndex, created);
+          let lastRef = targetRef;
+          const myCells = cellPlans.filter(cp => cp.entryIndex === entryIndex);
+          const paragraphPlans = myCells.filter(cp => cp.outside).sort((a, b) => a.cellIndex - b.cellIndex);
+          const paragraphRefs = paragraphPlans.map(() => {
+            const pRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('P'), P: parentRaw, Pg: pageRef }) as PDFDict);
+            this.insertIntoKidsAfter(doc, parentRaw, lastRef, pRef);
+            created.push(pRef);
+            lastRef = pRef;
+            return pRef;
           });
-          const tableRef = doc.context.register(tableObj as PDFDict);
-          pageTableRefsByEntry.set(entryIndex, tableRef);
-          this.insertIntoKidsAfter(doc, parentRaw, targetRef, tableRef);
+          let tableRef: PDFRef | null = null;
+          if (ve.mode === 'table') {
+            // /A/BBox (Layout): the detected table's extent, from its cells'
+            // own text in native PDF space -- including text the rebuild could
+            // not place, so the TABLE-TEXT-OUTSIDE-CELLS audit check sees it.
+            // Text built as paragraphs before the table is not in it.
+            const layoutBox = tableLayoutBBox(e.table);
+            const tableObj = doc.context.obj({
+              Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: parentRaw, Pg: pageRef,
+              ...(layoutBox && { A: doc.context.obj({ O: PDFName.of('Layout'), BBox: doc.context.obj(layoutBox), Placement: PDFName.of('Block') }) }),
+            });
+            tableRef = doc.context.register(tableObj as PDFDict);
+            created.push(tableRef);
+            this.insertIntoKidsAfter(doc, parentRaw, lastRef, tableRef);
+            lastRef = tableRef;
+          }
 
           // Remove the spuriously-paired trivial box from the tree entirely,
           // same operation markTableAsArtifact performs (deleteElement --
@@ -7389,13 +7437,13 @@ export class PdfStructureWriterService {
           // rehoming (not just neutering) is what actually closes this.
           const targetDict = doc.context.lookup(targetRef);
           if (targetDict instanceof PDFDict) {
-            this.detachDescendantsRecursively(doc, targetDict.get(PDFName.of('K')), { parentRef: parentRaw, afterRef: tableRef });
+            this.detachDescendantsRecursively(doc, targetDict.get(PDFName.of('K')), { parentRef: parentRaw, afterRef: lastRef });
           }
           this.deleteElement(doc, targetRef);
 
-          const myCells = cellPlans.filter(cp => cp.entryIndex === entryIndex);
           const byRow = new Map<number, CellPlan[]>();
           for (const cp of myCells) {
+            if (cp.outside) continue;
             const list = byRow.get(cp.cell.row) ?? [];
             list.push(cp);
             byRow.set(cp.cell.row, list);
@@ -7405,8 +7453,42 @@ export class PdfStructureWriterService {
           let leafCount = 0;
           let reusedCount = 0;
 
-          for (const rowIdx of [...byRow.keys()].sort((a, b) => a - b)) {
-            const trRef = this.createElement(doc, 'TR', tableRef, pageRef);
+          // One leaf per located range of the cell (or paragraph), under
+          // `ownerRef`: reusing the range's enclosing MCID when the planning
+          // chose that, otherwise the MCID inserted for it.
+          const attachRanges = (cp: CellPlan, ownerRef: PDFRef): void => {
+            const reusedInCell = new Set<number>();
+            cp.coverage.ranges.forEach((_, rangeIndex) => {
+              const id = `${entryIndex}:${cp.cellIndex}:${rangeIndex}`;
+              const reused = enclosed.reuseById.get(id);
+              if (reused !== undefined) {
+                // One leaf per reused MCID (several ranges of one cell
+                // can sit in the same enclosing sequence). Its existing
+                // /ParentTree slot now points at this leaf.
+                if (reusedInCell.has(reused)) return;
+                reusedInCell.add(reused);
+                const leafRef = this.createElement(doc, 'Span', ownerRef, pageRef);
+                const leafDict = doc.context.lookup(leafRef);
+                if (leafDict instanceof PDFDict) leafDict.set(PDFName.of('K'), PDFNumber.of(reused));
+                enclosed.pageArray?.set(reused, leafRef);
+                leafCount++;
+                reusedCount++;
+                return;
+              }
+              const mcid = mcidById.get(id);
+              if (mcid === undefined) return;
+              const spanRef = this.createElement(doc, 'Span', ownerRef, pageRef);
+              const spanDict = doc.context.lookup(spanRef);
+              if (spanDict instanceof PDFDict) spanDict.set(PDFName.of('K'), PDFNumber.of(mcid));
+              pageParentTreeEntries.push({ mcid, structElementRef: spanRef });
+              leafCount++;
+            });
+          };
+
+          paragraphPlans.forEach((cp, i) => attachRanges(cp, paragraphRefs[i]));
+
+          for (const rowIdx of tableRef ? [...byRow.keys()].sort((a, b) => a - b) : []) {
+            const trRef = this.createElement(doc, 'TR', tableRef!, pageRef);
             const rowCells = byRow.get(rowIdx)!.sort((a, b) => a.cell.column - b.cell.column);
             for (const cp of rowCells) {
               const cellTag = cp.cell.isHeader ? 'TH' : 'TD';
@@ -7428,32 +7510,7 @@ export class PdfStructureWriterService {
                 const scope = isRowHeaderCell && isColumnHeaderCell ? 'Both' : isRowHeaderCell ? 'Column' : 'Row';
                 this.writeScopeAttribute(doc, cellRef, scope);
               }
-              const reusedInCell = new Set<number>();
-              cp.coverage.ranges.forEach((_, rangeIndex) => {
-                const id = `${entryIndex}:${cp.cellIndex}:${rangeIndex}`;
-                const reused = enclosed.reuseById.get(id);
-                if (reused !== undefined) {
-                  // One leaf per reused MCID (several ranges of one cell
-                  // can sit in the same enclosing sequence). Its existing
-                  // /ParentTree slot now points at this leaf.
-                  if (reusedInCell.has(reused)) return;
-                  reusedInCell.add(reused);
-                  const leafRef = this.createElement(doc, 'Span', cellRef, pageRef);
-                  const leafDict = doc.context.lookup(leafRef);
-                  if (leafDict instanceof PDFDict) leafDict.set(PDFName.of('K'), PDFNumber.of(reused));
-                  enclosed.pageArray?.set(reused, leafRef);
-                  leafCount++;
-                  reusedCount++;
-                  return;
-                }
-                const mcid = mcidById.get(id);
-                if (mcid === undefined) return;
-                const spanRef = this.createElement(doc, 'Span', cellRef, pageRef);
-                const spanDict = doc.context.lookup(spanRef);
-                if (spanDict instanceof PDFDict) spanDict.set(PDFName.of('K'), PDFNumber.of(mcid));
-                pageParentTreeEntries.push({ mcid, structElementRef: spanRef });
-                leafCount++;
-              });
+              attachRanges(cp, cellRef);
             }
           }
 
@@ -7469,13 +7526,16 @@ export class PdfStructureWriterService {
             issueId: e.issue.id,
             success: true,
             ...(manualReview && { manualReview }),
-            before: `Untagged layout table (${e.table.rowCount}x${e.table.columnCount}, ${e.table.cells.length} cells)`,
-            after: `Built Table/${byRow.size} TR/${cellCount} cells, ${leafCount} tagged MCID span(s)` +
+            before: `Untagged layout table (${ve.layout.rowCount}x${ve.layout.columnCount}, ${ve.layout.cells.length} cells)`,
+            after: (ve.mode === 'paragraphs'
+              ? `Not built as a table: ${ve.regroupNote}; built ${paragraphRefs.length} paragraph(s), column by column, ${leafCount} tagged MCID span(s)`
+              : `Built Table/${byRow.size} TR/${cellCount} cells, ${leafCount} tagged MCID span(s)`) +
               (reusedCount > 0 ? ` (${reusedCount} reusing the cell's existing marked content` +
                 ((splitNewMcidsByEntry.get(entryIndex) ?? 0) > 0
                   ? `, split into one sequence per cell with ${splitNewMcidsByEntry.get(entryIndex)} new MCID(s))`
                   : ')') : '') +
-              (leftover > 0 ? `; ${leftover} unplaced text operator(s) left with the original element for manual review` : ''),
+              (leftover > 0 ? `; ${leftover} unplaced text operator(s) left with the original element for manual review` : '') +
+              (ve.mode === 'table' ? ve.regroupNote : ''),
           });
         } catch (err) {
           pageResults.push({ issueId: e.issue.id, success: false, before: 'unknown', after: 'unknown', error: err instanceof Error ? err.message : String(err) });
@@ -7515,20 +7575,21 @@ export class PdfStructureWriterService {
           validEntries.forEach((ve, i) => {
             const r = pageResults[i];
             if (!r.success) return;
-            const tableRef = pageTableRefsByEntry.get(ve.entryIndex);
-            const tableDict = tableRef ? doc.context.lookup(tableRef) : undefined;
-            if (tableDict instanceof PDFDict) {
-              this.renameElement(doc, tableRef!, 'Artifact');
-              tableDict.set(PDFName.of('NS'), rollbackNsRef);
-              // Same "descendants become unreachable garbage, not literally
-              // removed from the file" semantics deleteElement already
-              // documents -- the TR/TH/TD/Span children below still exist
-              // as registered objects but are no longer reachable from a
-              // struct element real readers will walk. Their own /P is
-              // cleared first so it doesn't keep pointing at an object that
-              // still exists but is no longer a structure element at all.
-              this.detachDirectChildrenParentPointers(doc, tableDict.get(PDFName.of('K')));
-              tableDict.delete(PDFName.of('K'));
+            for (const tableRef of pageTableRefsByEntry.get(ve.entryIndex) ?? []) {
+              const tableDict = doc.context.lookup(tableRef);
+              if (tableDict instanceof PDFDict) {
+                this.renameElement(doc, tableRef, 'Artifact');
+                tableDict.set(PDFName.of('NS'), rollbackNsRef);
+                // Same "descendants become unreachable garbage, not literally
+                // removed from the file" semantics deleteElement already
+                // documents -- the TR/TH/TD/Span children below still exist
+                // as registered objects but are no longer reachable from a
+                // struct element real readers will walk. Their own /P is
+                // cleared first so it doesn't keep pointing at an object that
+                // still exists but is no longer a structure element at all.
+                this.detachDirectChildrenParentPointers(doc, tableDict.get(PDFName.of('K')));
+                tableDict.delete(PDFName.of('K'));
+              }
             }
           });
           for (const r of pageResults) {
