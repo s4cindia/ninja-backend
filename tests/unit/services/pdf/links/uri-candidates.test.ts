@@ -79,6 +79,33 @@ describe('findUriCandidates', () => {
     expect(c[0]).toMatchObject({ url: 'https://www.example.org', confidence: 'auto', reason: 'complete-before-upper' });
   });
 
+  it('a www address with no TLD, cut at the line end, stays in guidance whatever follows', () => {
+    const upper = findUriCandidates(onePage(['Short films on the topic: www.examplefilms', 'FOR CLASSROOM USE']));
+    expect(upper[0]).toMatchObject({ confidence: 'guidance', reason: 'www-host-without-tld' });
+    const capital = findUriCandidates(onePage(['Resource centre: www.exampleresou', 'Another Centre: www.example.org']));
+    expect(capital[0]).toMatchObject({ confidence: 'guidance', reason: 'www-host-without-tld' });
+    // A www host with a TLD, and a host with no www., are unaffected.
+    expect(findUriCandidates(onePage(['Centre: www.example.org', 'FOR CLASSROOM USE']))[0]).toMatchObject({ confidence: 'auto' });
+    expect(findUriCandidates(onePage(['Centre: https://example.org/www', 'FOR CLASSROOM USE']))[0]).toMatchObject({ confidence: 'auto' });
+  });
+
+  it('an address ending in a percent-escape stays in guidance', () => {
+    const c = findUriCandidates(onePage(['Summary at https://example.org/books/item/#:~:text=The%20term%20', 'Roe, B. Next.']));
+    expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'ends-in-percent-escape' });
+    const partial = findUriCandidates(onePage(['Summary at https://example.org/find?q=one%2', 'Roe, B. Next.']));
+    expect(partial[0]).toMatchObject({ confidence: 'guidance', reason: 'ends-in-percent-escape' });
+  });
+
+  it('a next line whose first word holds address-only characters is a continuation, not a new start', () => {
+    for (const nextLine of ['TERM%20two,more text', 'PATH/Next part', 'KEY=value then text', 'A&B next', 'WHY?q=1 text', 'TOP#part text']) {
+      const c = findUriCandidates(onePage(['Summary at https://example.org/books/item1', nextLine]));
+      expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'continues-into-address-word' });
+    }
+    // An address-only character later in the line, not in the first word, does not count.
+    const later = findUriCandidates(onePage(['Summary at https://example.org/books/item1', 'NEXT section, see a/b']));
+    expect(later[0]).toMatchObject({ confidence: 'auto', reason: 'complete-before-upper' });
+  });
+
   it('an address ending its line at "/" before a capital stays in guidance (it may continue)', () => {
     const c = findUriCandidates(onePage(['Online at https://example.com/reports/', 'ANNUAL 2020 edition']));
     expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'unclear-continuation' });

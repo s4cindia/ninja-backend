@@ -72,6 +72,12 @@ const CLOSING_TAIL_RE = /[)\]][.,;:)\]]*$/;
 /** An address ending its line in a letter or digit, not at a break point such as "/", "." or "-". */
 const ENDS_IN_WORD_CHAR_RE = /[A-Za-z0-9]$/;
 const STARTS_UPPER_RE = /^[A-Z]/;
+/** A first word holding a character only addresses use (%, /, =, &, ?, #): the address carries on into it. */
+const ADDRESS_ONLY_CHAR_WORD_RE = /^\S*[%/=&?#]/;
+/** "www." followed by a host with no further dot: the TLD is missing, so the address was cut. */
+const WWW_WITHOUT_TLD_RE = /^(?:https?:\/\/)?www\.[^./?#]+(?:[/?#]|$)/i;
+/** An address ending in a percent-escape (or part of one) is cut mid-encoding. */
+const ENDS_IN_PERCENT_ESCAPE_RE = /%[0-9A-Fa-f]{0,2}$/;
 
 /**
  * URL_RE stops at ")" so a closing parenthesis after an address is not
@@ -238,7 +244,8 @@ export function findUriCandidates(page: PageText, nextPageFirstLine?: PageLine |
           confidence = 'guidance';
         } else {
           const first = next.text.trimStart();
-          if (ENTRY_START_RE.test(first)) { reason = 'complete-before-entry'; confidence = 'auto'; }
+          if (ADDRESS_ONLY_CHAR_WORD_RE.test(first)) { reason = 'continues-into-address-word'; confidence = 'guidance'; }
+          else if (ENTRY_START_RE.test(first)) { reason = 'complete-before-entry'; confidence = 'auto'; }
           else if (CAPITALISED_WORD_RE.test(first)) { reason = 'complete-before-capital'; confidence = 'auto'; }
           else if (ENDS_IN_WORD_CHAR_RE.test(raw) && STARTS_UPPER_RE.test(first)) { reason = 'complete-before-upper'; confidence = 'auto'; }
           else { reason = 'unclear-continuation'; confidence = 'guidance'; }
@@ -252,6 +259,15 @@ export function findUriCandidates(page: PageText, nextPageFirstLine?: PageLine |
       // to nothing.
       if (confidence === 'auto' && isDoiUrl(target) && !DOI_NAME_RE.test(target.replace(DOI_HOST_RE, ''))) {
         reason = 'doi-incomplete';
+        confidence = 'guidance';
+      }
+      // A cut address can still look complete at a line end: a "www." host
+      // with no TLD, or one stopping inside a percent-escape.
+      if (confidence === 'auto' && WWW_WITHOUT_TLD_RE.test(target)) {
+        reason = 'www-host-without-tld';
+        confidence = 'guidance';
+      } else if (confidence === 'auto' && ENDS_IN_PERCENT_ESCAPE_RE.test(target)) {
+        reason = 'ends-in-percent-escape';
         confidence = 'guidance';
       }
 
