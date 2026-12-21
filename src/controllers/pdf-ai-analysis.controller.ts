@@ -1179,21 +1179,46 @@ export class PdfAiAnalysisController {
         );
       }
 
+      const reanalyzedConflict = () =>
+        AppError.conflict('This issue was just reanalyzed; refresh and try again.');
+
       const now = new Date();
       let updated;
       if (existing) {
-        // Re-key issueId onto the CURRENT request id too -- existing may
-        // have been found only via the fingerprint fallback (sitting under
-        // a now-stale id), and leaving it there would make it
+        if (existingById && existingById.id !== existing.id) {
+          // existing was found only via the fingerprint fallback (sitting
+          // under a stale id) while a DIFFERENT, unrelated row already
+          // occupies the current request's id -- re-keying onto it would
+          // collide with that row's own unique (jobId, issueId) constraint.
+          throw reanalyzedConflict();
+        }
+        // updateMany + a fingerprint-conditional where (not a plain
+        // update-by-id) so a concurrent analyzeJob pass reassigning this
+        // exact row to a DIFFERENT finding between the read above and this
+        // write is caught as a conflict instead of silently overwriting
+        // that other finding's row with this review. issueId is re-keyed
+        // onto the CURRENT request id too -- existing may have been found
+        // only via the fallback, and leaving it at a stale id would make it
         // unaddressable by a later id-based lookup (unmarkReviewed, the GET
         // list, getHandoffNote) even though this write just confirmed it's
-        // the same finding. Always safe here: existingById is either this
-        // same row or null (the one case where it's a DIFFERENT row at
-        // this id already threw the conflict below instead).
-        updated = await prisma.aiAnalysis.update({
-          where: { id: existing.id },
-          data: { issueId, reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
-        });
+        // the same finding.
+        let result;
+        try {
+          result = await prisma.aiAnalysis.updateMany({
+            where: { id: existing.id, issueFingerprint },
+            data: { issueId, reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
+          });
+        } catch (err) {
+          // The row's own id already changed hands to another finding in
+          // the same narrow window (vanishingly rare) -- a clean conflict
+          // reads better than a raw unique-constraint 500.
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            throw reanalyzedConflict();
+          }
+          throw err;
+        }
+        if (result.count === 0) throw reanalyzedConflict();
+        updated = await prisma.aiAnalysis.findUnique({ where: { id: existing.id } });
       } else if (existingById) {
         // A row already occupies this exact (jobId, issueId) but for an
         // unrelated finding (reassigned to this id this same round) --
@@ -1201,7 +1226,7 @@ export class PdfAiAnalysisController {
         // onto the unrelated row would corrupt it. Vanishingly narrow (the
         // audit report would have to have been re-run between this
         // request's own read and this write); surfaced rather than risked.
-        throw AppError.conflict('This issue was just reanalyzed under a different id; refresh and try again.');
+        throw reanalyzedConflict();
       } else {
         updated = await prisma.aiAnalysis.create({
           data: {
@@ -1225,8 +1250,17 @@ export class PdfAiAnalysisController {
         });
       }
 
-      const reviewerNames = await resolveReviewerNames([req.user.id]);
-      res.json({ success: true, data: { ...updated, reviewedByName: reviewerNames.get(req.user.id) ?? null } });
+      // The review itself is already committed at this point -- a failure
+      // resolving the display name must not report the whole operation as
+      // failed when it actually succeeded.
+      let reviewedByName: string | null = null;
+      try {
+        const reviewerNames = await resolveReviewerNames([req.user.id]);
+        reviewedByName = reviewerNames.get(req.user.id) ?? null;
+      } catch (err) {
+        logger.warn(`[AiAnalysis] Failed to resolve reviewer display name (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      res.json({ success: true, data: { ...updated, reviewedByName } });
     } catch (error) {
       next(error);
     }

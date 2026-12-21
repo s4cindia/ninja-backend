@@ -7,8 +7,14 @@
  * coverage would otherwise be silently dropped the moment a re-audit
  * reassigns that finding's issue.id.
  *
- * findUnique/findFirst/create are faked against a small in-memory row array
- * (not just inspected as call args), same "prove real behavior" reasoning as
+ * reviewedRowsByFingerprint is a snapshot taken ONCE before analyzeJob's
+ * concurrent dispatch loop starts (CodeRabbit/Codex findings on PR #1109: a
+ * live per-issue query would race against a sibling issue's own
+ * clearStaleRowForReusedId call deleting this exact row first). snapshotFrom
+ * below mimics exactly what analyzeJob builds from one findMany call.
+ *
+ * findUnique/create are faked against a small in-memory row array (not just
+ * inspected as call args), same "prove real behavior" reasoning as
  * ai-analysis-clear-stale-row.test.ts.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -33,9 +39,6 @@ vi.mock('../../../../src/lib/prisma', () => ({
         const { jobId, issueId } = where.jobId_issueId;
         return rows.find((r) => r.jobId === jobId && r.issueId === issueId) ?? null;
       }),
-      findFirst: vi.fn(async ({ where }: { where: { jobId: string; issueFingerprint: string; reviewedAt: { not: null } } }) => {
-        return rows.find((r) => r.jobId === where.jobId && r.issueFingerprint === where.issueFingerprint && r.reviewedAt !== null) ?? null;
-      }),
       create: vi.fn(async ({ data }: { data: Omit<FakeRow, 'id'> }) => {
         const row: FakeRow = { id: `row-${nextId++}`, ...data };
         rows.push(row);
@@ -49,6 +52,17 @@ import { carryForwardReviewOnlyRow } from '../../../../src/services/pdf/ai-analy
 
 const REVIEWED_AT = new Date('2026-12-22T10:00:00Z');
 
+/** Exactly what analyzeJob builds from its one pre-loop findMany call. */
+function snapshotFrom(source: FakeRow[]): Map<string, Pick<FakeRow, 'reviewedAt' | 'reviewedBy' | 'reviewReason' | 'reviewDecision'>> {
+  const map = new Map<string, Pick<FakeRow, 'reviewedAt' | 'reviewedBy' | 'reviewReason' | 'reviewDecision'>>();
+  for (const r of source) {
+    if (r.reviewedAt && r.issueFingerprint) {
+      map.set(r.issueFingerprint, { reviewedAt: r.reviewedAt, reviewedBy: r.reviewedBy, reviewReason: r.reviewReason, reviewDecision: r.reviewDecision });
+    }
+  }
+  return map;
+}
+
 describe('carryForwardReviewOnlyRow', () => {
   beforeEach(() => {
     rows = [];
@@ -58,7 +72,7 @@ describe('carryForwardReviewOnlyRow', () => {
   it('no-ops for a code AI dispatch actually covers -- a transient dispatch failure must not get a manual-review-only placeholder', async () => {
     const issue = { id: 'issue-7', code: 'ALT-TEXT-MISSING', element: undefined, pageNumber: 3, boundingBox: undefined };
 
-    await carryForwardReviewOnlyRow('job-1', issue);
+    await carryForwardReviewOnlyRow('job-1', issue, snapshotFrom(rows));
 
     expect(rows).toHaveLength(0);
   });
@@ -71,7 +85,7 @@ describe('carryForwardReviewOnlyRow', () => {
       reviewedAt: REVIEWED_AT, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat', reviewDecision: 'resolved',
     }];
 
-    await carryForwardReviewOnlyRow('job-1', issue);
+    await carryForwardReviewOnlyRow('job-1', issue, snapshotFrom(rows));
 
     expect(rows).toHaveLength(1);
   });
@@ -79,7 +93,7 @@ describe('carryForwardReviewOnlyRow', () => {
   it('no-ops when nothing was ever reviewed for this finding', async () => {
     const issue = { id: 'issue-7', code: 'HEADING-IN-PARAGRAPH-MANUAL', element: 'h1_r9', pageNumber: 5, boundingBox: undefined };
 
-    await carryForwardReviewOnlyRow('job-1', issue);
+    await carryForwardReviewOnlyRow('job-1', issue, snapshotFrom(rows));
 
     expect(rows).toHaveLength(0);
   });
@@ -95,7 +109,7 @@ describe('carryForwardReviewOnlyRow', () => {
     // dispatchIssue still returns null for it (outside AI coverage).
     const issue = { id: 'issue-7', code: 'HEADING-IN-PARAGRAPH-MANUAL', element: 'h1_r9', pageNumber: 5, boundingBox: undefined };
 
-    await carryForwardReviewOnlyRow('job-1', issue);
+    await carryForwardReviewOnlyRow('job-1', issue, snapshotFrom(rows));
 
     const atNewId = rows.find((r) => r.issueId === 'issue-7');
     expect(atNewId).toBeDefined();
@@ -121,9 +135,36 @@ describe('carryForwardReviewOnlyRow', () => {
     ];
     const issue = { id: 'issue-7', code: 'HEADING-IN-PARAGRAPH-MANUAL', element: 'h1_r9', pageNumber: 5, boundingBox: undefined };
 
-    await carryForwardReviewOnlyRow('job-1', issue);
+    await carryForwardReviewOnlyRow('job-1', issue, snapshotFrom(rows));
 
     expect(rows).toHaveLength(2);
     expect(rows.find((r) => r.id === 'row-unrelated')).toMatchObject({ reviewedAt: null });
+  });
+
+  it('still carries forward from the pre-loop snapshot even if a sibling issue already deleted the live row (the concurrent-dispatch race CodeRabbit/Codex flagged)', async () => {
+    // Finding B, reviewed under its old id "issue-2".
+    rows = [{
+      id: 'row-b', jobId: 'job-1', issueId: 'issue-2',
+      issueFingerprint: 'HEADING-IN-PARAGRAPH-MANUAL:h1_r9',
+      reviewedAt: REVIEWED_AT, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat', reviewDecision: 'resolved',
+    }];
+    // Snapshot taken BEFORE the dispatch loop starts -- the one and only
+    // read of "what's reviewed right now" for this whole round.
+    const snapshot = snapshotFrom(rows);
+
+    // Finding C's own callback (processed concurrently, elsewhere in the
+    // SAME Promise.all) reassigned to "issue-2" this round and its
+    // clearStaleRowForReusedId call deletes B's row at that id (mismatched
+    // fingerprint) -- simulated here directly, no live query to race against.
+    rows = rows.filter((r) => r.id !== 'row-b');
+
+    // B's own callback, now running with B reassigned to "issue-1" --
+    // still using the EARLIER snapshot, not a fresh (now-empty) live query.
+    const issueB = { id: 'issue-1', code: 'HEADING-IN-PARAGRAPH-MANUAL', element: 'h1_r9', pageNumber: 5, boundingBox: undefined };
+    await carryForwardReviewOnlyRow('job-1', issueB, snapshot);
+
+    const atNewId = rows.find((r) => r.issueId === 'issue-1');
+    expect(atNewId).toBeDefined();
+    expect(atNewId).toMatchObject({ reviewedAt: REVIEWED_AT, reviewedBy: 'user-1', reviewDecision: 'resolved' });
   });
 });

@@ -12,7 +12,7 @@ import { Request, Response, NextFunction } from 'express';
 
 vi.mock('../../../src/lib/prisma', () => ({
   default: {
-    aiAnalysis: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), create: vi.fn() },
+    aiAnalysis: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn(), create: vi.fn() },
     user: { findMany: vi.fn() },
   },
 }));
@@ -20,6 +20,7 @@ vi.mock('../../../src/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
+import { Prisma } from '@prisma/client';
 import prisma from '../../../src/lib/prisma';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
 import { buildIssueFingerprint } from '../../../src/services/pdf/ai-analysis.service';
@@ -64,20 +65,18 @@ describe('PdfAiAnalysisController.markReviewed', () => {
   it('marks an existing guidance-only row reviewed and resolves reviewedByName', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
       id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
-      issueFingerprint: defaultIssueFingerprint,
-    } as any);
-    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({
-      jobId: 'job-1', issueId: 'issue-1', reviewedAt: new Date(), reviewedBy: 'user-1',
+      issueFingerprint: defaultIssueFingerprint, reviewedAt: new Date(), reviewedBy: 'user-1',
       reviewReason: 'Reviewed, no further action needed', reviewDecision: 'acknowledged',
     } as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 1 } as any);
     const res = makeRes();
 
     await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
 
     expect(next).not.toHaveBeenCalled();
     expect(prisma.aiAnalysis.findFirst).not.toHaveBeenCalled();
-    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
-      where: { id: 'row-1' },
+    expect(prisma.aiAnalysis.updateMany).toHaveBeenCalledWith({
+      where: { id: 'row-1', issueFingerprint: defaultIssueFingerprint },
       data: {
         issueId: 'issue-1',
         reviewedAt: expect.any(Date), reviewedBy: 'user-1',
@@ -96,13 +95,13 @@ describe('PdfAiAnalysisController.markReviewed', () => {
       id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: true,
       issueFingerprint: defaultIssueFingerprint,
     } as any);
-    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 1 } as any);
     const res = makeRes();
 
     await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
 
     expect(next).not.toHaveBeenCalled();
-    expect(prisma.aiAnalysis.update).toHaveBeenCalled();
+    expect(prisma.aiAnalysis.updateMany).toHaveBeenCalled();
   });
 
   it('rejects with 400 when the existing row is neither guidance-only nor requiresManualReview', async () => {
@@ -114,20 +113,62 @@ describe('PdfAiAnalysisController.markReviewed', () => {
 
     await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
 
-    expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
   });
 
-  it('falls back to a job-wide fingerprint lookup when the row at this id belongs to a different, reassigned finding', async () => {
+  it('rejects with 409 (conflict detected at write time) when updateMany matches no row -- the fingerprint changed between the read and the write', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
-      id: 'row-stale', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: false,
-      issueFingerprint: 'SOME-OTHER-CODE:9:0:0',
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint,
     } as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 0 } as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
+  });
+
+  it('rejects with 409 (not a raw 500) when updateMany itself hits a unique-constraint violation', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint,
+    } as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'x' })
+    );
+    const res = makeRes();
+
+    await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
+  });
+
+  it('still reports success with reviewedByName: null when the reviewer-name lookup itself fails -- the review was already saved', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint,
+    } as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 1 } as any);
+    vi.mocked(prisma.user.findMany).mockRejectedValue(new Error('DB hiccup'));
+    const res = makeRes();
+
+    await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: expect.objectContaining({ reviewedByName: null }) });
+  });
+
+  it('falls back to a job-wide fingerprint lookup and re-keys the stale row when nothing occupies the current id', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique)
+      .mockResolvedValueOnce(null) // existingById: nothing sits at issue-1 this round
+      .mockResolvedValueOnce({ id: 'row-real', jobId: 'job-1', issueId: 'issue-1', issueFingerprint: defaultIssueFingerprint } as any); // re-fetch after updateMany
     vi.mocked(prisma.aiAnalysis.findFirst).mockResolvedValue({
       id: 'row-real', jobId: 'job-1', issueId: 'issue-99', applyMode: 'guidance-only', requiresManualReview: false,
       issueFingerprint: defaultIssueFingerprint,
     } as any);
-    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 1 } as any);
     const res = makeRes();
 
     await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
@@ -137,10 +178,27 @@ describe('PdfAiAnalysisController.markReviewed', () => {
       where: { jobId: 'job-1', issueFingerprint: defaultIssueFingerprint },
       orderBy: { updatedAt: 'desc' },
     });
-    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
-      where: { id: 'row-real' },
-      data: expect.objectContaining({ reviewedBy: 'user-1' }),
+    expect(prisma.aiAnalysis.updateMany).toHaveBeenCalledWith({
+      where: { id: 'row-real', issueFingerprint: defaultIssueFingerprint },
+      data: expect.objectContaining({ issueId: 'issue-1', reviewedBy: 'user-1' }),
     });
+  });
+
+  it('rejects with 409 when the real finding sits at a stale id while an unrelated row already occupies the current id', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-stale', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: false,
+      issueFingerprint: 'SOME-OTHER-CODE:9:0:0',
+    } as any);
+    vi.mocked(prisma.aiAnalysis.findFirst).mockResolvedValue({
+      id: 'row-real', jobId: 'job-1', issueId: 'issue-99', applyMode: 'guidance-only', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint,
+    } as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
+
+    expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
   });
 
   it('rejects with 409 when the row at this id belongs to a different finding and no row for the real finding exists anywhere', async () => {

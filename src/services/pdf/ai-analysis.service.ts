@@ -918,6 +918,14 @@ const TOC_STRUCTURE_MISSING_CODES = new Set(['TOC-STRUCTURE-MISSING']);
 // auto-fix), so it falls through to this file's existing generic
 // guidance-only default, same as every other un-special-cased code.
 const CITATION_MISSING_LINK_CODES = new Set(['CITATION-MISSING-LINK']);
+// pdf-link-completeness.validator.ts's LINK-URI-DIFFERS-FROM-TEXT: advisory,
+// detect-only (uriDiffersFromText's own doc comment -- the URI is never
+// changed), so unlike LINK_CODES above it is never dispatched for an AI
+// suggestion and must NOT be added there. Only used by buildIssueFingerprint
+// below -- a page can carry several of these (one per mismatched link), each
+// with its own real boundingBox but no `element`, which would otherwise all
+// collapse onto the same `${code}:${pageNumber}` fallback fingerprint.
+const LINK_URI_DIFFERS_FINGERPRINT_CODES = new Set(['LINK-URI-DIFFERS-FROM-TEXT']);
 // pdf-link-tagging.validator.ts: an EXISTING Link annotation not nested in a
 // Link element (28-011), or a Link element holding only the annotation and
 // none of the link's text (28-001). Guidance-only until a fixer exists.
@@ -1067,7 +1075,8 @@ export function buildIssueFingerprint(
       LINK_MISSING_ANNOTATION_CODES.has(issue.code) ||
       LINK_MISSING_DESCRIPTION_CODES.has(issue.code) ||
       TOC_LINK_MISSING_CODES.has(issue.code) ||
-      LINK_ANNOT_TAGGING_CODES.has(issue.code)) &&
+      LINK_ANNOT_TAGGING_CODES.has(issue.code) ||
+      LINK_URI_DIFFERS_FINGERPRINT_CODES.has(issue.code)) &&
     issue.boundingBox
   ) {
     // CROSS_REFERENCE_MISSING_LINK_CODES/CITATION_MISSING_LINK_CODES: same
@@ -1407,6 +1416,7 @@ export const AI_DISPATCH_UNCOVERED_CODES = new Set([
   'MATTERHORN-01-007',
   'STRUCTURE-DANGLING-REFERENCE',
   'CONTENT-STREAM-MALFORMED-OPERATOR',
+  'PDF-UNTAGGED',
   // pdf-supplemental.validator.ts -- none of its codes have any dispatch branch
   'MATTERHORN-19-003',
   'MATTERHORN-19-004',
@@ -1545,10 +1555,19 @@ export async function clearStaleRowForReusedId(jobId: string, issue: Pick<AuditI
  * PDF) on an otherwise-covered code must NOT get a 'manual-review-only'
  * placeholder row; the next successful dispatch upserts the real
  * suggestion there and carries review fields forward itself.
+ *
+ * reviewedRowsByFingerprint is a snapshot taken ONCE before analyzeJob's
+ * concurrent dispatch loop starts (not a live per-issue query) -- issues
+ * are processed concurrently (pLimit), so a live lookup here would race
+ * against a SIBLING issue's own clearStaleRowForReusedId call deleting
+ * this exact finding's still-under-its-old-id row before this call gets a
+ * chance to read it. The snapshot is immune: every issue this round reads
+ * the SAME consistent, pre-mutation view, regardless of processing order.
  */
 export async function carryForwardReviewOnlyRow(
   jobId: string,
-  issue: Pick<AuditIssue, 'id' | 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>
+  issue: Pick<AuditIssue, 'id' | 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>,
+  reviewedRowsByFingerprint: Map<string, { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null }>
 ): Promise<void> {
   if (!isIssueCodeOutsideAiCoverage(issue.code)) return;
 
@@ -1560,10 +1579,7 @@ export async function carryForwardReviewOnlyRow(
   // mismatched row at this id was removed) -- nothing to re-key.
   if (atCurrentId && atCurrentId.issueFingerprint === issueFingerprint) return;
 
-  const byFingerprint = await prisma.aiAnalysis.findFirst({
-    where: { jobId, issueFingerprint, reviewedAt: { not: null } },
-    orderBy: { updatedAt: 'desc' },
-  });
+  const byFingerprint = reviewedRowsByFingerprint.get(issueFingerprint);
   if (!byFingerprint) return; // nothing reviewed exists for this finding
 
   if (atCurrentId) {
@@ -3718,6 +3734,26 @@ class AiAnalysisService {
       // every code this fix already covers.
       const cacheKeyIssueIds = new Map<string, Set<string>>();
 
+      // "Mark reviewed" carry-forward snapshot, taken ONCE before the
+      // concurrent loop below starts. carryForwardReviewOnlyRow needs to
+      // know "is finding X (by fingerprint) currently reviewed" -- a LIVE
+      // per-issue query for that would race against sibling issues'
+      // concurrent clearStaleRowForReusedId calls: issue C's cleanup can
+      // delete issue B's still-under-its-old-id reviewed row before B's
+      // own callback gets a chance to read and re-key it, permanently
+      // losing the review even though B's fingerprint never changed. A
+      // snapshot taken before any callback runs is immune to this --
+      // every issue this round decides what to carry forward from the
+      // SAME consistent, pre-mutation view.
+      const reviewedRowsSnapshot = await prisma.aiAnalysis.findMany({
+        where: { jobId, reviewedAt: { not: null } },
+        select: { issueFingerprint: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+      });
+      const reviewedRowsByFingerprint = new Map<string, typeof reviewedRowsSnapshot[number]>();
+      for (const row of reviewedRowsSnapshot) {
+        if (row.issueFingerprint) reviewedRowsByFingerprint.set(row.issueFingerprint, row);
+      }
+
       // Process up to aiConfig.suggestionConcurrency issues concurrently
       // (AI_SUGGESTION_CONCURRENCY, default 10 -- see that config field's
       // own doc comment for why raising it is low-risk).
@@ -3807,7 +3843,7 @@ class AiAnalysisService {
               logger.warn(`[AiAnalysis] Failed to clear a stale row for reused issue id ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
             });
             // "Mark reviewed" -- see carryForwardReviewOnlyRow's own doc comment.
-            await carryForwardReviewOnlyRow(jobId, issue).catch((err) => {
+            await carryForwardReviewOnlyRow(jobId, issue, reviewedRowsByFingerprint).catch((err) => {
               logger.warn(`[AiAnalysis] Failed to carry forward a review-only row for issue ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
             });
             return;
