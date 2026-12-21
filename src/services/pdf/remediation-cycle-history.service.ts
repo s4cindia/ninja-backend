@@ -47,6 +47,28 @@ export interface LogCycleEventInput {
     totalErrors: number;
     truncated: boolean;
   };
+  /** Capped per-issue decline detail for this apply_fixes event -- same
+   * cap/shape convention as applyErrorsJson above, covering the issues that
+   * declined (contrast-held-for-review, or the general
+   * declinedExistingContentByType/table-decline paths) rather than failed
+   * outright. Only ever populated on 'apply_fixes', and only when there
+   * were declines. See the job's remediation-history endpoint, which
+   * exposes this directly since it returns raw RemediationCycleEvent rows. */
+  declinedIssuesJson?: {
+    issues: Array<{ issueId: string; suggestionType: string; reason: string }>;
+    totalDeclined: number;
+    truncated: boolean;
+  };
+  /** Capped per-issue applied detail for this apply_fixes event -- same
+   * cap/shape convention as declinedIssuesJson above, covering the issues
+   * that successfully applied this round. No `reason` per entry (nothing to
+   * explain about a success). Only ever populated on 'apply_fixes', and
+   * only when applied > 0. */
+  appliedIssuesJson?: {
+    issues: Array<{ issueId: string; suggestionType: string }>;
+    totalApplied: number;
+    truncated: boolean;
+  };
   /** Per-issue-code counts behind resolvedCount/regressionCount -- the
    * breakdown previously only ever visible in a log line. Only ever
    * populated on the 'reaudit' action. See the Prisma field's own doc
