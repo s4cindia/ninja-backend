@@ -17,11 +17,14 @@
  *     remediatedSha256, computed at confirm time.
  *   - every upload gets its own staging key (uploads/<uploadId>/...).
  *     Confirm reads it with a hard byte cap, then writes the exact bytes it
- *     parsed to an immutable confirmed key (confirmed/<uploadId>.html) that
- *     no upload URL ever targets -- so neither a replacement upload nor a
- *     re-PUT through a still-valid presigned URL can change confirmed
- *     evidence. The record switches only after that; the staging object
- *     and the previous confirmed object are then deleted (as on DELETE).
+ *     parsed to an immutable confirmed key
+ *     (confirmed/<uploadId>/<confirmId>.html) that no upload URL ever
+ *     targets. The confirmId is fresh for every confirm, so no write ever
+ *     replaces bytes a record (or a certification pinned to its key)
+ *     already points at -- not a re-confirm of the same uploadId after a
+ *     422, nor one after a re-PUT through a still-valid presigned URL. The
+ *     record switches only after that; the staging object and the previous
+ *     confirmed object are then deleted (as on DELETE).
  *   - the report is uploaded HTML, so downloads are always signed as
  *     Content-Disposition: attachment -- never rendered inline.
  */
@@ -62,9 +65,13 @@ function buildStagingKey(jobId: string, uploadId: string, filename: string): str
   return `job-storage/${jobId}/external-acrobat-report/uploads/${uploadId}/${sanitiseFileName(filename)}`;
 }
 
-/** Where confirmed bytes live. No upload URL is ever issued under this prefix. */
+/**
+ * Where confirmed bytes live. No upload URL is ever issued under this
+ * prefix, and each confirm gets its own key (a fresh confirmId), so
+ * certification evidence is never overwritten in place.
+ */
 function buildConfirmedKey(jobId: string, uploadId: string): string {
-  return `job-storage/${jobId}/external-acrobat-report/confirmed/${uploadId}.html`;
+  return `job-storage/${jobId}/external-acrobat-report/confirmed/${uploadId}/${randomUUID()}.html`;
 }
 
 /** Best effort: anything left under job-storage/<jobId>/ is swept by deleteJobFiles anyway. */

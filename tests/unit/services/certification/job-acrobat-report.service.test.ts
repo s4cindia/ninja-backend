@@ -52,7 +52,10 @@ const FIXTURE = readFileSync(
 
 const UPLOAD_ID = '6f1c2a54-9d3e-4b7a-8c11-2e5f0a9b7c3d';
 const STAGING_KEY = `job-storage/job-1/external-acrobat-report/uploads/${UPLOAD_ID}/report.html`;
-const CONFIRMED_KEY = `job-storage/job-1/external-acrobat-report/confirmed/${UPLOAD_ID}.html`;
+/** A stored record's key (fixture). */
+const CONFIRMED_KEY = `job-storage/job-1/external-acrobat-report/confirmed/${UPLOAD_ID}/1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f.html`;
+/** What a confirm writes: this upload's folder, with a fresh confirmId. */
+const NEW_CONFIRMED_RE = new RegExp(`^job-storage/job-1/external-acrobat-report/confirmed/${UPLOAD_ID}/[0-9a-f-]{36}\\.html$`);
 const OLD_KEY = 'job-storage/job-1/external-acrobat-report/confirmed/0b6e1f7a-0000-4000-8000-000000000000.html';
 
 const mockPrisma = prisma as unknown as {
@@ -157,14 +160,14 @@ describe('confirmJobAcrobatReportUpload', () => {
     expect(log.head).toEqual([STAGING_KEY]);
     expect(log.get).toEqual([STAGING_KEY]);
     expect(log.put).toHaveLength(1);
-    expect(log.put[0].key).toBe(CONFIRMED_KEY);
+    expect(log.put[0].key).toMatch(NEW_CONFIRMED_RE);
     expect(log.put[0].body.equals(Buffer.from(FIXTURE))).toBe(true);
     expect(parse.trusted).toBe(true);
     const call = mockPrisma.jobExternalAcrobatReport.upsert.mock.calls[0][0];
     expect(call.where).toEqual({ jobId: 'job-1' });
     expect(call.create).toMatchObject({
       jobId: 'job-1',
-      s3Key: CONFIRMED_KEY,
+      s3Key: log.put[0].key,
       size: Buffer.byteLength(FIXTURE),
       passed: 27,
       failed: 3,
@@ -198,8 +201,21 @@ describe('confirmJobAcrobatReportUpload', () => {
 
     await confirm();
 
-    expect(mockPrisma.jobExternalAcrobatReport.upsert.mock.calls[0][0].update.s3Key).toBe(CONFIRMED_KEY);
+    expect(mockPrisma.jobExternalAcrobatReport.upsert.mock.calls[0][0].update.s3Key).toMatch(NEW_CONFIRMED_RE);
     expect(log.deleted).toEqual([STAGING_KEY, OLD_KEY]);
+  });
+
+  it('confirming the same upload twice writes two different confirmed keys -- evidence is never overwritten in place', async () => {
+    const log = s3Holds(FIXTURE);
+    await confirm();
+    await confirm();
+
+    const written = log.put.map((p) => p.key);
+    const recorded = mockPrisma.jobExternalAcrobatReport.upsert.mock.calls.map((c) => c[0].create.s3Key as string);
+    expect(written).toHaveLength(2);
+    expect(written[0]).not.toBe(written[1]);
+    // Each record points at the object its own confirm wrote.
+    expect(recorded).toEqual(written);
   });
 
   it('replacing an existing report revokes the active certification; a first upload does not', async () => {
@@ -223,7 +239,7 @@ describe('confirmJobAcrobatReportUpload', () => {
     mockPrisma.jobExternalAcrobatReport.findUnique.mockResolvedValue({ s3Key: OLD_KEY });
     s3Holds(FIXTURE, { deleteFails: true });
 
-    await expect(confirm()).resolves.toMatchObject({ report: { s3Key: CONFIRMED_KEY } });
+    await expect(confirm()).resolves.toMatchObject({ report: { s3Key: expect.stringMatching(NEW_CONFIRMED_RE) } });
   });
 
   it('prefers parsed counts over operator counts when the parse is trusted', async () => {
