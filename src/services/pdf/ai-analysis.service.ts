@@ -455,8 +455,18 @@ export const isFontToUnicodeExtendNoOp = (reason: string | undefined): boolean =
 // ─── Issue Code Sets ──────────────────────────────────────────────────────────
 
 const ALT_TEXT_MISSING_CODES = new Set(['MATTERHORN-13-001', 'MATTERHORN-13-002', 'ALT-TEXT-MISSING']);
-/** Alt-text drafting results whose drafts are kept per figure (recordFigureAltDraft); not the improvement step's replacements. */
-const ALT_TEXT_DRAFT_SUGGESTION_TYPES = new Set(['alt-text', 'alt-text-group']);
+/**
+ * Alt-text drafting results whose drafts are kept per figure
+ * (recordFigureAltDraft), so a draft sent to manual review is shown in the
+ * Figures panel; not the improvement step's replacements.
+ */
+const ALT_TEXT_DRAFT_SUGGESTION_TYPES = new Set([
+  'alt-text',
+  'alt-text-group',
+  'alt-text-grounded-text-only',
+  'alt-text-grounded-text-only-literal',
+  'alt-text-formula-transcript',
+]);
 
 /**
  * Keeps an alt-text drafting result's short alt and long description per

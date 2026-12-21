@@ -384,6 +384,17 @@ describe('drafting keeps its drafts per figure', () => {
   });
 });
 
+describe('a text-grounded draft sent to manual review is kept for the Figures panel', () => {
+  it.each(['alt-text-grounded-text-only', 'alt-text-grounded-text-only-literal', 'alt-text-formula-transcript'])(
+    'stores a %s draft per figure',
+    async (suggestionType) => {
+      const draft = textOf(140, 'Stage one feeds stage two which feeds stage three and back again. ');
+      await recordAltTextDrafts('job-1', { element: 'figure_p4_mc2' }, { suggestionType, value: draft });
+      expect(db.tables.figureImageClassification.map((r) => [r.imageId, r.draftShortAlt])).toEqual([['figure_p4_mc2', draft]]);
+    }
+  );
+});
+
 describe('stored drafts survive a re-audit and appear in the Figures panel, for both id shapes', () => {
   /** One page: an image Figure (id img_p1_0_Im0, no /Alt) and a vector Figure (id figure_p1_mc7, short alt applied). */
   async function buildPdf(): Promise<Buffer> {
