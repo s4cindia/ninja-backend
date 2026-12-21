@@ -30,6 +30,7 @@ import { remediationCycleHistoryService } from '../services/pdf/remediation-cycl
 import { getActiveReviewBlock } from '../services/team-review/review-gate.service';
 import { classifyApplyFailureReason } from '../services/pdf/apply-failure-classification';
 import { buildIssueFingerprint } from '../services/pdf/ai-analysis.service';
+import { resolveReviewerNames } from './pdf-ai-analysis.controller';
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { buildRegressionDetailsJson } from '../services/pdf/regression-details';
 
@@ -1157,10 +1158,41 @@ export class PdfRemediationController {
       }
 
       const input = job.input as { fileName?: string } | null;
-      const output = job.output as { score?: number; combinedIssues?: Array<{ code: string; triage?: { disposition?: string } }> } | null;
+      const output = job.output as {
+        score?: number;
+        combinedIssues?: Array<{ code: string; triage?: { disposition?: string } }>;
+        auditReport?: { issues?: AuditIssue[] };
+      } | null;
       const fileName = input?.fileName || 'document.pdf';
 
       const autoRun = await prisma.pdfAutoRemediationRun.findUnique({ where: { jobId } });
+
+      // "Mark reviewed": individually reviewed issues, listed separately
+      // from remainingIssues above -- a reviewed guidance-only/manual-
+      // review issue is still outstanding work (Ninja didn't fix it), so it
+      // stays counted in remainingIssues' own aggregate; this is purely an
+      // additive list of which specific ones already have a human decision
+      // recorded, for the handoff note's own reader. auditReport.issues
+      // (not combinedIssues, which carries no pageNumber) supplies page/code
+      // per issueId -- same source applySuggestion/markReviewed use.
+      const reviewedRows = await prisma.aiAnalysis.findMany({
+        where: { jobId, reviewedAt: { not: null } },
+        orderBy: { reviewedAt: 'desc' },
+      });
+      const auditIssuesForReview = output?.auditReport?.issues ?? [];
+      const reviewerNamesForHandoff = await resolveReviewerNames(reviewedRows.map((r) => r.reviewedBy));
+      const reviewedIssues = reviewedRows.map((r) => {
+        const auditIssue = auditIssuesForReview.find((i) => i.id === r.issueId);
+        return {
+          issueId: r.issueId,
+          code: auditIssue?.code ?? null,
+          page: auditIssue?.pageNumber ?? null,
+          decision: r.reviewDecision,
+          reason: r.reviewReason,
+          reviewedByName: r.reviewedBy ? (reviewerNamesForHandoff.get(r.reviewedBy) ?? null) : null,
+          reviewedAt: r.reviewedAt,
+        };
+      });
 
       // Opportunistic, not required -- the most recent TeamReview row for
       // this job, if this tenant's team uses that separate sign-off
@@ -1202,6 +1234,7 @@ export class PdfRemediationController {
           score: output?.score ?? null,
           totalRemaining: output?.combinedIssues?.length ?? 0,
           remainingIssues,
+          reviewedIssues,
           autoRemediation: autoRun ? {
             roundsCompleted: autoRun.autoRoundsCompleted,
             maxRounds: autoRun.autoMaxRounds,

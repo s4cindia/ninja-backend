@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { carriedPendingTableReview, staleSuggestionPruneWhere, resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
+import { carriedPendingTableReview, staleSuggestionPruneWhere, resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, resolveCarriedReviewFields, isIssueCodeOutsideAiCoverage, canReviewIssue, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
 
 const FP = 'MATTERHORN-13-001:img_p150_0_Im0';
 
@@ -393,6 +393,61 @@ describe('resolveCarriedManualReviewCompletedAt', () => {
 
   it('starts a genuinely new row (no existing match) at null', () => {
     expect(resolveCarriedManualReviewCompletedAt(null, true)).toBeNull();
+  });
+});
+
+describe('resolveCarriedReviewFields', () => {
+  it('carries all four review fields forward when the fingerprint matches', () => {
+    const reviewedAt = new Date('2026-12-20T10:00:00Z');
+    const existing = { issueFingerprint: FP, reviewedAt, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' };
+    expect(resolveCarriedReviewFields(existing, FP)).toEqual({
+      reviewedAt, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved',
+    });
+  });
+
+  it('clears all four back to null when the fingerprint changed (a genuinely different finding)', () => {
+    const existing = { issueFingerprint: FP, reviewedAt: new Date(), reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' };
+    expect(resolveCarriedReviewFields(existing, 'DIFFERENT-CODE:img_p9_0_Im0')).toEqual({
+      reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null,
+    });
+  });
+
+  it('starts a genuinely new row (no existing match at all) at null', () => {
+    expect(resolveCarriedReviewFields(null, FP)).toEqual({
+      reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null,
+    });
+  });
+});
+
+describe('isIssueCodeOutsideAiCoverage / canReviewIssue', () => {
+  it('reports HEADING-STYLE-MISMATCH as covered (dispatches to heading-promote-fix)', () => {
+    expect(isIssueCodeOutsideAiCoverage('HEADING-STYLE-MISMATCH')).toBe(false);
+  });
+
+  it('reports the deliberately-undispatched -MANUAL siblings as outside coverage', () => {
+    expect(isIssueCodeOutsideAiCoverage('HEADING-IN-PARAGRAPH-MANUAL')).toBe(true);
+    expect(isIssueCodeOutsideAiCoverage('TABLE-IN-PARAGRAPH-MANUAL')).toBe(true);
+  });
+
+  it('reports an ordinary covered code (e.g. a made-up one) as not outside coverage', () => {
+    expect(isIssueCodeOutsideAiCoverage('ALT-TEXT-MISSING')).toBe(false);
+  });
+
+  it('canReviewIssue allows a materialized row that is guidance-only', () => {
+    expect(canReviewIssue({ applyMode: 'guidance-only', requiresManualReview: false }, 'ALT-TEXT-MISSING')).toBe(true);
+  });
+
+  it('canReviewIssue allows a materialized row flagged requiresManualReview even if apply-to-pdf', () => {
+    expect(canReviewIssue({ applyMode: 'apply-to-pdf', requiresManualReview: true }, 'ALT-TEXT-MISSING')).toBe(true);
+  });
+
+  it('canReviewIssue disallows a materialized row that is neither guidance-only nor requiresManualReview', () => {
+    expect(canReviewIssue({ applyMode: 'apply-to-pdf', requiresManualReview: false }, 'ALT-TEXT-MISSING')).toBe(false);
+  });
+
+  it('canReviewIssue falls back to the code-level classification when there is no row at all', () => {
+    expect(canReviewIssue(null, 'HEADING-IN-PARAGRAPH-MANUAL')).toBe(true);
+    expect(canReviewIssue(null, 'ALT-TEXT-MISSING')).toBe(false);
   });
 });
 

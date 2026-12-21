@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON, canReviewIssue, buildIssueFingerprint, AI_DISPATCH_UNCOVERED_CODES } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -81,6 +81,33 @@ const logManualRemediationTimeSchema = z.object({
   minutes: z.number().positive(),
   note: z.string().trim().optional(),
 });
+
+const reviewSchema = z.object({
+  decision: z.enum(['resolved', 'acknowledged']),
+  reason: z.string().trim().min(1).max(1000),
+});
+
+/**
+ * "Mark reviewed": resolves reviewedBy user ids to a display name at READ
+ * time (never stored -- a later name change must never go stale). Same
+ * fallback convention as getHandoffNote's own TeamReview.reviewer lookup
+ * (pdf-remediation.controller.ts): full name, or email if no name, absent
+ * from the map entirely if the user id can't be resolved (e.g. deleted).
+ */
+export async function resolveReviewerNames(userIds: Array<string | null | undefined>): Promise<Map<string, string>> {
+  const distinctIds = [...new Set(userIds.filter((id): id is string => !!id))];
+  if (distinctIds.length === 0) return new Map();
+  const users = await prisma.user.findMany({
+    where: { id: { in: distinctIds } },
+    select: { id: true, firstName: true, lastName: true, email: true },
+  });
+  const map = new Map<string, string>();
+  for (const u of users) {
+    const name = [u.firstName, u.lastName].filter(Boolean).join(' ').trim();
+    map.set(u.id, name || u.email);
+  }
+  return map;
+}
 
 // ─── Controller ──────────────────────────────────────────────────────────────
 
@@ -185,10 +212,25 @@ export class PdfAiAnalysisController {
 
       const jobId = req.job!.id;
 
-      const suggestions = await prisma.aiAnalysis.findMany({
+      const rawSuggestions = await prisma.aiAnalysis.findMany({
         where: { jobId },
         orderBy: { createdAt: 'asc' },
       });
+
+      // "Mark reviewed": canReview uses the exact same guard as the POST
+      // .../review endpoint (every row here already exists, so the no-row/
+      // code-level fallback branch never applies); reviewedByName is
+      // resolved in one batch rather than per row.
+      const reviewerNames = await resolveReviewerNames(rawSuggestions.map((s) => s.reviewedBy));
+      const suggestions = rawSuggestions.map((s) => ({
+        ...s,
+        // Every row here already exists, so canReviewIssue's no-row/
+        // code-level fallback branch never runs -- the second argument is
+        // unused whenever the first is truthy, so there's no real issue
+        // code to pass here.
+        canReview: canReviewIssue(s, ''),
+        reviewedByName: s.reviewedBy ? (reviewerNames.get(s.reviewedBy) ?? null) : null,
+      }));
 
       const analyzed = suggestions.length;
       const output = (req.job!.output ?? {}) as Record<string, unknown>;
@@ -230,6 +272,14 @@ export class PdfAiAnalysisController {
           status,
           stats,
           hasRemediatedFile,
+          // "Mark reviewed": issue codes that never get an AiAnalysis row at
+          // all (outside AI dispatch coverage -- see
+          // AI_DISPATCH_UNCOVERED_CODES's own doc comment). The frontend
+          // checks membership for an audit issue with no entry in
+          // `suggestions` to decide whether Mark Reviewed applies to it,
+          // without reimplementing the classification itself. A fixed,
+          // job-independent list, not computed per job.
+          manualOnlyIssueCodes: [...AI_DISPATCH_UNCOVERED_CODES],
           guidanceAcknowledgment: (output.guidanceAcknowledgment as Record<string, unknown> | undefined) ?? null,
           unresolvedManualReviewFigures: {
             count: unresolvedManualReview.length,
@@ -1064,6 +1114,112 @@ export class PdfAiAnalysisController {
       });
 
       res.json({ success: true, data: updated });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /pdf/:jobId/ai-analysis/:issueId/review
+   *
+   * "Mark reviewed" (design approved 2026-12-22): records a human review
+   * decision for a guidance-only or requiresManualReview issue, independent
+   * of whether it has an AI-generated suggestion to apply -- e.g. an
+   * operator who resolved it manually in Acrobat Pro, or who reviewed it and
+   * is accepting it as-is. Same canReviewIssue guard as the GET list
+   * response's own per-row `canReview` field. An issue with no AiAnalysis
+   * row at all (outside AI dispatch coverage -- AI_DISPATCH_UNCOVERED_CODES)
+   * gets one created here purely to carry the review decision.
+   */
+  async markReviewed(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      if (!req.user) throw AppError.unauthorized('Not authenticated');
+
+      const job = req.job!;
+      const jobId = job.id;
+      const { issueId } = req.params;
+
+      const parsed = reviewSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw AppError.badRequest('Invalid request body: ' + parsed.error.message);
+      }
+      const { decision, reason } = parsed.data;
+
+      const output = (job.output ?? {}) as Record<string, unknown>;
+      const auditReport = (output.auditReport ?? {}) as Record<string, unknown>;
+      const auditIssues = (auditReport.issues ?? []) as AuditIssue[];
+      const originalIssue = auditIssues.find((i) => i.id === issueId);
+      if (!originalIssue) throw AppError.notFound('Issue not found in this job\'s current audit report');
+
+      const existing = await prisma.aiAnalysis.findUnique({
+        where: { jobId_issueId: { jobId, issueId } },
+      });
+
+      if (!canReviewIssue(existing, originalIssue.code)) {
+        throw AppError.badRequest(
+          existing
+            ? 'This suggestion is not guidance-only or flagged for manual review, so it cannot be marked reviewed'
+            : 'This issue has not been analyzed yet and is not one Ninja always leaves for manual review'
+        );
+      }
+
+      const now = new Date();
+      const updated = existing
+        ? await prisma.aiAnalysis.update({
+            where: { jobId_issueId: { jobId, issueId } },
+            data: { reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
+          })
+        : await prisma.aiAnalysis.create({
+            data: {
+              jobId,
+              issueId,
+              // No AI suggestion exists for this issue type at all (see
+              // AI_DISPATCH_UNCOVERED_CODES) -- this row exists purely to
+              // carry the review decision, never to be applied.
+              suggestionType: 'manual-review-only',
+              confidence: 0,
+              rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
+              model: 'none',
+              applyMode: 'guidance-only',
+              requiresManualReview: false,
+              issueFingerprint: buildIssueFingerprint(originalIssue),
+              reviewedAt: now,
+              reviewedBy: req.user.id,
+              reviewReason: reason,
+              reviewDecision: decision,
+            },
+          });
+
+      const reviewerNames = await resolveReviewerNames([req.user.id]);
+      res.json({ success: true, data: { ...updated, reviewedByName: reviewerNames.get(req.user.id) ?? null } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * DELETE /pdf/:jobId/ai-analysis/:issueId/review
+   * Clears a previously recorded "Mark reviewed" decision.
+   */
+  async unmarkReviewed(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      if (!req.user) throw AppError.unauthorized('Not authenticated');
+
+      const jobId = req.job!.id;
+      const { issueId } = req.params;
+
+      const existing = await prisma.aiAnalysis.findUnique({
+        where: { jobId_issueId: { jobId, issueId } },
+      });
+      if (!existing) throw AppError.notFound('AI analysis record not found');
+      if (!existing.reviewedAt) throw AppError.badRequest('This issue has not been marked reviewed');
+
+      const updated = await prisma.aiAnalysis.update({
+        where: { jobId_issueId: { jobId, issueId } },
+        data: { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null, updatedAt: new Date() },
+      });
+
+      res.json({ success: true, data: { ...updated, reviewedByName: null } });
     } catch (error) {
       next(error);
     }

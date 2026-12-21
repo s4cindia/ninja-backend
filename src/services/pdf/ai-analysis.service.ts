@@ -1348,6 +1348,113 @@ export function resolveCarriedManualReviewCompletedAt(
 }
 
 /**
+ * "Mark reviewed" (design approved 2026-12-22): carry-forward for the four
+ * review* columns, keyed on issueFingerprint alone -- same fingerprint-only
+ * convention as resolveCarriedManualReviewCompletedAt/appliedButUnresolved
+ * above, not the broader suggestionType+value `unchanged` check, so the AI
+ * regenerating slightly different wording for the SAME underlying finding
+ * never spuriously clears a human's review. Only a genuinely different
+ * finding at this id (a new fingerprint) clears all four back to null.
+ */
+export function resolveCarriedReviewFields(
+  existing: {
+    issueFingerprint: string | null;
+    reviewedAt: Date | null;
+    reviewedBy: string | null;
+    reviewReason: string | null;
+    reviewDecision: string | null;
+  } | null,
+  issueFingerprint: string
+): { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null } {
+  const sameFingerprint = existing != null && existing.issueFingerprint === issueFingerprint;
+  return sameFingerprint
+    ? {
+        reviewedAt: existing.reviewedAt,
+        reviewedBy: existing.reviewedBy,
+        reviewReason: existing.reviewReason,
+        reviewDecision: existing.reviewDecision,
+      }
+    : { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null };
+}
+
+/**
+ * "Mark reviewed": issue codes dispatchIssue (below) structurally never
+ * dispatches a suggestion for -- not a transient failure, a permanent gap
+ * (either a validator whose finding has no automated-fix/AI-guidance path
+ * at all, or the deliberately-undispatched "-MANUAL" sibling of an
+ * auto-fixable code). An issue at one of these codes can never get an
+ * AiAnalysis row through the normal analyzeJob path, so "Mark reviewed"
+ * must be reachable for it even with no row to check applyMode/
+ * requiresManualReview against -- see canReviewIssue below.
+ *
+ * Derived by direct audit of dispatchIssue's branches and every validator
+ * under services/pdf/validators/ as of 2026-12-22 (medium-high confidence,
+ * not guaranteed exhaustive -- a validator assigning `code` via a shared
+ * constant rather than a literal string could have been missed). An
+ * unlisted code simply defaults to not-reviewable until it has a real
+ * AiAnalysis row, the same safe default as any other code -- this list
+ * only ever WIDENS what's reviewable, never narrows it, so an omission
+ * here is a minor UX gap, not a correctness risk.
+ */
+export const AI_DISPATCH_UNCOVERED_CODES = new Set([
+  // pdf-audit.service.ts's own generic fallback codes -- distinct strings
+  // from the validator-specific codes dispatchIssue actually checks.
+  'PDF-NO-LANGUAGE',
+  'PDF-NO-TITLE',
+  'PDF-IMAGE-NO-ALT',
+  'PDF-TABLE-INACCESSIBLE',
+  // pdf-structure.validator.ts
+  'MATTERHORN-01-007',
+  'STRUCTURE-DANGLING-REFERENCE',
+  'CONTENT-STREAM-MALFORMED-OPERATOR',
+  // pdf-supplemental.validator.ts -- none of its codes have any dispatch branch
+  'MATTERHORN-19-003',
+  'MATTERHORN-19-004',
+  'MATTERHORN-20-003',
+  'MATTERHORN-21-001',
+  'MATTERHORN-25-001',
+  'MATTERHORN-26-001',
+  'MATTERHORN-26-002',
+  'MATTERHORN-30-001',
+  // pdf-link-completeness.validator.ts
+  'LINK-URI-DIFFERS-FROM-TEXT',
+  'INDEX-ENTRY-MISSING-PAGE-LINK',
+  // pdf-heading-plan-plausibility.validator.ts
+  'HEADING-PLAN-IMPLAUSIBLE',
+  // pdf-header-footer-content.validator.ts's base code -- only its -FIXED/
+  // -VARYING children are dispatched
+  'HEADER-FOOTER-TAGGED-AS-CONTENT',
+  // Deliberately-undispatched "-MANUAL" siblings of an auto-fixable code
+  // (see each one's own auto-fix _CODES Set definition for why the -MANUAL
+  // variant is excluded on purpose).
+  'HEADING-IN-PARAGRAPH-MANUAL',
+  'TABLE-IN-PARAGRAPH-MANUAL',
+  'SPAN-ILLEGAL-NESTING-MANUAL',
+  'READING-ORDER-FLOAT-INTERRUPTION-MANUAL',
+]);
+
+export function isIssueCodeOutsideAiCoverage(code: string): boolean {
+  return AI_DISPATCH_UNCOVERED_CODES.has(code);
+}
+
+/**
+ * "Mark reviewed"'s controller guard, shared between the POST/DELETE
+ * endpoints and the GET list response's own per-row `canReview` field so
+ * neither reimplements the rule. A materialized AiAnalysis row is allowed
+ * when it's guidance-only or already flagged for manual review; an issue
+ * with no row at all (never analyzed, or permanently outside AI dispatch --
+ * see AI_DISPATCH_UNCOVERED_CODES above) falls back to the code-level
+ * classification, since there's no row to check applyMode against.
+ */
+export function canReviewIssue(
+  row: { applyMode: string; requiresManualReview: boolean } | null,
+  issueCode: string
+): boolean {
+  if (row) return row.applyMode === 'guidance-only' || row.requiresManualReview === true;
+  return isIssueCodeOutsideAiCoverage(issueCode);
+}
+
+/**
  * A pending table review (applied rebuild, review not completed) on the same
  * finding survives re-analysis: the suggestion generator doesn't recreate
  * that apply-time work, so its fresh requiresManualReview/guidance would
@@ -3672,7 +3779,7 @@ class AiAnalysisService {
           const issueFingerprint = buildIssueFingerprint(issue);
           let existing = await prisma.aiAnalysis.findUnique({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true },
+            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
           });
           // Fallback: issue.id can be stale even for THIS issue. An intervening
           // re-audit (e.g. applyAll's internal reauditAndCompare) regenerates every
@@ -3687,7 +3794,7 @@ class AiAnalysisService {
           if (!existing || existing.issueFingerprint !== issueFingerprint) {
             const byFingerprint = await prisma.aiAnalysis.findFirst({
               where: { jobId, issueFingerprint },
-              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true },
+              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
               // Stale rows can accumulate under successive old ids sharing this
               // fingerprint across repeated re-audits — take the most recently
               // written one, not an arbitrary one.
@@ -3707,6 +3814,7 @@ class AiAnalysisService {
           const carriedLastErrorReason = resolveCarriedLastErrorReason(existing, resetFailedAttempts);
           const carriedAppliedAt = resolveCarriedAppliedAt(existing, findingUnchanged);
           const carriedManualReviewCompletedAt = resolveCarriedManualReviewCompletedAt(existing, reviewCompleted);
+          const carriedReviewFields = resolveCarriedReviewFields(existing, issueFingerprint);
           // QC brief Theme B3: once a human has completed review
           // (reviewCompleted), a FRESH analysis pass's own re-derived
           // suggestion -- draftComplexImageBaseline runs again every time --
@@ -3760,6 +3868,7 @@ class AiAnalysisService {
               appliedButUnresolved,
               manualReviewCompletedAt: carriedManualReviewCompletedAt,
               rejectedBaselineHistory: effectiveRejectedBaselineHistory,
+              ...carriedReviewFields,
               updatedAt: new Date(),
             },
             update: {
@@ -3780,6 +3889,7 @@ class AiAnalysisService {
               appliedButUnresolved,
               manualReviewCompletedAt: carriedManualReviewCompletedAt,
               rejectedBaselineHistory: effectiveRejectedBaselineHistory,
+              ...carriedReviewFields,
               updatedAt: new Date(),
             },
           });
