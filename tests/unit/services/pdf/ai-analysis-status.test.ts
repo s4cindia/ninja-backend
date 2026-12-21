@@ -397,23 +397,23 @@ describe('resolveCarriedManualReviewCompletedAt', () => {
 });
 
 describe('resolveCarriedReviewFields', () => {
-  it('carries all four review fields forward when the fingerprint matches', () => {
+  it('carries all four review fields forward when the snapshot has this fingerprint', () => {
     const reviewedAt = new Date('2026-12-20T10:00:00Z');
-    const existing = { issueFingerprint: FP, reviewedAt, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' };
-    expect(resolveCarriedReviewFields(existing, FP)).toEqual({
+    const snapshot = new Map([[FP, { reviewedAt, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' }]]);
+    expect(resolveCarriedReviewFields(snapshot, FP)).toEqual({
       reviewedAt, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved',
     });
   });
 
-  it('clears all four back to null when the fingerprint changed (a genuinely different finding)', () => {
-    const existing = { issueFingerprint: FP, reviewedAt: new Date(), reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' };
-    expect(resolveCarriedReviewFields(existing, 'DIFFERENT-CODE:img_p9_0_Im0')).toEqual({
+  it('stays at null when the snapshot has no entry for this fingerprint (a genuinely different finding, or never reviewed)', () => {
+    const snapshot = new Map([[FP, { reviewedAt: new Date(), reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' }]]);
+    expect(resolveCarriedReviewFields(snapshot, 'DIFFERENT-CODE:img_p9_0_Im0')).toEqual({
       reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null,
     });
   });
 
-  it('starts a genuinely new row (no existing match at all) at null', () => {
-    expect(resolveCarriedReviewFields(null, FP)).toEqual({
+  it('starts a genuinely new row (empty snapshot) at null', () => {
+    expect(resolveCarriedReviewFields(new Map(), FP)).toEqual({
       reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null,
     });
   });

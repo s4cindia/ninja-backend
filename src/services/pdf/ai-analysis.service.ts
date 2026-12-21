@@ -1364,24 +1364,26 @@ export function resolveCarriedManualReviewCompletedAt(
  * regenerating slightly different wording for the SAME underlying finding
  * never spuriously clears a human's review. Only a genuinely different
  * finding at this id (a new fingerprint) clears all four back to null.
+ *
+ * Takes the SAME pre-loop reviewedRowsByFingerprint snapshot
+ * carryForwardReviewOnlyRow uses (see its own doc comment), not a live
+ * per-issue query -- a live lookup here raced against a sibling issue's own
+ * concurrent clearStaleRowForReusedId call deleting/overwriting this exact
+ * row before this call could read it (Codex finding on PR #1109: the first
+ * snapshot fix only protected the no-suggestion path, leaving this,
+ * the real-suggestion path, still vulnerable to the identical race).
  */
 export function resolveCarriedReviewFields(
-  existing: {
-    issueFingerprint: string | null;
-    reviewedAt: Date | null;
-    reviewedBy: string | null;
-    reviewReason: string | null;
-    reviewDecision: string | null;
-  } | null,
+  reviewedRowsByFingerprint: Map<string, { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null }>,
   issueFingerprint: string
 ): { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null } {
-  const sameFingerprint = existing != null && existing.issueFingerprint === issueFingerprint;
-  return sameFingerprint
+  const found = reviewedRowsByFingerprint.get(issueFingerprint);
+  return found
     ? {
-        reviewedAt: existing.reviewedAt,
-        reviewedBy: existing.reviewedBy,
-        reviewReason: existing.reviewReason,
-        reviewDecision: existing.reviewDecision,
+        reviewedAt: found.reviewedAt,
+        reviewedBy: found.reviewedBy,
+        reviewReason: found.reviewReason,
+        reviewDecision: found.reviewDecision,
       }
     : { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null };
 }
@@ -3920,7 +3922,7 @@ class AiAnalysisService {
           const carriedLastErrorReason = resolveCarriedLastErrorReason(existing, resetFailedAttempts);
           const carriedAppliedAt = resolveCarriedAppliedAt(existing, findingUnchanged);
           const carriedManualReviewCompletedAt = resolveCarriedManualReviewCompletedAt(existing, reviewCompleted);
-          const carriedReviewFields = resolveCarriedReviewFields(existing, issueFingerprint);
+          const carriedReviewFields = resolveCarriedReviewFields(reviewedRowsByFingerprint, issueFingerprint);
           // QC brief Theme B3: once a human has completed review
           // (reviewCompleted), a FRESH analysis pass's own re-derived
           // suggestion -- draftComplexImageBaseline runs again every time --
