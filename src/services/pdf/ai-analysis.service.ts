@@ -2988,6 +2988,14 @@ const BookmarkSuggestionsResult = z
 
 // ─── Service ─────────────────────────────────────────────────────────────────
 
+/**
+ * A fallback-render region no larger than this on its longer side (PDF
+ * points) is rendered on its own at SMALL_REGION_RENDER_SCALE rather than
+ * cropped from the scale-1 (72 dpi) page render (fallbackToPageRender).
+ */
+const SMALL_REGION_MAX_PT = 200;
+const SMALL_REGION_RENDER_SCALE = 2;
+
 class AiAnalysisService {
   /**
    * bodyMedianFontSize, computed from the job's ORIGINAL uploaded file,
@@ -7805,6 +7813,39 @@ markdown code fences. Your response must start with "{" and contain nothing else
   ): Promise<ImageInfo | null> {
     const pageNumber = issue.pageNumber ?? img?.pageNumber;
     if (!pageNumber || !parsed.parsedPdf) return null;
+    const region = issue.boundingBox;
+
+    const asImage = (base64: string, cropped: boolean, how: string): ImageInfo => {
+      logger.info(
+        `[AiAnalysis] Using page render fallback for image on page ${pageNumber} ` +
+        `(format: ${img?.format ?? 'unknown'}, cropped: ${cropped}, ${how})`,
+      );
+      return {
+        id: img?.id ?? `page_render_p${pageNumber}`,
+        pageNumber,
+        index: img?.index ?? 0,
+        position: img?.position ?? region ?? { x: 0, y: 0, width: 0, height: 0 },
+        dimensions: img?.dimensions ?? (region ? { width: region.width, height: region.height } : { width: 0, height: 0 }),
+        format: 'png',
+        colorSpace: 'RGB',
+        bitsPerComponent: 8,
+        hasAlpha: false,
+        fileSizeBytes: 0,
+        mimeType: 'image/png',
+        base64,
+      };
+    };
+
+    // A small region (a vector Figure drawn with paths, say) cropped from
+    // the 72 dpi page render reaches the model at a few dozen pixels a side,
+    // too coarse to read its labels. It is rendered on its own at
+    // SMALL_REGION_RENDER_SCALE instead: only the region's own pixels are
+    // drawn, so memory stays small and the page cache is untouched. Any
+    // failure falls back to the crop below.
+    if (region && region.width > 0 && region.height > 0 && Math.max(region.width, region.height) <= SMALL_REGION_MAX_PT) {
+      const sharp = await this.renderClippedRegionToBase64(parsed.parsedPdf, pageNumber, region, SMALL_REGION_RENDER_SCALE);
+      if (sharp) return asImage(sharp, true, `region rendered at scale ${SMALL_REGION_RENDER_SCALE}`);
+    }
 
     if (!pageRenderCache.has(pageNumber)) {
       pageRenderCache.set(pageNumber, this.renderPageToBase64(parsed.parsedPdf, pageNumber));
@@ -7823,28 +7864,53 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // way to tell which figure was being asked about -- confirmed live as
     // the real cause of a 283-issue category's round-over-round yield
     // collapsing to near zero after Auto Mode's first pass.
-    const region = issue.boundingBox;
     const croppedBase64 = region ? await this.cropBase64Region(pageBase64, region) : null;
-    const finalBase64 = croppedBase64 ?? pageBase64;
+    return asImage(croppedBase64 ?? pageBase64, croppedBase64 !== null, 'from the scale-1 page render');
+  }
 
-    logger.info(
-      `[AiAnalysis] Using page render fallback for image on page ${pageNumber} ` +
-      `(format: ${img?.format ?? 'unknown'}, cropped: ${croppedBase64 !== null})`,
-    );
-    return {
-      id: img?.id ?? `page_render_p${pageNumber}`,
-      pageNumber,
-      index: img?.index ?? 0,
-      position: img?.position ?? region ?? { x: 0, y: 0, width: 0, height: 0 },
-      dimensions: img?.dimensions ?? (region ? { width: region.width, height: region.height } : { width: 0, height: 0 }),
-      format: 'png',
-      colorSpace: 'RGB',
-      bitsPerComponent: 8,
-      hasAlpha: false,
-      fileSizeBytes: 0,
-      mimeType: 'image/png',
-      base64: finalBase64,
-    };
+  /**
+   * Renders only `region` (unscaled PDF points, top-left origin) of a page at
+   * `scale`, with a 4 pt pad, by offsetting the viewport onto a canvas the
+   * size of the region: unlike renderRegionToBase64, the whole page is never
+   * rasterized. Null on any failure or a region outside the page.
+   */
+  private async renderClippedRegionToBase64(
+    parsedPdf: ParsedPDF,
+    pageNumber: number,
+    region: { x: number; y: number; width: number; height: number },
+    scale: number,
+  ): Promise<string | null> {
+    try {
+      return await this.withRenderTimeout(pageNumber, async (registerCancel) => {
+        const page = await parsedPdf.pdfjsDoc.getPage(pageNumber);
+        try {
+          const full = page.getViewport({ scale });
+          const pad = 4 * scale;
+          const sx = Math.max(0, Math.round(region.x * scale - pad));
+          const sy = Math.max(0, Math.round(region.y * scale - pad));
+          const sw = Math.min(Math.round(full.width) - sx, Math.round(region.width * scale + pad * 2));
+          const sh = Math.min(Math.round(full.height) - sy, Math.round(region.height * scale + pad * 2));
+          if (sw <= 0 || sh <= 0) return null;
+          const viewport = page.getViewport({ scale, offsetX: -sx, offsetY: -sy });
+          const canvas = createCanvas(sw, sh);
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, sw, sh);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const renderTask = page.render({ canvas: canvas as any, canvasContext: ctx as any, viewport });
+          registerCancel(() => renderTask.cancel());
+          await renderTask.promise;
+          return canvas.toBuffer('image/png').toString('base64');
+        } finally {
+          page.cleanup();
+        }
+      });
+    } catch (err) {
+      logger.warn(
+        `[AiAnalysis] Failed to render a small region on page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return null;
+    }
   }
 
   /**
