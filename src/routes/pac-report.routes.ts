@@ -10,7 +10,7 @@ import { authenticate } from '../middleware/auth.middleware';
 import { authorizeJob, authorizeJobForReview, authorizeJobForTeamLeaderAction } from '../middleware/authorize-job.middleware';
 import { rateLimiters } from '../middleware/rate-limit.middleware';
 import { validate } from '../middleware/validate.middleware';
-import { jobPacReportUploadUrlSchema, jobPacReportConfirmSchema } from '../schemas/job-pac-report.schemas';
+import { jobPacReportUploadUrlSchema, jobPacReportConfirmSchema, jobPacWcagReportConfirmSchema } from '../schemas/job-pac-report.schemas';
 import { pacReportController } from '../controllers/pac-report.controller';
 
 const router = Router();
@@ -108,6 +108,42 @@ router.delete(
   authenticate,
   authorizeJobForTeamLeaderAction,
   (req, res) => pacReportController.deleteExternalReport(req, res),
+);
+
+/**
+ * PAC's WCAG report: an optional second upload, stored and shown next to
+ * the PDF/UA report (never certification evidence). Same access rules as
+ * the PDF/UA report routes above.
+ */
+router.post(
+  '/:jobId/pac-report/external-wcag/upload-url',
+  authenticate,
+  authorizeJobForTeamLeaderAction,
+  rateLimiters.styleGuideUpload,
+  validate(jobPacReportUploadUrlSchema),
+  (req, res) => pacReportController.getExternalWcagUploadUrl(req, res),
+);
+
+router.post(
+  '/:jobId/pac-report/external-wcag/confirm',
+  authenticate,
+  authorizeJobForTeamLeaderAction,
+  validate(jobPacWcagReportConfirmSchema),
+  (req, res) => pacReportController.confirmExternalWcagUpload(req, res),
+);
+
+router.get(
+  '/:jobId/pac-report/external-wcag',
+  authenticate,
+  authorizeJobForReview,
+  (req, res) => pacReportController.getExternalWcagReport(req, res),
+);
+
+router.delete(
+  '/:jobId/pac-report/external-wcag',
+  authenticate,
+  authorizeJobForTeamLeaderAction,
+  (req, res) => pacReportController.deleteExternalWcagReport(req, res),
 );
 
 export default router;

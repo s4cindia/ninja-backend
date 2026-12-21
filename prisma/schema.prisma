@@ -340,6 +340,7 @@ model Job {
   pdfAutoRemediationRun  PdfAutoRemediationRun?
   teamReviews            TeamReview[]
   jobExternalPacReport   JobExternalPacReport?
+  jobExternalPacWcagReport JobExternalPacWcagReport?
   jobExternalAcrobatReport JobExternalAcrobatReport?
   jobCertifications        JobCertification[]
   epubReleaseEvents        JobEpubReleaseEvent[]
@@ -2967,6 +2968,33 @@ model ExternalPacReport {
 /// ComparisonTrial. Deliberately a separate model rather than making
 /// ExternalPacReport.trialId optional-plus-jobId: keeps Comparison Study's
 /// existing code/data untouched and this feature's blast radius isolated.
+/// PAC's WCAG report for a job: an optional second upload next to the PDF/UA report
+/// (JobExternalPacReport). Shown with its failures; never certification evidence.
+model JobExternalPacWcagReport {
+  id               String   @id @default(cuid())
+  jobId            String   @unique
+  job              Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  s3Key            String
+  originalFileName String
+  mimeType         String
+  size             Int
+  /// Per-guideline passed/warned/failed counts (see src/schemas/pac-wcag.schemas.ts); null when unreadable.
+  guidelines       Json?
+  pass             Int?
+  warned           Int?
+  fail             Int?
+  /// 'parsed' or 'unreadable' (counts null, never zeros).
+  countsStatus     String
+  countsError      String?
+  /// The report's "Standard" field, e.g. "WCAG 2.2".
+  reportStandard   String?
+  uploadedById     String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @default(now()) @updatedAt
+  /// sha256 of the job's remediated PDF when this report was confirmed.
+  remediatedSha256 String?
+}
+
 model JobExternalPacReport {
   id               String   @id @default(cuid())
   jobId            String   @unique
@@ -2983,6 +3011,15 @@ model JobExternalPacReport {
   /// PAC's per-category passed/warned/failed counts (see src/schemas/pac-categories.schemas.ts); null for reports confirmed without them.
   /// Display detail only: the certification gate reads `fail`.
   categories       Json?
+  /// Sum of the WARNED column, when the counts were read from the file.
+  warned           Int?
+  /// 'parsed': counts read from the uploaded PDF/UA report; 'unreadable': they could not be
+  /// (counts are null, never zeros). Null on reports confirmed before the file was read.
+  countsStatus     String?
+  /// Why the counts could not be read (a reason code from pac-report-parser.ts).
+  countsError      String?
+  /// The report's "Standard" field, e.g. "PDF/UA-1".
+  reportStandard   String?
   uploadedById     String
   createdAt        DateTime @default(now())
   // createdAt never moves on a re-upload (confirm is an upsert); updatedAt
