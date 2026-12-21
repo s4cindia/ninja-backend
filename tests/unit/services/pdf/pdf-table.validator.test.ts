@@ -6,8 +6,10 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { pdfTableValidator, TABLE_LIKELY_FORMULA_CODE } from '../../../../src/services/pdf/validators/pdf-table.validator';
-import { structureAnalyzerService, DocumentStructure, TableInfo } from '../../../../src/services/pdf/structure-analyzer.service';
+import { structureAnalyzerService, DocumentStructure, TableInfo, TABLE_SUMMARY_NOTE } from '../../../../src/services/pdf/structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
+import { pdfTableHeaderScopeValidator } from '../../../../src/services/pdf/validators/pdf-table-header-scope.validator';
+import { PDFDocument, PDFName, PDFRef } from 'pdf-lib';
 
 // Mock dependencies
 vi.mock('../../../../src/services/pdf/structure-analyzer.service');
@@ -151,6 +153,71 @@ describe('PDFTableValidator', () => {
       expect(summaryIssue).toBeDefined();
       expect(summaryIssue?.severity).toBe('minor');
       expect(summaryIssue?.message).toContain('lacks summary or caption');
+    });
+
+    it('reports the structure analyzer\'s summary note only as a missing summary, not irregular structure', async () => {
+      // The note the analyzer adds to every table over 5 rows without a summary.
+      expect(TABLE_SUMMARY_NOTE).toContain('structure');
+      const mockParsedPdf = createMockParsedPdf(true);
+      const mockStructure = createMockStructure([
+        createMockTable(1, 0, 10, 6, true, false, false, [TABLE_SUMMARY_NOTE]),
+      ]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      const result = await pdfTableValidator.validateFromFile('/path/to/test.pdf');
+
+      expect(result.issues.map(i => i.code)).not.toContain('MATTERHORN-15-003');
+      expect(result.issues.map(i => i.code)).not.toContain('TABLE-ACCESSIBILITY');
+      expect(result.issues.filter(i => i.code === 'TABLE-MISSING-SUMMARY')).toHaveLength(1);
+    });
+
+    it('still reports a TH without Scope (Matterhorn 15-003) on a table over 5 rows, via the header-scope check', async () => {
+      // A 7-row table: a TH header row with no /Scope attribute, then TD rows, no Headers/IDs.
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([612, 792]);
+      const cellRef = (tag: 'TH' | 'TD'): PDFRef => doc.context.register(doc.context.obj({ S: PDFName.of(tag), Pg: page.ref }));
+      const rowRef = (tag: 'TH' | 'TD'): PDFRef => doc.context.register(doc.context.obj({ S: PDFName.of('TR'), K: [cellRef(tag), cellRef(tag)] }));
+      const rows = [rowRef('TH'), ...Array.from({ length: 6 }, () => rowRef('TD'))];
+      const tableRef = doc.context.register(doc.context.obj({ S: PDFName.of('Table'), Pg: page.ref, K: rows }));
+      const docRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: [tableRef] }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [docRef] })));
+      const parsed = { ...createMockParsedPdf(true), pdfLibDoc: doc } as ParsedPDF;
+
+      // The analyzer's view of the same table: headers present, no summary, so it carries the summary note.
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(createMockStructure([
+        createMockTable(1, 0, 7, 2, true, false, false, [TABLE_SUMMARY_NOTE]),
+      ]));
+
+      const tableResult = await pdfTableValidator.validate(parsed);
+      const scopeResult = await pdfTableHeaderScopeValidator.validate(parsed);
+
+      // The summary note no longer raises 15-003; the real 15-003 failure is still reported.
+      expect(tableResult.issues.map(i => i.code)).not.toContain('MATTERHORN-15-003');
+      expect(scopeResult.issues).toHaveLength(1);
+      expect(scopeResult.issues[0].code).toBe('TABLE-HEADER-MISSING-SCOPE');
+      expect(scopeResult.issues[0].matterhornCheckpoint).toBe('15-003');
+      expect(scopeResult.metadata.thCellsMissingScope).toBe(2);
+    });
+
+    it('still reports other analyzer notes as TABLE-ACCESSIBILITY next to the summary note', async () => {
+      const mockParsedPdf = createMockParsedPdf(true);
+      const mockStructure = createMockStructure([
+        createMockTable(1, 0, 10, 6, true, false, false, [TABLE_SUMMARY_NOTE, 'Merged cells lack span attributes']),
+      ]);
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      const result = await pdfTableValidator.validateFromFile('/path/to/test.pdf');
+
+      const other = result.issues.filter(i => i.code === 'TABLE-ACCESSIBILITY');
+      expect(other).toHaveLength(1);
+      expect(other[0].message).toContain('span attributes');
+      expect(result.issues.map(i => i.code)).not.toContain('MATTERHORN-15-003');
     });
 
     it('should not flag small tables for missing summary', async () => {

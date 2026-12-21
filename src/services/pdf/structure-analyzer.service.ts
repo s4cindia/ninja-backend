@@ -153,6 +153,14 @@ export interface TableCell {
   sourceItems?: TextItem[];
 }
 
+/**
+ * The note validateTableAccessibility adds to a table over 5 rows with no
+ * summary. pdf-table.validator.ts reports a missing summary as
+ * TABLE-MISSING-SUMMARY itself, so it skips this note rather than
+ * re-reporting it (it is not a structural defect).
+ */
+export const TABLE_SUMMARY_NOTE = 'Complex table should have a summary describing its structure.';
+
 export interface TableInfo {
   id: string;
   pageNumber: number;
@@ -1789,7 +1797,7 @@ class StructureAnalyzerService {
     }
 
     if (table.rowCount > 5 && !table.hasSummary) {
-      table.issues.push('Complex table should have a summary describing its structure.');
+      table.issues.push(TABLE_SUMMARY_NOTE);
     }
 
     table.isAccessible = table.issues.length === 0 && (table.hasHeaderRow || table.hasHeaderColumn);

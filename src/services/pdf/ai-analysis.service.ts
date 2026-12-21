@@ -477,6 +477,8 @@ const ALT_TEXT_REDUNDANT_PREFIX_CODES = new Set(['ALT-TEXT-REDUNDANT-PREFIX']);
 // rowCount > 5 && !hasSummary. There is no structural-irregularity detector anywhere in this
 // codebase -- MATTERHORN-15-003 is a pure duplicate of TABLE-MISSING-SUMMARY, misrouted under
 // a different code by an accident of message phrasing, not a signal that needs its own writer.
+// pdf-table.validator.ts no longer matches that summary note (only an "irregular" note raises
+// 15-003 now); 15-003 stays here so an issue recorded before that change still routes here.
 const TABLE_SUMMARY_CODES = new Set(['TABLE-MISSING-SUMMARY', 'MATTERHORN-15-003']);
 const TABLE_HEADERS_CODES = new Set(['MATTERHORN-15-002', 'TABLE-HEADERS-INCOMPLETE', 'TABLE-ACCESSIBILITY', 'TABLE-INACCESSIBLE']);
 const TABLE_SCOPE_CODES = new Set(['MATTERHORN-15-004', 'TABLE-SCOPE-MISSING']);
