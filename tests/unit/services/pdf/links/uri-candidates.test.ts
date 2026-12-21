@@ -69,6 +69,16 @@ describe('findUriCandidates', () => {
     expect(c[0].fragments.map((f) => f.text)).toEqual(['https://example.com/some/', 'deeper/path/page']);
   });
 
+  it('a join whose next line starts with an address word stays in guidance (the address carries on)', () => {
+    const web = findUriCandidates(onePage(['See https://example.com/reports/', 'annual/report/', 'Next/section continues here']));
+    expect(web[0]).toMatchObject({ confidence: 'guidance', reason: 'web-join-unclear-end' });
+    const doi = findUriCandidates(onePage(['Doe, A. Title. https://doi.org/10.1234/', 'abcd.5678', 'Part/two of the entry']));
+    expect(doi[0].confidence).toBe('guidance');
+    // A capitalised plain word after the join still confirms the end.
+    const plain = findUriCandidates(onePage(['See https://example.com/reports/', 'annual/report/', 'Next section continues here']));
+    expect(plain[0]).toMatchObject({ confidence: 'auto', reason: 'web-joined' });
+  });
+
   it('a web address wrapped over three lines stays in guidance', () => {
     const c = findUriCandidates(onePage(['Online at https://example.com/some/', 'deeper/path/', 'page/more', 'Roe, B. Next.']));
     expect(c[0]).toMatchObject({ confidence: 'guidance', reason: 'web-join-needs-review' });
@@ -117,6 +127,17 @@ describe('findUriCandidates', () => {
     expect(after[0].fragments.map((f) => f.text)).toEqual(['https://www.example.', 'com/news/stories/item-one/']);
     const slash = findUriCandidates(onePage(['as reported (https://example.net/surveys/', 'item-two-survey-2022).', 'more text follows here.']));
     expect(slash[0]).toMatchObject({ url: 'https://example.net/surveys/item-two-survey-2022', confidence: 'auto', reason: 'web-joined' });
+  });
+
+  it('a bracketed address holding its own "(" is not joined at a ")" (whose bracket it is is unclear)', () => {
+    for (const lines of [
+      ['as noted (https://example.com/a(/', 'b/c)).', 'More text.'],
+      ['as noted (https://example.com/a/', 'b(c)/d)).', 'More text.'],
+    ]) {
+      const c = findUriCandidates(onePage(lines));
+      expect(c[0].confidence).toBe('guidance');
+      expect(c[0].fragments).toHaveLength(1);
+    }
   });
 
   it('a closing bracket with no "(" before the address is not taken as the end', () => {

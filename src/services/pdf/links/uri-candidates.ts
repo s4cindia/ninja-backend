@@ -107,6 +107,9 @@ export function joinEndCheck(lines: PageLine[], lastIndex: number, column: numbe
   const n = lines[lastIndex + 1];
   if (!n || n.column !== column) return 'doi-join-at-column-end';
   const first = n.text.trimStart();
+  // A first word holding an address-only character is more of the address
+  // (e.g. "Next/section"), however it is capitalised.
+  if (ADDRESS_ONLY_CHAR_WORD_RE.test(first)) return 'doi-join-unclear-end';
   if (ENTRY_START_RE.test(first) || CAPITALISED_WORD_RE.test(first)) return null;
   return 'doi-join-unclear-end';
 }
@@ -218,8 +221,10 @@ export function findUriCandidates(page: PageText, nextPageFirstLine?: PageLine |
           if (!n || n.column !== line.column) break;
           const tok = continuationToken(n);
           if (!tok) break;
-          // A closing bracket ends the address only when "(" opened it.
-          if (tok.closed && !openedByParen(line, start)) break;
+          // A closing bracket ends the address only when "(" opened it, and
+          // only when the address has no "(" of its own: then a ")" may be
+          // the address's, and which one closes the wrapper is unclear.
+          if (tok.closed && (!openedByParen(line, start) || joined.includes('(') || tok.text.includes('('))) break;
           pieces.push({ line: n, start: tok.start, end: tok.start + tok.text.length });
           joined += tok.text;
           k++;
