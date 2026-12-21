@@ -1,7 +1,5 @@
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFNumber } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import path from 'path';
-import { pathToFileURL } from 'url';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client } from '../s3.service';
 import type { CanonicalZoneType, BBox } from './types';
@@ -9,16 +7,10 @@ import { logger } from '../../lib/logger';
 import { stripPgUnsafeChars } from '../../utils/pg-text';
 import type { Readable } from 'stream';
 
+import { PDFJS_LEGACY_WORKER_URL } from '../../lib/pdfjs-paths';
+
 // Ensure pdfjs worker is configured (same pattern as pdf-parser.service.ts)
-const pdfjsWorkerPath = path.join(
-  process.cwd(),
-  'node_modules',
-  'pdfjs-dist',
-  'legacy',
-  'build',
-  'pdf.worker.mjs',
-);
-pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(pdfjsWorkerPath).href;
+pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_LEGACY_WORKER_URL;
 
 /**
  * Maps PDF structure tags to canonical zone types.

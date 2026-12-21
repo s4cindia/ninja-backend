@@ -1,22 +1,11 @@
 import { PDFDocument, PDFName, PDFDict, PDFString, PDFArray, PDFNumber } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import fs from 'fs/promises';
-import path from 'path';
-import { pathToFileURL } from 'url';
 import { pdfConfig } from '../../config/pdf.config';
+import { PDFJS_LEGACY_WORKER_URL } from '../../lib/pdfjs-paths';
 import { AppError } from '../../utils/app-error';
 
-const pdfjsWorkerPath = path.join(
-  process.cwd(),
-  'node_modules',
-  'pdfjs-dist',
-  'legacy',
-  'build',
-  'pdf.worker.mjs'
-);
-
-// Convert to file:// URL on Windows to avoid ESM loader errors
-pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(pdfjsWorkerPath).href;
+pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_LEGACY_WORKER_URL;
 
 export interface PDFMetadata {
   title?: string;
