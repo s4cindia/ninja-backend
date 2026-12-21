@@ -8,7 +8,7 @@
  */
 
 import { AuditIssue } from '../../audit/base-audit.service';
-import { structureAnalyzerService, TableInfo } from '../structure-analyzer.service';
+import { structureAnalyzerService, TableInfo, TABLE_SUMMARY_NOTE } from '../structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../pdf-parser.service';
 import { logger } from '../../../lib/logger';
 
@@ -562,8 +562,10 @@ class PDFTableValidator {
       }
     }
 
-    // Check for irregular structure
-    if (table.issues.some(i => i.includes('irregular') || i.includes('structure'))) {
+    // Check for irregular structure. Only an "irregular" note counts: the
+    // summary note ("... describing its structure") is a missing summary,
+    // reported below as TABLE-MISSING-SUMMARY, not a structural defect.
+    if (table.issues.some(i => i.toLowerCase().includes('irregular'))) {
       issues.push(this.createIssue({
         source: 'pdf-table',
         severity: 'serious',
@@ -606,7 +608,8 @@ class PDFTableValidator {
       if (
         tableIssue.includes('no header') ||
         tableIssue.includes('not tagged') ||
-        tableIssue.includes('irregular')
+        tableIssue.toLowerCase().includes('irregular') ||
+        tableIssue === TABLE_SUMMARY_NOTE
       ) {
         continue;
       }
