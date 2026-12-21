@@ -16,7 +16,8 @@ import { geminiService } from '../../ai/gemini.service';
 import { GeminiBlockedResponseError } from '../../ai/gemini-errors';
 import { logger } from '../../../lib/logger';
 import { pdfConfig } from '../../../config/pdf.config';
-import { DIAGRAM_OR_CHART_TYPES, DIAGRAM_OR_CHART_ALT_MAX } from '../image-type-classifier';
+import { DIAGRAM_OR_CHART_TYPES } from '../image-type-classifier';
+import { ALT_TEXT_MIN_LENGTH, SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, maxAltLength } from '../alt-text-length-rules';
 import { EMPTY_FIGURE_ALT_CONTEXT, type FigureAltContext } from '../figure-image-classification-store';
 
 // Gemini-side schema (forces valid JSON matching this shape — no markdown
@@ -125,10 +126,9 @@ export const REDUNDANT_ALT_TEXT_PREFIXES = [
   'screenshot of',
 ];
 
-// Mirrors the private class fields of the same name below -- extracted so
-// other callers (figure-review.service.ts's operator-edit validation) can
-// reuse the SAME "too short" threshold instead of inventing a second one.
-export const MIN_ALT_TEXT_LENGTH = 3;
+// The shared "too short" threshold (alt-text-length-rules.ts), kept under
+// this name for the callers that already import it from here.
+export const MIN_ALT_TEXT_LENGTH = ALT_TEXT_MIN_LENGTH;
 
 // Certification finding F-22 follow-up: this note, and the manual triage it
 // goes with, applies to EVERY alt-text issue code an image with
@@ -139,6 +139,9 @@ export const MIN_ALT_TEXT_LENGTH = 3;
 // own exact MCID match fails (the same gap this image's Figure was only
 // found at all via a fallback). Approving any one of them risks writing
 // into the wrong Figure on a page with more than one.
+const TOO_LONG_FOR_SHORT_ALT = `too long (over ${SHORT_ALT_MAX_LENGTH} characters)`;
+const TOO_LONG_FOR_LONG_DESCRIPTION = `too long even for a long description (over ${LONG_DESCRIPTION_MAX_LENGTH} characters)`;
+
 const WRITE_TARGET_UNRESOLVED_NOTE =
   'This image\'s owning Figure could only be located by a fallback check -- automated remediation cannot currently target it, so this must be fixed manually in the authoring tool.';
 
@@ -155,17 +158,7 @@ class PDFAltTextValidator {
     'logo',
   ];
   private readonly REDUNDANT_PREFIXES = REDUNDANT_ALT_TEXT_PREFIXES;
-  private readonly MIN_ALT_TEXT_LENGTH = 3;
-  private readonly MAX_ALT_TEXT_LENGTH = 150;
-  private readonly RECOMMENDED_MAX_LENGTH = 125;
-  /**
-   * An alt that is a Ninja long description (an operator's long description,
-   * which /Alt then holds verbatim, or the AI-drafted extended alt): /Alt is
-   * read as one unbroken string, with no headings, lists or way to skip, so
-   * past about 1000 characters (some 150-200 words, most of a minute of
-   * speech) the detail belongs in the document text instead.
-   */
-  private readonly LONG_DESCRIPTION_ALT_MAX = 1000;
+  private readonly MIN_ALT_TEXT_LENGTH = ALT_TEXT_MIN_LENGTH;
 
   /**
    * Validate PDF alt text from file path
@@ -697,21 +690,17 @@ class PDFAltTextValidator {
       altTextLower.startsWith(prefix)
     );
 
-    // Check length appropriateness. Simple images keep the 150-character
-    // guideline; a complex figure's alt may run longer (altLengthAllowance).
-    const allowance = this.altLengthAllowance(image, altText, figureAltContext);
+    // Check length appropriateness: the short-alt limit, or the
+    // long-description limit where one belongs (maxAltLengthFor).
+    const maxLength = this.maxAltLengthFor(image, altText, figureAltContext);
     const isAppropriateLength =
       altText.length >= this.MIN_ALT_TEXT_LENGTH &&
-      altText.length <= (allowance?.max ?? this.MAX_ALT_TEXT_LENGTH);
+      altText.length <= maxLength;
 
     if (altText.length < this.MIN_ALT_TEXT_LENGTH) {
       issues.push('too short');
-    } else if (allowance) {
-      if (altText.length > allowance.max) issues.push(allowance.overMessage);
-    } else if (altText.length > this.MAX_ALT_TEXT_LENGTH) {
-      issues.push('too long (over 150 characters)');
-    } else if (altText.length > this.RECOMMENDED_MAX_LENGTH) {
-      issues.push('longer than recommended (over 125 characters)');
+    } else if (altText.length > maxLength) {
+      issues.push(maxLength === LONG_DESCRIPTION_MAX_LENGTH ? TOO_LONG_FOR_LONG_DESCRIPTION : TOO_LONG_FOR_SHORT_ALT);
     }
 
     // Check if descriptive (not just generic)
@@ -1012,35 +1001,18 @@ Respond with ONLY the alt text, no additional explanation.`;
    * @returns Improvement suggestion
    */
   /**
-   * The longer alt a complex figure may carry, or null for the normal
-   * 150-character rule. From what Ninja stored, never a new AI call:
-   * - the alt is one of the job's Ninja long descriptions: up to
-   *   LONG_DESCRIPTION_ALT_MAX;
-   * - the figure is a multi-panel group, or drafting classified it as a
-   *   diagram or chart: up to DIAGRAM_OR_CHART_ALT_MAX (300), the length
-   *   Ninja's own drafting allows such a figure for a structural
-   *   description (axes, regions, flow, grid); more than that belongs in a
-   *   long description.
+   * The longest /Alt this figure may carry (alt-text-length-rules.ts), from
+   * what Ninja stored, never a new AI call: the long-description limit when
+   * the figure is complex (a multi-panel group, or drafting classified it as
+   * a diagram or chart) or /Alt is one of the job's stored long
+   * descriptions; otherwise the short-alt limit.
    */
-  private altLengthAllowance(
-    image: ImageInfo,
-    altText: string,
-    context: FigureAltContext
-  ): { max: number; overMessage: string } | null {
-    if (context.longDescriptions.has(altText.trim())) {
-      return {
-        max: this.LONG_DESCRIPTION_ALT_MAX,
-        overMessage: `too long even for a long description (over ${this.LONG_DESCRIPTION_ALT_MAX} characters)`,
-      };
-    }
+  private maxAltLengthFor(image: ImageInfo, altText: string, context: FigureAltContext): number {
     const storedType = context.typeByImageId.get(image.id);
-    if (image.multiPanelGroup || (storedType && DIAGRAM_OR_CHART_TYPES.has(storedType))) {
-      return {
-        max: DIAGRAM_OR_CHART_ALT_MAX,
-        overMessage: `too long for a diagram, chart or multi-panel figure (over ${DIAGRAM_OR_CHART_ALT_MAX} characters)`,
-      };
-    }
-    return null;
+    return maxAltLength({
+      complexFigure: !!image.multiPanelGroup || (!!storedType && DIAGRAM_OR_CHART_TYPES.has(storedType)),
+      isLongDescription: context.longDescriptions.has(altText.trim()),
+    });
   }
 
   private getQualityImprovementSuggestion(quality: AltTextQualityAssessment): string {
@@ -1049,14 +1021,10 @@ Respond with ONLY the alt text, no additional explanation.`;
     if (quality.issues.includes('too short')) {
       suggestions.push('Make the alt text more descriptive');
     }
-    if (quality.issues.includes('too long (over 150 characters)')) {
-      suggestions.push('Shorten the alt text to under 150 characters');
-    } else if (quality.issues.some((i) => i.startsWith('too long for a diagram'))) {
-      suggestions.push(`Keep the alt text under ${DIAGRAM_OR_CHART_ALT_MAX} characters and move the remaining detail into a long description`);
-    } else if (quality.issues.some((i) => i.startsWith('too long even for a long description'))) {
+    if (quality.issues.includes(TOO_LONG_FOR_SHORT_ALT)) {
+      suggestions.push(`Shorten the alt text to ${SHORT_ALT_MAX_LENGTH} characters or fewer, and move the detail into a long description`);
+    } else if (quality.issues.includes(TOO_LONG_FOR_LONG_DESCRIPTION)) {
       suggestions.push('Move the detail into the document text (a caption or a paragraph after the figure) and keep a shorter description');
-    } else if (quality.issues.includes('longer than recommended (over 125 characters)')) {
-      suggestions.push('Consider shortening the alt text to under 125 characters');
     }
     if (quality.issues.includes('does not accurately describe image content')) {
       suggestions.push('Ensure the alt text accurately describes what is shown in the image');

@@ -1,9 +1,9 @@
 /**
- * ALT-TEXT-QUALITY length: simple images keep the 150-character guideline;
- * a figure Ninja classified as a diagram or chart, a multi-panel group, or
- * an alt that is a Ninja long description may run longer, up to a bound.
- * The audit reads the classification drafting stored; it never calls AI to
- * classify. Synthetic values only.
+ * ALT-TEXT-QUALITY length (alt-text-length-rules.ts): every figure's short
+ * alt is held to 125 characters; a figure Ninja classified as a diagram or
+ * chart, a multi-panel group, or an alt that is a Ninja long description may
+ * hold a long description, up to 1000. The audit reads the classification
+ * drafting stored; it never calls AI to classify. Synthetic values only.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -62,35 +62,39 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('ALT-TEXT-QUALITY length by figure kind', () => {
-  it('keeps the 150-character rule for an image with no stored classification', async () => {
-    expect(await lengthIssues(altOf(260))).toEqual(['too long (over 150 characters)']);
-    expect(await lengthIssues(altOf(140))).toEqual(['longer than recommended (over 125 characters)']);
-  });
-
-  it('keeps the 150-character rule for a figure classified as a photo or illustration', async () => {
-    expect(await lengthIssues(altOf(260), withType('photo'))).toEqual(['too long (over 150 characters)']);
-    expect(await lengthIssues(altOf(260), withType('illustration'))).toEqual(['too long (over 150 characters)']);
-  });
-
-  it('allows a diagram or chart up to 300 characters', async () => {
-    for (const type of ['diagram', 'bar-chart', 'line-chart', 'pie-chart']) {
-      expect(await lengthIssues(altOf(260), withType(type))).toEqual([]);
-      expect(await lengthIssues(altOf(140), withType(type))).toEqual([]);
-      expect(await lengthIssues(altOf(300), withType(type))).toEqual([]);
-    }
-  });
-
-  it('flags a diagram past 300 characters, pointing to a long description', async () => {
-    const issues = await lengthIssues(altOf(301), withType('diagram'));
-    expect(issues).toEqual(['too long for a diagram, chart or multi-panel figure (over 300 characters)']);
-    const quality = await validator.assessAltTextQuality({ ...IMAGE, altText: altOf(301) }, false, withType('diagram'));
+  it('applies the 125-character short-alt limit to an image with no stored classification', async () => {
+    expect(await lengthIssues(altOf(125))).toEqual([]);
+    expect(await lengthIssues(altOf(126))).toEqual(['too long (over 125 characters)']);
+    expect(await lengthIssues(altOf(260))).toEqual(['too long (over 125 characters)']);
+    const quality = await validator.assessAltTextQuality({ ...IMAGE, altText: altOf(260) }, false, EMPTY_FIGURE_ALT_CONTEXT);
     expect(validator.getQualityImprovementSuggestion(quality)).toContain('long description');
   });
 
-  it('allows a multi-panel group up to 300 characters without a stored classification', async () => {
+  it('applies the short-alt limit to a figure classified as a photo or illustration', async () => {
+    expect(await lengthIssues(altOf(260), withType('photo'))).toEqual(['too long (over 125 characters)']);
+    expect(await lengthIssues(altOf(260), withType('illustration'))).toEqual(['too long (over 125 characters)']);
+  });
+
+  it('allows a diagram or chart a long description, up to 1000 characters', async () => {
+    for (const type of ['diagram', 'bar-chart', 'line-chart', 'pie-chart']) {
+      expect(await lengthIssues(altOf(260), withType(type))).toEqual([]);
+      expect(await lengthIssues(altOf(140), withType(type))).toEqual([]);
+      expect(await lengthIssues(altOf(1000), withType(type))).toEqual([]);
+    }
+  });
+
+  it('flags a diagram past 1000 characters, pointing to the document text', async () => {
+    const issues = await lengthIssues(altOf(1001), withType('diagram'));
+    expect(issues).toEqual(['too long even for a long description (over 1000 characters)']);
+    const quality = await validator.assessAltTextQuality({ ...IMAGE, altText: altOf(1001) }, false, withType('diagram'));
+    expect(validator.getQualityImprovementSuggestion(quality)).toContain('document text');
+  });
+
+  it('allows a multi-panel group a long description without a stored classification', async () => {
     const group = { multiPanelGroup: { panelLabel: 'A', groupCaptionText: 'Panels' } };
     expect(await lengthIssues(altOf(280), EMPTY_FIGURE_ALT_CONTEXT, group)).toEqual([]);
-    expect(await lengthIssues(altOf(320), EMPTY_FIGURE_ALT_CONTEXT, group)).toHaveLength(1);
+    expect(await lengthIssues(altOf(900), EMPTY_FIGURE_ALT_CONTEXT, group)).toEqual([]);
+    expect(await lengthIssues(altOf(1001), EMPTY_FIGURE_ALT_CONTEXT, group)).toHaveLength(1);
   });
 
   it('allows an alt that is a Ninja long description up to 1000 characters', async () => {
@@ -101,7 +105,7 @@ describe('ALT-TEXT-QUALITY length by figure kind', () => {
     expect(await lengthIssues(tooLong, { typeByImageId: new Map(), longDescriptions: new Set([tooLong.trim()]) }))
       .toEqual(['too long even for a long description (over 1000 characters)']);
     // A different alt of the same length on the same job is not a long description.
-    expect(await lengthIssues(altOf(799), context)).toEqual(['too long (over 150 characters)']);
+    expect(await lengthIssues(altOf(799), context)).toEqual(['too long (over 125 characters)']);
   });
 
   it('does not truncate the alt', async () => {
@@ -125,7 +129,7 @@ describe('figure classification store', () => {
   it('drafting stores the classification it made, keyed by job and image', async () => {
     vi.spyOn(classifier, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'simple' });
     db.figureImageClassification.upsert.mockResolvedValue({});
-    await ai.classifyImageType('ZmFrZQ==', 'image/png', { jobId: 'job-1', imageId: IMAGE.id });
+    await ai.classifyImageType('ZmFrZQ==', 'image/png', { jobId: 'job-1', imageId: IMAGE.id, overwrite: true });
     expect(db.figureImageClassification.upsert).toHaveBeenCalledWith(expect.objectContaining({
       where: { jobId_imageId: { jobId: 'job-1', imageId: IMAGE.id } },
       create: expect.objectContaining({ type: 'diagram', complexity: 'simple' }),

@@ -11,6 +11,11 @@
  * place for both. GET reports the two separately; PUT .../short-alt adds or
  * edits the short alt of a figure whose /Alt is still exactly its stored
  * long description, in the database only (no PDF write, so no revocation).
+ *
+ * AI drafts: the short alt and long description drafting wrote for a figure
+ * are also kept per figure (figure-image-classification-store.ts), so they
+ * are still shown, pre-filled for review, after the AI suggestion row is
+ * pruned by a re-audit.
  */
 
 import { Request, Response, NextFunction } from 'express';
@@ -20,11 +25,13 @@ import { AppError } from '../utils/app-error';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
 import { listFiguresInDoc, writeFigureAlt } from '../services/pdf/figure-review.service';
+import { loadFigureAltDrafts, type FigureAltDraft } from '../services/pdf/figure-image-classification-store';
 import { resolveElementPageNumber, buildPageByRef, resolveElementRef } from '../services/pdf/structure-tag-inventory.service';
 import { isGenericAltText, buildIssueFingerprint, SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH } from '../services/pdf/ai-analysis.service';
 import { MIN_ALT_TEXT_LENGTH } from '../services/pdf/validators/pdf-alttext.validator';
 import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
 import type { AuditIssue } from '../services/audit/base-audit.service';
+import { PDFDict, type PDFDocument } from 'pdf-lib';
 
 /** "figure_p{page}_mc{mcid}" -- the element-id convention AiAnalysis issues
  * for a Figure already use (pdf-figure-structtree.validator.ts et al.) --
@@ -50,13 +57,49 @@ async function loadJobPdf(jobId: string, output: JobOutput) {
 }
 
 /**
+ * The job's stored AI drafts, matched to Figures. An element id of the
+ * "figure_p{page}_mc{mcid}" shape matches by page and MCID, like the
+ * AiAnalysis rows below; an image id ("img_p{page}_{index}_{name}")
+ * resolves to its Figure the way the alt-text writer does
+ * (pdfModifierService.resolveFigureForImage).
+ */
+async function loadDraftLookup(jobId: string, doc: PDFDocument) {
+  const drafts = await loadFigureAltDrafts(jobId);
+  const byPageMcid = new Map<string, FigureAltDraft>();
+  const byFigure = new Map<PDFDict, FigureAltDraft>();
+  let allFigures: PDFDict[] | undefined;
+  for (const draft of drafts) {
+    const parsed = parseFigurePageMcid(draft.imageId);
+    if (parsed) {
+      byPageMcid.set(`${parsed.page}:${parsed.mcid}`, draft);
+      continue;
+    }
+    try {
+      allFigures ??= pdfModifierService.getAllFigureElements(doc);
+      const figure = pdfModifierService.resolveFigureForImage(doc, draft.imageId, allFigures);
+      if (figure && !byFigure.has(figure)) byFigure.set(figure, draft);
+    } catch (err) {
+      logger.debug(`[PdfFigures] job ${jobId}: could not resolve draft ${draft.imageId} to a Figure: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return (figure: ListedFigure): FigureAltDraft | undefined => {
+    const byMcid = figure.mcids.map((mcid) => byPageMcid.get(`${figure.pageNumber}:${mcid}`)).find((d) => d !== undefined);
+    if (byMcid) return byMcid;
+    if (byFigure.size === 0) return undefined;
+    const ref = resolveElementRef(doc, figure.ref);
+    const dict = ref ? doc.context.lookup(ref) : undefined;
+    return dict instanceof PDFDict ? byFigure.get(dict) : undefined;
+  };
+}
+
+/**
  * AiAnalysis rows by "{page}:{mcid}" (for onManualReviewList and the AI's
  * long description) and the latest FigureAltEdit per ref -- joined by
  * (page, mcid), the same fingerprint->issue enrichment pattern
  * getApplyFailureReport already uses (pdf-remediation.controller.ts), since
  * AiAnalysis rows don't store page/element directly.
  */
-async function loadFigureContext(jobId: string, output: JobOutput) {
+async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocument) {
   const currentIssues = ((output.auditReport as { issues?: AuditIssue[] } | undefined)?.issues ?? []) as AuditIssue[];
   const issueByFingerprint = new Map(currentIssues.map((i) => [buildIssueFingerprint(i), i]));
 
@@ -89,7 +132,9 @@ async function loadFigureContext(jobId: string, output: JobOutput) {
     if (!latestEditByRef.has(edit.elementRef)) latestEditByRef.set(edit.elementRef, edit);
   }
 
-  /** The figure's alt texts: what /Alt holds, the long description, the short alt. */
+  const draftOf = await loadDraftLookup(jobId, doc);
+
+  /** The figure's alt texts: what /Alt holds, the long description, the short alt, the AI drafts. */
   const altsOf = (figure: ListedFigure) => {
     const matchedAnalysis = figure.mcids
       .map((mcid) => analysisByPageMcid.get(`${figure.pageNumber}:${mcid}`))
@@ -99,14 +144,18 @@ async function loadFigureContext(jobId: string, output: JobOutput) {
     // by another path (an AI apply, a re-tag) makes its texts stale.
     const liveEdit = lastEdit && figure.alt !== null && figure.alt === lastEdit.newAlt ? lastEdit : undefined;
     const editLong = liveEdit?.longDescription ?? null;
-    const longDescription = editLong ?? matchedAnalysis?.extendedAlt ?? null;
+    const draft = draftOf(figure);
+    const aiLong = matchedAnalysis?.extendedAlt ?? draft?.longDescription ?? null;
+    const longDescription = editLong ?? aiLong;
     const shortAlt = editLong ? liveEdit?.shortAlt ?? null : null;
     return {
       matchedAnalysis,
       lastEdit,
       longDescription,
-      longDescriptionSource: (editLong ? 'edit' : matchedAnalysis?.extendedAlt ? 'ai' : null) as 'edit' | 'ai' | null,
+      longDescriptionSource: (editLong ? 'edit' : aiLong ? 'ai' : null) as 'edit' | 'ai' | null,
       shortAlt,
+      /** The AI's drafted short alt, kept per figure. */
+      draftShortAlt: draft?.shortAlt ?? null,
       /** /Alt is exactly the long description: a short alt can be added in the database only. */
       altIsLongDescription: figure.alt !== null && longDescription !== null && figure.alt === longDescription,
     };
@@ -127,7 +176,7 @@ class PdfFiguresController {
       const output = (job.output ?? {}) as JobOutput;
       const { doc } = await loadJobPdf(jobId, output);
       const figures = listFiguresInDoc(doc);
-      const { edits, altsOf } = await loadFigureContext(jobId, output);
+      const { edits, altsOf } = await loadFigureContext(jobId, output, doc);
       const editorIds = [...new Set(edits.map((e) => e.editedById))];
       const editors = editorIds.length > 0
         ? await prisma.user.findMany({ where: { id: { in: editorIds } }, select: { id: true, email: true, firstName: true, lastName: true } })
@@ -136,7 +185,7 @@ class PdfFiguresController {
 
       const data = figures.map((figure) => {
         const altTrimmed = figure.alt?.trim() ?? '';
-        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, altIsLongDescription } = altsOf(figure);
+        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, draftShortAlt, altIsLongDescription } = altsOf(figure);
         const onManualReviewList = !!matchedAnalysis?.requiresManualReview && matchedAnalysis.manualReviewCompletedAt === null;
         const editor = lastEdit ? editorById.get(lastEdit.editedById) : undefined;
 
@@ -146,8 +195,12 @@ class PdfFiguresController {
           bbox: figure.bbox,
           // The short alt when one is stored (PR J): /Alt holds the long
           // description then, which used to come back here as the alt.
-          alt: shortAlt ?? figure.alt,
+          // With no /Alt at all, the AI's draft, so the panel opens
+          // pre-filled with it (an over-limit draft that was not applied).
+          alt: shortAlt ?? figure.alt ?? draftShortAlt,
           shortAlt,
+          /** The AI's drafted short alt for this figure, null when none is stored. */
+          draftShortAlt,
           /** What the PDF's /Alt actually holds. */
           pdfAlt: figure.alt,
           longDescription,
@@ -315,7 +368,7 @@ class PdfFiguresController {
       const figure = listFiguresInDoc(doc).find((f) => f.ref === ref);
       if (!figure) throw AppError.notFound('Figure not found in the current PDF');
 
-      const { altsOf } = await loadFigureContext(jobId, output);
+      const { altsOf } = await loadFigureContext(jobId, output, doc);
       const { longDescription, altIsLongDescription } = altsOf(figure);
       if (!altIsLongDescription || longDescription === null) {
         throw AppError.conflict(

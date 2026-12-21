@@ -85,7 +85,7 @@ describe('MANUAL_IF_COMPLEX_IMAGE_TYPES chart matching', () => {
 describe('diagram/chart structural vision prompt', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('uses the structural prompt (axes/quadrants/flow/grid, 300-char cap) for a simple diagram', async () => {
+  it('uses the structural prompt (axes/quadrants/flow/grid, short alt plus long description) for a simple diagram', async () => {
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'simple' });
     const spy = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
       text: '{"isDecorative":false,"altText":"A quadrant diagram","confidence":0.9,"rationale":"r"}',
@@ -97,7 +97,9 @@ describe('diagram/chart structural vision prompt', () => {
     const promptArg = spy.mock.calls[0][2] as string;
     expect(promptArg).toContain('axes');
     expect(promptArg).toContain('quadrant');
-    expect(promptArg).toContain('max 300 characters');
+    expect(promptArg).toContain('max 125 characters');
+    expect(promptArg).toContain('max 1000 characters');
+    expect(promptArg).toContain('longDescription');
   });
 
   it('uses the generic prompt (max 125 characters) for a plain photo', async () => {
@@ -114,7 +116,7 @@ describe('diagram/chart structural vision prompt', () => {
     expect(promptArg).not.toContain('quadrant');
   });
 
-  it('accepts a structural alt text longer than 125 but within 300 characters for a diagram', async () => {
+  it('keeps a diagram alt text longer than 125 characters, untruncated, for manual review', async () => {
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'simple' });
     const longAlt = 'A quadrant diagram with X axis labeled Cost and Y axis labeled Value, '.repeat(2).slice(0, 220).trim();
     vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
@@ -125,5 +127,7 @@ describe('diagram/chart structural vision prompt', () => {
     const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1');
 
     expect(res.value).toBe(longAlt);
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
   });
 });

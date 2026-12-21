@@ -16,14 +16,11 @@ import { geminiService } from '../ai/gemini.service';
 export const CHART_TYPES: ReadonlySet<string> = new Set(['bar-chart', 'line-chart', 'pie-chart']);
 
 /**
- * Diagrams and charts: drafted with a structural description (axes,
- * quadrants, flow order, grid) up to DIAGRAM_OR_CHART_ALT_MAX characters,
- * where every other image gets a short alt.
+ * Diagrams and charts: drafted with a short alt and a long description (the
+ * structural detail: labels, values, flow order, axes, grid), where every
+ * other image gets a short alt only. Lengths: alt-text-length-rules.ts.
  */
 export const DIAGRAM_OR_CHART_TYPES: ReadonlySet<string> = new Set(['diagram', ...CHART_TYPES]);
-
-/** The longest alt drafting writes for a diagram or chart. */
-export const DIAGRAM_OR_CHART_ALT_MAX = 300;
 
 // Schema-constrained, with a 2048-token budget: smaller budgets truncated
 // live (finishReason MAX_TOKENS) on diagram and chart responses.
