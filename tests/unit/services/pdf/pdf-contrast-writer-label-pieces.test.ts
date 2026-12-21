@@ -220,13 +220,36 @@ ET
   // The audit's colour is a blend of the item's runs, as when pdfjs merges them.
   const mixedIssue = (): AuditIssue => issueAt(100, 600, 28, '#d0d0d0', '#999999', 1.9);
 
-  it('holds the issue when a piece of another colour still fails after the label fix and after the single-run fix', async () => {
+  /**
+   * Stands in for the single-run path (fixContrastIssue with skipLabel):
+   * draws `pieces` black and reports success. Whether that path really fixes
+   * every run depends on how the platform rasterizes the text, so the tests
+   * fix its outcome instead.
+   */
+  function stubSingleRunPath(doc: PDFDocument, original: string, pieces: Array<'Tr' | 't'>) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = pdfContrastWriterService as any;
+    const real = svc.fixContrastIssue.bind(svc);
+    return vi.spyOn(svc, 'fixContrastIssue').mockImplementation(async (...args: unknown[]) => {
+      if (args[4] !== true) return real(...args);
+      let content = original;
+      if (pieces.includes('Tr')) content = content.replace('0.25 g\nBT', '0 g\nBT');
+      if (pieces.includes('t')) content = content.replace('1 g\n(t) Tj', '0 g\n(t) Tj');
+      writePageContent(doc, 1, content);
+      return { issueId: 'contrast-1', success: true, before: 'b', after: '#000000 on #999999 (verified 5.22:1)' };
+    });
+  }
+
+  it('holds the issue when the single-run fix still leaves a piece of another colour failing', async () => {
     const { doc, font, image } = await page(true);
     const original = mixedLabel(font, image);
     writePageContent(doc, 1, original);
+    // "Tr" and "us" made black, the white "t" left as it is, reported as a success.
+    const spy = stubSingleRunPath(doc, original, ['Tr']);
 
     const result = await pdfContrastWriterService.fixColorContrast(doc, mixedIssue());
 
+    expect(spy.mock.calls.some((c) => c[4] === true)).toBe(true);
     expect(result.success).toBe(false);
     expect(isContrastFixRevertedForReview(result.error)).toBe(true);
     expect(result.error).toMatch(/neither recolouring the whole label nor the single-run fix .* left all 3 piece\(s\) verifying on their own; reverted/);
@@ -237,16 +260,8 @@ ET
     const { doc, font, image } = await page(true);
     const original = mixedLabel(font, image);
     writePageContent(doc, 1, original);
-    // The single-run path stands in here for one that fixes every run (its
-    // sibling and backplate tiers): all three pieces drawn black.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const svc = pdfContrastWriterService as any;
-    const real = svc.fixContrastIssue.bind(svc);
-    const spy = vi.spyOn(svc, 'fixContrastIssue').mockImplementation(async (...args: unknown[]) => {
-      if (args[4] !== true) return real(...args);
-      writePageContent(doc, 1, original.replace('0.25 g\nBT', '0 g\nBT').replace('1 g\n(t) Tj', '0 g\n(t) Tj'));
-      return { issueId: 'contrast-1', success: true, before: 'b', after: '#000000 on #999999 (verified 5.22:1)' };
-    });
+    // A single-run fix that reaches every run: all three pieces drawn black.
+    const spy = stubSingleRunPath(doc, original, ['Tr', 't']);
 
     const result = await pdfContrastWriterService.fixColorContrast(doc, mixedIssue());
     const after = decodePageContent(doc, 1)!;
