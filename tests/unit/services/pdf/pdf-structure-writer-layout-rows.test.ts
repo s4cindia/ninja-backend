@@ -70,6 +70,8 @@ function layoutTable(lines: Line[]): TableInfo {
     id: 'table_p1_0', pageNumber: 1, rowCount: ys.length, columnCount: 2,
     position: { x: 0, y: 0, width: 500, height: 800 },
     hasHeaderRow: true, hasHeaderColumn: false, hasSummary: false, cells, issues: [], isAccessible: false,
+    // As the audit sets them for a matched table: the only /Table on its page.
+    structureMatched: true, structureElementIndex: 0, tablesOnRealPage: 1,
   };
 }
 
@@ -198,6 +200,25 @@ describe('buildTableFromLayout: entries that wrap over several printed lines', (
       'Left', 'alpha more alpha', 'beta more beta',
       'Right', 'alfa mas alfa alfa end', 'beta',
     ]);
+  });
+
+  it('builds the table as detected, not paragraphs, when another table follows it on the page', async () => {
+    // Removing this /Table would pair the next /Table on the page with this layout table on re-audit.
+    const { doc, documentRef } = await buildDoc(MISALIGNED);
+    const table = { ...layoutTable(MISALIGNED), tablesOnRealPage: 2 };
+    const [r] = pdfStructureWriterService.buildTableFromLayout(doc, [{ issue, table }]);
+    expect(r.success).toBe(true);
+    expect(r.after).toMatch(/^Built Table\//);
+    expect(r.after).toContain('another table follows on this page, so it is built as detected');
+    expect(kids(doc, documentRef).map(k => tag(doc, k))).toEqual(['P', 'Table', 'P']);
+    expect(countNestedMcidSequences(decodePageContent(doc, 1)!).nestedCount).toBe(0);
+  });
+
+  it('builds the table as detected, not paragraphs, for a table matched from another page', async () => {
+    const { doc, documentRef } = await buildDoc(MISALIGNED);
+    const [r] = pdfStructureWriterService.buildTableFromLayout(doc, [{ issue, table: { ...layoutTable(MISALIGNED), pageReassigned: true } }]);
+    expect(r.success).toBe(true);
+    expect(kids(doc, documentRef).map(k => tag(doc, k))).toEqual(['P', 'Table', 'P']);
   });
 
   it('builds an ordinary table exactly as before (no regrouping, no paragraphs)', async () => {

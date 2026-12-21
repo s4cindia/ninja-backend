@@ -7122,12 +7122,24 @@ export class PdfStructureWriterService {
           return;
         }
         const rows = planLayoutTableRows(e.table);
+        // Paragraphs replace the /Table element. The audit pairs a page's /Table elements with its layout
+        // tables in order, so removing one that another /Table follows on the page would pair each later
+        // /Table with the wrong layout table on re-audit (wrong content in its checks and summary). Only the
+        // page's last /Table, matched on its own page, may become paragraphs; otherwise the table is built
+        // as detected, as before.
+        const lastOnPage = !e.table.pageReassigned && e.table.structureElementIndex != null
+          && e.table.tablesOnRealPage != null && e.table.structureElementIndex === e.table.tablesOnRealPage - 1;
         if (rows.kind === 'table') {
           validEntries.push({
             entryIndex, e: { issue: e.issue, table: rows.table }, targetRef: target.ref, parentRaw,
             layout: e.table, outside: rows.before, mode: 'table',
             regroupNote: `; wrapped lines grouped into one row per entry (${rows.printedLines} printed lines, ${rows.table.rowCount} rows)` +
               (rows.before.length > 0 ? `; ${rows.before.length} paragraph(s) of text before the table kept outside it` : ''),
+          });
+        } else if (rows.kind === 'paragraphs' && !lastOnPage) {
+          validEntries.push({
+            entryIndex, e, targetRef: target.ref, parentRaw, layout: e.table, outside: [], mode: 'table',
+            regroupNote: `; rows not regrouped (${rows.reason}): another table follows on this page, so it is built as detected`,
           });
         } else if (rows.kind === 'paragraphs') {
           validEntries.push({
