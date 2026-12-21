@@ -1180,11 +1180,22 @@ export class PdfRemediationController {
         orderBy: { reviewedAt: 'desc' },
       });
       const auditIssuesForReview = output?.auditReport?.issues ?? [];
+      // Joined by fingerprint, not r.issueId directly -- issueId is a
+      // per-audit sequential counter (buildIssueFingerprint's own doc
+      // comment), so a re-audit between when the review was recorded and
+      // this handoff note being requested can leave the stored row's
+      // issueId pointing at a different, reassigned finding. Falls back to
+      // the row's own issueId only if its fingerprint no longer matches
+      // anything in the current audit report (e.g. the finding was fully
+      // resolved and no longer appears at all).
+      const auditIssueByFingerprint = new Map(
+        auditIssuesForReview.map((i) => [buildIssueFingerprint(i), i] as const)
+      );
       const reviewerNamesForHandoff = await resolveReviewerNames(reviewedRows.map((r) => r.reviewedBy));
       const reviewedIssues = reviewedRows.map((r) => {
-        const auditIssue = auditIssuesForReview.find((i) => i.id === r.issueId);
+        const auditIssue = r.issueFingerprint ? auditIssueByFingerprint.get(r.issueFingerprint) : undefined;
         return {
-          issueId: r.issueId,
+          issueId: auditIssue?.id ?? r.issueId,
           code: auditIssue?.code ?? null,
           page: auditIssue?.pageNumber ?? null,
           decision: r.reviewDecision,

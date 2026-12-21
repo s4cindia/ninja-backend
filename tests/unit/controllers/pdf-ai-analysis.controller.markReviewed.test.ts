@@ -47,10 +47,10 @@ function makeReq(overrides: { body?: unknown; issues?: unknown[] } = {}): Reques
   } as unknown as Request;
 }
 
+const defaultIssueFingerprint = buildIssueFingerprint({ code: 'ALT-TEXT-MISSING', pageNumber: 3 } as any);
+
 describe('PdfAiAnalysisController.markReviewed', () => {
   let next: NextFunction;
-
-  const defaultIssueFingerprint = buildIssueFingerprint({ code: 'ALT-TEXT-MISSING', pageNumber: 3 } as any);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -79,6 +79,7 @@ describe('PdfAiAnalysisController.markReviewed', () => {
     expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
       where: { id: 'row-1' },
       data: {
+        issueId: 'issue-1',
         reviewedAt: expect.any(Date), reviewedBy: 'user-1',
         reviewReason: 'Reviewed, no further action needed', reviewDecision: 'acknowledged',
         updatedAt: expect.any(Date),
@@ -216,11 +217,36 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     next = vi.fn();
+    vi.mocked(prisma.aiAnalysis.findFirst).mockResolvedValue(null);
   });
 
   it('clears all four review fields for a reviewed row', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
-      jobId: 'job-1', issueId: 'issue-1', reviewedAt: new Date(), reviewedBy: 'user-1',
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', reviewedAt: new Date(), reviewedBy: 'user-1',
+      issueFingerprint: defaultIssueFingerprint,
+    } as any);
+    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.unmarkReviewed(makeReq(), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.findFirst).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+      where: { id: 'row-1' },
+      data: { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null, updatedAt: expect.any(Date) },
+    });
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: expect.objectContaining({ reviewedByName: null }) });
+  });
+
+  it('falls back to a job-wide fingerprint lookup when the row at this id belongs to a different, reassigned finding', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-stale', jobId: 'job-1', issueId: 'issue-1', reviewedAt: null, reviewedBy: null,
+      issueFingerprint: 'SOME-OTHER-CODE:9:0:0',
+    } as any);
+    vi.mocked(prisma.aiAnalysis.findFirst).mockResolvedValue({
+      id: 'row-real', jobId: 'job-1', issueId: 'issue-99', reviewedAt: new Date(), reviewedBy: 'user-1',
+      issueFingerprint: defaultIssueFingerprint,
     } as any);
     vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
     const res = makeRes();
@@ -229,10 +255,9 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
 
     expect(next).not.toHaveBeenCalled();
     expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
-      where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
-      data: { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null, updatedAt: expect.any(Date) },
+      where: { id: 'row-real' },
+      data: expect.objectContaining({ reviewedAt: null }),
     });
-    expect(res.json).toHaveBeenCalledWith({ success: true, data: expect.objectContaining({ reviewedByName: null }) });
   });
 
   it('declines with 404 when the row does not exist', async () => {
@@ -247,7 +272,8 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
 
   it('declines with 400 when the row was never marked reviewed', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
-      jobId: 'job-1', issueId: 'issue-1', reviewedAt: null,
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', reviewedAt: null,
+      issueFingerprint: defaultIssueFingerprint,
     } as any);
     const res = makeRes();
 

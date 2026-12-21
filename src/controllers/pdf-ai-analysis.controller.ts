@@ -1182,9 +1182,17 @@ export class PdfAiAnalysisController {
       const now = new Date();
       let updated;
       if (existing) {
+        // Re-key issueId onto the CURRENT request id too -- existing may
+        // have been found only via the fingerprint fallback (sitting under
+        // a now-stale id), and leaving it there would make it
+        // unaddressable by a later id-based lookup (unmarkReviewed, the GET
+        // list, getHandoffNote) even though this write just confirmed it's
+        // the same finding. Always safe here: existingById is either this
+        // same row or null (the one case where it's a DIFFERENT row at
+        // this id already threw the conflict below instead).
         updated = await prisma.aiAnalysis.update({
           where: { id: existing.id },
-          data: { reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
+          data: { issueId, reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
         });
       } else if (existingById) {
         // A row already occupies this exact (jobId, issueId) but for an
@@ -1232,17 +1240,39 @@ export class PdfAiAnalysisController {
     try {
       if (!req.user) throw AppError.unauthorized('Not authenticated');
 
-      const jobId = req.job!.id;
+      const job = req.job!;
+      const jobId = job.id;
       const { issueId } = req.params;
 
-      const existing = await prisma.aiAnalysis.findUnique({
+      // Same fingerprint-then-id lookup as markReviewed -- the reviewed row
+      // may have been re-keyed onto a different id by a re-audit since it
+      // was last written. Falls back to the plain id lookup when the issue
+      // itself is no longer in the current audit report at all (nothing to
+      // compute a fresh fingerprint from).
+      const output = (job.output ?? {}) as Record<string, unknown>;
+      const auditReport = (output.auditReport ?? {}) as Record<string, unknown>;
+      const auditIssues = (auditReport.issues ?? []) as AuditIssue[];
+      const originalIssue = auditIssues.find((i) => i.id === issueId);
+
+      const existingById = await prisma.aiAnalysis.findUnique({
         where: { jobId_issueId: { jobId, issueId } },
       });
+      let existing = existingById;
+      if (originalIssue) {
+        const issueFingerprint = buildIssueFingerprint(originalIssue);
+        if (!existingById || existingById.issueFingerprint !== issueFingerprint) {
+          existing = await prisma.aiAnalysis.findFirst({
+            where: { jobId, issueFingerprint },
+            orderBy: { updatedAt: 'desc' },
+          });
+        }
+      }
+
       if (!existing) throw AppError.notFound('AI analysis record not found');
       if (!existing.reviewedAt) throw AppError.badRequest('This issue has not been marked reviewed');
 
       const updated = await prisma.aiAnalysis.update({
-        where: { jobId_issueId: { jobId, issueId } },
+        where: { id: existing.id },
         data: { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null, updatedAt: new Date() },
       });
 
