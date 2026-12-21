@@ -52,7 +52,7 @@ function acrobatReport(over: Record<string, unknown> = {}) {
   };
 }
 function pacReport(over: Record<string, unknown> = {}) {
-  return { id: 'pac-1', s3Key: 'pac-key', updatedAt: T_PAC, remediatedSha256: SHA, fail: 0, ...over };
+  return { id: 'pac-1', s3Key: 'pac-key', updatedAt: T_PAC, remediatedSha256: SHA, fail: 0, countsStatus: 'parsed', countsError: null, ...over };
 }
 const ALL_ATTESTED = {
   allAcrobatChecksRun: true, altTextReviewedEveryFigure: true,
@@ -250,6 +250,18 @@ describe('certifyJob', () => {
     expect(await blockedCodes(certifyJob('job-1', input()))).toEqual(['PAC_FAIL_COUNT_MISSING']);
   });
 
+  it('a PAC report whose counts could not be read blocks, and says so', async () => {
+    db.jobExternalPacReport.findUnique.mockResolvedValue(pacReport({ fail: null, countsStatus: 'unreadable', countsError: 'no-counts-table' }));
+    const problems = await certifyJob('job-1', input()).catch((e) => e.details?.problems ?? e.details);
+    expect(await blockedCodes(certifyJob('job-1', input()))).toEqual(['PAC_COUNTS_UNREADABLE']);
+    expect(JSON.stringify(problems)).toContain("Couldn't read counts");
+  });
+
+  it('a PAC report confirmed before counts were read never counts as 0 failed', async () => {
+    db.jobExternalPacReport.findUnique.mockResolvedValue(pacReport({ fail: 0, countsStatus: null }));
+    expect(await blockedCodes(certifyJob('job-1', input()))).toEqual(['PAC_COUNTS_NOT_READ']);
+  });
+
   it('per-category counts never stand in for the flat PAC fail count', async () => {
     const categories = [{ key: 'fonts', passed: 8, warned: 0, failed: 3 }];
     db.jobExternalPacReport.findUnique.mockResolvedValue(pacReport({ fail: null, categories }));
@@ -344,6 +356,22 @@ describe('getCertificationState', () => {
     expect(db.jobCertification.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { jobId: 'job-1', revokedAt: null, id: 'cert-1' } }),
     );
+  });
+
+  it.each([
+    ['uploaded before counts were read (no countsStatus)', { countsStatus: null, countsError: null, fail: 0 }],
+    ['with unreadable counts', { countsStatus: 'unreadable', countsError: 'no-counts-table', fail: null }],
+  ])('keeps an existing certification active when its PAC report was %s: the counts rule applies only to new certify actions', async (_label, pacOver) => {
+    history(activeCert());
+    db.jobExternalPacReport.findUnique.mockResolvedValue(pacReport(pacOver));
+
+    const state = await getCertificationState('job-1');
+
+    expect(state.active).toMatchObject({ id: 'cert-1' });
+    expect(db.jobCertification.updateMany).not.toHaveBeenCalled();
+    // And a certify attempt meets the still-valid certification, not the counts rule: nothing is revoked.
+    await expect(certifyJob('job-1', input())).rejects.toMatchObject({ statusCode: 409, code: 'ALREADY_CERTIFIED' });
+    expect(db.jobCertification.updateMany).not.toHaveBeenCalled();
   });
 
   it('does no hashing when there is no active certification', async () => {

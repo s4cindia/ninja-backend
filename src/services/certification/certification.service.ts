@@ -253,8 +253,21 @@ export async function certifyJob(jobId: string, input: CertifyInput): Promise<Jo
     problems.push({ code: 'PAC_PDFUA_ERRORS', message: 'PAC must show 0 PDF/UA errors for the current file.' });
   }
   if (checkBinding(pac, 'PAC', 'PAC_REPORT') && pac) {
-    if (pac.fail === null) {
-      problems.push({ code: 'PAC_FAIL_COUNT_MISSING', message: "Enter the PAC report's Failed count when uploading it." });
+    // Counts are read from the uploaded file. An unreadable report, or one
+    // confirmed before reports were read (whose blank hand-entry cells were
+    // stored as zeros), never counts as 0 failed.
+    if (pac.countsStatus === 'unreadable') {
+      problems.push({
+        code: 'PAC_COUNTS_UNREADABLE',
+        message: `Couldn't read counts from the uploaded PAC report (${pac.countsError ?? 'unknown reason'}). Upload PAC's PDF/UA report, as the PDF PAC exports, again.`,
+      });
+    } else if (pac.countsStatus !== 'parsed') {
+      problems.push({
+        code: 'PAC_COUNTS_NOT_READ',
+        message: 'This PAC report was uploaded before counts were read from the file. Upload it again so its counts can be read.',
+      });
+    } else if (pac.fail === null) {
+      problems.push({ code: 'PAC_FAIL_COUNT_MISSING', message: "Couldn't read the PAC report's Failed count. Upload PAC's PDF/UA report again." });
     } else {
       const seen = new Set<string>();
       let duplicate = false;

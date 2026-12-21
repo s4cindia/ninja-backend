@@ -19,9 +19,12 @@ import {
   confirmJobPacReportUpload,
   getJobPacReport,
   deleteJobPacReport,
+  confirmJobPacWcagReportUpload,
+  getJobPacWcagReport,
+  deleteJobPacWcagReport,
 } from '../services/pdf/job-pac-report.service';
 import { AppError } from '../utils/app-error';
-import type { JobPacReportUploadUrlBody, JobPacReportConfirmBody } from '../schemas/job-pac-report.schemas';
+import type { JobPacReportUploadUrlBody, JobPacReportConfirmBody, JobPacWcagReportConfirmBody } from '../schemas/job-pac-report.schemas';
 
 export class PacReportController {
   /**
@@ -269,6 +272,73 @@ export class PacReportController {
         data: {},
         error: { code: 'INTERNAL_ERROR', message: 'Failed to confirm PAC report upload', details: null },
       });
+    }
+  }
+
+  /**
+   * POST /api/v1/pdf/:jobId/pac-report/external-wcag/upload-url
+   * Same as the PDF/UA upload URL, in the WCAG report's own folder.
+   */
+  async getExternalWcagUploadUrl(req: AuthenticatedRequest, res: Response): Promise<Response> {
+    try {
+      const { jobId } = req.params;
+      const { filename, contentType } = req.body as JobPacReportUploadUrlBody;
+      const result = await getJobPacReportUploadUrl(jobId, filename, contentType, 'wcag');
+      return res.status(200).json({ success: true, data: result });
+    } catch (err: unknown) {
+      if (err instanceof AppError) {
+        return res.status(err.statusCode).json({ success: false, data: {}, error: { code: err.code, message: err.message, details: null } });
+      }
+      logger.error(`[PacReport] getExternalWcagUploadUrl failed`, err as Error);
+      return res.status(500).json({ success: false, data: {}, error: { code: 'INTERNAL_ERROR', message: 'Failed to generate upload URL', details: null } });
+    }
+  }
+
+  /**
+   * POST /api/v1/pdf/:jobId/pac-report/external-wcag/confirm
+   */
+  async confirmExternalWcagUpload(req: AuthenticatedRequest, res: Response): Promise<Response> {
+    try {
+      const { jobId } = req.params;
+      const { uploadId, originalFileName, mimeType } = req.body as JobPacWcagReportConfirmBody;
+      const report = await confirmJobPacWcagReportUpload(jobId, { uploadId, originalFileName, mimeType, uploadedById: req.user!.id });
+      return res.status(201).json({ success: true, data: report });
+    } catch (err: unknown) {
+      if (err instanceof AppError) {
+        return res.status(err.statusCode).json({ success: false, data: {}, error: { code: err.code, message: err.message, details: null } });
+      }
+      logger.error(`[PacReport] confirmExternalWcagUpload failed`, err as Error);
+      return res.status(500).json({ success: false, data: {}, error: { code: 'INTERNAL_ERROR', message: 'Failed to confirm PAC WCAG report upload', details: null } });
+    }
+  }
+
+  /**
+   * GET /api/v1/pdf/:jobId/pac-report/external-wcag
+   * Null (not 404) when none has been uploaded.
+   */
+  async getExternalWcagReport(req: AuthenticatedRequest, res: Response): Promise<Response> {
+    try {
+      const report = await getJobPacWcagReport(req.params.jobId);
+      return res.status(200).json({ success: true, data: report });
+    } catch (err: unknown) {
+      logger.error(`[PacReport] getExternalWcagReport failed`, err as Error);
+      return res.status(500).json({ success: false, data: {}, error: { code: 'INTERNAL_ERROR', message: 'Failed to load PAC WCAG report', details: null } });
+    }
+  }
+
+  /**
+   * DELETE /api/v1/pdf/:jobId/pac-report/external-wcag
+   */
+  async deleteExternalWcagReport(req: AuthenticatedRequest, res: Response): Promise<Response> {
+    try {
+      const deleted = await deleteJobPacWcagReport(req.params.jobId);
+      if (!deleted) {
+        return res.status(404).json({ success: false, data: {}, error: { code: 'NOT_FOUND', message: 'No PAC WCAG report attached to this job', details: null } });
+      }
+      return res.status(200).json({ success: true, data: { deleted: true } });
+    } catch (err: unknown) {
+      logger.error(`[PacReport] deleteExternalWcagReport failed`, err as Error);
+      return res.status(500).json({ success: false, data: {}, error: { code: 'INTERNAL_ERROR', message: 'Failed to delete PAC WCAG report', details: null } });
     }
   }
 

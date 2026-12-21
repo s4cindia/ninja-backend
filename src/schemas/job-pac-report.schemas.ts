@@ -45,5 +45,18 @@ export const jobPacReportConfirmSchema = {
   }),
 };
 
+/** Confirm for the optional WCAG report. Counts are read from the file; none are accepted here. */
+export const jobPacWcagReportConfirmSchema = {
+  params: z.object({
+    jobId: z.string().min(1, 'Job ID is required'),
+  }),
+  body: z.object({
+    uploadId: z.string().uuid(),
+    originalFileName: z.string().min(1),
+    mimeType: z.string().min(1),
+  }),
+};
+
+export type JobPacWcagReportConfirmBody = z.infer<typeof jobPacWcagReportConfirmSchema['body']>;
 export type JobPacReportUploadUrlBody = z.infer<typeof jobPacReportUploadUrlSchema['body']>;
 export type JobPacReportConfirmBody = z.infer<typeof jobPacReportConfirmSchema['body']>;
