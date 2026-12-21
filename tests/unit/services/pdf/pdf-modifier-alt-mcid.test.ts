@@ -131,6 +131,91 @@ describe('setAltText — MCID-exact figure targeting', () => {
   });
 
   /**
+   * resolveFigureForImage is the shared lookup retagDecorativeFigureAsArtifact
+   * and figureOwnText both depend on -- but unlike setAltText just above (which
+   * has its own, separate figure_p{page}_mc{mcid}/figure_p{page}_{index}
+   * branch, added for a real CodeRabbit/Codex finding, see setAltText's own
+   * comment), resolveFigureForImage never got that same fix: its only
+   * id-parsing path is the img_p{page}_{index}_{xObjectName} regex. A
+   * struct-tree-native id from pdf-figure-structtree.validator.ts
+   * (figure_p22_mc9, for a Figure with no image XObject at all -- exactly a
+   * retagPlacedPdfAsFigure target) doesn't match that regex, doesn't match
+   * /img_p(\d+)_(\d+)/ either (no "img_p" substring), so targetPage silently
+   * defaults to 1 -- the wrong page unless the figure happens to live there --
+   * and the later idMatch check then returns null outright. Any caller gated
+   * on a successful resolution (the has-text guard, the PlacedPDF-origin
+   * guard) is therefore unreachable for this id shape; a decorative verdict
+   * falls through to the generic setAltText(doc, elementId, '') path instead,
+   * which *does* resolve this id shape correctly -- so the Figure survives
+   * (not reverted to /Artifact) but silently gets marked decorative via an
+   * empty /Alt, exactly the outcome both guards exist to prevent.
+   */
+  async function buildFigureOnPage2(mcid: number): Promise<{ doc: PDFDocument; figureRef: PDFRef }> {
+    const doc = await PDFDocument.create();
+    doc.addPage([400, 600]); // page 1 -- filler, so a wrong page-1 default is visibly wrong
+    const page2 = doc.addPage([400, 600]);
+    page2.node.set(PDFName.of('StructParents'), doc.context.obj(0));
+    writePageContent(doc, 2, `/Figure <</MCID ${mcid}>> BDC\n0 0 m\n10 10 l\n10 0 l\nh\nf\nEMC\n`);
+
+    const figureRef = doc.context.register(
+      doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), Pg: page2.ref, K: mcid }),
+    );
+    const structTreeRootRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [figureRef] }));
+    doc.context.lookup(figureRef, PDFDict).set(PDFName.of('P'), structTreeRootRef);
+    doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+    const slots = new Array(mcid + 1).fill(null);
+    slots[mcid] = figureRef;
+    const pageArr = doc.context.obj(slots);
+    doc.context.lookup(structTreeRootRef, PDFDict).set(PDFName.of('ParentTree'), doc.context.obj({ Nums: [0, pageArr] }));
+
+    return { doc, figureRef };
+  }
+
+  it('resolves a Figure identified by a struct-tree-native id (figure_pN_mcK), the same id shape setAltText already handles', async () => {
+    const { doc, figureRef } = await buildFigureOnPage2(9);
+
+    const found = pdfModifierService.resolveFigureForImage(doc, 'figure_p2_mc9');
+
+    expect(found).not.toBeNull();
+    expect(found?.get(PDFName.of('S'))?.toString()).toBe('/Figure');
+    expect(found).toBe(doc.context.lookup(figureRef, PDFDict));
+  });
+
+  it('retagDecorativeFigureAsArtifact resolves the same id shape and can therefore reach its PlacedPDF-origin/has-text guards', async () => {
+    const { doc, figureRef } = await buildFigureOnPage2(9);
+    const { pdfStructureWriterService } = await import('../../../../src/services/pdf/pdf-structure-writer.service');
+
+    const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', 'figure_p2_mc9');
+
+    // An ordinary, unmarked Figure with no drawn text and a single bare MCID
+    // -- neither guard applies, so this must actually succeed (not merely
+    // "not fail with No Figure element found", which an unresolved id would
+    // also satisfy regardless of whether any guard fired).
+    expect(result.success).toBe(true);
+    // Retagging orphans the struct element (/K and /P removed, dropped from
+    // its parent's /K) rather than rewriting its own /S -- the content
+    // stream's own BDC tag is what actually becomes /Artifact.
+    const figureDict = doc.context.lookup(figureRef, PDFDict);
+    expect(figureDict.get(PDFName.of('K'))).toBeUndefined();
+    expect(figureDict.get(PDFName.of('P'))).toBeUndefined();
+  });
+
+  it('declines a decorative verdict for a struct-tree-native (figure_pN_mcK) Figure marked as PlacedPDF-origin, rather than reverting it', async () => {
+    const { doc, figureRef } = await buildFigureOnPage2(9);
+    const { pdfStructureWriterService, isDecorativeFigurePlacedPdfOrigin, NINJA_PLACEDPDF_FIGURE_MARK } =
+      await import('../../../../src/services/pdf/pdf-structure-writer.service');
+    const { PDFBool } = await import('pdf-lib');
+    doc.context.lookup(figureRef, PDFDict).set(NINJA_PLACEDPDF_FIGURE_MARK, PDFBool.True);
+
+    const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', 'figure_p2_mc9');
+
+    expect(result.success).toBe(false);
+    expect(isDecorativeFigurePlacedPdfOrigin(result.error)).toBe(true);
+    // Still a /Figure, not reverted to /Artifact.
+    expect(doc.context.lookup(figureRef, PDFDict).get(PDFName.of('S'))?.toString()).toBe('/Figure');
+  });
+
+  /**
    * Regression for the same class of bug fixed in setTableSummary: found
    * while investigating a real 805-page trial document where some tagged
    * elements have no /Pg anywhere in their own subtree (confirmed genuinely

@@ -925,6 +925,45 @@ export class PdfModifierService {
       const structTreeRoot = this.getStructTreeRoot(doc);
       if (!structTreeRoot) return null;
 
+      // Struct-tree-native ids from pdf-figure-structtree.validator.ts's own
+      // struct-tree walk (figure_p{page}_mc{mcid}, or figure_p{page}_{index}
+      // when the validator found no MCID to bind to) -- same shape setAltText
+      // already handles (see that method's own comment for the CodeRabbit/
+      // Codex finding this mirrors). Without this branch these ids fall
+      // through to the img_p regex below, which never matches (no "img_p"
+      // substring), silently defaulting targetPage to 1 and then returning
+      // null outright from the idMatch check -- making this Figure
+      // unreachable to any caller gated on a successful resolution (the
+      // has-text guard and the PlacedPDF-origin guard in
+      // retagDecorativeFigureAsArtifact, and figureOwnText) even though it
+      // genuinely exists on its own page.
+      const figureMc = imageId.match(/^figure_p(\d+)_mc(\d+)$/);
+      const figureIdx = figureMc ? null : imageId.match(/^figure_p(\d+)_(\d+)$/);
+      if (figureMc || figureIdx) {
+        const targetPage = parseInt((figureMc ?? figureIdx!)[1], 10);
+        const targetMcid = figureMc ? parseInt(figureMc[2], 10) : null;
+        const figures = precomputedFigures ?? this.findStructureElementsByType(
+          structTreeRoot,
+          new Set(['Figure', 'figure']),
+          doc.context
+        );
+        if (figures.length === 0) return null;
+        let pageRef: PDFRef;
+        try {
+          pageRef = doc.getPage(targetPage - 1).ref;
+        } catch {
+          return null;
+        }
+        const figuresOnPage = figures.filter(fig => {
+          const pg = this.resolveElementPageRef(fig, doc);
+          if (pg) return pg.toString() === pageRef.toString();
+          return this.resolvesToPageViaMcid(fig, doc, targetPage);
+        });
+        return targetMcid !== null
+          ? figuresOnPage.find(f => this.structElemHasMcid(f, targetMcid)) ?? null
+          : figuresOnPage[parseInt(figureIdx![2], 10)] ?? null;
+      }
+
       const match = imageId.match(/img_p(\d+)_(\d+)/);
       const targetPage = match ? parseInt(match[1], 10) : 1;
 

@@ -12,8 +12,8 @@
  * shape this method targets (confirmed live: 54/224 real X2 images).
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFString, PDFNumber, PDFNull } from 'pdf-lib';
-import { pdfStructureWriterService, isDecorativeFigureHasText } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef, PDFString, PDFNumber, PDFNull, PDFBool } from 'pdf-lib';
+import { pdfStructureWriterService, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, NINJA_PLACEDPDF_FIGURE_MARK } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfModifierService } from '../../../../src/services/pdf/pdf-modifier.service';
 import { isDeclinedExistingOverwrite } from '../../../../src/services/pdf/ai-analysis.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
@@ -1026,6 +1026,36 @@ describe('PdfStructureWriterService.retagDecorativeFigureAsArtifact', () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain('single bare MCID');
       expect(decodeContent(doc)).toBe(contentBefore);
+    } finally {
+      await pdfParserService.close(parsedPdf);
+      fs.unlinkSync(tmpPath);
+    }
+  }, 30_000);
+
+  it('declines (no mutation) when the Figure came from retagPlacedPdfAsFigure, since no image XObject exists for a decorative verdict to have judged', async () => {
+    const { doc, parsedPdf, xObjectName, tmpPath } = await buildDocWithTaggedTextAndUntaggedImage();
+    try {
+      const imageId = `img_p1_0_${xObjectName}`;
+      const built = await pdfStructureWriterService.buildFigureFromImage(doc, parsedPdf, [
+        { imageId, pageNumber: 1, position: { x: 50, y: 100, width: 100, height: 80 } },
+      ]);
+      expect(built[0].success).toBe(true);
+
+      const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId)!;
+      expect(figureDict).toBeTruthy();
+      // Simulates retagPlacedPdfAsFigure's own marker on a Figure it created
+      // from a /PlacedPDF span -- same real marker, written the same way,
+      // independent of this fixture's own (unrelated) image XObject.
+      figureDict.set(NINJA_PLACEDPDF_FIGURE_MARK, PDFBool.True);
+
+      const contentBefore = decodeContent(doc);
+      const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', imageId);
+
+      expect(result.success).toBe(false);
+      expect(isDecorativeFigurePlacedPdfOrigin(result.error)).toBe(true);
+      expect(isDeclinedExistingOverwrite(result.error)).toBe(true);
+      expect(decodeContent(doc)).toBe(contentBefore);
+      expect(decodeContent(doc)).toMatch(/\/Figure\s*<<[^>]*MCID/);
     } finally {
       await pdfParserService.close(parsedPdf);
       fs.unlinkSync(tmpPath);
