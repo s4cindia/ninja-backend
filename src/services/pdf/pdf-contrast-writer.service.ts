@@ -742,6 +742,17 @@ export class PdfContrastWriterService {
     preResolvedMatches?: Map<string, TextRunMatch | null>,
     backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
   ): Promise<FixResult> {
+    return this.fixContrastIssue(doc, issue, preResolvedMatches, backplateExclusionRects, false);
+  }
+
+  /** fixColorContrast; with `skipLabel`, without fixLabel (its fallback to the single-run path). */
+  private async fixContrastIssue(
+    doc: PDFDocument,
+    issue: AuditIssue,
+    preResolvedMatches: Map<string, TextRunMatch | null> | undefined,
+    backplateExclusionRects: Array<{ x: number; y: number; width: number; height: number }> | undefined,
+    skipLabel: boolean,
+  ): Promise<FixResult> {
     const cd = issue.contrastData;
     if (!cd) {
       // The suggestion-generation gate (ai-analysis.service.ts) never
@@ -811,7 +822,12 @@ export class PdfContrastWriterService {
     // A label drawn in several pieces (split within a line, or over several
     // lines) over a background that is not one solid fill: recoloured whole
     // or not at all (fixLabel).
-    const labelResult = await this.fixLabel(issue.id, doc, pageNumber, content, match, boundingBox, cd, before, backplateExclusionRects);
+    const labelResult = skipLabel
+      ? null
+      : await this.fixLabel(
+        issue.id, doc, pageNumber, content, match, boundingBox, cd, before, backplateExclusionRects,
+        () => this.fixContrastIssue(doc, issue, preResolvedMatches, backplateExclusionRects, true),
+      );
     if (labelResult) return labelResult;
 
     // Try the existing, unchanged single-run escalation (moderate ->
@@ -1481,7 +1497,8 @@ export class PdfContrastWriterService {
     boundingBox: ItemBox,
     cd: NonNullable<AuditIssue['contrastData']>,
     before: string,
-    backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+    backplateExclusionRects: Array<{ x: number; y: number; width: number; height: number }> | undefined,
+    singleRunPath: () => Promise<FixResult>,
   ): Promise<FixResult | null> {
     const pageHeight = boundingBox.pageHeight;
     const label = findLabelLines(content, match.start, {
@@ -1500,6 +1517,11 @@ export class PdfContrastWriterService {
     }
 
     const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+    if (!buffer && label.before.length + label.after.length > 0) {
+      // Without a render the other lines cannot be measured, and fixing the
+      // flagged line alone could leave the rest of the label failing.
+      return held('the page could not be rendered to measure the label\'s other lines; nothing was changed');
+    }
     const items = buffer ? await textItemsOf(buffer) : null;
     // A neighbouring line's box, from the pdfjs items on its baseline that
     // start among its pieces: their real extent, which the stream alone does not give.
@@ -1539,7 +1561,9 @@ export class PdfContrastWriterService {
     }
 
     // The whole label's box, and each piece's own: from its anchor to the
-    // next piece's on the same line, the last one to the line's right edge.
+    // next run's on the same line, the last one to the line's right edge.
+    // The flagged line's runs of another colour (left as they are) bound the
+    // pieces beside them and are measured too: the issue covers them as well.
     let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity;
     const fixedLines: FixedLabelLine[] = [];
     for (const { line, box } of lines) {
@@ -1547,7 +1571,8 @@ export class PdfContrastWriterService {
       right = Math.max(right, box.x + box.width);
       bottom = Math.min(bottom, pageHeight - box.y);
       top = Math.max(top, pageHeight - box.y + box.height);
-      const xs = line.runs.map((r) => r.anchorX!).sort((a, b) => a - b);
+      const others = line === label.flagged ? label.flaggedOthers : [];
+      const xs = [...line.runs.map((r) => r.anchorX!), ...others].sort((a, b) => a - b);
       const lineRight = box.x + box.width;
       const pieces = xs.map((x, k) => ({ ...box, x, width: Math.max((k + 1 < xs.length ? xs[k + 1] : lineRight) - x, 1) }));
       fixedLines.push({ baselineY: line.baselineY, x0: box.x, x1: lineRight, pieces, backplateHex: null });
@@ -1580,6 +1605,22 @@ export class PdfContrastWriterService {
     }
     if (failing > 0) {
       await revert();
+      if (lines.length === 1 && label.flaggedOthers.length > 0) {
+        // Text of another colour in the box still fails, which recolouring
+        // the label's own colour cannot reach: the single-run path (with its
+        // sibling fixes and backplate tier) instead, kept only if every
+        // piece then verifies on its own.
+        const single = await singleRunPath();
+        if (single.success) {
+          const check = await this.checkPieces(doc, pageNumber, pieces, cd, backplateOf(single), backplateExclusionRects);
+          if (check.failing === 0) {
+            return { ...single, after: `${single.after}; each of the item's ${pieces.length} piece(s) verified on its own` };
+          }
+          await revert();
+          return held(`neither recolouring the whole label nor the single-run fix (${single.after}) left all ${pieces.length} piece(s) verifying on their own; reverted`);
+        }
+        await revert();
+      }
       return held(`after recolouring the whole label (${result.after}), ${failing} of ${pieces.length} piece(s) did not verify on their own; reverted`);
     }
 

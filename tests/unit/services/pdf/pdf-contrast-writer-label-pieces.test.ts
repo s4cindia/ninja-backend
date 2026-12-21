@@ -35,6 +35,7 @@ afterEach(async () => {
     '../../../../src/services/pdf/color-contrast-verification',
   );
   vi.mocked(verifyContrastInRegion).mockImplementation(actual.verifyContrastInRegion);
+  vi.restoreAllMocks();
 });
 
 /** A one-page document with Helvetica, and a flat grey image XObject when `withImage`. */
@@ -208,6 +209,67 @@ ET
     expect(tr).not.toBe(WHITE);
     expect(keyOfShow(after, 'us')).toBe(tr);
     expect(keyOfShow(after, 't')).toBe(keyOfShow(original, 't'));
+  });
+
+  /** "Tr" and "us" dark grey (failing on the grey), "t" white with its own colour op. */
+  function mixedLabel(font: string, image: string | null): string {
+    return oneLineLabel(font, greyBackground(image, 80, 560, 80, 80))
+      .replace('1 g\nBT', '0.25 g\nBT')
+      .replace('(t) Tj', '1 g\n(t) Tj');
+  }
+  // The audit's colour is a blend of the item's runs, as when pdfjs merges them.
+  const mixedIssue = (): AuditIssue => issueAt(100, 600, 28, '#d0d0d0', '#999999', 1.9);
+
+  it('holds the issue when a piece of another colour still fails after the label fix and after the single-run fix', async () => {
+    const { doc, font, image } = await page(true);
+    const original = mixedLabel(font, image);
+    writePageContent(doc, 1, original);
+
+    const result = await pdfContrastWriterService.fixColorContrast(doc, mixedIssue());
+
+    expect(result.success).toBe(false);
+    expect(isContrastFixRevertedForReview(result.error)).toBe(true);
+    expect(result.error).toMatch(/neither recolouring the whole label nor the single-run fix .* left all 3 piece\(s\) verifying on their own; reverted/);
+    expect(decodePageContent(doc, 1)).toBe(original);
+  });
+
+  it('keeps the single-run fix for a piece of another colour when every piece then verifies on its own', async () => {
+    const { doc, font, image } = await page(true);
+    const original = mixedLabel(font, image);
+    writePageContent(doc, 1, original);
+    // The single-run path stands in here for one that fixes every run (its
+    // sibling and backplate tiers): all three pieces drawn black.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = pdfContrastWriterService as any;
+    const real = svc.fixContrastIssue.bind(svc);
+    const spy = vi.spyOn(svc, 'fixContrastIssue').mockImplementation(async (...args: unknown[]) => {
+      if (args[4] !== true) return real(...args);
+      writePageContent(doc, 1, original.replace('0.25 g\nBT', '0 g\nBT').replace('1 g\n(t) Tj', '0 g\n(t) Tj'));
+      return { issueId: 'contrast-1', success: true, before: 'b', after: '#000000 on #999999 (verified 5.22:1)' };
+    });
+
+    const result = await pdfContrastWriterService.fixColorContrast(doc, mixedIssue());
+    const after = decodePageContent(doc, 1)!;
+
+    expect(spy.mock.calls.some((c) => c[4] === true)).toBe(true);
+    expect(result.success).toBe(true);
+    expect(result.after).toMatch(/each of the item's 3 piece\(s\) verified on its own/);
+    for (const piece of ['Tr', 'us', 't']) expect(keyOfShow(after, piece)).toBe('rgb:0.000,0.000,0.000');
+  });
+
+  it('holds a label with other lines when the page cannot be rendered to measure them, writing nothing', async () => {
+    const { doc, font, image } = await page(true);
+    const original = threeLineLabel(font, greyBackground(image, 70, 540, 110, 90));
+    writePageContent(doc, 1, original);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.spyOn(pdfContrastWriterService as any, 'extractSinglePageBuffer').mockResolvedValue(null);
+
+    const result = await pdfContrastWriterService.fixColorContrast(doc, issueAt(100, 600, 48));
+
+    expect(result.success).toBe(false);
+    expect(isContrastFixRevertedForReview(result.error)).toBe(true);
+    expect(result.error).toMatch(/could not be rendered to measure the label's other lines; nothing was changed/);
+    expect(decodePageContent(doc, 1)).toBe(original);
   });
 
   it('holds a label whose pieces cannot be joined for manual review, writing nothing', async () => {

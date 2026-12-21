@@ -1427,6 +1427,12 @@ export interface LabelLines {
    */
   flaggedMergeable: boolean;
   /**
+   * Anchors (x) of the flagged line's other runs inside the item's box: text
+   * of another colour, left as it is. The caller still has to measure them,
+   * and they bound the pieces beside them.
+   */
+  flaggedOthers: number[];
+  /**
    * Neighbouring lines that meet every structural rule, nearest first: the
    * lines just before the flagged one in the stream, and just after it.
    * Whether each one also fails contrast is for the caller to measure.
@@ -1531,7 +1537,8 @@ export function findLabelLines(
     (pieces.length === 1 || clean(firstShowStart(tokens, line[firstPos].u), line[lastPos].u.lastShowEnd!));
 
   const flagged: LabelLine = { baselineY: units[mi].anchorY!, runs: pieces.map((e) => toMatch(e.u)) };
-  const result: LabelLines = { flagged, flaggedMergeable, before: [], after: [] };
+  const flaggedOthers = line.filter((e) => e.i !== mi && inBox(e.u) && !blank(e.u) && keyOf(e.u) !== refKey).map((e) => e.u.anchorX!);
+  const result: LabelLines = { flagged, flaggedMergeable, flaggedOthers, before: [], after: [] };
   if (!flaggedMergeable) return result;
 
   const overlapsBox = (l: Array<{ u: TextUnit }>): boolean => {
