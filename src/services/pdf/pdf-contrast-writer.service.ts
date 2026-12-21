@@ -68,9 +68,9 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFNumber, PDFSt
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
-import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, findRunsInItemBox, textRenderModesInRange, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
+import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, findRunsInItemBox, textRenderModesInRange, findLabelLines, mergeLabelSpan, LABEL_MAX_LINES, type LabelLine, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
 import { computeCompliantColor, contrastRatioOfHex } from './color-contrast-correction';
-import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, textShowFillColors, type PageOperatorList } from './contrast-solid-background';
+import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, textShowFillColors, textItemsOf, type PageOperatorList, type PageTextItem } from './contrast-solid-background';
 import { verifyContrastInRegion, verifyBackplateContrast, measureAgainstSurroundings, type SurroundingsMeasurement } from './color-contrast-verification';
 import { computeBackplateRect, spliceBackplate, findPrecedingBackplate } from './pdf-contrast-backplate';
 import { BUSY_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
@@ -198,13 +198,23 @@ export const isContrastDetectionFalsePositive = (reason: string | undefined): bo
 export const CONTRAST_FIX_DAMAGE_MARKER = 'Contrast fix reverted, it lowered contrast against the text\'s real surroundings';
 
 /**
+ * Reason prefix when a label drawn in several pieces (fixLabel) was not
+ * recoloured: its pieces could not be joined into one span, or a piece did
+ * not verify on its own after the fix (which is then reverted). Nothing is
+ * left recoloured in part, and the issue is held for manual review, like a
+ * damage-guard revert.
+ */
+export const CONTRAST_LABEL_REVIEW_MARKER = 'Contrast fix held for review: the label\'s text pieces could not all be recoloured and verified together';
+
+/**
  * Whether the damage guard reverted the flagged text's own fix (the reason
  * carries CONTRAST_FIX_DAMAGE_MARKER anywhere, as it does when it is passed
- * up from one run of a multi-run item). The issue is then held for manual
- * review, never reported as fixed, even if neighbouring runs were recoloured.
+ * up from one run of a multi-run item), or a multi-piece label was held
+ * (CONTRAST_LABEL_REVIEW_MARKER). The issue is then held for manual review,
+ * never reported as fixed, even if neighbouring runs were recoloured.
  */
 export const isContrastFixRevertedForReview = (reason: string | undefined): boolean =>
-  reason?.includes(CONTRAST_FIX_DAMAGE_MARKER) ?? false;
+  !!reason && (reason.includes(CONTRAST_FIX_DAMAGE_MARKER) || reason.includes(CONTRAST_LABEL_REVIEW_MARKER));
 
 /**
  * Prefix of the reason when the fix was written but the check after it could
@@ -634,6 +644,12 @@ export function resolveSourceColor(
   }
 }
 
+type ItemBox = NonNullable<AuditIssue['boundingBox']>;
+
+/** One line of a label fixLabel recoloured: its baseline, horizontal extent, each piece's box, and the backplate drawn, if any. */
+interface FixedLabelLine { baselineY: number; x0: number; x1: number; pieces: ItemBox[]; backplateHex: string | null }
+interface FixedLabel { lines: FixedLabelLine[] }
+
 export class PdfContrastWriterService {
   // Serializes the two pdf-lib operations that touch a document's own
   // SHARED, MUTABLE `doc.context` object registry -- extractSinglePageBuffer's
@@ -726,6 +742,17 @@ export class PdfContrastWriterService {
     preResolvedMatches?: Map<string, TextRunMatch | null>,
     backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
   ): Promise<FixResult> {
+    return this.fixContrastIssue(doc, issue, preResolvedMatches, backplateExclusionRects, false);
+  }
+
+  /** fixColorContrast; with `skipLabel`, without fixLabel (its fallback to the single-run path). */
+  private async fixContrastIssue(
+    doc: PDFDocument,
+    issue: AuditIssue,
+    preResolvedMatches: Map<string, TextRunMatch | null> | undefined,
+    backplateExclusionRects: Array<{ x: number; y: number; width: number; height: number }> | undefined,
+    skipLabel: boolean,
+  ): Promise<FixResult> {
     const cd = issue.contrastData;
     if (!cd) {
       // The suggestion-generation gate (ai-analysis.service.ts) never
@@ -764,6 +791,11 @@ export class PdfContrastWriterService {
       return { issueId: issue.id, success: false, before, after: 'unknown', error: 'Could not decode page content stream' };
     }
 
+    // A line of a label an earlier fix in this batch recoloured whole
+    // (fixLabel): reported from its own pieces, never fixed again.
+    const fixedLine = this.fixedLabelLineAt(doc, pageNumber, boundingBox);
+    if (fixedLine) return this.reportFixedLabelLine(issue.id, doc, pageNumber, fixedLine, cd, before, backplateExclusionRects);
+
     const target = { x: boundingBox.x, baselineY: boundingBox.pageHeight - boundingBox.y };
     const match = preResolvedMatches
       ? (preResolvedMatches.get(issue.id) ?? null)
@@ -786,6 +818,17 @@ export class PdfContrastWriterService {
     // and fixed as a whole (fixItemRunsOnSolidFill).
     const itemResult = await this.fixItemRunsOnSolidFill(issue.id, doc, pageNumber, content, match, boundingBox, cd, before, backplateExclusionRects);
     if (itemResult) return itemResult;
+
+    // A label drawn in several pieces (split within a line, or over several
+    // lines) over a background that is not one solid fill: recoloured whole
+    // or not at all (fixLabel).
+    const labelResult = skipLabel
+      ? null
+      : await this.fixLabel(
+        issue.id, doc, pageNumber, content, match, boundingBox, cd, before, backplateExclusionRects,
+        () => this.fixContrastIssue(doc, issue, preResolvedMatches, backplateExclusionRects, true),
+      );
+    if (labelResult) return labelResult;
 
     // Try the existing, unchanged single-run escalation (moderate ->
     // extreme -> backplate) against the audit-matched position FIRST --
@@ -1352,6 +1395,247 @@ export class PdfContrastWriterService {
     };
   }
 
+  /**
+   * Labels fixLabel recoloured whole, per document and page: their lines and
+   * each piece's box, so a later issue on another line of the same label is
+   * reported from its own pieces (reportFixedLabelLine), not fixed again.
+   */
+  private readonly fixedLabels = new WeakMap<PDFDocument, Map<number, FixedLabel[]>>();
+
+  /** The line of a label fixLabel already recoloured that `box` sits on, if any. */
+  private fixedLabelLineAt(doc: PDFDocument, pageNumber: number, box: ItemBox): FixedLabelLine | null {
+    const baselineY = box.pageHeight - box.y;
+    const tol = Math.max(1, box.height * 0.25);
+    for (const label of this.fixedLabels.get(doc)?.get(pageNumber) ?? []) {
+      for (const line of label.lines) {
+        if (Math.abs(line.baselineY - baselineY) <= tol && line.x0 < box.x + box.width && line.x1 > box.x) return line;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Measures each piece on its own after a label fix: the text in the
+   * piece's own box against its background (the backplate's colour when the
+   * fix drew one), never the darkest ink across the whole label, where one
+   * recoloured piece would make every other piece look fixed. Returns the
+   * pieces that do not verify, and the lowest ratio measured.
+   */
+  private async checkPieces(
+    doc: PDFDocument, pageNumber: number, pieces: ItemBox[], cd: NonNullable<AuditIssue['contrastData']>,
+    backplateHex: string | null, backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+  ): Promise<{ failing: number; lowest: number | null }> {
+    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+    if (!buffer) return { failing: pieces.length, lowest: null };
+    let failing = 0;
+    let lowest: number | null = null;
+    for (const piece of pieces) {
+      const v = backplateHex
+        ? await verifyBackplateContrast(buffer, 1, piece, cd.requiredRatio, backplateHex)
+        : await verifyContrastInRegion(buffer, 1, piece, cd.requiredRatio, cd.background, backplateExclusionRects);
+      if (v) lowest = lowest === null ? v.ratio : Math.min(lowest, v.ratio);
+      if (!v || !v.passes || v.uncertain) failing++;
+    }
+    return { failing, lowest };
+  }
+
+  /**
+   * An issue on a line of a label that fixLabel recoloured earlier in this
+   * batch: nothing is written again (recomputing a fix from the audit's
+   * colours could lighten text already made compliant). The line is
+   * reported fixed only if each of its pieces verifies on its own; otherwise
+   * it is held for manual review.
+   */
+  private async reportFixedLabelLine(
+    issueId: string, doc: PDFDocument, pageNumber: number, line: FixedLabelLine,
+    cd: NonNullable<AuditIssue['contrastData']>, before: string,
+    backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
+  ): Promise<FixResult> {
+    const { failing, lowest } = await this.checkPieces(doc, pageNumber, line.pieces, cd, line.backplateHex, backplateExclusionRects);
+    if (failing > 0) {
+      return {
+        issueId, success: false, before, after: 'unknown',
+        error: `${CONTRAST_LABEL_REVIEW_MARKER}: this line was recoloured with its label by an earlier fix, but ${failing} of ` +
+          `${line.pieces.length} piece(s) do not verify on their own; left for manual review`,
+      };
+    }
+    return {
+      issueId, success: true, before,
+      after: `recoloured with its label by an earlier fix; each of ${line.pieces.length} piece(s) verified on its own (lowest ${lowest}:1)`,
+    };
+  }
+
+  /**
+   * A flagged label drawn in several pieces -- split by Td within a line, or
+   * over several lines -- in one text object over a background that is not
+   * one solid drawn fill (an image, say): recoloured as a whole, every piece
+   * the same colour, or not at all. Fixing only the run at the item's
+   * position left the rest of the word in its failing colour, and the check
+   * after the fix, the darkest ink across the box, then passed the whole
+   * label on that one piece.
+   *
+   * The label is the flagged line's pieces of the flagged colour
+   * (findLabelLines), plus each neighbouring line that meets findLabelLines'
+   * structural rules and also fails contrast on its own, measured in its own
+   * box: a line that already passes is never recoloured. The pieces become
+   * one span (mergeLabelSpan) fixed by fixOneRun, so every tier, the splice
+   * guard and the damage guard act on the whole label. Then each piece is
+   * checked on its own (checkPieces); if any does not verify, everything is
+   * reverted and the issue is held for manual review. Pieces that cannot be
+   * joined into one span are held the same way, with nothing written.
+   *
+   * Returns null when this does not apply: a single piece on a single line,
+   * or text on a solid, non-white fill (fixItemRunsOnSolidFill and the
+   * solid-fill path handle those, unchanged).
+   */
+  private async fixLabel(
+    issueId: string,
+    doc: PDFDocument,
+    pageNumber: number,
+    content: string,
+    match: TextRunMatch,
+    boundingBox: ItemBox,
+    cd: NonNullable<AuditIssue['contrastData']>,
+    before: string,
+    backplateExclusionRects: Array<{ x: number; y: number; width: number; height: number }> | undefined,
+    singleRunPath: () => Promise<FixResult>,
+  ): Promise<FixResult | null> {
+    const pageHeight = boundingBox.pageHeight;
+    const label = findLabelLines(content, match.start, {
+      x: boundingBox.x, baselineY: pageHeight - boundingBox.y, width: boundingBox.width, height: boundingBox.height,
+    });
+    if (!label || (label.flagged.runs.length < 2 && label.before.length + label.after.length === 0)) return null;
+    const ops = (await this.pageOperatorEntry(doc, pageNumber)).ops;
+    const solid = ops ? findSolidBackgroundInOperatorList(ops, boundingBox) : null;
+    if (solid && solid.fromFill && !solid.rgb.every((v) => v >= 0.98)) return null;
+
+    const held = (detail: string): FixResult => ({
+      issueId, success: false, before, after: 'unknown', error: `${CONTRAST_LABEL_REVIEW_MARKER}: ${detail}; left for manual review`,
+    });
+    if (!label.flaggedMergeable) {
+      return held(`the flagged line's ${label.flagged.runs.length} pieces cannot be recoloured as one span (another colour or a colour change between them); nothing was changed`);
+    }
+
+    const buffer = await this.extractSinglePageBuffer(doc, pageNumber);
+    if (!buffer && label.before.length + label.after.length > 0) {
+      // Without a render the other lines cannot be measured, and fixing the
+      // flagged line alone could leave the rest of the label failing.
+      return held('the page could not be rendered to measure the label\'s other lines; nothing was changed');
+    }
+    const items = buffer ? await textItemsOf(buffer) : null;
+    // A neighbouring line's box, from the pdfjs items on its baseline that
+    // start among its pieces: their real extent, which the stream alone does not give.
+    const lineBox = (line: LabelLine): ItemBox | null => {
+      const xs = line.runs.map((r) => r.anchorX!);
+      const lo = Math.min(...xs);
+      const hi = Math.max(...xs);
+      const tol = Math.max(1, boundingBox.height * 0.25);
+      const on = (items ?? []).filter((it) => Math.abs(it.baselineY - line.baselineY) <= tol && it.x >= lo - 2 && it.x <= hi + 2);
+      if (on.length === 0) return null;
+      const x = Math.min(lo, ...on.map((it) => it.x));
+      const right = Math.max(...on.map((it: PageTextItem) => it.x + it.width));
+      const height = Math.max(...on.map((it) => it.height));
+      return { ...boundingBox, x, y: pageHeight - line.baselineY, width: right - x, height };
+    };
+
+    // Neighbours join only while they fail on their own, nearest first, up to the line limit.
+    const joined: { before: Array<{ line: LabelLine; box: ItemBox }>; after: Array<{ line: LabelLine; box: ItemBox }> } = { before: [], after: [] };
+    for (const dir of ['before', 'after'] as const) {
+      for (const line of label[dir]) {
+        if (joined.before.length + joined.after.length >= LABEL_MAX_LINES - 1 || !buffer) break;
+        const box = lineBox(line);
+        if (!box) break;
+        const own = await verifyContrastInRegion(buffer, 1, box, cd.requiredRatio, cd.background, backplateExclusionRects);
+        if (!own || own.passes || own.uncertain) break;
+        joined[dir].push({ line, box });
+      }
+    }
+    if (label.flagged.runs.length < 2 && joined.before.length + joined.after.length === 0) return null;
+
+    const lines = [...[...joined.before].reverse(), { line: label.flagged, box: boundingBox }, ...joined.after];
+    const firstRun = lines[0].line.runs[0];
+    const lastLine = lines[lines.length - 1].line;
+    const span = mergeLabelSpan(content, firstRun, lastLine.runs[lastLine.runs.length - 1]);
+    if (!span) {
+      return held(`the label's ${lines.length} line(s) cannot be recoloured as one span (a colour change between its pieces); nothing was changed`);
+    }
+
+    // The whole label's box, and each piece's own: from its anchor to the
+    // next run's on the same line, the last one to the line's right edge.
+    // The flagged line's runs of another colour (left as they are) bound the
+    // pieces beside them and are measured too: the issue covers them as well.
+    let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity;
+    const fixedLines: FixedLabelLine[] = [];
+    for (const { line, box } of lines) {
+      left = Math.min(left, box.x);
+      right = Math.max(right, box.x + box.width);
+      bottom = Math.min(bottom, pageHeight - box.y);
+      top = Math.max(top, pageHeight - box.y + box.height);
+      const others = line === label.flagged ? label.flaggedOthers : [];
+      const xs = [...line.runs.map((r) => r.anchorX!), ...others].sort((a, b) => a - b);
+      const lineRight = box.x + box.width;
+      const pieces = xs.map((x, k) => ({ ...box, x, width: Math.max((k + 1 < xs.length ? xs[k + 1] : lineRight) - x, 1) }));
+      fixedLines.push({ baselineY: line.baselineY, x0: box.x, x1: lineRight, pieces, backplateHex: null });
+    }
+    const labelBox: ItemBox = { ...boundingBox, x: left, y: pageHeight - bottom, width: right - left, height: top - bottom };
+    const pieces = fixedLines.flatMap((l) => l.pieces);
+
+    const exclusionsAtStart = backplateExclusionRects?.length ?? 0;
+    const revert = async (): Promise<void> => {
+      await this.writeContentLocked(doc, pageNumber, content);
+      pageOperatorListCache.get(doc)?.delete(pageNumber);
+      if (backplateExclusionRects) backplateExclusionRects.length = exclusionsAtStart;
+    };
+    // The backplate tier reports the colour it drew (or found from an earlier round).
+    const backplateOf = (r: FixResult): string | null => /^(?:backplate|already backplated) (#[0-9a-f]{6})/.exec(r.after)?.[1] ?? null;
+
+    let result = await this.fixOneRun(issueId, doc, pageNumber, span, labelBox, cd, before, backplateExclusionRects);
+    if (!result.success) return result;
+    let backplateHex = backplateOf(result);
+    let { failing } = await this.checkPieces(doc, pageNumber, pieces, cd, backplateHex, backplateExclusionRects);
+    if (failing > 0 && backplateHex === null) {
+      // A colour that just clears the ratio across the whole label can
+      // measure under it in a small piece (anti-aliasing thins a narrow
+      // glyph): once more from the extreme colour, as the tiers escalate.
+      await revert();
+      result = await this.fixOneRun(issueId, doc, pageNumber, span, labelBox, cd, before, backplateExclusionRects, undefined, true);
+      if (!result.success) return result;
+      backplateHex = backplateOf(result);
+      ({ failing } = await this.checkPieces(doc, pageNumber, pieces, cd, backplateHex, backplateExclusionRects));
+    }
+    if (failing > 0) {
+      await revert();
+      if (lines.length === 1 && label.flaggedOthers.length > 0) {
+        // Text of another colour in the box still fails, which recolouring
+        // the label's own colour cannot reach: the single-run path (with its
+        // sibling fixes and backplate tier) instead, kept only if every
+        // piece then verifies on its own.
+        const single = await singleRunPath();
+        if (single.success) {
+          const check = await this.checkPieces(doc, pageNumber, pieces, cd, backplateOf(single), backplateExclusionRects);
+          if (check.failing === 0) {
+            return { ...single, after: `${single.after}; each of the item's ${pieces.length} piece(s) verified on its own` };
+          }
+          await revert();
+          return held(`neither recolouring the whole label nor the single-run fix (${single.after}) left all ${pieces.length} piece(s) verifying on their own; reverted`);
+        }
+        await revert();
+      }
+      return held(`after recolouring the whole label (${result.after}), ${failing} of ${pieces.length} piece(s) did not verify on their own; reverted`);
+    }
+
+    for (const l of fixedLines) l.backplateHex = backplateHex;
+    let byPage = this.fixedLabels.get(doc);
+    if (!byPage) { byPage = new Map(); this.fixedLabels.set(doc, byPage); }
+    byPage.set(pageNumber, [...(byPage.get(pageNumber) ?? []), { lines: fixedLines }]);
+    return {
+      issueId,
+      success: true,
+      before,
+      after: `${result.after}; recoloured the whole label as one: ${pieces.length} piece(s) on ${lines.length} line(s), each verified on its own`,
+    };
+  }
+
   /** The text in `box` against its real surroundings on page `pageNumber` as it stands now (measureAgainstSurroundings). */
   private async measureRunSurroundings(
     doc: PDFDocument, pageNumber: number, box: NonNullable<AuditIssue['boundingBox']>,
@@ -1390,11 +1674,12 @@ export class PdfContrastWriterService {
     before: string,
     backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
     beforeInk?: TextInkSample | null,
+    extremeFirst = false,
   ): Promise<FixResult> {
     const pristine = decodePageContent(doc, pageNumber);
     const beforeMeasure = pristine === null ? null : await this.measureRunSurroundings(doc, pageNumber, boundingBox);
     const exclusionCount = backplateExclusionRects?.length ?? 0;
-    const result = await this.fixOneRunUnguarded(issueId, doc, pageNumber, match, boundingBox, cd, before, backplateExclusionRects, beforeInk);
+    const result = await this.fixOneRunUnguarded(issueId, doc, pageNumber, match, boundingBox, cd, before, backplateExclusionRects, beforeInk, extremeFirst);
     if (!result.success || pristine === null || decodePageContent(doc, pageNumber) === pristine) return result;
 
     if (!beforeMeasure) {
@@ -1450,6 +1735,10 @@ export class PdfContrastWriterService {
     before: string,
     backplateExclusionRects?: Array<{ x: number; y: number; width: number; height: number }>,
     beforeInk?: TextInkSample | null,
+    // Start at the extreme colour (pure black or white in rg), skipping the
+    // smallest compliant change: fixLabel's retry when a piece of a label
+    // did not verify on its own in the moderate colour.
+    extremeFirst = false,
   ): Promise<FixResult> {
     const content = decodePageContent(doc, pageNumber);
     if (content === null) {
@@ -1535,8 +1824,8 @@ export class PdfContrastWriterService {
       return verifyContrastInRegion(buffer, 1, boundingBox, cd.requiredRatio, cd.background, backplateExclusionRects);
     };
 
-    let appliedColor = computeCompliantColor(cd.foreground, cd.background, cd.requiredRatio).color;
-    const guardError = await applyColor(appliedColor);
+    let appliedColor = computeCompliantColor(cd.foreground, cd.background, extremeFirst ? EXTREME_TARGET_RATIO : cd.requiredRatio).color;
+    const guardError = await (extremeFirst ? applyColorOp(formatFillColorOp(appliedColor, 'rg')) : applyColor(appliedColor));
     if (guardError) return { issueId, success: false, before, after: 'unknown', error: guardError };
     let verification = await verify();
 
