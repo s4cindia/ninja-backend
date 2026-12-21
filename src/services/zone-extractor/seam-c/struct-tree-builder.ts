@@ -335,7 +335,8 @@ export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone
 }
 
 /** Zone types a page number can arrive as when the detector labels no header/footer. List items are never
- *  candidates (a numbered item's number is content), nor is a zone inside a table, figure or list zone. */
+ *  candidates (a numbered item's number is content), nor is a zone inside a table, figure, list item,
+ *  formula or TOC zone (PAGE_NUMBER_CONTAINER_TYPES). */
 const PAGE_NUMBER_ZONE_TYPES: ReadonlySet<string> = new Set(['paragraph', 'section-header', 'caption', 'footnote']);
 /** Zones whose content a page number zone inside them belongs to. */
 const PAGE_NUMBER_CONTAINER_TYPES: ReadonlySet<string> = new Set(['table', 'figure', 'list-item', 'formula', 'toci']);
@@ -343,6 +344,22 @@ const PAGE_NUMBER_CONTAINER_TYPES: ReadonlySet<string> = new Set(['table', 'figu
  *  case, alone. A lone letter that is not such a numeral (a figure's "c") is not one. */
 const ROMAN_1_TO_89 = '(?=[ivxl])(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})';
 const PAGE_NUMBER_TEXT = new RegExp(`^\\s*(?:\\d{1,4}|${ROMAN_1_TO_89}|${ROMAN_1_TO_89.toUpperCase()})\\s*$`);
+/** Pages a band's numbers must run on, in step with the page index, to be pagination. */
+const PAGE_NUMBER_MIN_PAGES = 3;
+
+/** The value of a page-number text (digits or a roman numeral PAGE_NUMBER_TEXT accepted). */
+function pageNumberValue(text: string): number {
+  const s = text.trim().toLowerCase();
+  if (/^\d+$/.test(s)) return Number(s);
+  const v: Record<string, number> = { i: 1, v: 5, x: 10, l: 50 };
+  let n = 0;
+  for (let k = 0; k < s.length; k++) {
+    const cur = v[s[k]];
+    const next = k + 1 < s.length ? v[s[k + 1]] : 0;
+    n += cur < next ? -cur : cur;
+  }
+  return n;
+}
 
 /**
  * Text zones that hold only a page number in the page's top or bottom band
@@ -350,11 +367,19 @@ const PAGE_NUMBER_TEXT = new RegExp(`^\\s*(?:\\d{1,4}|${ROMAN_1_TO_89}|${ROMAN_1
  * does): pagination, tagged as an Artifact. The detector labels no
  * header/footer on some titles, so a page number arrives as a paragraph and
  * would otherwise be read in the page's text (between two paragraphs, or in a
- * column's flow). The text is read from the shows' bytes, so a page number in
+ * column's flow).
+ *
+ * A number alone in a band is not enough: a chapter opening's "1", or a lone
+ * "I", is content. A candidate counts only when the same band holds such
+ * numbers on at least PAGE_NUMBER_MIN_PAGES pages whose values run in step
+ * with the page index (value minus page index the same on each): a running
+ * page number. Arabic and roman numbering are matched separately, as their
+ * offsets differ. The text is read from the shows' bytes, so a page number in
  * a two-byte (CID) font is not recognised and is left as it is.
  */
 export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<OrderableZone, 'header' | 'footer'> {
   const out = new Map<OrderableZone, 'header' | 'footer'>();
+  const found: Array<{ zone: OrderableZone; region: 'header' | 'footer'; key: string; page: number }> = [];
   const pages = doc.getPages();
   const byPage = new Map<number, OrderableZone[]>();
   for (const z of zones) {
@@ -385,9 +410,16 @@ export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<O
       const t = texts.get(index);
       if (!t || !PAGE_NUMBER_TEXT.test(t.bytes)) continue;
       const region = t.yMin >= headerFloor ? 'header' : t.yMax <= footerCeiling ? 'footer' : null;
-      if (region) out.set(pageZones[index], region);
+      if (!region) continue;
+      const roman = !/\d/.test(t.bytes);
+      found.push({ zone: pageZones[index], region, page: pageNumber, key: `${region}:${roman ? 'r' : 'a'}:${pageNumberValue(t.bytes) - pageNumber}` });
     }
   }
+  const pagesByKey = new Map<string, Set<number>>();
+  for (const f of found) {
+    const s = pagesByKey.get(f.key); if (s) s.add(f.page); else pagesByKey.set(f.key, new Set([f.page]));
+  }
+  for (const f of found) if ((pagesByKey.get(f.key)?.size ?? 0) >= PAGE_NUMBER_MIN_PAGES) out.set(f.zone, f.region);
   return out;
 }
 

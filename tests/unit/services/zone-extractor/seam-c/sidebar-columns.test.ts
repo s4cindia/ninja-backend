@@ -155,72 +155,91 @@ describe('splitZonesAtTextGutters', () => {
 });
 
 describe('page numbers the detector labelled as text', () => {
-  // Page 400 x 600: header band y >= 528, footer band y <= 60 (device space).
-  async function pageWith(entries: Array<{ text: string; x: number; y: number; zoneType?: CanonicalZoneType }>) {
+  // Pages 400 x 600: header band y >= 528, footer band y <= 60 (device space).
+  type Entry = { text: string; x: number; y: number; zoneType?: CanonicalZoneType; size?: number };
+  async function book(pages: Entry[][]) {
     const doc = await PDFDocument.create();
     const font = await doc.embedFont(StandardFonts.Helvetica);
-    const page = doc.addPage([400, 600]);
-    const zones: OrderableZone[] = [];
-    for (const e of entries) {
-      page.drawText(e.text, { x: e.x, y: e.y, size: 10, font });
-      const w = font.widthOfTextAtSize(e.text, 10);
-      zones.push({ pageNumber: 1, zoneType: e.zoneType ?? 'paragraph', bbox: { x: e.x - 1, y: 600 - e.y - 10, w: w + 2, h: 14 } });
-    }
+    const zones: OrderableZone[][] = [];
+    pages.forEach((entries, i) => {
+      const page = doc.addPage([400, 600]);
+      zones.push(entries.map((e) => {
+        const size = e.size ?? 10;
+        page.drawText(e.text, { x: e.x, y: e.y, size, font });
+        const w = font.widthOfTextAtSize(e.text, size);
+        return { pageNumber: i + 1, zoneType: e.zoneType ?? 'paragraph', bbox: { x: e.x - 1, y: 600 - e.y - size, w: w + 2, h: size + 4 } };
+      }));
+    });
     return { doc: await PDFDocument.load(await doc.save()), zones };
   }
+  const body: Entry = { text: 'Body text of the page.', x: 50, y: 300 };
+  const footer = (n: number | string): Entry => ({ text: String(n), x: 190, y: 30 });
 
-  it('marks a lone number or roman numeral in the top or bottom band as pagination', async () => {
-    const { doc, zones } = await pageWith([
-      { text: 'Body text of the page.', x: 50, y: 300 },
-      { text: '47', x: 190, y: 30 },
-      { text: 'xii', x: 340, y: 570, zoneType: 'section-header' },
-    ]);
-    const got = pageNumberZones(doc, zones);
-    expect(got.size).toBe(2);
-    expect(got.get(zones[1])).toBe('footer');
-    expect(got.get(zones[2])).toBe('header');
-    expect(got.has(zones[0])).toBe(false);
+  it('marks numbers that run with the page index in the top or bottom band as pagination', async () => {
+    // Footer 40..44 on pages 1..5; roman numerals xii..xvi in the header.
+    const roman = ['xii', 'xiii', 'xiv', 'xv', 'xvi'];
+    const { doc, zones } = await book([0, 1, 2, 3, 4].map((i) => [body, footer(40 + i), { text: roman[i], x: 340, y: 570, zoneType: 'section-header' as const }]));
+    const got = pageNumberZones(doc, zones.flat());
+    expect(got.size).toBe(10);
+    for (const pz of zones) {
+      expect(got.get(pz[1])).toBe('footer');
+      expect(got.get(pz[2])).toBe('header');
+      expect(got.has(pz[0])).toBe(false);
+    }
+  });
+
+  it('keeps a chapter opening\'s number and a lone letter in the band: they do not run with the pages', async () => {
+    const pages: Entry[][] = [0, 1, 2, 3, 4].map((i) => [body, footer(47 + i)]);
+    pages[2].push({ text: '1', x: 190, y: 555, size: 24, zoneType: 'section-header' }, { text: 'Introduction', x: 120, y: 500, size: 18, zoneType: 'section-header' });
+    pages[3].push({ text: 'I', x: 50, y: 570 });
+    const { doc, zones } = await book(pages);
+    const got = pageNumberZones(doc, zones.flat());
+    expect(got.size).toBe(5);
+    expect(got.has(zones[2][2])).toBe(false);
+    expect(got.has(zones[3][2])).toBe(false);
+  });
+
+  it('keeps numbers that appear on fewer than three pages', async () => {
+    const { doc, zones } = await book([[body, footer(7)], [body, footer(8)], [body]]);
+    expect(pageNumberZones(doc, zones.flat()).size).toBe(0);
   });
 
   it('keeps a number in the body, text with a number in the band, a figure label and non-numeral letters', async () => {
-    const { doc, zones } = await pageWith([
+    const decoys: Entry[] = [
       { text: '12', x: 50, y: 300 },
-      { text: 'Page 12 of the book', x: 50, y: 30 },
+      { text: 'Page 12 of the book', x: 50, y: 45 },
       { text: '3', x: 300, y: 30, zoneType: 'figure' },
       // A lone letter (a figure label) and malformed numerals are not page numbers.
       { text: 'c', x: 340, y: 30 },
       { text: 'ic', x: 340, y: 570 },
       { text: 'iiii', x: 200, y: 570 },
-    ]);
-    expect(pageNumberZones(doc, zones).size).toBe(0);
+    ];
+    const { doc, zones } = await book([0, 1, 2, 3].map((i) => [footer(10 + i), ...decoys]));
+    const got = pageNumberZones(doc, zones.flat());
+    expect(got.size).toBe(4);
+    for (const pz of zones) expect([...got.keys()].filter((z) => pz.includes(z))).toEqual([pz[0]]);
   });
 
-  it('never marks a list item, or a number inside a table, figure or list zone', async () => {
-    const { doc, zones } = await pageWith([
-      { text: '7', x: 60, y: 30, zoneType: 'list-item' },
-      { text: '8', x: 150, y: 30 },
-      { text: '9', x: 250, y: 30 },
-      { text: '10', x: 340, y: 30 },
-    ]);
-    // Containers around the second, third and fourth numbers (top-left frame).
-    zones.push(
-      { pageNumber: 1, zoneType: 'table', bbox: { x: 130, y: 540, w: 50, h: 50 } },
-      { pageNumber: 1, zoneType: 'figure', bbox: { x: 230, y: 540, w: 50, h: 50 } },
-      { pageNumber: 1, zoneType: 'list-item', bbox: { x: 320, y: 540, w: 50, h: 50 } },
-    );
-    expect(pageNumberZones(doc, zones).size).toBe(0);
+  it('never marks a list item, or a number inside a table, figure or list item zone', async () => {
+    // Running numbers 20..26 on pages 1..7. Pages 1-3: inside a table, a figure and a list item zone.
+    // Page 7: the number is itself a list item. Pages 4-6 are bare and run with the pages.
+    const { doc, zones } = await book([0, 1, 2, 3, 4, 5, 6].map((i) => [{ text: String(20 + i), x: 190, y: 30, zoneType: i === 6 ? 'list-item' as const : 'paragraph' as const }]));
+    const containers: OrderableZone['zoneType'][] = ['table', 'figure', 'list-item'];
+    for (let i = 0; i < 3; i++) zones[i].push({ pageNumber: i + 1, zoneType: containers[i], bbox: { x: 170, y: 540, w: 60, h: 50 } });
+    const got = pageNumberZones(doc, zones.flat());
+    expect([...got.keys()].map((z) => z.pageNumber).sort()).toEqual([4, 5, 6]);
   });
 
-  it('the built tree leaves the page number out of the page\'s structure', async () => {
-    const { doc, zones } = await pageWith([
+  it('the built tree leaves the page numbers out of the pages\' structure', async () => {
+    const { doc, zones } = await book([0, 1, 2].map((i) => [
       { text: 'First paragraph.', x: 50, y: 400 },
       { text: 'Second paragraph.', x: 50, y: 300 },
-      { text: '47', x: 190, y: 30 },
-    ]);
-    const result = buildStructTreeFromZones(doc, zones);
-    expect(result.pageNumberZones).toBe(1);
+      footer(5 + i),
+    ]));
+    const result = buildStructTreeFromZones(doc, zones.flat());
+    expect(result.pageNumberZones).toBe(3);
     const { tree } = await serializeStructTreeAsync((await doc.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
-    expect((tree[0].children || []).map((c) => c.tag)).toEqual(['P', 'P']);
+    expect((tree[0].children || []).map((c) => c.tag)).toEqual(['P', 'P', 'P', 'P', 'P', 'P']);
   });
 });
 
