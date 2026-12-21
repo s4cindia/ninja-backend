@@ -3411,6 +3411,22 @@ model RemediationCycleEvent {
   /// resolving any of them. Only ever populated on 'apply_fixes', and only
   /// when non-empty.
   stuckSuggestionTypes      Json?
+  /// Capped per-issue decline detail ({ issues: [{ issueId, suggestionType,
+  /// reason }], totalDeclined, truncated }) for this apply_fixes event --
+  /// same cap/shape convention as applyErrorsJson above, covering the
+  /// issues that declined (contrast-held-for-review, or the general
+  /// declinedExistingContentByType/table-decline paths) rather than failed
+  /// outright. Only ever populated on 'apply_fixes', and only when there
+  /// were declines. Column added by migration 20261222020000 (merged and
+  /// confirmed applied on staging ahead of this code).
+  declinedIssuesJson        Json?
+  /// Capped per-issue applied detail ({ issues: [{ issueId, suggestionType
+  /// }], totalApplied, truncated }) for this apply_fixes event -- same
+  /// cap/shape convention as declinedIssuesJson above, covering the issues
+  /// that successfully applied this round. No `reason` per entry (nothing
+  /// to explain about a success). Only ever populated on 'apply_fixes', and
+  /// only when applied > 0. Column added by migration 20261222020000.
+  appliedIssuesJson         Json?
 
   @@index([jobId, cycleNumber])
 }

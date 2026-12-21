@@ -9060,6 +9060,13 @@ markdown code fences. Your response must start with "{" and contain nothing else
     let applied = 0;
     let failed = 0;
     const errors: Array<{ issueId: string; suggestionType: string; reason: string }> = [];
+    // Per-issue detail behind suggestionTypeBreakdown's own per-type counts
+    // -- declinedIssues covers the contrast-held-for-review and general
+    // decline branches below (neither applied nor failed); appliedIssues
+    // covers every successful apply. Both capped the same way as `errors`
+    // itself when logged (see APPLY_ERRORS_CAP below).
+    const declinedIssues: Array<{ issueId: string; suggestionType: string; reason: string }> = [];
+    const appliedIssues: Array<{ issueId: string; suggestionType: string }> = [];
 
     // Real incident, 2026-11-28: T2 (T2.pdf, 377 pages) was
     // killed by the ECS health check during cycle1_apply_fixes while a
@@ -9796,6 +9803,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
 
         if (modification.success) {
           applied++;
+          appliedIssues.push({ issueId, suggestionType });
           recordSuggestionOutcome(suggestionType, true);
           await prisma.aiAnalysis.update({
             where: { jobId_issueId: { jobId, issueId } },
@@ -9827,6 +9835,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
             : CONTRAST_FIX_REVERTED_KEY;
           declinedExistingContentByType[heldKey] = (declinedExistingContentByType[heldKey] ?? 0) + 1;
           declinedExistingContentIssueIds.add(issueId);
+          declinedIssues.push({ issueId, suggestionType, reason: modification.error ?? heldKey });
           await prisma.aiAnalysis.update({
             where: { jobId_issueId: { jobId, issueId } },
             data: { ...contrastHeldForReviewData(modification.error), updatedAt: new Date() },
@@ -9849,6 +9858,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
           // take the same path: the issue stays as guidance.
           declinedExistingContentByType[suggestionType] = (declinedExistingContentByType[suggestionType] ?? 0) + 1;
           declinedExistingContentIssueIds.add(issueId);
+          declinedIssues.push({ issueId, suggestionType, reason: modification.error ?? 'Declined' });
           await prisma.aiAnalysis.update({
             where: { jobId_issueId: { jobId, issueId } },
             data: {
@@ -10078,6 +10088,16 @@ markdown code fences. Your response must start with "{" and contain nothing else
       errors.length > 0
         ? { errors: errors.slice(0, APPLY_ERRORS_CAP), totalErrors: errors.length, truncated: errors.length > APPLY_ERRORS_CAP }
         : undefined;
+    // Same cap/shape convention as applyErrorsJson above, for the per-issue
+    // detail behind this round's declines/applies.
+    const declinedIssuesJson =
+      declinedIssues.length > 0
+        ? { issues: declinedIssues.slice(0, APPLY_ERRORS_CAP), totalDeclined: declinedIssues.length, truncated: declinedIssues.length > APPLY_ERRORS_CAP }
+        : undefined;
+    const appliedIssuesJson =
+      appliedIssues.length > 0
+        ? { issues: appliedIssues.slice(0, APPLY_ERRORS_CAP), totalApplied: appliedIssues.length, truncated: appliedIssues.length > APPLY_ERRORS_CAP }
+        : undefined;
 
     if (applied === 0) {
       applyEventLoopDelay.disable();
@@ -10095,6 +10115,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
         failedCount: failed,
         suggestionTypeBreakdown,
         applyErrorsJson,
+        declinedIssuesJson,
+        appliedIssuesJson,
         timingBySuggestionTypeMs,
         triggeredBy,
         startedAt: cycleStartedAt,
@@ -10225,6 +10247,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
       failedCount: failed,
       suggestionTypeBreakdown,
       applyErrorsJson,
+      declinedIssuesJson,
+      appliedIssuesJson,
       timingBySuggestionTypeMs,
       saveMs,
       triggeredBy,

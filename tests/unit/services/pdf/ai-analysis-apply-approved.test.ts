@@ -581,6 +581,98 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     });
   });
 
+  describe('declinedIssuesJson / appliedIssuesJson (per-round issue list follow-up)', () => {
+    it('reports an untruncated appliedIssuesJson and omits declinedIssuesJson when everything applies', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'issue-1', suggestionType: 'alt-text', value: 'A red apple' },
+        { issueId: 'issue-2', suggestionType: 'alt-text', value: 'A blue car' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          appliedIssuesJson: {
+            issues: [
+              { issueId: 'issue-1', suggestionType: 'alt-text' },
+              { issueId: 'issue-2', suggestionType: 'alt-text' },
+            ],
+            totalApplied: 2,
+            truncated: false,
+          },
+          declinedIssuesJson: undefined,
+        })
+      );
+    });
+
+    it('caps appliedIssuesJson at 50 and reports truncated:true/totalApplied when more than 50 issues apply in one round', async () => {
+      const suggestions = Array.from({ length: 51 }, (_, i) => ({
+        issueId: `issue-${i}`,
+        suggestionType: 'alt-text',
+        value: 'A red apple',
+      }));
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue(suggestions as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.applied).toBe(51);
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          appliedIssuesJson: expect.objectContaining({ totalApplied: 51, truncated: true }),
+        })
+      );
+      const call = vi.mocked(remediationCycleHistoryService.logEvent).mock.calls[0][0];
+      expect(call.appliedIssuesJson?.issues).toHaveLength(50);
+    });
+
+    it('caps declinedIssuesJson at 50 and reports truncated:true/totalDeclined when more than 50 issues decline in one round', async () => {
+      const suggestions = Array.from({ length: 51 }, (_, i) => ({
+        issueId: `issue-${i}`,
+        suggestionType: 'alt-text',
+        value: 'A red apple',
+      }));
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue(suggestions as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      // Carries isDeclinedExistingOverwrite's marker -- the general decline
+      // branch, not a failure.
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue(
+        { success: false, error: 'A real alt text already exists (declining to overwrite automatically)' } as any
+      );
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      // Nothing applied and nothing failed -- every one of the 51 declined,
+      // the early-return ("applied === 0") branch's own logEvent call.
+      expect(result.applied).toBe(0);
+      expect(result.failed).toBe(0);
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          declinedIssuesJson: expect.objectContaining({ totalDeclined: 51, truncated: true }),
+          appliedIssuesJson: undefined,
+        })
+      );
+      const call = vi.mocked(remediationCycleHistoryService.logEvent).mock.calls[0][0];
+      expect(call.declinedIssuesJson?.issues).toHaveLength(50);
+      expect(call.declinedIssuesJson?.issues[0]).toEqual(
+        expect.objectContaining({ issueId: 'issue-0', suggestionType: 'alt-text' })
+      );
+    });
+  });
+
   describe('stuckSuggestionTypes', () => {
     const applySingleAltText = async () => {
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
