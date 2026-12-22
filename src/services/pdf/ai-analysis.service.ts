@@ -1606,7 +1606,14 @@ export function extractFigureOverlaidText(
 export function extractFigureOverlaidLabels(
   doc: PDFDocument,
   pageNumber: number,
-  figureBbox: { x: number; y: number; width: number; height: number } | undefined
+  figureBbox: { x: number; y: number; width: number; height: number } | undefined,
+  /**
+   * 'overlapping' (default): any sibling whose box overlaps the figure's.
+   * 'contained': only a sibling whose whole box lies inside the figure's --
+   * a paragraph that merely passes over it (a highlight behind one of its
+   * words) is not the figure's text.
+   */
+  siblings: 'overlapping' | 'contained' = 'overlapping'
 ): string[] {
   if (!figureBbox) return [];
   const content = decodePageContent(doc, pageNumber);
@@ -1636,12 +1643,31 @@ export function extractFigureOverlaidLabels(
 
   for (const sibling of pageElements) {
     if (sibling.tag === 'Figure' || sibling.tag === 'Caption') continue;
-    if (boundingBoxOverlapFraction(figureBbox, sibling.bbox) < OVERLAP_MIN_FRACTION) continue;
+    if (siblings === 'contained' ? !boxLiesInside(sibling.bbox, figureBbox) : boundingBoxOverlapFraction(figureBbox, sibling.bbox) < OVERLAP_MIN_FRACTION) continue;
     const text = textForElement(sibling.elementId);
     if (text) parts.push(text);
   }
 
   return parts;
+}
+
+/**
+ * Whether box `inner` lies wholly inside `outer`, give or take a point. A
+ * text element's box spans only its runs' anchor points (no glyph widths),
+ * so a one-line run starting inside a figure can still count as inside it;
+ * a paragraph of several lines reaches past a small figure and does not.
+ */
+function boxLiesInside(
+  inner: { x: number; y: number; width: number; height: number },
+  outer: { x: number; y: number; width: number; height: number }
+): boolean {
+  const TOLERANCE = 1;
+  return (
+    inner.x >= outer.x - TOLERANCE &&
+    inner.y >= outer.y - TOLERANCE &&
+    inner.x + inner.width <= outer.x + outer.width + TOLERANCE &&
+    inner.y + inner.height <= outer.y + outer.height + TOLERANCE
+  );
 }
 
 // Same whole-word-only reasoning as ALT_TEXT_OVERLAP_STOPWORDS below (shared
@@ -2404,13 +2430,15 @@ const LONG_DESCRIPTION_REQUIRED_PROMPT =
 
 /**
  * The Figure's own printed text for wantsLongDescription: its tagged text
- * plus text drawn over it (extractFigureOverlaidText). Empty when there is
+ * plus tagged text lying wholly inside its box. Empty when there is
  * no document, page or box, or the page cannot be read.
  */
 function figureOwnText(doc: PDFDocument | undefined, issue: Pick<AuditIssue, 'pageNumber' | 'boundingBox'>): string {
   if (!doc || !issue.pageNumber || !issue.boundingBox) return '';
   try {
-    return extractFigureOverlaidText(doc, issue.pageNumber, issue.boundingBox);
+    // Only text inside the figure's box: a paragraph that runs over a small
+    // figure (a highlight behind one of its words) is not the figure's own.
+    return extractFigureOverlaidLabels(doc, issue.pageNumber, issue.boundingBox, 'contained').join(' ').trim();
   } catch {
     return '';
   }

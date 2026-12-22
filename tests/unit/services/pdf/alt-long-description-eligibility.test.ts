@@ -137,6 +137,57 @@ describe('drafting a long description beyond diagrams and charts', () => {
     expect(res.extendedAlt).toBe('Each row pairs two Greek letters.');
   });
 
+  it('does not count a paragraph that only passes over the figure, such as a highlight behind one of its words', async () => {
+    // A small Figure (a shape behind the first word, MCID 5) inside a long
+    // three-line paragraph (P, MCID 1) that is tagged separately.
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([440, 660]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.node.setFontDictionary(PDFName.of('F1'), font.ref);
+    const para = doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: 1 }));
+    const figure = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 5 }));
+    doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [figure, para] })));
+    writePageContent(doc, 1, [
+      '/Figure <</MCID 5>>BDC q 0.8 0.9 1 rg 55 415 80 14 re f Q EMC',
+      '/P <</MCID 1>>BDC BT /F1 9 Tf 60 420 Td (Alpha is the first of the letters, and the paragraph about it goes on for a while) Tj',
+      '0 -12 Td (past the shape, across a second line that names beta, gamma and delta in turn) Tj',
+      '0 -12 Td (and a third line that finishes with epsilon, zeta, eta and theta.) Tj ET EMC',
+    ].join(' '));
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'other', complexity: 'simple', labelCount: 0 });
+    const spy = mockDrafts({ altText: 'A pale blue band.' });
+
+    const issue = { ...ISSUE, boundingBox: { x: 55, y: 231, width: 80, height: 14 } };
+    const res = await svc.analyzeAltText(issue, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0][2] as string).not.toContain('longDescription');
+    expect(res.requiresManualReview).toBeUndefined();
+  });
+
+  it('still counts separately tagged text lying wholly inside the figure', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([440, 660]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.node.setFontDictionary(PDFName.of('F1'), font.ref);
+    const labels = [1, 2, 3].map((m) => doc.context.register(doc.context.obj({ S: PDFName.of('P'), Pg: page.ref, K: m })));
+    const figure = doc.context.register(doc.context.obj({ S: PDFName.of('Figure'), Pg: page.ref, K: 5 }));
+    doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [figure, ...labels] })));
+    writePageContent(doc, 1, [
+      '/Figure <</MCID 5>>BDC q 1 0 0 1 50 300 cm 0 0 300 150 re S Q EMC',
+      '/P <</MCID 1>>BDC BT /F1 9 Tf 60 420 Td (Alpha pairs with beta in the first row of tiles) Tj ET EMC',
+      '/P <</MCID 2>>BDC BT /F1 9 Tf 60 400 Td (Gamma pairs with delta in the second row of tiles) Tj ET EMC',
+      '/P <</MCID 3>>BDC BT /F1 9 Tf 60 380 Td (Epsilon pairs with zeta in the third row of tiles) Tj ET EMC',
+    ].join(' '));
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'other', complexity: 'simple', labelCount: 0 });
+    const spy = mockDrafts({ altText: 'Three rows of paired letters.', longDescription: 'Each row pairs two Greek letters.' });
+
+    const issue = { ...ISSUE, boundingBox: { x: 50, y: 210, width: 300, height: 150 } };
+    const res = await svc.analyzeAltText(issue, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
+
+    expect(spy.mock.calls[0][2] as string).toContain('longDescription');
+    expect(res.extendedAlt).toBe('Each row pairs two Greek letters.');
+  });
+
   it('keeps a plain photo to one short-alt call (no long description asked, nothing flagged)', async () => {
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple', labelCount: 0 });
     const spy = mockDrafts({ altText: 'A red apple on a table.' });
