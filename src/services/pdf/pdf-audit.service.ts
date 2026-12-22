@@ -870,7 +870,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         if (willRunAltText) {
           try {
             logger.info(`[PdfAudit] Running PdfFigureStructTreeValidator...`);
-            const figureResult = await pdfFigureStructTreeValidator.validate(parsedPdf);
+            const figureResult = await pdfFigureStructTreeValidator.validate(parsedPdf, figureAltContext);
             result.altTextIssues.push(...figureResult.issues);
             result.issues.push(...figureResult.issues);
             logger.info(`[PdfAudit] PdfFigureStructTreeValidator found ${figureResult.issues.length} issues`);

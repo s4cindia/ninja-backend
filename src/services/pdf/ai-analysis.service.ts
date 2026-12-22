@@ -54,7 +54,7 @@ import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from 
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
 import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
 import { SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, draftLengthProblems } from './alt-text-length-rules';
-import { recordFigureClassification, recordFigureAltDraft } from './figure-image-classification-store';
+import { recordFigureClassification, recordFigureAltDraft, LONG_DESCRIPTION_NEEDED_CODE } from './figure-image-classification-store';
 import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from './pdf-contrast-writer.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
@@ -240,6 +240,13 @@ interface AiSuggestionResult {
    * visible per job, not just a log line.
    */
   altTextSafetyBlockedAfterRetry?: boolean;
+  /**
+   * The short alt in `value` is applied without the long description this
+   * figure's type called for (NO_LONG_DESCRIPTION_GUIDANCE). Recorded per
+   * figure (longDescriptionNeeded), so the alt-text audit keeps a
+   * guidance-only issue open for it after this row is pruned.
+   */
+  longDescriptionMissing?: boolean;
   /**
    * QC finding (2026-12-13): set only on suggestionType 'alt-text-group'
    * (multi-panel-figure-grouping.ts's own detected groups) -- every OTHER
@@ -490,11 +497,14 @@ const ALT_TEXT_DRAFT_SUGGESTION_TYPES = new Set([
 export async function recordAltTextDrafts(
   jobId: string,
   issue: Pick<AuditIssue, 'element'>,
-  suggestion: Pick<AiSuggestionResult, 'suggestionType' | 'value' | 'extendedAlt' | 'groupElementIds'>
+  suggestion: Pick<AiSuggestionResult, 'suggestionType' | 'value' | 'extendedAlt' | 'groupElementIds' | 'longDescriptionMissing'>
 ): Promise<void> {
   if (!issue.element || !ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(suggestion.suggestionType)) return;
+  // Needed when the short alt goes in without its wanted long description;
+  // no longer needed once one is drafted; otherwise left as it was.
+  const longDescriptionNeeded = suggestion.longDescriptionMissing ? true : suggestion.extendedAlt ? false : undefined;
   for (const draftId of new Set([issue.element, ...(suggestion.groupElementIds ?? [])])) {
-    await recordFigureAltDraft(jobId, draftId, { shortAlt: suggestion.value, longDescription: suggestion.extendedAlt });
+    await recordFigureAltDraft(jobId, draftId, { shortAlt: suggestion.value, longDescription: suggestion.extendedAlt, longDescriptionNeeded });
   }
 }
 const ALT_TEXT_IMPROVE_CODES = new Set(['MATTERHORN-13-004', 'MATTERHORN-13-003', 'ALT-TEXT-QUALITY', 'ALT-TEXT-GENERIC']);
@@ -1468,6 +1478,9 @@ export const AI_DISPATCH_UNCOVERED_CODES = new Set([
   'TABLE-IN-PARAGRAPH-MANUAL',
   'SPAN-ILLEGAL-NESTING-MANUAL',
   'READING-ORDER-FLOAT-INTERRUPTION-MANUAL',
+  // pdf-alttext.validator.ts / pdf-figure-structtree.validator.ts: a long
+  // description still to be written by a person (figure-image-classification-store.ts)
+  LONG_DESCRIPTION_NEEDED_CODE,
 ]);
 
 export function isIssueCodeOutsideAiCoverage(code: string): boolean {
@@ -6287,6 +6300,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
               model: 'gemini-flash',
               applyMode: overLimit?.applyMode ?? 'apply-to-pdf',
               requiresManualReview: true,
+              ...(baseline.longDescription ? {} : { longDescriptionMissing: true }),
               usage: classification.usage,
               ...(baseline.rescuedByRegrounding ? { altTextRegroundingRescued: true } : {}),
               ...(baseline.rescuedByCaptionOverlap ? { altTextCaptionOverlapRescued: true } : {}),
@@ -6534,6 +6548,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         ...result,
         guidance: result.guidance ? `${result.guidance} ${NO_LONG_DESCRIPTION_GUIDANCE}` : NO_LONG_DESCRIPTION_GUIDANCE,
         requiresManualReview: true,
+        longDescriptionMissing: true,
         usage: addUsage(result.usage, retryUsage),
       };
     };
