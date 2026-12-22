@@ -226,7 +226,8 @@ function glyphCount(operands: Token[]): number {
  */
 function walkContent(content: string, tokens: Token[]): WalkUnit[] {
   let ctm: Mat = IDENTITY;
-  const ctmStack: Mat[] = [];
+  // q/Q save and restore the graphics state, which holds the text state's font, size and leading as well as the CTM.
+  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number }> = [];
   let obj: TextObject | null = null;
   let tld = 0;                // text leading (TL)
   let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
@@ -247,8 +248,8 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
     const op = tk.v;
     const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
-      case 'q': ctmStack.push(ctm); break;
-      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'q': stateStack.push({ ctm, fontSize, fontName, tld }); break;
+      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld } = p); break; }
       case 'cm': if (operands.length >= 6) ctm = matMul(lastSix(), ctm); break;
       case 'BT':
         obj = { start: tk.start, end: tk.end, shows: [] };

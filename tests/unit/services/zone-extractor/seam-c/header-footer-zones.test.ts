@@ -162,6 +162,16 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
   }
   const footerZone: OrderableZone = { pageNumber: 1, zoneType: 'footer', bbox: { x: 55, y: 555, w: 100, h: 20 } };
 
+  it('reads the font a q/Q pair restores: CID text drawn after a nested simple font keeps its zone an Artifact', async () => {
+    const src = await PDFDocument.create();
+    const page = src.addPage([400, 600]);
+    page.node.setFontDictionary(PDFName.of('FC'), src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type0', BaseFont: 'Synthetic-CID', Encoding: 'Identity-H' })));
+    page.node.setFontDictionary(PDFName.of('FS'), src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica' })));
+    page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream('BT /FC 10 Tf ET q BT /FS 10 Tf ET Q BT 60 30 Td <0031> Tj ET')));
+    const doc = await PDFDocument.load(await src.save());
+    expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['cid']);
+  });
+
   it('keeps a footer as an Artifact when its font\'s /Differences give a printable code another glyph', async () => {
     // Code 65 ("A") drawn as the glyph "one": the page shows a page number its bytes don't spell.
     const doc = await footerInEncodedFont([65, 'one'], 'A');
