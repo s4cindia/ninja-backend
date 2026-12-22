@@ -107,6 +107,39 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
     expect(tagOf(doc, 1, '12')).toBe('Artifact');
   });
 
+  it('keeps a split-out page number to its own baseline: a text line just above it stays readable', async () => {
+    const above: Entry = { zoneType: 'paragraph', lines: [{ text: 'Line just above', x: 190, y: 40 }] };
+    const mixed: Entry = { zoneType: 'footer', lines: [{ text: '30', x: 190, y: 30 }, { text: 'Photo: Credit Line D', x: 60, y: 15 }] };
+    const { doc, zones } = await book([[body, above, mixed]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 1, 'Line just above')).toBe('P');
+    expect(tagOf(doc, 1, '30')).toBe('Artifact');
+    expect(tagOf(doc, 1, 'Photo: Credit Line D')).toBe('P');
+  });
+
+  it('counts running heads toward a folio run, so a chapter title used once still joins it', async () => {
+    // Literal-string text (PR 2's band lines read literal strings), one header line per page.
+    const heads = ['Shared Part  11', 'Shared Part  12', 'Shared Part  13', 'New Chapter  14'];
+    const src = await PDFDocument.create();
+    const font = src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica' }));
+    for (const t of heads) {
+      const page = src.addPage([400, 600]);
+      page.node.setFontDictionary(PDFName.of('F1'), font);
+      page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream(`BT /F1 10 Tf 50 570 Td (${t}) Tj ET BT /F1 10 Tf 50 300 Td (Body text) Tj ET`)));
+    }
+    const doc = await PDFDocument.load(await src.save());
+    const zones: OrderableZone[] = heads.flatMap((_, i) => [
+      { pageNumber: i + 1, zoneType: 'header' as const, bbox: { x: 49, y: 19, w: 120, h: 14 } },
+      { pageNumber: i + 1, zoneType: 'paragraph' as const, bbox: { x: 49, y: 289, w: 120, h: 14 } },
+    ]);
+    buildStructTreeFromZones(doc, zones);
+    heads.forEach((t, i) => {
+      const content = decodePageContent(doc, i + 1) ?? '';
+      const open = [...content.slice(0, content.indexOf(`(${t})`)).matchAll(/\/(\w+)\s*(?:<<[^>]*>>\s*)?(BDC|BMC)/g)].pop();
+      expect(open?.[1]).toBe('Artifact');
+    });
+  });
+
   it('keeps a footer with text in a two-byte (CID) font as an Artifact', async () => {
     const src = await PDFDocument.create();
     const page = src.addPage([400, 600]);

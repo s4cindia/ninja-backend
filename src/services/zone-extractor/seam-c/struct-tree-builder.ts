@@ -406,8 +406,13 @@ export interface HeaderFooterVerdict {
   lines: HeaderFooterLine[];
 }
 
-/** Font resource names (no slash) on a page whose font is a composite (Type0, two-byte CID) font. */
-function compositeFontNames(doc: PDFDocument, page: PDFPage): Set<string> {
+/**
+ * Font resource names (no slash) on a page whose font is a composite (Type0,
+ * two-byte CID) font, from the page's resources (inherited ones included).
+ * Null when the font resources can't be read, so a caller can keep its zones
+ * as they were.
+ */
+function compositeFontNames(doc: PDFDocument, page: PDFPage): Set<string> | null {
   const out = new Set<string>();
   try {
     const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
@@ -417,7 +422,9 @@ function compositeFontNames(doc: PDFDocument, page: PDFPage): Set<string> {
       const font = look(ref);
       if (font instanceof PDFDict && font.get(PDFName.of('Subtype'))?.toString() === '/Type0') out.add(name.decodeText());
     }
-  } catch { /* unreadable resources: no composite fonts known */ }
+  } catch {
+    return null;
+  }
   return out;
 }
 
@@ -474,19 +481,25 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
       const lines: HeaderFooterLine[] = [];
       let cid = false;
       for (const line of zoneTextLines(content, bands, index)) {
-        if (line.fonts.some((f) => composite.has(f))) cid = true;
+        // Unreadable font resources: treated as CID, so the zone stays an Artifact.
+        if (composite === null || line.fonts.some((f) => composite.has(f))) cid = true;
         const band = verdicts.find((v) => Math.abs(v.y - line.y) <= 2);
         const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
           : band?.kind === 'running-head' ? 'running-head'
           : isHeaderFooterStamp(line.bytes.trim()) ? 'stamp' : 'text';
         const entry: HeaderFooterLine = {
           y: line.y, kind,
-          zone: { pageNumber, zoneType: z.zoneType, bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + line.size, line.y - 0.3 * line.size) },
+          // The line's baseline only (0.3 em either side): a split-out zone wins the text it shares with other
+          // zones, so its box must not reach a neighbouring line.
+          zone: { pageNumber, zoneType: z.zoneType, bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + 0.3 * line.size, line.y - 0.3 * line.size) },
         };
         lines.push(entry);
         if (kind === 'text') {
           const text = normalizeRunningText(line.bytes);
           if ((text.match(/[a-z]/g)?.length ?? 0) >= RUNNING_HEAD_MIN_LETTERS) repeated.push({ line: entry, key: `${z.zoneType}:${text}` });
+        }
+        // Running heads count toward a folio's run too, so a chapter title used on fewer pages still joins it.
+        if (kind === 'text' || kind === 'running-head') {
           const tokens = line.bytes.trim().split(FOLIO_SEPARATOR);
           if (tokens.length >= 2) {
             for (const token of new Set([tokens[0], tokens[tokens.length - 1]])) {
