@@ -390,6 +390,17 @@ const VALUELESS_SUGGESTION_TYPES = new Set(['link-annot-placement-fix', 'link-mi
  * attempt still resets, as for other valueless types.
  */
 const VALUELESS_TABLE_DECLINE_TYPES = new Set(['table-from-layout-fix', 'table-struct-grid-fix']);
+/**
+ * Suggestion types applyApprovedSuggestions dispatches with no `value`:
+ * rule-based fixes whose writer re-derives everything from the audit issue
+ * and the current PDF. Any other type arriving without a value fails with
+ * "No value and not a structure-writer type". A type left out never applies
+ * in a batch (or in Auto Mode, where its rows stay approved and the loop can
+ * never converge), so tests/unit/services/pdf/structure-writer-types-coverage.test.ts
+ * derives the value-less, dispatchable types from this file and fails when
+ * one is missing here.
+ */
+export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix']);
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
 /**
@@ -9121,7 +9132,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // rule-based/no-value shape as every case above, but it was never added
     // to this Set -- meaning every real toc-structure-fix apply attempt has
     // been silently failing with this exact error since it shipped.
-    const STRUCTURE_WRITER_TYPES = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix']);
+    // STRUCTURE_WRITER_TYPES is module-level; see its doc comment and the
+    // coverage test that keeps it in step with the dispatch branches below.
 
     let applied = 0;
     let failed = 0;
