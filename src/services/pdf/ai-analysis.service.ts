@@ -52,7 +52,7 @@ import {
 import { fontToUnicodeService } from './font-tounicode.service';
 import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from './pdf-content-stream-io';
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
-import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType } from './image-type-classifier';
+import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
 import { SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, draftLengthProblems } from './alt-text-length-rules';
 import { recordFigureClassification, recordFigureAltDraft } from './figure-image-classification-store';
 import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from './pdf-contrast-writer.service';
@@ -1843,7 +1843,14 @@ export function extractFigureOverlaidText(
 export function extractFigureOverlaidLabels(
   doc: PDFDocument,
   pageNumber: number,
-  figureBbox: { x: number; y: number; width: number; height: number } | undefined
+  figureBbox: { x: number; y: number; width: number; height: number } | undefined,
+  /**
+   * 'overlapping' (default): any sibling whose box overlaps the figure's.
+   * 'contained': only a sibling whose whole box lies inside the figure's --
+   * a paragraph that merely passes over it (a highlight behind one of its
+   * words) is not the figure's text.
+   */
+  siblings: 'overlapping' | 'contained' = 'overlapping'
 ): string[] {
   if (!figureBbox) return [];
   const content = decodePageContent(doc, pageNumber);
@@ -1873,12 +1880,31 @@ export function extractFigureOverlaidLabels(
 
   for (const sibling of pageElements) {
     if (sibling.tag === 'Figure' || sibling.tag === 'Caption') continue;
-    if (boundingBoxOverlapFraction(figureBbox, sibling.bbox) < OVERLAP_MIN_FRACTION) continue;
+    if (siblings === 'contained' ? !boxLiesInside(sibling.bbox, figureBbox) : boundingBoxOverlapFraction(figureBbox, sibling.bbox) < OVERLAP_MIN_FRACTION) continue;
     const text = textForElement(sibling.elementId);
     if (text) parts.push(text);
   }
 
   return parts;
+}
+
+/**
+ * Whether box `inner` lies wholly inside `outer`, give or take a point. A
+ * text element's box spans only its runs' anchor points (no glyph widths),
+ * so a one-line run starting inside a figure can still count as inside it;
+ * a paragraph of several lines reaches past a small figure and does not.
+ */
+function boxLiesInside(
+  inner: { x: number; y: number; width: number; height: number },
+  outer: { x: number; y: number; width: number; height: number }
+): boolean {
+  const TOLERANCE = 1;
+  return (
+    inner.x >= outer.x - TOLERANCE &&
+    inner.y >= outer.y - TOLERANCE &&
+    inner.x + inner.width <= outer.x + outer.width + TOLERANCE &&
+    inner.y + inner.height <= outer.y + outer.height + TOLERANCE
+  );
 }
 
 // Same whole-word-only reasoning as ALT_TEXT_OVERLAP_STOPWORDS below (shared
@@ -2629,6 +2655,44 @@ export function wholeFigureRegion(
   }
   if (!(maxX > minX) || !(maxY > minY)) return null;
   return { ...issueBox, x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/** Appended to a figure's drafted short alt when a wanted long description could not be drafted. */
+export const NO_LONG_DESCRIPTION_GUIDANCE =
+  'No long description was drafted for this figure, which shows more than a short alt can carry -- write one in the Figures panel.';
+
+/** Added to the drafting prompt on the one retry for a missing long description. */
+const LONG_DESCRIPTION_REQUIRED_PROMPT =
+  'The "longDescription" is required for this figure: it shows more detail than a short alt can carry. Do not leave it empty.';
+
+/**
+ * The Figure's own printed text for wantsLongDescription: its tagged text
+ * plus tagged text lying wholly inside its box. Empty when there is
+ * no document, page or box, or the page cannot be read.
+ */
+function figureOwnText(doc: PDFDocument | undefined, issue: Pick<AuditIssue, 'pageNumber' | 'boundingBox'>): string {
+  if (!doc || !issue.pageNumber || !issue.boundingBox) return '';
+  try {
+    // Only text inside the figure's box: a paragraph that runs over a small
+    // figure (a highlight behind one of its words) is not the figure's own.
+    return extractFigureOverlaidLabels(doc, issue.pageNumber, issue.boundingBox, 'contained').join(' ').trim();
+  } catch {
+    return '';
+  }
+}
+
+type TokenUsage = { promptTokens: number; completionTokens: number };
+
+function addUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return { promptTokens: a.promptTokens + b.promptTokens, completionTokens: a.completionTokens + b.completionTokens };
+}
+
+/** A retry's usage without the classification tokens it already counts (they were spent once). */
+function subtractUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage | undefined {
+  if (!a || !b) return a;
+  return { promptTokens: Math.max(0, a.promptTokens - b.promptTokens), completionTokens: Math.max(0, a.completionTokens - b.completionTokens) };
 }
 
 /**
@@ -5676,7 +5740,7 @@ class AiAnalysisService {
     base64: string,
     mimeType: string,
     figure?: { jobId: string; imageId: string; overwrite: boolean }
-  ): Promise<{ type: string; complexity: 'simple' | 'complex'; usage?: { promptTokens: number; completionTokens: number } } | null> {
+  ): Promise<ImageClassification | null> {
     const classification = await classifyImageType(base64, mimeType);
     // Stored per figure so the alt-text audit can judge the alt's length by
     // it without an AI call of its own (figure-image-classification-store.ts).
@@ -6217,7 +6281,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
               extendedAlt: baseline.longDescription,
               guidance: overLimit
                 ? `This ${classification.type} requires a subject matter expert to write an accurate description. ${overLimit.guidance}`
-                : `This ${classification.type} requires a subject matter expert to write an accurate description. A short AI-drafted alt text has been applied as a baseline${baseline.longDescription ? '; a fuller draft description is also available for review' : ''}.`,
+                : `This ${classification.type} requires a subject matter expert to write an accurate description. A short AI-drafted alt text has been applied as a baseline${baseline.longDescription ? '; a fuller draft description is also available for review.' : `. ${NO_LONG_DESCRIPTION_GUIDANCE}`}`,
               confidence: baseline.confidence,
               rationale: baseline.rationale,
               model: 'gemini-flash',
@@ -6322,9 +6386,13 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // the short alt. Shares DIAGRAM_OR_CHART_TYPES with the manual-review
     // gate above so both paths agree on what counts as a diagram/chart.
     const isDiagramOrChart = !!classification && DIAGRAM_OR_CHART_TYPES.has(classification.type);
+    // A long description is drafted for a diagram or chart, and for any other
+    // figure that prints more than a short alt can carry (wantsLongDescription):
+    // several labels, or more text of its own than a short alt holds.
+    const wantsLong = wantsLongDescription(classification, figureOwnText(doc, issue));
     const prompt =
-      (isDiagramOrChart
-        ? 'You are an accessibility expert. Analyze this diagram or chart and determine if it is ' +
+      (wantsLong
+        ? `You are an accessibility expert. Analyze this ${isDiagramOrChart ? 'diagram or chart' : 'figure'} and determine if it is ` +
           'decorative (purely visual, no informational content) or meaningful. If meaningful, respond with:\n' +
           `"altText": short alt text (max ${SHORT_ALT_MAX_LENGTH} characters) naming what the figure is ` +
           'and its main point.\n' +
@@ -6345,11 +6413,15 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // GeminiBlockedResponseError specifically -- any other error still
     // propagates to the outer catch below, unchanged from before this fix.
     const attemptPlainAltText = async (
-      withSubjectContext: boolean
+      withSubjectContext: boolean,
+      longDescriptionRequired = false
     ): Promise<AiSuggestionResult | { blocked: true; finishReason: string }> => {
-      const effectivePrompt = prompt + (withSubjectContext ? documentSubjectContext(doc) : '');
+      const effectivePrompt =
+        prompt +
+        (longDescriptionRequired ? `\n${LONG_DESCRIPTION_REQUIRED_PROMPT}` : '') +
+        (withSubjectContext ? documentSubjectContext(doc) : '');
       try {
-        const { data, usage: responseUsage } = isDiagramOrChart
+        const { data, usage: responseUsage } = wantsLong
           ? await geminiService.analyzeImageWithSchema(
               image.base64!,
               image.mimeType,
@@ -6436,9 +6508,39 @@ markdown code fences. Your response must start with "{" and contain nothing else
       }
     };
 
+    // A long description was wanted but the draft came back without one:
+    // ask once more, saying it is required. Still none: keep the short alt
+    // (applied as usual) and put the figure on the manual-review list, so
+    // the missing long description is seen rather than silently dropped.
+    const withLongDescription = async (result: AiSuggestionResult, withSubjectContext: boolean): Promise<AiSuggestionResult> => {
+      if (!wantsLong || result.suggestionType !== 'alt-text' || result.extendedAlt) return result;
+      // A retry that fails (timeout, unparseable reply) keeps the first
+      // draft, just as a blocked or incomplete retry does: it was a valid
+      // short alt, and is still applied.
+      let retry: Awaited<ReturnType<typeof attemptPlainAltText>> | null = null;
+      try {
+        retry = await attemptPlainAltText(withSubjectContext, true);
+      } catch (retryErr) {
+        logger.warn(
+          `[AiAnalysis] analyzeAltText long-description retry failed for issue ${issue.id}, keeping the first draft: ` +
+          `${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+        );
+      }
+      const retryUsage = !retry || 'blocked' in retry ? undefined : subtractUsage(retry.usage, classification?.usage);
+      if (retry && !('blocked' in retry) && retry.suggestionType === 'alt-text' && retry.extendedAlt) {
+        return { ...retry, usage: addUsage(result.usage, retryUsage) };
+      }
+      return {
+        ...result,
+        guidance: result.guidance ? `${result.guidance} ${NO_LONG_DESCRIPTION_GUIDANCE}` : NO_LONG_DESCRIPTION_GUIDANCE,
+        requiresManualReview: true,
+        usage: addUsage(result.usage, retryUsage),
+      };
+    };
+
     try {
       const first = await attemptPlainAltText(false);
-      if (!('blocked' in first)) return first;
+      if (!('blocked' in first)) return await withLongDescription(first, false);
 
       // QC finding (2026-12-13): retry once with the document's own
       // /Title and /Subject added as context before giving up -- gated on
@@ -6450,7 +6552,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
           `with document subject context (finishReason: ${first.finishReason})`
         );
         const retry = await attemptPlainAltText(true);
-        if (!('blocked' in retry)) return retry;
+        if (!('blocked' in retry)) return await withLongDescription(retry, true);
       }
 
       // A durable, non-retryable block (content flagged by Gemini's safety
@@ -7390,21 +7492,27 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * No-ops entirely (returns the first attempt as-is) when `targetLanguage`
    * is unset (the overwhelming common English-document case -- no extra
    * detection call), when the first attempt drafted nothing to validate, or
-   * when it's `requiresManualReview` -- that's the separate, out-of-scope
-   * standalone Alt-Text Generator's own English-only draft (a human reviews
-   * and edits it in Acrobat Pro regardless, so rejecting it here would only
-   * hide an otherwise-useful starting point, not improve anything).
+   * when it's `requiresManualReview` and not applied automatically -- that's
+   * the separate, out-of-scope standalone Alt-Text Generator's own
+   * English-only draft (a human reviews and edits it in Acrobat Pro
+   * regardless, so rejecting it here would only hide an otherwise-useful
+   * starting point, not improve anything). A result flagged for review but
+   * still applied is checked like any other.
    */
   private async generateWithLanguageEnforcement(
     targetLanguage: string | undefined,
     generate: (forceStrong: boolean) => Promise<AiSuggestionResult | null>
   ): Promise<AiSuggestionResult | null> {
+    // A manual-review result is exempt only when it will not be applied
+    // automatically: one flagged for review but still applied (a short alt
+    // whose long description came back missing) is checked like any other.
+    const exempt = (r: AiSuggestionResult): boolean => r.requiresManualReview === true && r.applyMode !== 'apply-to-pdf';
     const first = await generate(false);
-    if (!targetLanguage || !first?.value || first.requiresManualReview) return first;
+    if (!targetLanguage || !first?.value || exempt(first)) return first;
     if (await this.isInTargetLanguage(first.value, targetLanguage)) return first;
 
     const retried = await generate(true);
-    if (!retried?.value || retried.requiresManualReview) return retried;
+    if (!retried?.value || exempt(retried)) return retried;
     if (await this.isInTargetLanguage(retried.value, targetLanguage)) return retried;
 
     return {

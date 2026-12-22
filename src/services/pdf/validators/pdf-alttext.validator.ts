@@ -1008,7 +1008,11 @@ Respond with ONLY the alt text, no additional explanation.`;
    * descriptions; otherwise the short-alt limit.
    */
   private maxAltLengthFor(image: ImageInfo, altText: string, context: FigureAltContext): number {
-    const storedType = context.typeByImageId.get(image.id);
+    // Stored under the image's id when it was drafted as this image, or
+    // under its Figure's id when the Figure was drafted (figureElementId).
+    const storedType =
+      context.typeByImageId.get(image.id) ??
+      (image.figureElementId ? context.typeByImageId.get(image.figureElementId) : undefined);
     return maxAltLength({
       complexFigure: !!image.multiPanelGroup || (!!storedType && DIAGRAM_OR_CHART_TYPES.has(storedType)),
       isLongDescription: context.longDescriptions.has(altText.trim()),

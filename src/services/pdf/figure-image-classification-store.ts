@@ -111,6 +111,25 @@ export async function loadFigureAltDrafts(jobId: string): Promise<FigureAltDraft
   return rows.map((r) => ({ imageId: r.imageId, shortAlt: r.draftShortAlt, longDescription: r.draftLongDescription }));
 }
 
+/** One figure's stored image-type classification. */
+export interface FigureClassificationRecord {
+  imageId: string;
+  type: string;
+  complexity: string;
+}
+
+/**
+ * Every figure's stored classification for the job, by element id, so a run's
+ * classifications can be read back (the Figures panel API). Empty on any failure.
+ */
+export async function loadFigureClassifications(jobId: string): Promise<FigureClassificationRecord[]> {
+  return readOrEmpty(jobId, 'classifications', () =>
+    prisma.figureImageClassification.findMany({
+      where: { jobId },
+      select: { imageId: true, type: true, complexity: true },
+    }));
+}
+
 /** The job's stored classifications and long descriptions. Empty on any failure. */
 export async function loadFigureAltContext(jobId: string): Promise<FigureAltContext> {
   const [classifications, edits, drafts] = await Promise.all([

@@ -6,6 +6,7 @@ import { pdfParserService, ParsedPDF } from './pdf-parser.service';
 import { pdfModifierService } from './pdf-modifier.service';
 import { decodePageContent } from './pdf-content-stream-io';
 import { findMultiPanelFigureClusters } from './multi-panel-figure-grouping';
+import { figureElementId, firstFigureMcid } from './figure-element-id';
 
 /**
  * A resolved PDF /ColorSpace, reduced to exactly the shapes confirmed
@@ -481,6 +482,14 @@ export interface ImageInfo {
    * unambiguous case.
    */
   writeTargetUnresolved?: boolean;
+  /**
+   * The "figure_p{page}_mc{mcid}" id of the Figure this image resolved to
+   * (figure-element-id.ts), when that Figure has an MCID of its own in /K:
+   * the id the Figure's own issues, classification and drafts are stored
+   * under when it was drafted as a Figure rather than as this image.
+   * Undefined when no Figure was resolved.
+   */
+  figureElementId?: string;
 }
 
 export interface PageImages {
@@ -835,6 +844,11 @@ class ImageExtractorService {
                     // timers regardless of how expensive any single image's
                     // decode turns out to be.
                     await new Promise<void>(resolve => setImmediate(resolve));
+
+                    if (imageInfo && figureDict) {
+                      const first = firstFigureMcid(parsedPdf.pdfLibDoc, figureDict);
+                      if (first) imageInfo.figureElementId = figureElementId(pageNumber, first.mcid);
+                    }
 
                     if (imageInfo &&
                         imageInfo.dimensions.width >= options.minWidth &&
