@@ -16,7 +16,7 @@ import type { RegressionDetailsJson } from './regression-details';
 export interface LogCycleEventInput {
   jobId: string;
   cycleNumber: number;
-  action: 'apply_fixes' | 'reaudit' | 'ai_analysis' | 'auto_loop_summary' | 'force_stopped' | 'orphan_reconciled' | 'extra_round_new_figures';
+  action: 'apply_fixes' | 'reaudit' | 'ai_analysis' | 'auto_loop_summary' | 'force_stopped' | 'orphan_reconciled' | 'extra_round_new_figures' | 'figures_left_without_alt';
   source: 'apply_all' | 'reaudit_pdf_upload' | 'reaudit_current_file' | 'analyze_job' | 'auto_loop' | 'shutdown' | 'watchdog';
   status: 'completed' | 'failed';
   appliedCount?: number;

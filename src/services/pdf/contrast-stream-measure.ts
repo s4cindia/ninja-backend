@@ -19,6 +19,7 @@
 import type { TextRunMatch } from './contrast-content-stream';
 import { findRunsInItemBoxes, textRenderModesInRange, textShowOpStarts } from './contrast-content-stream';
 import { glyphCoreBox, solidBackgroundFromOperatorList, textShowFillColors, textShowOpIndices, type PageOperatorList } from './contrast-solid-background';
+import { findMarkedBackplateBoxes } from './contrast-backplate-marker';
 
 /** A text item's position in PDF user space: left edge, baseline, advance width, font size. */
 export interface StreamItemBox { x: number; baselineY: number; width: number; height: number }
@@ -72,7 +73,9 @@ function runBoxes(runs: TextRunMatch[], item: StreamItemBox): Array<{ x: number;
  * runs that can be measured by page colours, or null when none can. `content`
  * is the page's own content stream and `ops` its pdfjs operator list; the two
  * must be of the same page version. Returns all nulls when the stream's text
- * shows and pdfjs's do not line up one for one.
+ * shows and pdfjs's do not line up one for one. A backplate the contrast
+ * writer drew for one run is not the background of the runs around it
+ * (contrast-backplate-marker.ts).
  */
 export function measureItemsByStream(
   content: string,
@@ -84,6 +87,7 @@ export function measureItemsByStream(
   const colors = textShowFillColors(ops);
   if (shows.length === 0 || colors.length !== shows.length) return none;
   const showOps = textShowOpIndices(ops);
+  const plates = findMarkedBackplateBoxes(content);
   const modes = textRenderModesInRange(content, 0, content.length);
   if (modes.length !== shows.length) return none;
 
@@ -112,7 +116,7 @@ export function measureItemsByStream(
       const core = glyphCoreBox({ x: boxes[r].x, y: -it.baselineY, width: boxes[r].width, height: it.height, pageHeight: 0 });
       // Scoped to this run's own shows: transparency elsewhere on the page
       // does not matter, and paint over the text gives no measurement.
-      const bg = solidBackgroundFromOperatorList(ops, core, { first: showOps[idx[0]], last: showOps[idx[idx.length - 1]] });
+      const bg = solidBackgroundFromOperatorList(ops, core, { first: showOps[idx[0]], last: showOps[idx[idx.length - 1]] }, plates);
       if (!bg) return;
       measuredRuns++;
       leftmostMeasured = Math.min(leftmostMeasured, boxes[r].x);
