@@ -9,6 +9,7 @@ import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
 import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
+import { bandLineVerdicts } from '../../pdf/artifact-pagination';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
 //
@@ -43,6 +44,13 @@ export interface BuildResult {
   runningHeadZones: number;
   /** Text zones in a page band holding only a page number, tagged as Artifacts. */
   pageNumberZones?: number;
+  /**
+   * The detector's header/footer zones by outcome (headerFooterZoneVerdicts):
+   * kept as Artifacts (all pagination, or no text), made paragraphs (no
+   * pagination), split (a paragraph plus a zone per pagination line), and kept
+   * as Artifacts because their text is in a two-byte (CID) font.
+   */
+  headerFooterZones?: { artifact: number; paragraph: number; mixed: number; cidKept: number };
   /** Extra zones made by splitting text zones at a column gutter (splitZonesAtTextGutters). */
   zonesSplitAtGutters?: number;
   /** Figure zones holding body-text prose and no image, tagged P instead. */
@@ -366,6 +374,154 @@ function pageNumberValue(text: string): number {
     n += cur < next ? -cur : cur;
   }
   return n;
+}
+
+/** A line of a header/footer zone, and what makes it furniture (a page number alone; a band line PR 2's rule finds on other pages; a production slug), or not. */
+export interface HeaderFooterLine { y: number; kind: 'page-number' | 'folio-head' | 'running-head' | 'stamp' | 'text'; zone: OrderableZone }
+
+/**
+ * A production slug in a header or footer (a job/author/file-code line the
+ * layout software leaves in the margin, often hidden): four or more
+ * slash-separated parts, each one or two words of letters, digits, dots,
+ * hyphens or underscores. Wider than looksLikeProductionStamp (which allows no
+ * spaces or underscores), and used only on header/footer lines, where such a
+ * slug would otherwise be read as text. A URL or web path (a part starting
+ * with a dot, or a part with a domain-like "letters.letters") is never one: a
+ * reference list running into the footer wraps URLs onto lines of their own.
+ */
+const HEADER_FOOTER_STAMP = /^[\w.-]+(?: [\w.-]+)?(?:\/[\w.-]+(?: [\w.-]+)?){3,}$/;
+const WEB_PATH = /(?:^|\/)\.|[A-Za-z]{2,}\.[A-Za-z]{2,}/;
+const isHeaderFooterStamp = (text: string): boolean => HEADER_FOOTER_STAMP.test(text) && !WEB_PATH.test(text);
+/** Separators between a running head's words and its folio: spaces, and the control bytes some layouts set there. */
+const FOLIO_SEPARATOR = /[\s\x1e\x1f]+/;
+/** Pages a header/footer line's leading or trailing number must run in step with the page index on, in one band, to be a folio. */
+const FOLIO_MIN_PAGES = 3;
+/** PR 2's running-head rule (artifact-pagination.ts), on the zones' own lines: the same text, digits ignored, on this many other pages. */
+const RUNNING_HEAD_OTHER_PAGES = 2;
+const RUNNING_HEAD_MIN_LETTERS = 2;
+
+/** A detector header/footer zone's verdict: kept an Artifact, made a paragraph, or split; `lines` holds its text lines. */
+export interface HeaderFooterVerdict {
+  outcome: 'artifact' | 'paragraph' | 'mixed' | 'cid';
+  lines: HeaderFooterLine[];
+}
+
+/** Font resource names (no slash) on a page whose font is a composite (Type0, two-byte CID) font. */
+function compositeFontNames(doc: PDFDocument, page: PDFPage): Set<string> {
+  const out = new Set<string>();
+  try {
+    const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+    const fonts = look(page.node.Resources()?.get(PDFName.of('Font')));
+    if (!(fonts instanceof PDFDict)) return out;
+    for (const [name, ref] of fonts.entries()) {
+      const font = look(ref);
+      if (font instanceof PDFDict && font.get(PDFName.of('Subtype'))?.toString() === '/Type0') out.add(name.decodeText());
+    }
+  } catch { /* unreadable resources: no composite fonts known */ }
+  return out;
+}
+
+/**
+ * The detector's header and footer zones, judged by their text. Each becomes
+ * an Artifact only when its text is pagination, line by line (zoneTextLines,
+ * the shows tagging would put in the zone):
+ * - a page number alone (PAGE_NUMBER_TEXT), anywhere in the zone, even a
+ *   little outside the band;
+ * - a line in the top or bottom band that PR 2's rule finds in the same band
+ *   on other pages (artifact-pagination.ts bandLineVerdicts): a running head;
+ * - a line that starts or ends with a number set apart from its words, when
+ *   that number runs in step with the page index (value minus page index the
+ *   same) on FOLIO_MIN_PAGES pages in the band: a running head carrying its
+ *   folio, whose words change by section;
+ * - a production slug (HEADER_FOOTER_STAMP), which is never reader content.
+ * A zone of pagination lines only, or with no text, stays an Artifact. One
+ * with none becomes a paragraph (a photo credit, a footnote set in the
+ * footer). One with both becomes a paragraph and each pagination line gets a
+ * zone of its own (in the result, with `splitPagination`), which wins its text
+ * in content tagging (content-stream.ts regionFor). A zone with text in a
+ * two-byte (CID) font stays an Artifact: its page numbers can't be read from
+ * the bytes.
+ */
+export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly OrderableZone[]): Map<OrderableZone, HeaderFooterVerdict> {
+  const out = new Map<OrderableZone, HeaderFooterVerdict>();
+  const pages = doc.getPages();
+  const byPage = new Map<number, OrderableZone[]>();
+  for (const z of zones) {
+    const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
+  }
+  // A line that starts or ends with a number set apart from its words (a running head with its folio) is
+  // pagination when that number runs in step with the page index on FOLIO_MIN_PAGES pages in its band.
+  const folioCandidates: Array<{ line: HeaderFooterLine; key: string }> = [];
+  const folioKey = (region: string, token: string, pageNumber: number): string =>
+    `${region}:${/\d/.test(token) ? 'a' : 'r'}:${pageNumberValue(token) - pageNumber}`;
+  const cidZones = new Set<OrderableZone>();
+  // The same rule on the zones' own lines, which Seam-C reads whether the text is a literal or a hex string
+  // (PR 2's band lines decode literal strings only).
+  const repeated: Array<{ line: HeaderFooterLine; key: string }> = [];
+  for (const [pageNumber, pageZones] of byPage) {
+    const page = pages[pageNumber - 1];
+    if (!page || !pageZones.some((z) => z.zoneType === 'header' || z.zoneType === 'footer')) continue;
+    const content = pageContent(doc, page.node);
+    if (content === null) continue;
+    const bands: ZoneBand[] = pageZones.map((z, index) => {
+      const m = canonicalToTag(z.zoneType);
+      return { zoneIndex: index, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact };
+    });
+    const verdicts = bandLineVerdicts(doc, pageNumber, content);
+    const composite = compositeFontNames(doc, page);
+    pageZones.forEach((z, index) => {
+      if (z.zoneType !== 'header' && z.zoneType !== 'footer') return;
+      const lines: HeaderFooterLine[] = [];
+      let cid = false;
+      for (const line of zoneTextLines(content, bands, index)) {
+        if (line.fonts.some((f) => composite.has(f))) cid = true;
+        const band = verdicts.find((v) => Math.abs(v.y - line.y) <= 2);
+        const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
+          : band?.kind === 'running-head' ? 'running-head'
+          : isHeaderFooterStamp(line.bytes.trim()) ? 'stamp' : 'text';
+        const entry: HeaderFooterLine = {
+          y: line.y, kind,
+          zone: { pageNumber, zoneType: z.zoneType, bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + line.size, line.y - 0.3 * line.size) },
+        };
+        lines.push(entry);
+        if (kind === 'text') {
+          const text = normalizeRunningText(line.bytes);
+          if ((text.match(/[a-z]/g)?.length ?? 0) >= RUNNING_HEAD_MIN_LETTERS) repeated.push({ line: entry, key: `${z.zoneType}:${text}` });
+          const tokens = line.bytes.trim().split(FOLIO_SEPARATOR);
+          if (tokens.length >= 2) {
+            for (const token of new Set([tokens[0], tokens[tokens.length - 1]])) {
+              if (PAGE_NUMBER_TEXT.test(token)) folioCandidates.push({ line: entry, key: folioKey(z.zoneType, token, pageNumber) });
+            }
+          }
+        } else if (kind === 'page-number') {
+          folioCandidates.push({ line: entry, key: folioKey(z.zoneType, line.bytes.trim(), pageNumber) });
+        }
+      }
+      if (cid) cidZones.add(z);
+      out.set(z, { outcome: 'artifact', lines });
+    });
+  }
+  const repeatPages = new Map<string, Set<number>>();
+  for (const r of repeated) {
+    const s = repeatPages.get(r.key); if (s) s.add(r.line.zone.pageNumber); else repeatPages.set(r.key, new Set([r.line.zone.pageNumber]));
+  }
+  for (const r of repeated) {
+    if ((repeatPages.get(r.key)?.size ?? 0) - 1 >= RUNNING_HEAD_OTHER_PAGES) r.line.kind = 'running-head';
+  }
+  const folioPages = new Map<string, Set<number>>();
+  for (const c of folioCandidates) {
+    const s = folioPages.get(c.key); if (s) s.add(c.line.zone.pageNumber); else folioPages.set(c.key, new Set([c.line.zone.pageNumber]));
+  }
+  for (const c of folioCandidates) {
+    if (c.line.kind === 'text' && (folioPages.get(c.key)?.size ?? 0) >= FOLIO_MIN_PAGES) c.line.kind = 'folio-head';
+  }
+  for (const [z, verdict] of out) {
+    const { lines } = verdict;
+    const pagination = lines.filter((l) => l.kind !== 'text').length;
+    verdict.outcome = lines.length === 0 || pagination === lines.length ? 'artifact'
+      : cidZones.has(z) ? 'cid' : pagination === 0 ? 'paragraph' : 'mixed';
+  }
+  return out;
 }
 
 /**
@@ -779,10 +935,20 @@ export function buildStructTreeFromZones(
   const pageNumbers = pageNumberZones(doc, detectedZones.filter((z) => !runningHeads.has(z)));
   const detectedSet = new Set(detectedZones);
   const figurePageNumbers = [...pageNumbers].filter(([z]) => !detectedSet.has(z)).map(([z, region]) => ({ ...z, zoneType: region }));
+  // The detector's header/footer zones stay Artifacts only when their text is pagination.
+  const headerFooter = headerFooterZoneVerdicts(doc, detectedZones);
+  const headerFooterCounts = { artifact: 0, paragraph: 0, mixed: 0, cidKept: 0 };
+  const splitPaginationZones: OrderableZone[] = [];
+  for (const v of headerFooter.values()) {
+    headerFooterCounts[v.outcome === 'cid' ? 'cidKept' : v.outcome]++;
+    if (v.outcome === 'mixed') for (const l of v.lines) if (l.kind !== 'text') splitPaginationZones.push({ ...l.zone, splitPagination: true } as OrderableZone);
+  }
   const relabelled = [...detectedZones.map((z) => {
     const region = runningHeads.get(z) ?? pageNumbers.get(z);
-    return region ? { ...z, zoneType: region } : z;
-  }), ...figurePageNumbers];
+    if (region) return { ...z, zoneType: region };
+    const outcome = headerFooter.get(z)?.outcome;
+    return outcome === 'paragraph' || outcome === 'mixed' ? { ...z, zoneType: 'paragraph' as const } : z;
+  }), ...figurePageNumbers, ...splitPaginationZones];
   // A figure box over body prose that crosses a column gutter is a paragraph, so it splits too.
   const bodySize = documentBodySize(doc);
   const proseAcross = proseFiguresAcrossGutters(doc, relabelled, pageText, bodySize);
@@ -850,6 +1016,7 @@ export function buildStructTreeFromZones(
         tag: m.tag,
         isArtifact: m.isArtifact,
         yieldsToText: (z as { yieldsToText?: boolean }).yieldsToText === true,
+        splitPagination: (z as { splitPagination?: boolean }).splitPagination === true,
       };
     });
 
@@ -1129,5 +1296,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds, headerFooterZones: headerFooterCounts };
 }

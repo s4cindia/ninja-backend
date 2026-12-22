@@ -25,7 +25,7 @@ const LINE_Y_TOLERANCE_PT = 2;
 const RUNNING_HEAD_MIN_LETTERS = 2;
 
 type Region = 'header' | 'footer';
-interface BandLine { region: Region; text: string; starts: number[] }
+interface BandLine { region: Region; text: string; starts: number[]; y: number }
 
 const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase().replace(/\d+/g, '#');
 
@@ -45,7 +45,7 @@ function bandLines(doc: PDFDocument, pageNumber: number, content: string): BandL
   const out: BandLine[] = [];
   for (const line of lines) {
     const region: Region | null = line.y >= headerFloor ? 'header' : line.y <= footerCeiling ? 'footer' : null;
-    if (region) out.push({ region, text: line.runs.map((r) => r.text).join(''), starts: line.runs.map((r) => r.start) });
+    if (region) out.push({ region, text: line.runs.map((r) => r.text).join(''), starts: line.runs.map((r) => r.start), y: line.y });
   }
   return out;
 }
@@ -79,20 +79,41 @@ function bandTextPages(doc: PDFDocument): Map<string, Set<number>> {
  */
 export function paginationShowStarts(doc: PDFDocument, pageNumber: number, content: string): ReadonlySet<number> {
   const out = new Set<number>();
+  for (const line of bandLineVerdicts(doc, pageNumber, content)) {
+    if (line.kind !== 'text') for (const s of line.starts) out.add(s);
+  }
+  return out;
+}
+
+/** A band line and what makes it pagination: a page number alone, a running head (its text in the same band on other pages), or neither. */
+export interface BandLineVerdict {
+  region: Region;
+  /** Device-space baseline y (bottom-left origin). */
+  y: number;
+  kind: 'page-number' | 'running-head' | 'text';
+  /** extractArtifactTextRuns' `start` of each show on the line. */
+  starts: number[];
+}
+
+/**
+ * Each line in the page's top or bottom band with its verdict, by the rule
+ * above: a page number alone, or text (digits ignored, RUNNING_HEAD_MIN_LETTERS
+ * letters or more) that sits in the same band on RUNNING_HEAD_OTHER_PAGES or
+ * more other pages. Seam-C's header/footer zones are judged by these lines.
+ */
+export function bandLineVerdicts(doc: PDFDocument, pageNumber: number, content: string): BandLineVerdict[] {
   const lines = bandLines(doc, pageNumber, content);
-  if (lines.length === 0) return out;
   let recurrence: Map<string, Set<number>> | null = null;
-  for (const line of lines) {
-    let pagination = PAGE_NUMBER_TEXT.test(line.text);
-    if (!pagination) {
+  return lines.map((line) => {
+    let kind: BandLineVerdict['kind'] = PAGE_NUMBER_TEXT.test(line.text) ? 'page-number' : 'text';
+    if (kind === 'text') {
       const text = normalize(line.text);
       if ((text.match(/[a-z]/g)?.length ?? 0) >= RUNNING_HEAD_MIN_LETTERS) {
         recurrence ??= bandTextPages(doc);
         const others = [...(recurrence.get(`${line.region}:${text}`) ?? [])].filter((p) => p !== pageNumber);
-        pagination = others.length >= RUNNING_HEAD_OTHER_PAGES;
+        if (others.length >= RUNNING_HEAD_OTHER_PAGES) kind = 'running-head';
       }
     }
-    if (pagination) for (const s of line.starts) out.add(s);
-  }
-  return out;
+    return { region: line.region, y: line.y, kind, starts: line.starts };
+  });
 }

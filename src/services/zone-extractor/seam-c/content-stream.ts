@@ -29,6 +29,8 @@ export interface ZoneBand {
   isArtifact?: boolean;
   /** A text zone made from a detector figure box (struct-tree-builder): text in it and in another text zone goes to the other zone, as it did while this was a figure. */
   yieldsToText?: boolean;
+  /** A pagination line split out of a mixed header/footer zone (struct-tree-builder): it wins the text it shares with any other band. */
+  splitPagination?: boolean;
 }
 
 export interface McidAssignment {
@@ -350,6 +352,10 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   // box, so text in a paragraph the figure box reaches over stays a paragraph.
   // A band that yields to text (a figure box made a paragraph) comes after
   // the other text bands and before figures.
+  // A pagination line split out of a mixed header/footer zone comes first.
+  for (const b of bands) {
+    if (b.splitPagination && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+  }
   let containing: ZoneBand | null = null;
   let yielding: ZoneBand | null = null;
   for (const b of bands) {
@@ -442,7 +448,7 @@ export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneT
 }
 
 /** One line of a zone's text: device-space left x, rough right x, baseline y, font size, and its shows' bytes. */
-export interface ZoneTextLine { bytes: string; x: number; endX: number; y: number; size: number }
+export interface ZoneTextLine { bytes: string; x: number; endX: number; y: number; size: number; /** Font resource names (no slash) of the line's shows. */ fonts: string[] }
 
 /**
  * The lines of one zone's text on this page, built from the shows tagging
@@ -465,9 +471,10 @@ export function zoneTextLines(content: string, bands: ZoneBand[], zoneIndex: num
         cur.bytes += s.raw;
         cur.endX = Math.max(cur.endX, s.endX);
         cur.size = Math.max(cur.size, s.size);
+        if (!cur.fonts.includes(s.font)) cur.fonts.push(s.font);
         return;
       }
-      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size };
+      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size, fonts: [s.font] };
       lines.push(cur);
     });
   }

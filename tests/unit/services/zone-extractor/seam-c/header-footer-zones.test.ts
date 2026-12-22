@@ -1,0 +1,151 @@
+import { describe, it, expect } from 'vitest';
+import { PDFDocument, StandardFonts, PDFName } from 'pdf-lib';
+import { buildStructTreeFromZones, headerFooterZoneVerdicts } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { tagContentStream, type ZoneBand } from '../../../../../src/services/zone-extractor/seam-c/content-stream';
+import { decodePageContent } from '../../../../../src/services/pdf/pdf-content-stream-io';
+import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
+import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
+
+// Pages 400 x 600: header band y >= 528, footer band y <= 60 (device space).
+type Line = { text: string; x: number; y: number; size?: number };
+type Entry = { zoneType: CanonicalZoneType; lines: Line[] };
+
+async function book(pages: Entry[][]): Promise<{ doc: PDFDocument; zones: OrderableZone[] }> {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const zones: OrderableZone[] = [];
+  pages.forEach((entries, i) => {
+    const page = doc.addPage([400, 600]);
+    for (const e of entries) {
+      let x0 = Infinity, x1 = -Infinity, top = -Infinity, bottom = Infinity;
+      for (const l of e.lines) {
+        const size = l.size ?? 10;
+        page.drawText(l.text, { x: l.x, y: l.y, size, font });
+        x0 = Math.min(x0, l.x); x1 = Math.max(x1, l.x + font.widthOfTextAtSize(l.text, size));
+        top = Math.max(top, l.y + size); bottom = Math.min(bottom, l.y - 3);
+      }
+      zones.push({ pageNumber: i + 1, zoneType: e.zoneType, bbox: { x: x0 - 1, y: 600 - top - 1, w: x1 - x0 + 2, h: top - bottom + 2 } });
+    }
+  });
+  return { doc: await PDFDocument.load(await doc.save()), zones };
+}
+
+const body: Entry = { zoneType: 'paragraph', lines: [{ text: 'Body text of the page.', x: 50, y: 300 }] };
+const pageNumberFooter = (n: number): Entry => ({ zoneType: 'footer', lines: [{ text: String(n), x: 190, y: 30 }] });
+
+/** The tag of the marked-content sequence a page's show of `text` sits in. */
+function tagOf(doc: PDFDocument, pageNumber: number, text: string): string | null {
+  const content = decodePageContent(doc, pageNumber) ?? '';
+  // pdf-lib writes standard-font text as a hex string.
+  const hex = [...text].map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join('');
+  const at = content.indexOf(`<${hex}>`);
+  if (at < 0) return null;
+  const before = content.slice(0, at);
+  const open = [...before.matchAll(/\/(\w+)\s*(?:<<[^>]*>>\s*)?(BDC|BMC)/g)].pop();
+  return open ? open[1] : null;
+}
+
+describe('header/footer zones become Artifacts only when they hold pagination', () => {
+  it('keeps a page-number footer as an Artifact', async () => {
+    const { doc, zones } = await book([[body, pageNumberFooter(7)]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 1, '7')).toBe('Artifact');
+  });
+
+  it('makes a footer with no pagination (a credit line) a paragraph', async () => {
+    const credit: Entry = { zoneType: 'footer', lines: [{ text: 'Photo: Credit Line A', x: 60, y: 30 }] };
+    const { doc, zones } = await book([[body, credit]]);
+    expect([...headerFooterZoneVerdicts(doc, zones).values()].map((v) => v.outcome)).toEqual(['paragraph']);
+    const result = buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 1, 'Photo: Credit Line A')).toBe('P');
+    expect(result.headerFooterZones).toEqual({ artifact: 0, paragraph: 1, mixed: 0, cidKept: 0 });
+  });
+
+  it('keeps a running head repeated on other pages as an Artifact', async () => {
+    const head: Entry = { zoneType: 'header', lines: [{ text: 'Shared Running Head', x: 50, y: 570 }] };
+    const { doc, zones } = await book([[head, body], [head, body], [head, body]]);
+    buildStructTreeFromZones(doc, zones);
+    for (const p of [1, 2, 3]) expect(tagOf(doc, p, 'Shared Running Head')).toBe('Artifact');
+  });
+
+  it('keeps a running head whose words change but whose folio runs with the page index as an Artifact', async () => {
+    const titles = ['Alpha Part', 'Beta Part', 'Gamma Part'];
+    const { doc, zones } = await book(titles.map((t, i) => [{ zoneType: 'header' as const, lines: [{ text: `${t}  ${i + 11}`, x: 50, y: 570 }] }, body]));
+    buildStructTreeFromZones(doc, zones);
+    titles.forEach((t, i) => expect(tagOf(doc, i + 1, `${t}  ${i + 11}`)).toBe('Artifact'));
+  });
+
+  it('does not take a header line ending in a number as a folio when the number does not run with the page index', async () => {
+    const lines = ['Alpha notes 4', 'Beta notes 9', 'Gamma notes 2'];
+    const { doc, zones } = await book(lines.map((t) => [{ zoneType: 'header' as const, lines: [{ text: t, x: 50, y: 570 }] }, body]));
+    buildStructTreeFromZones(doc, zones);
+    lines.forEach((t, i) => expect(tagOf(doc, i + 1, t)).toBe('P'));
+  });
+
+  it('takes a header line repeated on other pages, digits ignored, as a running head', async () => {
+    const lines = ['Table 4', 'Table 9', 'Table 2'];
+    const { doc, zones } = await book(lines.map((t) => [{ zoneType: 'header' as const, lines: [{ text: t, x: 50, y: 570 }] }, body]));
+    buildStructTreeFromZones(doc, zones);
+    lines.forEach((t, i) => expect(tagOf(doc, i + 1, t)).toBe('Artifact'));
+  });
+
+  it('keeps a production slug in the footer as an Artifact, but reads a URL line there', async () => {
+    const slug: Entry = { zoneType: 'footer', lines: [{ text: 'X1/Name/F AB.01/1234/pulled/R1', x: 60, y: 30 }] };
+    const url: Entry = { zoneType: 'footer', lines: [{ text: 'site.example.org/a/b/file.pdf', x: 60, y: 15 }] };
+    const { doc, zones } = await book([[body, slug, url]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 1, 'X1/Name/F AB.01/1234/pulled/R1')).toBe('Artifact');
+    expect(tagOf(doc, 1, 'site.example.org/a/b/file.pdf')).toBe('P');
+  });
+
+  it('splits a mixed footer: the credit is read and the page number stays an Artifact', async () => {
+    const mixed: Entry = { zoneType: 'footer', lines: [{ text: 'Photo: Credit Line B', x: 60, y: 40 }, { text: '12', x: 190, y: 20 }] };
+    const { doc, zones } = await book([[body, mixed]]);
+    const result = buildStructTreeFromZones(doc, zones);
+    expect(result.headerFooterZones?.mixed).toBe(1);
+    expect(tagOf(doc, 1, 'Photo: Credit Line B')).toBe('P');
+    expect(tagOf(doc, 1, '12')).toBe('Artifact');
+  });
+
+  it('keeps a footer with text in a two-byte (CID) font as an Artifact', async () => {
+    const src = await PDFDocument.create();
+    const page = src.addPage([400, 600]);
+    const cidFont = src.context.obj({ Type: 'Font', Subtype: 'Type0', BaseFont: 'Synthetic-CID', Encoding: 'Identity-H' });
+    page.node.setFontDictionary(PDFName.of('FC'), src.context.register(cidFont));
+    page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream('BT /FC 10 Tf 60 30 Td <00410042> Tj ET')));
+    const doc = await PDFDocument.load(await src.save());
+    const zone: OrderableZone = { pageNumber: 1, zoneType: 'footer', bbox: { x: 55, y: 555, w: 100, h: 20 } };
+    expect([...headerFooterZoneVerdicts(doc, [zone]).values()].map((v) => v.outcome)).toEqual(['cid']);
+  });
+});
+
+describe('split pagination priority', () => {
+  // One show at (100, 100) inside every band below.
+  const content = 'BT /F1 10 Tf 100 100 Td (Shared) Tj ET';
+  const band = (zoneIndex: number, tag: string, extra: Partial<ZoneBand> = {}): ZoneBand => ({ zoneIndex, tag, yTop: 120, yBottom: 90, xLeft: 80, xRight: 200, ...extra });
+  const winner = (bands: ZoneBand[]): number | undefined => tagContentStream(content, bands).assignments[0]?.zoneIndex;
+
+  it('gives the shared text to a pagination zone split out of a mixed zone', () => {
+    const r = tagContentStream(content, [band(0, 'P'), band(1, 'Artifact', { isArtifact: true, splitPagination: true })]);
+    expect(r.assignments).toHaveLength(0);
+    expect(r.content).toContain('/Artifact BMC');
+  });
+
+  it('leaves every other overlap as before: the first text zone wins, an Artifact zone without the flag does not', () => {
+    expect(winner([band(0, 'P'), band(1, 'Artifact', { isArtifact: true })])).toBe(0);
+    expect(winner([band(0, 'Figure'), band(1, 'P')])).toBe(1);
+    expect(winner([band(0, 'P', { yieldsToText: true }), band(1, 'P')])).toBe(1);
+    expect(winner([band(0, 'Figure'), band(1, 'P', { yieldsToText: true })])).toBe(1);
+  });
+
+  it('changes nothing on the page but the split zone: body and figure text are tagged as without the mixed footer', async () => {
+    const figure: Entry = { zoneType: 'figure', lines: [{ text: 'Label in figure', x: 60, y: 200 }] };
+    const over: Entry = { zoneType: 'paragraph', lines: [{ text: 'Label in figure', x: 60, y: 200 }] };
+    const mixed: Entry = { zoneType: 'footer', lines: [{ text: 'Photo: Credit Line C', x: 60, y: 40 }, { text: '3', x: 190, y: 20 }] };
+    const withFooter = await book([[body, figure, over, mixed]]);
+    const without = await book([[body, figure, over]]);
+    buildStructTreeFromZones(withFooter.doc, withFooter.zones);
+    buildStructTreeFromZones(without.doc, without.zones.filter((z) => z.zoneType !== 'footer'));
+    for (const text of ['Body text of the page.', 'Label in figure']) expect(tagOf(withFooter.doc, 1, text)).toBe(tagOf(without.doc, 1, text));
+  });
+});
