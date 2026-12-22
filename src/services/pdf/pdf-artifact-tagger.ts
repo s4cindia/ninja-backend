@@ -772,8 +772,13 @@ export interface ArtifactTextSegment {
  * glossary-table pages: draw a grid-line separator, print one term +
  * definition pair, draw the next separator, repeat -- each term/definition
  * pair comes back as its own segment, 1 to a few dozen per page.
+ *
+ * `pagination` (artifact-pagination.ts's paginationShowStarts: the start
+ * offsets of the page's page-number and running-head shows) is never real
+ * text: such a show is left inside the Artifact and ends the segment before
+ * it, as a path-paint op does.
  */
-export function findRealTextSegmentsInSpan(content: string, span: OversizedArtifactSpan): ArtifactTextSegment[] {
+export function findRealTextSegmentsInSpan(content: string, span: OversizedArtifactSpan, pagination?: ReadonlySet<number>): ArtifactTextSegment[] {
   const segments: ArtifactTextSegment[] = [];
   const tokens = tokenize(content.slice(span.contentStart, span.closeOpStart));
   const operands: Token[] = [];
@@ -796,8 +801,11 @@ export function findRealTextSegmentsInSpan(content: string, span: OversizedArtif
     if (depth === 0 && TEXT_SHOW_OPS.has(op)) {
       const strOperands = operands.filter((o) => o.t === 's');
       const text = strOperands.map((o) => decodePdfStringLiteral(o.v)).join('');
-      if (text.trim().length > 0) {
-        if (currentStart === null) currentStart = operands.length ? operands[0].start : tk.start;
+      const showStart = operands.length ? operands[0].start : tk.start;
+      if (text.trim().length > 0 && pagination?.has(span.contentStart + showStart)) {
+        flush();
+      } else if (text.trim().length > 0) {
+        if (currentStart === null) currentStart = showStart;
         currentEnd = tk.end;
       }
       operands.length = 0;
@@ -808,6 +816,17 @@ export function findRealTextSegmentsInSpan(content: string, span: OversizedArtif
   }
   flush();
   return segments;
+}
+
+/**
+ * An Artifact span whose only real text is pagination (a page number or
+ * running head, see findRealTextSegmentsInSpan's `pagination`): legitimate
+ * page furniture, however many operators it holds. Never flagged as
+ * swallowing content, and never freed.
+ */
+export function isPaginationOnlySpan(content: string, span: OversizedArtifactSpan, pagination: ReadonlySet<number>): boolean {
+  if (pagination.size === 0) return false;
+  return findRealTextSegmentsInSpan(content, span).length > 0 && findRealTextSegmentsInSpan(content, span, pagination).length === 0;
 }
 
 /**

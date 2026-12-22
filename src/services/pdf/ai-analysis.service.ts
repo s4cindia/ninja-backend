@@ -82,7 +82,8 @@ import { resolveTableRetagTarget, detectTableRetagPlan } from './table-prose-lis
 import type { ParsedPDF } from './pdf-parser.service';
 import type { TextRunMatch } from './contrast-content-stream';
 import { computeCompliantColor } from './color-contrast-correction';
-import { findOversizedArtifactSpans, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan } from './pdf-artifact-tagger';
+import { findOversizedArtifactSpans, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan } from './pdf-artifact-tagger';
+import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox } from './mcid-bounding-box';
 import { photoAltGenerator } from '../alt-text/photo-alt-generator.service';
 import { assertAiAltTextAllowed, PrhAiDisabledError } from '../prh/prh-config.service';
@@ -5083,7 +5084,9 @@ class AiAnalysisService {
       if (issue.pageNumber && parsed.parsedPdf) {
         const content = decodePageContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber);
         const complexSpans = content ? findOversizedArtifactSpans(content).filter((s) => s.hasPathOps) : [];
-        const hasRealText = content !== null && complexSpans.some((s) => findRealTextSegmentsInSpan(content, s).length > 0);
+        // Page numbers and running heads are never freed (artifact-pagination.ts), so they are not real text here.
+        const pagination = content ? paginationShowStarts(parsed.parsedPdf.pdfLibDoc, issue.pageNumber, content) : new Set<number>();
+        const hasRealText = content !== null && complexSpans.some((s) => findRealTextSegmentsInSpan(content, s, pagination).length > 0);
         if (hasRealText) {
           return {
             suggestionType: 'artifact-unwrap-complex-fix',
@@ -8074,7 +8077,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const content = decodePageContent(parsedPdf.pdfLibDoc, issue.pageNumber);
     if (!content) return null;
 
-    const spans = findOversizedArtifactSpans(content);
+    // A span whose only text is pagination is page furniture, not reported (pdf-structure.validator.ts) and
+    // never freed; the writer drops the same spans, so the counts match.
+    const pagination = paginationShowStarts(parsedPdf.pdfLibDoc, issue.pageNumber, content);
+    const spans = findOversizedArtifactSpans(content).filter((s) => !isPaginationOnlySpan(content, s, pagination));
     if (spans.length === 0) return null; // already fixed or moved since validation
 
     const confirmedSnippets: string[] = [];

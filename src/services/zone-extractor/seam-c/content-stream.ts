@@ -434,6 +434,39 @@ export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneT
   return out;
 }
 
+/** One line of a zone's text: device-space left x, rough right x, baseline y, font size, and its shows' bytes. */
+export interface ZoneTextLine { bytes: string; x: number; endX: number; y: number; size: number }
+
+/**
+ * The lines of one zone's text on this page, built from the shows tagging
+ * would put in that zone (showBands, so a text zone over the box keeps its
+ * own text). Consecutive shows form a line while they share a baseline (within
+ * 0.3 of the font size) and run on with a gap of at most one em; a wider gap
+ * starts a new line, so a number set apart on a footer's baseline is a line of
+ * its own. Bytes are compared, never read as text.
+ */
+export function zoneTextLines(content: string, bands: ZoneBand[], zoneIndex: number): ZoneTextLine[] {
+  const lines: ZoneTextLine[] = [];
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    const zoned = showBands(bands, u.obj.shows);
+    let cur: ZoneTextLine | null = null;
+    u.obj.shows.forEach((s, i) => {
+      if (zoned[i]?.zoneIndex !== zoneIndex) { cur = null; return; }
+      const em = Math.max(s.size, cur?.size ?? 0);
+      if (cur && Math.abs(s.y - cur.y) < 0.3 * em && s.x >= cur.x - em && s.x - cur.endX <= em) {
+        cur.bytes += s.raw;
+        cur.endX = Math.max(cur.endX, s.endX);
+        cur.size = Math.max(cur.size, s.size);
+        return;
+      }
+      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size };
+      lines.push(cur);
+    });
+  }
+  return lines;
+}
+
 /** Text runs on this page by font size (0.5 pt bins): for the document's body size. */
 export function textSizeHistogram(content: string, into: Map<number, number> = new Map()): Map<number, number> {
   for (const u of walkContent(content, tokenize(content))) {

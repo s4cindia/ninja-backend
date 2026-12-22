@@ -16,7 +16,8 @@ import { pdfParserService, ParsedPDF } from '../pdf-parser.service';
 import { isFilenameLikeTitle } from '../pdf-modifier.service';
 import { decodePageContent } from '../pdf-content-stream-io';
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
-import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
+import { paginationShowStarts } from '../artifact-pagination';
+import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
 import { placedPdfSpanContent } from '../placed-pdf-content';
 import { pagePropertyMcids } from '../table-content-tagger';
@@ -869,7 +870,7 @@ class PDFStructureValidator {
     // ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES routing -- so it's excluded
     // from this signature tracking entirely, not just from the final
     // "confirmed decorative" classification below).
-    const perPage: Array<{ pageNumber: number; content: string; spans: ReturnType<typeof findOversizedArtifactSpans> }> = [];
+    const perPage: Array<{ pageNumber: number; content: string; spans: ReturnType<typeof findOversizedArtifactSpans>; pagination: ReadonlySet<number> }> = [];
     const signaturePages = new Map<string, Set<number>>();
 
     for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
@@ -884,7 +885,7 @@ class PDFStructureValidator {
 
       const spans = findOversizedArtifactSpans(content);
       if (spans.length === 0) continue;
-      perPage.push({ pageNumber, content, spans });
+      perPage.push({ pageNumber, content, spans, pagination: paginationShowStarts(parsedPdf.pdfLibDoc, pageNumber, content) });
 
       for (const span of spans) {
         if (!span.hasPathOps || !span.hasCurves) continue;
@@ -897,7 +898,7 @@ class PDFStructureValidator {
 
     // Second pass: classify using the now-complete cross-page signature
     // table.
-    for (const { pageNumber, content, spans } of perPage) {
+    for (const { pageNumber, content, spans, pagination } of perPage) {
       // Tier 1 (geometric, no AI cost): a complex span with no real text
       // inside it is "confirmed decorative, nothing swallowed" -- and this
       // issue need not even be reported for it -- when it has no curves at
@@ -911,6 +912,9 @@ class PDFStructureValidator {
       // protect -- reported as -COMPLEX below for Tier 2 (AI vision
       // judgment, ai-analysis.service.ts) to take a shot at.
       const isConfirmedDecorative = (span: (typeof spans)[number]): boolean => {
+        // Text that is all page numbers and running heads (artifact-pagination.ts) is page furniture,
+        // simple span or complex: never freed, so nothing to report.
+        if (isPaginationOnlySpan(content, span, pagination)) return true;
         if (!span.hasPathOps) return false; // not a complex span at all
         if (findRealTextSegmentsInSpan(content, span).length > 0) return false; // real content -- not this tier's concern
         if (!span.hasCurves) return true;
