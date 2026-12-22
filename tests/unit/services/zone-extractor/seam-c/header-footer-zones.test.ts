@@ -58,7 +58,7 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
     expect([...headerFooterZoneVerdicts(doc, zones).values()].map((v) => v.outcome)).toEqual(['paragraph']);
     const result = buildStructTreeFromZones(doc, zones);
     expect(tagOf(doc, 1, 'Photo: Credit Line A')).toBe('P');
-    expect(result.headerFooterZones).toEqual({ artifact: 0, paragraph: 1, mixed: 0, cidKept: 0 });
+    expect(result.headerFooterZones).toEqual({ artifact: 0, paragraph: 1, mixed: 0, cidKept: 0, encodingKept: 0 });
   });
 
   it('keeps a running head repeated on other pages as an Artifact', async () => {
@@ -149,6 +149,28 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
     const doc = await PDFDocument.load(await src.save());
     const zone: OrderableZone = { pageNumber: 1, zoneType: 'footer', bbox: { x: 55, y: 555, w: 100, h: 20 } };
     expect([...headerFooterZoneVerdicts(doc, [zone]).values()].map((v) => v.outcome)).toEqual(['cid']);
+  });
+
+  async function footerInEncodedFont(differences: Array<number | string>, shown: string): Promise<PDFDocument> {
+    const src = await PDFDocument.create();
+    const page = src.addPage([400, 600]);
+    const encoding = src.context.obj({ Type: 'Encoding', Differences: differences.map((d) => (typeof d === 'number' ? d : PDFName.of(d))) });
+    const font = src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: encoding });
+    page.node.setFontDictionary(PDFName.of('FE'), src.context.register(font));
+    page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream(`BT /FE 10 Tf 60 30 Td (${shown}) Tj ET`)));
+    return PDFDocument.load(await src.save());
+  }
+  const footerZone: OrderableZone = { pageNumber: 1, zoneType: 'footer', bbox: { x: 55, y: 555, w: 100, h: 20 } };
+
+  it('keeps a footer as an Artifact when its font\'s /Differences give a printable code another glyph', async () => {
+    // Code 65 ("A") drawn as the glyph "one": the page shows a page number its bytes don't spell.
+    const doc = await footerInEncodedFont([65, 'one'], 'A');
+    expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['encoding']);
+  });
+
+  it('still reads a footer whose font\'s /Differences only restate the standard glyphs', async () => {
+    const doc = await footerInEncodedFont([65, 'A', 'B', 'C'], 'ABC');
+    expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['paragraph']);
   });
 });
 

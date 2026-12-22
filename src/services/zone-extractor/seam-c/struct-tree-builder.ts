@@ -48,9 +48,11 @@ export interface BuildResult {
    * The detector's header/footer zones by outcome (headerFooterZoneVerdicts):
    * kept as Artifacts (all pagination, or no text), made paragraphs (no
    * pagination), split (a paragraph plus a zone per pagination line), and kept
-   * as Artifacts because their text is in a two-byte (CID) font.
+   * as Artifacts because their text is in a two-byte (CID) font, or in a
+   * simple font whose /Encoding /Differences gives a printable code another
+   * glyph (its bytes can't be read as text).
    */
-  headerFooterZones?: { artifact: number; paragraph: number; mixed: number; cidKept: number };
+  headerFooterZones?: { artifact: number; paragraph: number; mixed: number; cidKept: number; encodingKept: number };
   /** Extra zones made by splitting text zones at a column gutter (splitZonesAtTextGutters). */
   zonesSplitAtGutters?: number;
   /** Figure zones holding body-text prose and no image, tagged P instead. */
@@ -402,25 +404,59 @@ const RUNNING_HEAD_MIN_LETTERS = 2;
 
 /** A detector header/footer zone's verdict: kept an Artifact, made a paragraph, or split; `lines` holds its text lines. */
 export interface HeaderFooterVerdict {
-  outcome: 'artifact' | 'paragraph' | 'mixed' | 'cid';
+  outcome: 'artifact' | 'paragraph' | 'mixed' | 'cid' | 'encoding';
   lines: HeaderFooterLine[];
 }
 
+/** The standard glyph name of each printable ASCII code (0x20-0x7E), with the alternatives some encodings use. */
+const ASCII_GLYPH_NAMES: ReadonlyArray<readonly string[]> = (() => {
+  const punct: Record<string, string[]> = {
+    ' ': ['space'], '!': ['exclam'], '"': ['quotedbl'], '#': ['numbersign'], $: ['dollar'], '%': ['percent'],
+    '&': ['ampersand'], "'": ['quotesingle', 'quoteright'], '(': ['parenleft'], ')': ['parenright'], '*': ['asterisk'],
+    '+': ['plus'], ',': ['comma'], '-': ['hyphen', 'minus'], '.': ['period'], '/': ['slash'], ':': ['colon'],
+    ';': ['semicolon'], '<': ['less'], '=': ['equal'], '>': ['greater'], '?': ['question'], '@': ['at'],
+    '[': ['bracketleft'], '\\': ['backslash'], ']': ['bracketright'], '^': ['asciicircum'], _: ['underscore'],
+    '`': ['grave', 'quoteleft'], '{': ['braceleft'], '|': ['bar'], '}': ['braceright'], '~': ['asciitilde'],
+  };
+  const digits = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
+  const out: string[][] = [];
+  for (let code = 0x20; code <= 0x7e; code++) {
+    const c = String.fromCharCode(code);
+    out[code] = /[0-9]/.test(c) ? [digits[code - 0x30]] : /[A-Za-z]/.test(c) ? [c] : punct[c] ?? [];
+  }
+  return out;
+})();
+
+/** Fonts on a page whose bytes can't be read as text: composite (Type0, two-byte CID) ones, and simple ones whose /Differences give a printable code another glyph. */
+interface UnreadableFonts { composite: Set<string>; remapped: Set<string> }
+
 /**
- * Font resource names (no slash) on a page whose font is a composite (Type0,
- * two-byte CID) font, from the page's resources (inherited ones included).
- * Null when the font resources can't be read, so a caller can keep its zones
- * as they were.
+ * The page's fonts (resource names, no slash; inherited resources included)
+ * whose shown bytes can't be read as text. Null when the font resources can't
+ * be read, so a caller can keep its zones as they were.
  */
-function compositeFontNames(doc: PDFDocument, page: PDFPage): Set<string> | null {
-  const out = new Set<string>();
+function unreadableFontNames(doc: PDFDocument, page: PDFPage): UnreadableFonts | null {
+  const out: UnreadableFonts = { composite: new Set(), remapped: new Set() };
   try {
     const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
     const fonts = look(page.node.Resources()?.get(PDFName.of('Font')));
     if (!(fonts instanceof PDFDict)) return out;
     for (const [name, ref] of fonts.entries()) {
       const font = look(ref);
-      if (font instanceof PDFDict && font.get(PDFName.of('Subtype'))?.toString() === '/Type0') out.add(name.decodeText());
+      if (!(font instanceof PDFDict)) continue;
+      if (font.get(PDFName.of('Subtype'))?.toString() === '/Type0') { out.composite.add(name.decodeText()); continue; }
+      const encoding = look(font.get(PDFName.of('Encoding')));
+      const differences = encoding instanceof PDFDict ? look(encoding.get(PDFName.of('Differences'))) : undefined;
+      if (!(differences instanceof PDFArray)) continue;
+      let code = 0;
+      for (const item of differences.asArray()) {
+        const v = look(item);
+        if (v instanceof PDFNumber) { code = v.asNumber(); continue; }
+        if (!(v instanceof PDFName)) continue;
+        const standard = ASCII_GLYPH_NAMES[code];
+        if (standard && standard.length > 0 && !standard.includes(v.decodeText())) { out.remapped.add(name.decodeText()); break; }
+        code++;
+      }
     }
   } catch {
     return null;
@@ -446,7 +482,8 @@ function compositeFontNames(doc: PDFDocument, page: PDFPage): Set<string> | null
  * footer). One with both becomes a paragraph and each pagination line gets a
  * zone of its own (in the result, with `splitPagination`), which wins its text
  * in content tagging (content-stream.ts regionFor). A zone with text in a
- * two-byte (CID) font stays an Artifact: its page numbers can't be read from
+ * two-byte (CID) font, or in a simple font whose /Differences give a printable
+ * code another glyph, stays an Artifact: its page numbers can't be read from
  * the bytes.
  */
 export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly OrderableZone[]): Map<OrderableZone, HeaderFooterVerdict> {
@@ -462,6 +499,7 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
   const folioKey = (region: string, token: string, pageNumber: number): string =>
     `${region}:${/\d/.test(token) ? 'a' : 'r'}:${pageNumberValue(token) - pageNumber}`;
   const cidZones = new Set<OrderableZone>();
+  const remappedZones = new Set<OrderableZone>();
   // The same rule on the zones' own lines, which Seam-C reads whether the text is a literal or a hex string
   // (PR 2's band lines decode literal strings only).
   const repeated: Array<{ line: HeaderFooterLine; key: string }> = [];
@@ -475,14 +513,16 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
       return { zoneIndex: index, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact };
     });
     const verdicts = bandLineVerdicts(doc, pageNumber, content);
-    const composite = compositeFontNames(doc, page);
+    const unreadable = unreadableFontNames(doc, page);
     pageZones.forEach((z, index) => {
       if (z.zoneType !== 'header' && z.zoneType !== 'footer') return;
       const lines: HeaderFooterLine[] = [];
       let cid = false;
+      let remapped = false;
       for (const line of zoneTextLines(content, bands, index)) {
         // Unreadable font resources: treated as CID, so the zone stays an Artifact.
-        if (composite === null || line.fonts.some((f) => composite.has(f))) cid = true;
+        if (unreadable === null || line.fonts.some((f) => unreadable.composite.has(f))) cid = true;
+        if (unreadable && line.fonts.some((f) => unreadable.remapped.has(f))) remapped = true;
         const band = verdicts.find((v) => Math.abs(v.y - line.y) <= 2);
         const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
           : band?.kind === 'running-head' ? 'running-head'
@@ -511,6 +551,7 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
         }
       }
       if (cid) cidZones.add(z);
+      else if (remapped) remappedZones.add(z);
       out.set(z, { outcome: 'artifact', lines });
     });
   }
@@ -532,7 +573,7 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
     const { lines } = verdict;
     const pagination = lines.filter((l) => l.kind !== 'text').length;
     verdict.outcome = lines.length === 0 || pagination === lines.length ? 'artifact'
-      : cidZones.has(z) ? 'cid' : pagination === 0 ? 'paragraph' : 'mixed';
+      : cidZones.has(z) ? 'cid' : remappedZones.has(z) ? 'encoding' : pagination === 0 ? 'paragraph' : 'mixed';
   }
   return out;
 }
@@ -950,10 +991,10 @@ export function buildStructTreeFromZones(
   const figurePageNumbers = [...pageNumbers].filter(([z]) => !detectedSet.has(z)).map(([z, region]) => ({ ...z, zoneType: region }));
   // The detector's header/footer zones stay Artifacts only when their text is pagination.
   const headerFooter = headerFooterZoneVerdicts(doc, detectedZones);
-  const headerFooterCounts = { artifact: 0, paragraph: 0, mixed: 0, cidKept: 0 };
+  const headerFooterCounts = { artifact: 0, paragraph: 0, mixed: 0, cidKept: 0, encodingKept: 0 };
   const splitPaginationZones: OrderableZone[] = [];
   for (const v of headerFooter.values()) {
-    headerFooterCounts[v.outcome === 'cid' ? 'cidKept' : v.outcome]++;
+    headerFooterCounts[v.outcome === 'cid' ? 'cidKept' : v.outcome === 'encoding' ? 'encodingKept' : v.outcome]++;
     if (v.outcome === 'mixed') for (const l of v.lines) if (l.kind !== 'text') splitPaginationZones.push({ ...l.zone, splitPagination: true } as OrderableZone);
   }
   const relabelled = [...detectedZones.map((z) => {
