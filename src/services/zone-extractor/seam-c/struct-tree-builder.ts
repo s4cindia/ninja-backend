@@ -9,6 +9,7 @@ import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
 import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
+import { logger } from '../../../lib/logger';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
 //
@@ -62,6 +63,10 @@ export interface BuildResult {
    * drawings are Artifacts, outside their MCIDs.
    */
   drawnFigureIds?: string[];
+  /** Whether the document was classified as having parts (Part=H1, chapter=H2). */
+  hasParts: boolean;
+  /** Every heading the H6 cap affected (see inferHeadingLevels); only possible when hasParts. */
+  headingCappedHeadings: Array<{ pageNumber: number; from: number; to: number }>;
 }
 
 type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
@@ -761,7 +766,7 @@ export function buildStructTreeFromZones(
   /** The pages' upright glyph boxes (collectPageTextBoxes), for column gutters in reading order. */
   pageText?: PageTextBoxes,
 ): BuildResult {
-  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0, proseHeadings: 0 };
+  if (detectedZones.length === 0) return { elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0, proseHeadings: 0, hasParts: false, headingCappedHeadings: [] };
 
   // Seam C only tags GENUINELY untagged PDFs. Running on a doc that already has a
   // /StructTreeRoot (and existing MCID marked content) would create duplicate /
@@ -795,7 +800,19 @@ export function buildStructTreeFromZones(
   const unzonedSet = new Set<OrderableZone>(unzoned);
   const allZones = [...zones, ...unzoned];
   const ordered = synthesizeReadingOrder(allZones, undefined, pageText);
-  const tagged = tagOrderedZones(ordered);
+  // Glyph-box count per page is the text-density proxy inferHeadingLevels
+  // needs for its part/sparse-page detection -- the pipeline carries no
+  // literal per-page character count, only these upright glyph boxes.
+  const pageDensity = pageText
+    ? new Map([...pageText.entries()].map(([pageNumber, boxes]) => [pageNumber, boxes.length]))
+    : undefined;
+  const { tagged, hasParts, cappedHeadings: headingCappedHeadings } = tagOrderedZones(ordered, pageDensity);
+  if (headingCappedHeadings.length > 0) {
+    logger.warn(
+      `[struct-tree-builder] H6 cap affected ${headingCappedHeadings.length} heading(s) after the parts shift: ` +
+      headingCappedHeadings.map((c) => `p.${c.pageNumber} (H${c.from}->H${c.to})`).join(', '),
+    );
+  }
   const forest = assembleHierarchy(tagged);
 
   // zone → its resolved tag/mapping and a stable index
@@ -1129,5 +1146,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings };
 }
