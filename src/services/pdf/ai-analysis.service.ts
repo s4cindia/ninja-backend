@@ -9337,7 +9337,17 @@ markdown code fences. Your response must start with "{" and contain nothing else
 
       if (!value && !STRUCTURE_WRITER_TYPES.has(suggestionType)) {
         failed++;
-        errors.push({ issueId, suggestionType, reason: 'No value and not a structure-writer type' });
+        const reason = 'No value and not a structure-writer type';
+        errors.push({ issueId, suggestionType, reason });
+        // Q2 stall follow-up (2026-12-22): this early return used to just
+        // bump the local counter and never call recordApplyFailure, so a
+        // suggestionType genuinely missing from STRUCTURE_WRITER_TYPES (a
+        // pure code gap -- no retry ever fixes it) stayed 'approved' and
+        // got re-approved every single round forever, the exact "failing
+        // rows never age out" bug the Q2 Auto Mode diagnostic rerun
+        // surfaced. Now ages out via the same MAX_APPLY_ATTEMPTS path every
+        // other failure branch below already uses.
+        await this.recordApplyFailure(jobId, issueId, analysis.failedAttempts, reason, analysis.lastErrorReason);
         return;
       }
 
@@ -9975,7 +9985,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
           } else {
             recordSuggestionOutcome(suggestionType, false);
             logger.warn(`[AiAnalysis] applyApprovedSuggestions: failed to apply ${suggestionType} for ${issueId}: ${reason}`);
-            await this.recordApplyFailure(jobId, issueId, analysis.failedAttempts, reason);
+            await this.recordApplyFailure(jobId, issueId, analysis.failedAttempts, reason, analysis.lastErrorReason);
           }
         }
       } catch (err) {
@@ -9993,7 +10003,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         // catch's own understanding (e.g. a finally-block override) has no
         // trail back to its real origin.
         logger.warn(`[AiAnalysis] applyApprovedSuggestions: error for ${analysis.issueId}: ${reason}`, err);
-        await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason);
+        await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason, analysis.lastErrorReason);
       }
 
       broadcastApplyProgress();
@@ -10098,7 +10108,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
                 // counted failed and reported in `errors` above regardless
                 // of whether this persists.
                 try {
-                  await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason);
+                  await this.recordApplyFailure(jobId, analysis.issueId, analysis.failedAttempts, reason, analysis.lastErrorReason);
                 } catch (recordErr) {
                   logger.error(
                     `[AiAnalysis] applyApprovedSuggestions: recordApplyFailure itself failed for ${analysis.issueId} (non-fatal -- the suggestion is still counted failed above): ` +
@@ -10364,20 +10374,42 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * above), but given a durable, per-row home so the Apply Failure Report
    * can aggregate a job's full failure history, not just its most
    * recent round's first 50.
+   *
+   * Also goes terminal below the MAX_APPLY_ATTEMPTS cap when `reason`
+   * exactly matches `previousErrorReason` (the row's OWN lastErrorReason
+   * carried in from before this attempt -- callers pass their already-
+   * fetched `analysis.lastErrorReason`, never a fresh read). Approved
+   * 2026-12-22 (Q2 Auto Mode stall follow-up): a suggestion that fails
+   * with the identical error text two rounds running has already proven
+   * itself unfixable by this pipeline -- there's no randomness in these
+   * fixers to make a third identical attempt meaningful -- independent of
+   * whatever is carrying (or failing to carry) failedAttempts itself for
+   * that row. This is a deliberate backstop, not a replacement for the
+   * failedAttempts cap: it catches a row the cap should have caught but,
+   * for some still-open reason (see the Q2 placedpdf-retag/contrast
+   * follow-up logged separately), didn't.
    */
   // Not private: pdf-ai-analysis.controller.ts's single-issue applySuggestion
   // calls this too, so a manual Retry on an already-terminal ('failed')
   // suggestion refreshes failedAttempts/lastErrorReason exactly the same way
   // a bulk apply-all round's own failure does, rather than leaving the row's
   // failure text stale after a retry that fails for a different reason.
-  async recordApplyFailure(jobId: string, issueId: string, currentFailedAttempts: number, reason: string): Promise<void> {
+  async recordApplyFailure(
+    jobId: string,
+    issueId: string,
+    currentFailedAttempts: number,
+    reason: string,
+    previousErrorReason?: string | null
+  ): Promise<void> {
     const failedAttempts = currentFailedAttempts + 1;
+    const sameReasonAsLastRound = previousErrorReason != null && previousErrorReason === reason;
+    const terminal = failedAttempts >= AiAnalysisService.MAX_APPLY_ATTEMPTS || sameReasonAsLastRound;
     await prisma.aiAnalysis.update({
       where: { jobId_issueId: { jobId, issueId } },
       data: {
         failedAttempts,
         lastErrorReason: reason,
-        ...(failedAttempts >= AiAnalysisService.MAX_APPLY_ATTEMPTS && { status: 'failed' }),
+        ...(terminal && { status: 'failed' }),
         updatedAt: new Date(),
       },
     });
