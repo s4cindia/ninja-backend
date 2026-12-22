@@ -1682,6 +1682,22 @@ class AutoRemediationLoopService {
     // Figures (figureKey) that have already earned an extra round this run:
     // each one earns at most one, whatever happens to its draft.
     const extraRoundFigureKeys = new Set<string>();
+    // Figures the last completed round's own fixes created that still have
+    // no alt text. Only the NEXT round's analysis would draft them, so every
+    // exit at the top of the loop (manual stop, round limit, budget) reads
+    // this, not just the stall check right after the round.
+    let pendingNewFigures: AuditIssue[] = [];
+    // Set when the stall check grants pendingNewFigures their extra round;
+    // consumed at the top of the very next pass, like justEscalated.
+    let newFiguresRoundGranted = false;
+    // Whether this run has already gone one round past its round limit for
+    // new Figures: at most once per run, so an extra round whose own fixes
+    // create Figures again cannot keep extending it.
+    let pastCapFiguresRoundUsed = false;
+    // Figures (figureKey) a round's analysis has run for since they were
+    // created: drafted, though possibly declined or held. Not "left without
+    // alt" when the run stops, even if they still show as new.
+    const draftedFigureKeys = new Set<string>();
     // Every issue this run has resolved so far, across all its rounds --
     // used only to tell a true regression (a fix broke something this run
     // already fixed) apart from an issue the fixes merely revealed (see
@@ -1742,12 +1758,16 @@ class AutoRemediationLoopService {
           stopReason = 'error';
           break;
         }
+        // newFiguresRoundAvailable: same, for the stall check's extra round
+        // for new Figures, which may also run past the cap (see below).
         // Consumed here, unconditionally, BEFORE the ceiling checks below --
         // so it only ever covers the one iteration immediately following an
         // escalation's own `continue`, never a later, unrelated round-limit
         // hit (see justEscalated's own doc comment above).
         const graceRoundAvailable = justEscalated;
         justEscalated = false;
+        const newFiguresRoundAvailable = newFiguresRoundGranted;
+        newFiguresRoundGranted = false;
 
         // All three checks happen before starting a round, never mid-round --
         // a round is always allowed to finish once started, so a stop
@@ -1766,11 +1786,20 @@ class AutoRemediationLoopService {
           // round past the cap in that exact case, so the escalation this
           // run already paid STALL_ROUND_LIMIT stalled rounds to unlock
           // actually gets used before stopping for real.
-          if (graceRoundAvailable) {
+          if (graceRoundAvailable || newFiguresRoundAvailable) {
             // proceed below -- this round runs despite being past the cap
           } else {
-            stopReason = 'round_limit';
-            break;
+            // Figures the last round created, still without alt text: one
+            // round past the cap drafts them, as a stall would (below) --
+            // once per run, and never past the budget.
+            const freshFigures = pendingNewFigures.filter((i) => !extraRoundFigureKeys.has(figureKey(i)));
+            if (freshFigures.length > 0 && !pastCapFiguresRoundUsed && costSpentUsd < state.autoCostLimitUsd) {
+              pastCapFiguresRoundUsed = true;
+              await this.logNewFiguresRound(jobId, cycleNumber, driver, freshFigures, roundsCompleted, 'round_limit', extraRoundFigureKeys);
+            } else {
+              stopReason = 'round_limit';
+              break;
+            }
           }
         }
         if (costSpentUsd >= state.autoCostLimitUsd) {
@@ -1779,6 +1808,7 @@ class AutoRemediationLoopService {
         }
 
         stageRef.current = `round_${roundsCompleted + 1}_starting`;
+        for (const f of pendingNewFigures) draftedFigureKeys.add(figureKey(f));
         const { actionableFound, resolvedCount, trueRegressionCount, remainingAtRoundStart, resolvedIssues, newFiguresWithoutAlt } = await this.runRound(
           jobId,
           cycleNumber,
@@ -1796,6 +1826,7 @@ class AutoRemediationLoopService {
         // LATER round's regression is checked against everything resolved
         // so far this run, not just the immediately preceding round.
         resolvedHistoryThisRun.push(...resolvedIssues);
+        pendingNewFigures = newFiguresWithoutAlt ?? [];
 
         // A fresh analysis pass (against whatever the *previous* round's
         // re-audit just produced, or the original audit on round 1) found
@@ -1896,31 +1927,20 @@ class AutoRemediationLoopService {
             }
             // Figures this round's own fixes created, still without alt
             // text: the next round's analysis would draft them, so a stall
-            // here would leave them undrafted. One more round, within the
-            // round limit, and only for Figures not seen before this run.
-            // A declined or held Figure was already in this round's
-            // starting audit, so the re-audit never reports it as newly
-            // revealed. The stall count is left as it is: if that round
-            // stalls too and creates no new Figures, the run stops.
-            const freshFigures = (newFiguresWithoutAlt ?? []).filter((i) => !extraRoundFigureKeys.has(figureKey(i)));
-            if (freshFigures.length > 0 && roundsCompleted < state.autoMaxRounds) {
-              for (const f of freshFigures) extraRoundFigureKeys.add(figureKey(f));
-              const ids = freshFigures.slice(0, 10).map((f) => f.id).join(', ');
-              const reason =
-                `${freshFigures.length} Figure(s) created by round ${roundsCompleted} have no alt text; ` +
-                `one more drafting round instead of stopping 'stalled' (${ids}${freshFigures.length > 10 ? ', ...' : ''})`;
-              logger.info(`[AutoRemediationLoop] ${driver.describe()}: ${reason}`);
-              await remediationCycleHistoryService.logEvent({
-                jobId,
-                cycleNumber,
-                action: 'extra_round_new_figures',
-                source: 'auto_loop',
-                status: 'completed',
-                errorMessage: reason,
-                newlyRevealedByCode: tallyByCode(freshFigures),
-                triggeredBy: AUTO_MODE_ACTOR,
-                startedAt: new Date(),
-              });
+            // here would leave them undrafted. One more round, only for
+            // Figures not seen before this run. A declined or held Figure
+            // was already in this round's starting audit, so the re-audit
+            // never reports it as newly revealed. The stall count is left as
+            // it is: if that round stalls too and creates no new Figures,
+            // the run stops. In the run's last allowed round, that one round
+            // may go past the cap -- once per run, and never past the budget
+            // (the round-limit check at the top of the loop does the same).
+            const freshFigures = pendingNewFigures.filter((i) => !extraRoundFigureKeys.has(figureKey(i)));
+            const withinCap = roundsCompleted < state.autoMaxRounds;
+            if (freshFigures.length > 0 && (withinCap || (!pastCapFiguresRoundUsed && costSpentUsd < state.autoCostLimitUsd))) {
+              if (!withinCap) pastCapFiguresRoundUsed = true;
+              newFiguresRoundGranted = true;
+              await this.logNewFiguresRound(jobId, cycleNumber, driver, freshFigures, roundsCompleted, 'stalled', extraRoundFigureKeys);
               continue;
             }
             stopReason = 'stalled';
@@ -2005,8 +2025,34 @@ class AutoRemediationLoopService {
       // the only place a real exception's text ever ended up was
       // logger.error (CloudWatch), unqueryable through this API (real
       // incident, 2026-11-27).
+      // Figures the last round created that no round will now draft: the
+      // run stopped (by request, at its budget, or at its round limit or a
+      // stall once the one extra round was used) before the next analysis.
+      // Recorded where the reviewer reads the run, and on its summary.
+      const undraftedFigures = !interrupted && stopReason !== 'error' && stopReason !== 'converged'
+        ? pendingNewFigures.filter((f) => !draftedFigureKeys.has(figureKey(f)))
+        : [];
+      const undraftedNote = undraftedFigures.length > 0
+        ? `${undraftedFigures.length} Figure(s) created by round ${roundsCompleted} have no alt text and were not drafted ` +
+          `before the run stopped (${stopReason}): ${undraftedFigures.slice(0, 10).map((f) => f.id).join(', ')}${undraftedFigures.length > 10 ? ', ...' : ''}`
+        : null;
+      if (undraftedNote) {
+        logger.info(`[AutoRemediationLoop] ${driver.describe()}: ${undraftedNote}`);
+        await remediationCycleHistoryService.logEvent({
+          jobId,
+          cycleNumber,
+          action: 'figures_left_without_alt',
+          source: 'auto_loop',
+          status: 'completed',
+          errorMessage: undraftedNote,
+          newlyRevealedByCode: tallyByCode(undraftedFigures),
+          triggeredBy: AUTO_MODE_ACTOR,
+          startedAt: new Date(),
+        }); // logEvent never throws: a failed write is logged and dropped
+      }
       const summaryErrorMessage = `${roundsCompleted} round(s), $${costSpentUsd.toFixed(4)} spent, stopped: ${stopReason}` +
-        (stopErrorMessage ? ` -- ${stopErrorMessage}` : '');
+        (stopErrorMessage ? ` -- ${stopErrorMessage}` : '') +
+        (undraftedNote ? `; ${undraftedNote}` : '');
       if (!interrupted) await remediationCycleHistoryService.logEvent({ // [drain] not over yet if interrupted
         jobId,
         cycleNumber,
@@ -2112,6 +2158,40 @@ class AutoRemediationLoopService {
       logger.warn(`[AutoRemediationLoop] Failed to read round AI cost for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       return 0;
     }
+  }
+
+  /**
+   * Grants Figures the last round created, still without alt text, their one
+   * extra drafting round (each Figure earns at most one: their keys are
+   * added to `grantedKeys`), and records it in the run's history -- in place
+   * of stopping 'stalled' or at the round limit (`instead`).
+   */
+  private async logNewFiguresRound(
+    jobId: string,
+    cycleNumber: number,
+    driver: AutoRemediationDriver,
+    freshFigures: AuditIssue[],
+    roundsCompleted: number,
+    instead: 'stalled' | 'round_limit',
+    grantedKeys: Set<string>,
+  ): Promise<void> {
+    for (const f of freshFigures) grantedKeys.add(figureKey(f));
+    const ids = freshFigures.slice(0, 10).map((f) => f.id).join(', ');
+    const reason =
+      `${freshFigures.length} Figure(s) created by round ${roundsCompleted} have no alt text; ` +
+      `one more drafting round instead of stopping '${instead}' (${ids}${freshFigures.length > 10 ? ', ...' : ''})`;
+    logger.info(`[AutoRemediationLoop] ${driver.describe()}: ${reason}`);
+    await remediationCycleHistoryService.logEvent({
+      jobId,
+      cycleNumber,
+      action: 'extra_round_new_figures',
+      source: 'auto_loop',
+      status: 'completed',
+      errorMessage: reason,
+      newlyRevealedByCode: tallyByCode(freshFigures),
+      triggeredBy: AUTO_MODE_ACTOR,
+      startedAt: new Date(),
+    });
   }
 
   /**
