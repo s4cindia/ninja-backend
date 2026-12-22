@@ -243,6 +243,10 @@ const DAMAGE_RATIO_TOLERANCE_REL = 0.05;
  */
 interface PageOperatorEntry { ops: PageOperatorList | null; content: string | null }
 const pageOperatorListCache = new WeakMap<PDFDocument, Map<number, PageOperatorEntry>>();
+// Each page's pdfjs text items, for clipping a backplate to the text around
+// it (computeBackplateRect). Fixes recolour text and add backplates, which
+// move no text, so an entry stays valid for the document's lifetime.
+const pageTextItemCache = new WeakMap<PDFDocument, Map<number, PageTextItem[] | null>>();
 
 /**
  * Pure string splice implementing the class doc comment's apply+restore
@@ -1089,6 +1093,32 @@ export class PdfContrastWriterService {
     });
   }
 
+  /**
+   * The backplate rectangle for a run, clipped to the page's other text
+   * (computeBackplateRect) so it never reaches into another line or run.
+   * The same rectangle at every call for the same run, so a plate drawn in
+   * an earlier round is recognised by position. Unclipped on a rotated page,
+   * where the text items' positions are not in page space, or when the
+   * page's text cannot be read.
+   */
+  private async backplateRectFor(
+    doc: PDFDocument, pageNumber: number, boundingBox: NonNullable<AuditIssue['boundingBox']>,
+  ): Promise<ReturnType<typeof computeBackplateRect>> {
+    let byPage = pageTextItemCache.get(doc);
+    if (!byPage) {
+      byPage = new Map();
+      pageTextItemCache.set(doc, byPage);
+    }
+    let items = byPage.get(pageNumber);
+    if (items === undefined) {
+      const rotation = doc.getPage(pageNumber - 1).getRotation().angle;
+      const buffer = rotation % 360 === 0 ? await this.extractSinglePageBuffer(doc, pageNumber) : null;
+      items = buffer ? await textItemsOf(buffer) : null;
+      byPage.set(pageNumber, items);
+    }
+    return computeBackplateRect(boundingBox, items ?? undefined);
+  }
+
   /** The page's pdfjs operator list and the content it was read from, cached per document (pageOperatorListCache). */
   private async pageOperatorEntry(doc: PDFDocument, pageNumber: number, refresh = false): Promise<PageOperatorEntry> {
     let byPage = pageOperatorListCache.get(doc);
@@ -1302,7 +1332,7 @@ export class PdfContrastWriterService {
     if (runs.length === 0 || (runs.length === 1 && runs[0].start === match.start)) return null;
     // A backplate this writer drew earlier is re-verified by fixOneRun's own tier.
     const enclosing = locateEnclosingTextObject(content, match.start);
-    if (enclosing && findPrecedingBackplate(content, enclosing.btStart, computeBackplateRect(boundingBox))) return null;
+    if (enclosing && findPrecedingBackplate(content, enclosing.btStart, await this.backplateRectFor(doc, pageNumber, boundingBox))) return null;
     const ops = (await this.pageOperatorEntry(doc, pageNumber)).ops;
     const solid = ops ? findSolidBackgroundInOperatorList(ops, boundingBox) : null;
     if (!solid || !solid.fromFill || solid.rgb.every((v) => v >= 0.98)) return null;
@@ -1796,7 +1826,7 @@ export class PdfContrastWriterService {
     // page's own fill.
     const enclosingForSolid = locateEnclosingTextObject(content, match.start);
     const ownBackplate = enclosingForSolid
-      ? findPrecedingBackplate(content, enclosingForSolid.btStart, computeBackplateRect(boundingBox))
+      ? findPrecedingBackplate(content, enclosingForSolid.btStart, await this.backplateRectFor(doc, pageNumber, boundingBox))
       : null;
     const pageOps = ownBackplate ? null : (await this.pageOperatorEntry(doc, pageNumber)).ops;
     const solid = pageOps ? findSolidBackgroundInOperatorList(pageOps, boundingBox) : null;
@@ -1934,7 +1964,7 @@ export class PdfContrastWriterService {
       // without restoreColorOverride falls through to originalRgb below,
       // same as a run with no internal op at all: both correctly mean
       // "nothing of this run's own overrides the ambient color").
-      const rect = computeBackplateRect(boundingBox);
+      const rect = await this.backplateRectFor(doc, pageNumber, boundingBox);
 
       // An earlier round (or an earlier fix in this same batch) may have
       // already backplated this exact run -- verify it in place rather than

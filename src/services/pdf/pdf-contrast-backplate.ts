@@ -23,6 +23,8 @@ import type { EnclosingTextObject } from './contrast-content-stream';
 import { findPrecedingColor } from './contrast-content-stream';
 import { RENDER_SCALE } from './color-contrast-verification';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
+import { BACKPLATE_BODY_SOURCE, MARKED_BACKPLATE_SOURCE, backplateMarkerOpen } from './contrast-backplate-marker';
+import { markedContentStackAt } from './figure-content-tagger';
 
 export interface BackplateRect {
   /** Bottom-left-origin PDF points — the `re` operator's own convention. */
@@ -104,6 +106,10 @@ const DESCENDER_PADDING_FRACTION = 0.3;
  * nearest background-sampling probes (above/right), and extended below the
  * baseline for descenders.
  *
+ * With `neighbours` (the page's other text items), that padding is then
+ * trimmed so the plate never reaches into another item's box -- see
+ * clipToNeighbours. Without them the plate is the full padded size.
+ *
  * Known, accepted limitation (CodeRabbit finding on PR #545, deliberately
  * not fixed here): `boundingBox` assumes normal (non-reflected) text —
  * PdfContrastValidator.computeTextBoundingBox always extends `width`
@@ -123,13 +129,16 @@ const DESCENDER_PADDING_FRACTION = 0.3;
  * "bail rather than guess" convention EXCEPT that there is no signal left
  * in `boundingBox` by the time it reaches this file to bail on.
  */
-export function computeBackplateRect(boundingBox: {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  pageHeight: number;
-}): BackplateRect {
+export function computeBackplateRect(
+  boundingBox: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    pageHeight: number;
+  },
+  neighbours?: ReadonlyArray<BackplateNeighbour>,
+): BackplateRect {
   const width = Math.max(boundingBox.width, MIN_CANVAS_WIDTH_PX / RENDER_SCALE);
   const height = Math.max(boundingBox.height, MIN_CANVAS_HEIGHT_PX / RENDER_SCALE);
 
@@ -137,17 +146,78 @@ export function computeBackplateRect(boundingBox: {
   const rightPad = (TIER0_RIGHT_GAP_CANVAS_PX + TIER0_RIGHT_WIDTH_CANVAS_PX + PROBE_ANTIALIAS_MARGIN_CANVAS_PX) / RENDER_SCALE;
   const descentPad = height * DESCENDER_PADDING_FRACTION;
 
-  return {
+  const baseline = boundingBox.pageHeight - boundingBox.y;
+  const rect: BackplateRect = {
     x: boundingBox.x,
     // The baseline (pageHeight - boundingBox.y in bottom-left terms) minus
     // descentPad -- the bottom edge now extends BELOW the baseline to cover
     // descenders, rather than sitting exactly on it.
-    y: boundingBox.pageHeight - boundingBox.y - descentPad,
+    y: baseline - descentPad,
     width: width + rightPad,
     // Both pads extend upward/downward from the original top/bottom edges;
     // height must grow by both to keep each edge at its new position.
     height: height + topPad + descentPad,
   };
+  if (!neighbours || neighbours.length === 0) return rect;
+  return clipToNeighbours(rect, { left: boundingBox.x, right: boundingBox.x + width, bottom: baseline, top: baseline + height }, neighbours);
+}
+
+/** A text item on the page: left edge and baseline (PDF points, bottom-left origin), advance width, font size. */
+export interface BackplateNeighbour { x: number; baselineY: number; width: number; height: number }
+
+// Two boxes this close (PDF points) count as touching, not overlapping.
+const EDGE_EPSILON_PT = 0.5;
+
+/**
+ * Trims the plate's padding so it stops at every other text item's box
+ * (baseline to baseline + font size, left edge to left edge + width): the
+ * line above stops its top at that line's baseline, the line below stops
+ * its bottom at that line's top, and text beside it on the same line stops
+ * its right (or left) edge where that text begins (or ends) -- including the
+ * rest of an item the run is only part of. On a page with
+ * tight leading the padding otherwise reaches into the next line, which is
+ * then measured against the plate and flagged in turn.
+ *
+ * Only padding is trimmed: the plate never shrinks inside the run's own
+ * glyph box (`own`), so where lines are set closer than their font size the
+ * overlap that their glyph boxes already have remains. An item on the same
+ * line lying within the run's own extent (the run itself) is left alone.
+ * Items count as on the same line when their baselines are
+ * within half the smaller font size of each other.
+ */
+function clipToNeighbours(
+  rect: BackplateRect,
+  own: { left: number; right: number; bottom: number; top: number },
+  neighbours: ReadonlyArray<BackplateNeighbour>,
+): BackplateRect {
+  let left = rect.x;
+  let right = rect.x + rect.width;
+  let bottom = rect.y;
+  let top = rect.y + rect.height;
+  const ownHeight = own.top - own.bottom;
+  for (const n of neighbours) {
+    if (!(n.width > 0) || !(n.height > 0)) continue;
+    const nLeft = n.x;
+    const nRight = n.x + n.width;
+    const nBottom = n.baselineY;
+    const nTop = n.baselineY + n.height;
+    const overlapsPlate = nLeft < right - EDGE_EPSILON_PT && nRight > left + EDGE_EPSILON_PT
+      && nBottom < top - EDGE_EPSILON_PT && nTop > bottom + EDGE_EPSILON_PT;
+    if (!overlapsPlate) continue;
+    const sameLine = Math.abs(n.baselineY - own.bottom) < 0.5 * Math.min(n.height, ownHeight);
+    if (!sameLine && n.baselineY > own.bottom) {
+      top = Math.max(own.top, Math.min(top, nBottom));
+    } else if (!sameLine) {
+      bottom = Math.min(own.bottom, Math.max(bottom, nTop));
+    } else if (nRight > own.right + EDGE_EPSILON_PT) {
+      // Text continues to the right: the next run, or the rest of an item
+      // this run is only the first part of.
+      right = Math.max(own.right, Math.min(right, Math.max(nLeft, own.right)));
+    } else if (nRight <= own.left + EDGE_EPSILON_PT) {
+      left = Math.min(own.left, Math.max(left, nRight));
+    }
+  }
+  return { x: left, y: bottom, width: right - left, height: top - bottom };
 }
 
 /**
@@ -211,36 +281,40 @@ export function spliceBackplate(
   const cancelCm = isIdentity ? '' : `${invA} 0 0 ${invD} ${invE} ${invF} cm\n`;
   const restoreCm = isIdentity ? '' : `${a} 0 0 ${d} ${e} ${f} cm\n`;
 
+  // Marked as a Ninja backplate (contrast-backplate-marker.ts), so the
+  // contrast check can tell it apart from the page's own paint when it
+  // measures the text around it: an Artifact, unless the plate lands inside
+  // a sequence that may be tagged content (one carrying an MCID, inline or
+  // through a named property list), where an Artifact is a PDF/UA failure.
+  const insideTagged = markedContentStackAt(content, enclosing.btStart).some((s) => s.mcid !== null || s.property !== undefined);
   const snippet =
-    `\n${cancelCm}` +
+    `\n${backplateMarkerOpen(rect.x, rect.y, rect.width, rect.height, insideTagged)}` +
+    `${cancelCm}` +
     `${r} ${g} ${b} rg\n` +
     `${rect.x} ${rect.y} ${rect.width} ${rect.height} re\n` +
     `f\n` +
     `${rr} ${rgVal} ${rb} rg\n` +
-    `${restoreCm}`;
+    `${restoreCm}` +
+    `EMC\n`;
 
   return content.slice(0, enclosing.btStart) + snippet + content.slice(enclosing.btStart);
 }
 
-// Matches spliceBackplate's own snippet shape, anchored to end exactly at
-// the search window's end (i.e. immediately touching whatever position is
-// sliced up to -- btStart, before this call's own insertion). Captures the
-// fill color (the backplate's own rg, not the restore rg after it) and the
-// rect's own x/y/width/height.
-const PRECEDING_BACKPLATE_RE =
-  /(?:[-\d.]+\s+0\s+0\s+[-\d.]+\s+[-\d.]+\s+[-\d.]+\s+cm\s*\n)?([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+rg\s*\n([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+re\s*\nf\s*\n[\d.]+\s+[\d.]+\s+[\d.]+\s+rg\s*\n(?:[-\d.]+\s+0\s+0\s+[-\d.]+\s+[-\d.]+\s+[-\d.]+\s+cm\s*\n)?$/;
+// spliceBackplate's own snippet shape, anchored to end exactly at the
+// search window's end (i.e. immediately touching whatever position is
+// sliced up to -- btStart, before this call's own insertion). Two forms:
+// the marked one this writer draws now, and the unmarked one it drew before
+// (still on pages fixed by earlier rounds). Both capture the fill color (the
+// backplate's own rg, not the restore rg after it) as groups 1-3 and the
+// rect's own x/y/width/height as groups 4-7.
+const PRECEDING_MARKED_BACKPLATE_RE = new RegExp(MARKED_BACKPLATE_SOURCE + '$');
+const PRECEDING_UNMARKED_BACKPLATE_RE = new RegExp(BACKPLATE_BODY_SOURCE + '$');
 
-// Same block shape as PRECEDING_BACKPLATE_RE (built from its own source, to
-// stay in sync), minus the trailing `$` anchor -- finds every backplate
-// block anywhere in a page's content rather than only one ending at a
-// specific cursor. Used by dedupeStackedBackplates to walk a whole page.
-const BACKPLATE_BLOCK_SOURCE = PRECEDING_BACKPLATE_RE.source.slice(0, -1);
-
-// Only search the last ~400 chars before btStart -- comfortably more than
+// Only search the last ~600 chars before btStart -- comfortably more than
 // one snippet ever needs (its longest numbers are a handful of digits
-// each), so a false match pulled from unrelated, much-earlier content is
-// not a realistic risk.
-const PRECEDING_BACKPLATE_SEARCH_WINDOW = 400;
+// each, and the marker line is under 150 chars), so a false match pulled
+// from unrelated, much-earlier content is not a realistic risk.
+const PRECEDING_BACKPLATE_SEARCH_WINDOW = 600;
 
 export interface PrecedingBackplate {
   color: [number, number, number];
@@ -319,7 +393,7 @@ export function findPrecedingBackplate(content: string, btStart: number, targetR
   for (let i = 0; i < MAX_BACKPLATE_STACK_DEPTH; i++) {
     const windowStart = Math.max(0, cursor - PRECEDING_BACKPLATE_SEARCH_WINDOW);
     const window = content.slice(windowStart, cursor);
-    const m = PRECEDING_BACKPLATE_RE.exec(window);
+    const m = PRECEDING_MARKED_BACKPLATE_RE.exec(window) ?? PRECEDING_UNMARKED_BACKPLATE_RE.exec(window);
     if (!m) return null;
 
     const rect: BackplateRect = { x: parseFloat(m[4]), y: parseFloat(m[5]), width: parseFloat(m[6]), height: parseFloat(m[7]) };
@@ -367,16 +441,7 @@ export interface BackplateDedupeResult {
  * iterating wrapper that actually applies it to a PDFDocument.
  */
 export function dedupeStackedBackplates(content: string): BackplateDedupeResult {
-  const re = new RegExp(BACKPLATE_BLOCK_SOURCE, 'g');
-  const matches: Array<{ start: number; end: number; rect: BackplateRect }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(content))) {
-    matches.push({
-      start: m.index,
-      end: m.index + m[0].length,
-      rect: { x: parseFloat(m[4]), y: parseFloat(m[5]), width: parseFloat(m[6]), height: parseFloat(m[7]) },
-    });
-  }
+  const matches = findBackplateBlocks(content);
   if (matches.length === 0) return { content, removedCount: 0, keptCount: 0 };
 
   // Group matches by position, comparing each new match against the
@@ -416,6 +481,31 @@ export function dedupeStackedBackplates(content: string): BackplateDedupeResult 
   out += content.slice(cursor);
 
   return { content: out, removedCount: toRemove.size, keptCount: matches.length - toRemove.size };
+}
+
+/**
+ * Every backplate block in a page's content, in stream order: each marked
+ * block whole (its BDC line through its EMC, so removing one never leaves an
+ * unbalanced marked-content operator), and each older unmarked block that
+ * is not the body of a marked one.
+ */
+function findBackplateBlocks(content: string): Array<{ start: number; end: number; rect: BackplateRect }> {
+  const collect = (source: string): Array<{ start: number; end: number; rect: BackplateRect }> => {
+    const re = new RegExp(source, 'g');
+    const out: Array<{ start: number; end: number; rect: BackplateRect }> = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content))) {
+      out.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        rect: { x: parseFloat(m[4]), y: parseFloat(m[5]), width: parseFloat(m[6]), height: parseFloat(m[7]) },
+      });
+    }
+    return out;
+  };
+  const marked = collect(MARKED_BACKPLATE_SOURCE);
+  const unmarked = collect(BACKPLATE_BODY_SOURCE).filter((u) => !marked.some((k) => u.start >= k.start && u.end <= k.end));
+  return [...marked, ...unmarked].sort((a, b) => a.start - b.start);
 }
 
 /**
