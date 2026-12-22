@@ -145,6 +145,19 @@ describe('PdfAiAnalysisController.markReviewed', () => {
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
   });
 
+  it('rejects with 409 (not a raw 500) when the create branch itself hits a unique-constraint violation', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(null);
+    vi.mocked(prisma.aiAnalysis.create).mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'x' })
+    );
+    const res = makeRes();
+    const req = makeReq({ issues: [{ id: 'issue-1', code: 'HEADING-IN-PARAGRAPH-MANUAL', pageNumber: 5 }] });
+
+    await pdfAiAnalysisController.markReviewed(req, res, next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
+  });
+
   it('still reports success with reviewedByName: null when the reviewer-name lookup itself fails -- the review was already saved', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
       id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
@@ -283,15 +296,15 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
       id: 'row-1', jobId: 'job-1', issueId: 'issue-1', reviewedAt: new Date(), reviewedBy: 'user-1',
       issueFingerprint: defaultIssueFingerprint,
     } as any);
-    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 1 } as any);
     const res = makeRes();
 
     await pdfAiAnalysisController.unmarkReviewed(makeReq(), res, next);
 
     expect(next).not.toHaveBeenCalled();
     expect(prisma.aiAnalysis.findFirst).not.toHaveBeenCalled();
-    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
-      where: { id: 'row-1' },
+    expect(prisma.aiAnalysis.updateMany).toHaveBeenCalledWith({
+      where: { id: 'row-1', issueFingerprint: defaultIssueFingerprint },
       data: { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null, updatedAt: expect.any(Date) },
     });
     expect(res.json).toHaveBeenCalledWith({ success: true, data: expect.objectContaining({ reviewedByName: null }) });
@@ -306,16 +319,34 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
       id: 'row-real', jobId: 'job-1', issueId: 'issue-99', reviewedAt: new Date(), reviewedBy: 'user-1',
       issueFingerprint: defaultIssueFingerprint,
     } as any);
-    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({} as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 1 } as any);
     const res = makeRes();
 
     await pdfAiAnalysisController.unmarkReviewed(makeReq(), res, next);
 
     expect(next).not.toHaveBeenCalled();
-    expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
-      where: { id: 'row-real' },
+    expect(prisma.aiAnalysis.updateMany).toHaveBeenCalledWith({
+      where: { id: 'row-real', issueFingerprint: defaultIssueFingerprint },
       data: expect.objectContaining({ reviewedAt: null }),
     });
+  });
+
+  // CodeRabbit/claude-review finding on PR #1109: a plain update-by-id here
+  // had the same unguarded gap markReviewed's own write already closed --
+  // a concurrent analyzeJob pass re-keying or deleting this exact row
+  // between the read above and this write must read as a 409, not a raw
+  // Prisma "record not found" 500.
+  it('rejects with 409 when updateMany matches no row -- the row changed between the read and the write', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', reviewedAt: new Date(), reviewedBy: 'user-1',
+      issueFingerprint: defaultIssueFingerprint,
+    } as any);
+    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 0 } as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.unmarkReviewed(makeReq(), res, next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
   });
 
   it('declines with 404 when the row does not exist', async () => {
@@ -324,7 +355,7 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
 
     await pdfAiAnalysisController.unmarkReviewed(makeReq(), res, next);
 
-    expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }));
   });
 
@@ -337,7 +368,7 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
 
     await pdfAiAnalysisController.unmarkReviewed(makeReq(), res, next);
 
-    expect(prisma.aiAnalysis.update).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
   });
 });

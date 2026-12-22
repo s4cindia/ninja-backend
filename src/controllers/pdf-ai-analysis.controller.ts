@@ -1228,26 +1228,39 @@ export class PdfAiAnalysisController {
         // request's own read and this write); surfaced rather than risked.
         throw reanalyzedConflict();
       } else {
-        updated = await prisma.aiAnalysis.create({
-          data: {
-            jobId,
-            issueId,
-            // No AI suggestion exists for this issue type at all (see
-            // AI_DISPATCH_UNCOVERED_CODES) -- this row exists purely to
-            // carry the review decision, never to be applied.
-            suggestionType: 'manual-review-only',
-            confidence: 0,
-            rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
-            model: 'none',
-            applyMode: 'guidance-only',
-            requiresManualReview: false,
-            issueFingerprint,
-            reviewedAt: now,
-            reviewedBy: req.user.id,
-            reviewReason: reason,
-            reviewDecision: decision,
-          },
-        });
+        try {
+          updated = await prisma.aiAnalysis.create({
+            data: {
+              jobId,
+              issueId,
+              // No AI suggestion exists for this issue type at all (see
+              // AI_DISPATCH_UNCOVERED_CODES) -- this row exists purely to
+              // carry the review decision, never to be applied.
+              suggestionType: 'manual-review-only',
+              confidence: 0,
+              rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
+              model: 'none',
+              applyMode: 'guidance-only',
+              requiresManualReview: false,
+              issueFingerprint,
+              reviewedAt: now,
+              reviewedBy: req.user.id,
+              reviewReason: reason,
+              reviewDecision: decision,
+            },
+          });
+        } catch (err) {
+          // Both existingById and the fingerprint lookup came back empty
+          // above, but a concurrent analyzeJob pass (or a double-click of
+          // this same request) can still create a row at this exact
+          // (jobId, issueId) in the gap between that read and this create --
+          // same narrow race as the updateMany branch's own P2002 catch
+          // above, just on the insert side instead of the re-key side.
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            throw reanalyzedConflict();
+          }
+          throw err;
+        }
       }
 
       // The review itself is already committed at this point -- a failure
@@ -1305,10 +1318,21 @@ export class PdfAiAnalysisController {
       if (!existing) throw AppError.notFound('AI analysis record not found');
       if (!existing.reviewedAt) throw AppError.badRequest('This issue has not been marked reviewed');
 
-      const updated = await prisma.aiAnalysis.update({
-        where: { id: existing.id },
+      // updateMany + a fingerprint-conditional where (not a plain update-by-id)
+      // for the same reason as markReviewed's own write: a concurrent
+      // analyzeJob pass re-keying or deleting this exact row between the
+      // read above and this write must read as a conflict, not a raw
+      // Prisma "record not found" 500. Guards on existing.issueFingerprint
+      // (the value already read above) rather than recomputing it, since
+      // originalIssue may not exist in the current audit report at all.
+      const result = await prisma.aiAnalysis.updateMany({
+        where: { id: existing.id, issueFingerprint: existing.issueFingerprint },
         data: { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null, updatedAt: new Date() },
       });
+      if (result.count === 0) {
+        throw AppError.conflict('This issue was just reanalyzed; refresh and try again.');
+      }
+      const updated = await prisma.aiAnalysis.findUnique({ where: { id: existing.id } });
 
       res.json({ success: true, data: { ...updated, reviewedByName: null } });
     } catch (error) {

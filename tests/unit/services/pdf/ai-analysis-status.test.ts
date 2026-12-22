@@ -564,6 +564,12 @@ describe('buildIssueFingerprint', () => {
     const b = buildIssueFingerprint({ code: 'MATTERHORN-20-001', element: '/Configs[2]', pageNumber: undefined, boundingBox: undefined });
     expect(a).not.toBe(b);
   });
+
+  it('gives two LINK-URI-DIFFERS-FROM-TEXT findings on the same page distinct fingerprints by position (claude-review finding on PR #1109: this code has no element, only a real per-instance boundingBox)', () => {
+    const a = buildIssueFingerprint({ code: 'LINK-URI-DIFFERS-FROM-TEXT', element: undefined, pageNumber: 4, boundingBox: box(50, 100) });
+    const b = buildIssueFingerprint({ code: 'LINK-URI-DIFFERS-FROM-TEXT', element: undefined, pageNumber: 4, boundingBox: box(50, 400) });
+    expect(a).not.toBe(b);
+  });
 });
 
 describe('pending table rebuild review across re-analysis (QC D-24)', () => {
