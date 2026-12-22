@@ -25,7 +25,12 @@ import { AppError } from '../utils/app-error';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { pdfModifierService } from '../services/pdf/pdf-modifier.service';
 import { listFiguresInDoc, writeFigureAlt } from '../services/pdf/figure-review.service';
-import { loadFigureAltDrafts, type FigureAltDraft } from '../services/pdf/figure-image-classification-store';
+import {
+  loadFigureAltDrafts,
+  loadFigureClassifications,
+  type FigureAltDraft,
+  type FigureClassificationRecord,
+} from '../services/pdf/figure-image-classification-store';
 import { resolveElementPageNumber, buildPageByRef, resolveElementRef } from '../services/pdf/structure-tag-inventory.service';
 import { isGenericAltText, buildIssueFingerprint, SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH } from '../services/pdf/ai-analysis.service';
 import { MIN_ALT_TEXT_LENGTH } from '../services/pdf/validators/pdf-alttext.validator';
@@ -57,32 +62,31 @@ async function loadJobPdf(jobId: string, output: JobOutput) {
 }
 
 /**
- * The job's stored AI drafts, matched to Figures. An element id of the
- * "figure_p{page}_mc{mcid}" shape matches by page and MCID, like the
- * AiAnalysis rows below; an image id ("img_p{page}_{index}_{name}")
- * resolves to its Figure the way the alt-text writer does
- * (pdfModifierService.resolveFigureForImage).
+ * Rows stored per figure element id (the AI drafts, the classifications),
+ * matched to Figures. An element id of the "figure_p{page}_mc{mcid}" shape
+ * matches by page and MCID, like the AiAnalysis rows below; an image id
+ * ("img_p{page}_{index}_{name}") resolves to its Figure the way the alt-text
+ * writer does (pdfModifierService.resolveFigureForImage).
  */
-async function loadDraftLookup(jobId: string, doc: PDFDocument) {
-  const drafts = await loadFigureAltDrafts(jobId);
-  const byPageMcid = new Map<string, FigureAltDraft>();
-  const byFigure = new Map<PDFDict, FigureAltDraft>();
+function figureLookup<T extends { imageId: string }>(jobId: string, doc: PDFDocument, rows: T[], what: string) {
+  const byPageMcid = new Map<string, T>();
+  const byFigure = new Map<PDFDict, T>();
   let allFigures: PDFDict[] | undefined;
-  for (const draft of drafts) {
-    const parsed = parseFigurePageMcid(draft.imageId);
+  for (const row of rows) {
+    const parsed = parseFigurePageMcid(row.imageId);
     if (parsed) {
-      byPageMcid.set(`${parsed.page}:${parsed.mcid}`, draft);
+      byPageMcid.set(`${parsed.page}:${parsed.mcid}`, row);
       continue;
     }
     try {
       allFigures ??= pdfModifierService.getAllFigureElements(doc);
-      const figure = pdfModifierService.resolveFigureForImage(doc, draft.imageId, allFigures);
-      if (figure && !byFigure.has(figure)) byFigure.set(figure, draft);
+      const figure = pdfModifierService.resolveFigureForImage(doc, row.imageId, allFigures);
+      if (figure && !byFigure.has(figure)) byFigure.set(figure, row);
     } catch (err) {
-      logger.debug(`[PdfFigures] job ${jobId}: could not resolve draft ${draft.imageId} to a Figure: ${err instanceof Error ? err.message : String(err)}`);
+      logger.debug(`[PdfFigures] job ${jobId}: could not resolve ${what} ${row.imageId} to a Figure: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return (figure: ListedFigure): FigureAltDraft | undefined => {
+  return (figure: ListedFigure): T | undefined => {
     const byMcid = figure.mcids.map((mcid) => byPageMcid.get(`${figure.pageNumber}:${mcid}`)).find((d) => d !== undefined);
     if (byMcid) return byMcid;
     if (byFigure.size === 0) return undefined;
@@ -132,7 +136,8 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
     if (!latestEditByRef.has(edit.elementRef)) latestEditByRef.set(edit.elementRef, edit);
   }
 
-  const draftOf = await loadDraftLookup(jobId, doc);
+  const draftOf = figureLookup<FigureAltDraft>(jobId, doc, await loadFigureAltDrafts(jobId), 'draft');
+  const classificationOf = figureLookup<FigureClassificationRecord>(jobId, doc, await loadFigureClassifications(jobId), 'classification');
 
   /** The figure's alt texts: what /Alt holds, the long description, the short alt, the AI drafts. */
   const altsOf = (figure: ListedFigure) => {
@@ -158,6 +163,7 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
       draftShortAlt: draft?.shortAlt ?? null,
       /** /Alt is exactly the long description: a short alt can be added in the database only. */
       altIsLongDescription: figure.alt !== null && longDescription !== null && figure.alt === longDescription,
+      classification: classificationOf(figure),
     };
   };
 
@@ -185,7 +191,7 @@ class PdfFiguresController {
 
       const data = figures.map((figure) => {
         const altTrimmed = figure.alt?.trim() ?? '';
-        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, draftShortAlt, altIsLongDescription } = altsOf(figure);
+        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, draftShortAlt, altIsLongDescription, classification } = altsOf(figure);
         const onManualReviewList = !!matchedAnalysis?.requiresManualReview && matchedAnalysis.manualReviewCompletedAt === null;
         const editor = lastEdit ? editorById.get(lastEdit.editedById) : undefined;
 
@@ -208,6 +214,13 @@ class PdfFiguresController {
           hasLongDescription: !!longDescription,
           altIsLongDescription,
           caption: figure.caption,
+          /**
+           * The image type drafting stored for this figure ("diagram", "photo",
+           * ...; "unclassified" when a draft was stored without one) and its
+           * complexity, so a run's classifications can be read back. Null when
+           * nothing is stored for it.
+           */
+          classification: classification ? { type: classification.type, complexity: classification.complexity } : null,
           flags: {
             missing: figure.alt === null,
             generic: figure.alt !== null && altTrimmed.length > 0 && isGenericAltText(altTrimmed),

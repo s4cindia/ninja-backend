@@ -113,6 +113,7 @@ import { decodePageContent } from '../pdf-content-stream-io';
 import { locateMcidBoundingBoxes, type FormXObjectInfo } from '../mcid-bounding-box';
 import { logger } from '../../../lib/logger';
 import { documentRoleResolver, elementRole } from '../structure-role';
+import { figureElementId, firstFigureMcid } from '../figure-element-id';
 
 export interface FigureStructTreeValidationResult {
   issues: AuditIssue[];
@@ -358,7 +359,7 @@ class PdfFigureStructTreeValidator {
     const positional = perPageIndex.get(pageNumber) ?? 0;
     perPageIndex.set(pageNumber, positional + 1);
 
-    const element = mcid !== undefined ? `figure_p${pageNumber}_mc${mcid}` : `figure_p${pageNumber}_${positional}`;
+    const element = mcid !== undefined ? figureElementId(pageNumber, mcid) : `figure_p${pageNumber}_${positional}`;
 
     return {
       id: `pdf-figure-structtree-${++this.issueCounter}`,
@@ -397,23 +398,9 @@ class PdfFigureStructTreeValidator {
     doc: ParsedPDF['pdfLibDoc'],
     pageInfoFor: (pgEntry: unknown) => PageInfo | undefined,
   ): { pageInfo: PageInfo | undefined; mcid: number | undefined } {
-    const k = elem.get(PDFName.of('K'));
-    const items = k instanceof PDFArray ? k.asArray() : k === undefined ? [] : [k];
-
-    for (const raw of items) {
-      const item = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
-      if (item instanceof PDFNumber) {
-        return { pageInfo: inheritedPage, mcid: item.asNumber() };
-      }
-      if (item instanceof PDFDict) {
-        const mcidEntry = item.get(PDFName.of('MCID'));
-        if (mcidEntry instanceof PDFNumber) {
-          const pageInfo = pageInfoFor(item.get(PDFName.of('Pg'))) ?? inheritedPage;
-          return { pageInfo, mcid: mcidEntry.asNumber() };
-        }
-      }
-    }
-    return { pageInfo: inheritedPage, mcid: undefined };
+    const first = firstFigureMcid(doc, elem);
+    if (!first) return { pageInfo: inheritedPage, mcid: undefined };
+    return { pageInfo: (first.pg !== undefined ? pageInfoFor(first.pg) : undefined) ?? inheritedPage, mcid: first.mcid };
   }
 
   private getStructTreeRoot(doc: ParsedPDF['pdfLibDoc']): PDFDict | undefined {

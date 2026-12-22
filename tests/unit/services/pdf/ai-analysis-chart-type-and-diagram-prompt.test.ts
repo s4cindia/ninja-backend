@@ -71,8 +71,10 @@ describe('MANUAL_IF_COMPLEX_IMAGE_TYPES chart matching', () => {
 
   it('does NOT route a simple chart to manual review -- only complex ones', async () => {
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'bar-chart', complexity: 'simple' });
+    // With its long description: a chart drafted without one is flagged for
+    // review on its own (alt-long-description-eligibility.test.ts).
     vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
-      text: '{"isDecorative":false,"altText":"Bar chart","confidence":0.9,"rationale":"r"}',
+      text: '{"isDecorative":false,"altText":"Bar chart","longDescription":"Three bars rising left to right.","confidence":0.9,"rationale":"r"}',
       usage: { promptTokens: 1, completionTokens: 1 },
     } as never);
 
