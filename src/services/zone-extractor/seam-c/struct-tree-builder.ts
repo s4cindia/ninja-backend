@@ -1,12 +1,12 @@
 import {
-  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject,
+  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject, PDFStream,
   decodePDFRawStream,
 } from 'pdf-lib';
 import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, splitZoneAtGutters, type OrderableZone, type PageTextBoxes, type TextBox } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode, type TaggedZone } from './hierarchy';
 import { canonicalToTag } from './canonical-to-tag';
 import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
-import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
+import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 
@@ -528,14 +528,15 @@ const COLUMN_MIN_LINE_SHARE = 0.5;
 
 /** A line no thicker than this (points) is a rule, not a drawing, where it sits like one (holdsDrawing). */
 const RULE_MAX_THICKNESS = 2;
-/** A path at least this share of the zone's width (a frame, a background, a rule across it), or a horizontal rule this share of a column part's width, is layout. */
+/** An upright path (straight across or down only) at least this share of the zone's width (a frame, a background, a rule across it), or a horizontal rule this share of a column part's width, is layout. */
 const LAYOUT_PATH_MIN_SHARE = 0.8;
 
 /**
  * Whether a figure zone holds a drawing: a painted path (top-left page
  * space) whose centre is inside the zone and which is not layout. Layout is
- * a path at least LAYOUT_PATH_MIN_SHARE of the zone's width (a frame or
- * background box), a horizontal rule that wide of a column part (rules
+ * an upright path (rectangles and straight across or down lines only) at
+ * least LAYOUT_PATH_MIN_SHARE of the zone's width (a frame or background
+ * box; a wide diagonal or curved connector is a drawing), a horizontal rule that wide of a column part (rules
  * between rows of a two-column list), and a vertical rule in a column
  * gutter. tagContentStream binds no path to a zone, so the figure's MCIDs
  * never show its drawing: a labelled vector diagram is found only here.
@@ -549,11 +550,36 @@ function holdsDrawing(zone: OrderableZone, parts: readonly OrderableZone[], gutt
     if (!(cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h)) return false;
     const w = p.x1 - p.x0;
     const h = p.y1 - p.y0;
-    if (w >= LAYOUT_PATH_MIN_SHARE * b.w) return false;
+    if (p.rectilinear && w >= LAYOUT_PATH_MIN_SHARE * b.w) return false;
     if (h <= RULE_MAX_THICKNESS && w >= LAYOUT_PATH_MIN_SHARE * partWidth) return false;
     if (w <= RULE_MAX_THICKNESS && gutters.some((g) => cx >= g.x0 - RULE_MAX_THICKNESS && cx <= g.x1 + RULE_MAX_THICKNESS)) return false;
     return true;
   });
+}
+
+/** A page's form XObjects' /BBox and /Matrix by resource name, for paintedPathBoxes; null for an image or a name it can't read. */
+function pageFormBoxes(doc: PDFDocument, pageNode: PDFDict): FormBoxResolver {
+  const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+  const numbers = (o: PDFObject | undefined, n: number): number[] | null => {
+    const a = look(o);
+    if (!(a instanceof PDFArray) || a.size() !== n) return null;
+    const v = Array.from({ length: n }, (_, i) => look(a.get(i)));
+    return v.every((x) => x instanceof PDFNumber) ? v.map((x) => (x as PDFNumber).asNumber()) : null;
+  };
+  let xobjects: PDFDict | undefined;
+  try {
+    const res = look(pageNode.get(PDFName.of('Resources')));
+    const x = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
+    if (x instanceof PDFDict) xobjects = x;
+  } catch { xobjects = undefined; }
+  return (name) => {
+    const s = look(xobjects?.get(PDFName.of(name)));
+    if (!(s instanceof PDFStream) || s.dict.get(PDFName.of('Subtype'))?.toString() !== '/Form') return null;
+    const bbox = numbers(s.dict.get(PDFName.of('BBox')), 4);
+    if (!bbox) return null;
+    const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
+    return { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number] };
+  };
 }
 
 /**
@@ -624,7 +650,7 @@ export function proseFiguresAcrossGutters(doc: PDFDocument, zones: readonly Orde
     if (candidates.length === 0) continue;
     const content = pageContent(doc, page.node);
     if (content === null) continue;
-    const paths = paintedPathBoxes(content).map((p) => {
+    const paths = paintedPathBoxes(content, pageFormBoxes(doc, page.node)).map((p) => {
       const r = deviceToZone(page, p.x0, p.x1, p.y1, p.y0);
       return { ...p, x0: r.x, x1: r.x + r.w, y0: r.y, y1: r.y + r.h };
     });

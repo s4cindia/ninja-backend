@@ -491,27 +491,43 @@ export interface UnzonedTextLine {
   size: number;
 }
 
-/** A painted path's device-space box (bottom-left origin). */
-export interface PaintedPathBox { x0: number; y0: number; x1: number; y1: number }
+/** A painted path's device-space box (bottom-left origin), and whether every segment of it runs straight across or down the page (rectangles, rules). */
+export interface PaintedPathBox { x0: number; y0: number; x1: number; y1: number; rectilinear: boolean }
+
+/** Device-space points closer than this count as one x or one y (an upright segment). */
+const RECTILINEAR_TOL = 0.5;
+
+/** A form XObject's /BBox and /Matrix, by its resource name (without the slash); null for an image or an unknown name. */
+export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number] } | null;
 
 /**
  * The device-space box of every painted path on the page itself (fill,
- * stroke or both; a clipping-only path is skipped), under the CTM of q/Q/cm.
- * Paths inside form XObjects are not walked. tagContentStream binds no path
- * to a zone, so this is how a caller sees whether a zone holds a drawing.
+ * stroke or both; a clipping-only path is skipped), under the CTM of q/Q/cm,
+ * and of every form XObject painted (`Do`, its /BBox under its /Matrix and
+ * the CTM; given `formBox`), which may hold any drawing and so is never
+ * upright. Paths inside forms are not walked. tagContentStream binds no path
+ * to a zone, and places a form by the unit square as if it were an image,
+ * so this is how a caller sees whether a zone holds a drawing.
  */
-export function paintedPathBoxes(content: string): PaintedPathBox[] {
+export function paintedPathBoxes(content: string, formBox?: FormBoxResolver): PaintedPathBox[] {
   const tokens = tokenize(content);
   const out: PaintedPathBox[] = [];
   let ctm: Mat = IDENTITY;
   const stack: Mat[] = [];
   let box: PaintedPathBox | null = null;
+  let cur: [number, number] | null = null;
   const operands: Token[] = [];
-  const at = (x: number, y: number): void => {
+  // A point of the path; `from` is how it is reached: a move, a straight line, or a curve.
+  const at = (x: number, y: number, from: 'move' | 'line' | 'curve'): void => {
     const X = ctm[0] * x + ctm[2] * y + ctm[4];
     const Y = ctm[1] * x + ctm[3] * y + ctm[5];
-    if (!box) box = { x0: X, y0: Y, x1: X, y1: Y };
-    else { box.x0 = Math.min(box.x0, X); box.y0 = Math.min(box.y0, Y); box.x1 = Math.max(box.x1, X); box.y1 = Math.max(box.y1, Y); }
+    const upright = from === 'move' || (from === 'line' && cur !== null && (Math.abs(X - cur[0]) <= RECTILINEAR_TOL || Math.abs(Y - cur[1]) <= RECTILINEAR_TOL));
+    if (!box) box = { x0: X, y0: Y, x1: X, y1: Y, rectilinear: upright };
+    else { box.x0 = Math.min(box.x0, X); box.y0 = Math.min(box.y0, Y); box.x1 = Math.max(box.x1, X); box.y1 = Math.max(box.y1, Y); box.rectilinear &&= upright; }
+    cur = [X, Y];
+  };
+  const rect = (x: number, y: number, w: number, h: number): void => {
+    at(x, y, 'move'); at(x + w, y, 'line'); at(x + w, y + h, 'line'); at(x, y + h, 'line'); at(x, y, 'line');
   };
   const n = (back: number): number => num(operands[operands.length - back]);
   for (let k = 0; k < tokens.length; k++) {
@@ -521,15 +537,28 @@ export function paintedPathBoxes(content: string): PaintedPathBox[] {
       case 'q': stack.push(ctm); break;
       case 'Q': ctm = stack.pop() ?? ctm; break;
       case 'cm': if (operands.length >= 6) ctm = matMul([n(6), n(5), n(4), n(3), n(2), n(1)], ctm); break;
-      case 'm': case 'l': at(n(2), n(1)); break;
-      case 'c': at(n(6), n(5)); at(n(4), n(3)); at(n(2), n(1)); break;
-      case 'v': case 'y': at(n(4), n(3)); at(n(2), n(1)); break;
-      case 're': { const [x, y, w, h] = [n(4), n(3), n(2), n(1)]; at(x, y); at(x + w, y); at(x, y + h); at(x + w, y + h); break; }   // all four corners: a rotated CTM
+      case 'm': at(n(2), n(1), 'move'); break;
+      case 'l': at(n(2), n(1), 'line'); break;
+      case 'c': at(n(6), n(5), 'curve'); at(n(4), n(3), 'curve'); at(n(2), n(1), 'curve'); break;
+      case 'v': case 'y': at(n(4), n(3), 'curve'); at(n(2), n(1), 'curve'); break;
+      case 're': rect(n(4), n(3), n(2), n(1)); break;   // all four corners: under a rotated CTM it is a diamond, not upright
       case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
         if (box) out.push(box);
-        box = null;
+        box = null; cur = null;
         break;
-      case 'n': box = null; break;
+      case 'n': box = null; cur = null; break;
+      case 'Do': {
+        const nameTok = operands[operands.length - 1];
+        const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;
+        if (!form) break;
+        const [llx, lly, urx, ury] = form.bbox;
+        const m = matMul(form.matrix, ctm);
+        const corners = [[llx, lly], [urx, lly], [llx, ury], [urx, ury]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+        const xs = corners.map((c) => c[0]);
+        const ys = corners.map((c) => c[1]);
+        out.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), rectilinear: false });
+        break;
+      }
       case 'BI': {
         const idm = /\bID\b/.exec(content.slice(tk.end));
         const from = idm ? tk.end + idm.index + 2 : tk.end;

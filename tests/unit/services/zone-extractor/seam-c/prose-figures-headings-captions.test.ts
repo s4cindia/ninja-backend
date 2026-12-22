@@ -4,7 +4,7 @@
  * Synthetic geometry and synthetic PDFs only.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, StandardFonts, type PDFFont, type PDFPage } from 'pdf-lib';
+import { PDFDocument, PDFName, StandardFonts, drawObject, type PDFFont, type PDFPage } from 'pdf-lib';
 import { synthesizeReadingOrder, type OrderableZone, type TextBox } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
 import { buildStructTreeFromZones, captionsAcrossHeadings, captionCheckElements } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
@@ -92,16 +92,43 @@ describe('a figure box over prose that crosses a column gutter', () => {
     expect((await elementTexts(loaded)).map((e) => e.tag)).toEqual([...Array(6).fill('Figure'), 'P']);
   });
 
+  it('keeps a labelled diagram whole when its only drawing is a diagonal connector nearly as wide as the box', async () => {
+    const { loaded, zones, text } = await twoColumnRows('figure', 8, ' aaaa bbbb cccc', 30, (page, y) => {
+      page.drawLine({ start: { x: 84, y: y + 8 }, end: { x: 504, y: y - 14 }, thickness: 1 });
+    });
+    const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
+    expect(result.proseFiguresAcrossGutters).toBe(0);
+    expect(result.zonesSplitAtGutters).toBe(0);
+  });
+
+  it('keeps a labelled diagram whole when it is drawn in a form XObject the unit square would place off the figure box', async () => {
+    let r = 0;
+    const { loaded, zones, text } = await twoColumnRows('figure', 8, ' aaaa bbbb cccc', 30, (page, y) => {
+      // A form in page space (identity CTM): its /BBox is the row, but the unit square sits at the page's corner.
+      const name = `Fm${r++}`;
+      const form = page.doc.context.stream(`100 ${y - 10} m 180 ${y + 5} l 230 ${y - 10} l S`, { Type: 'XObject', Subtype: 'Form', BBox: [90, y - 14, 240, y + 8] });
+      page.node.setXObject(PDFName.of(name), page.doc.context.register(form));
+      page.pushOperators(drawObject(name));
+    });
+    const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
+    expect(result.proseFiguresAcrossGutters).toBe(0);
+    expect(result.zonesSplitAtGutters).toBe(0);
+  });
+
   it('bounds a rectangle drawn under a rotated CTM by all four corners (a diamond is not a thin rule)', () => {
     const c = Math.SQRT1_2;
     const [box] = paintedPathBoxes(`q ${c} ${c} ${-c} ${c} 300 300 cm 0 0 20 20 re S Q`);
     expect(box.x1 - box.x0).toBeCloseTo(20 * Math.SQRT2, 3);
     expect(box.y1 - box.y0).toBeCloseTo(20 * Math.SQRT2, 3);
+    expect(box.rectilinear).toBe(false);
+    expect(paintedPathBoxes('0 0 20 20 re f 0 0 m 50 0 l 50 10 l S')[1].rectilinear).toBe(true);
+    expect(paintedPathBoxes('0 0 m 50 10 l S')[0].rectilinear).toBe(false);
   });
 
   it('still splits a list whose rows have rules: a vertical rule in the gutter and a rule under each column are layout', async () => {
     const { loaded, zones, text } = await twoColumnRows('figure', 10, '', 0, (page, y) => {
       page.drawLine({ start: { x: 293, y: y + 10 }, end: { x: 293, y: y - 16 }, thickness: 0.5 });
+      page.drawRectangle({ x: 75, y: y - 15, width: 438, height: 24, borderWidth: 0.5 });   // a frame round the row
       for (const x of [76, 310]) page.drawLine({ start: { x, y: y - 15 }, end: { x: x + 200, y: y - 15 }, thickness: 0.5 });
     });
     const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
