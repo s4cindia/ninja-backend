@@ -38,6 +38,32 @@ const AssessAltTextResult = z.object({
   suggestedAltText: z.string(),
 });
 
+/** A figure whose alt text is judged as a summary (or as its long description), not as a full description. */
+interface ComplexFigureKind {
+  /** The stored classification type ("diagram", "bar-chart", ...), "multi-panel figure", or "figure". */
+  type: string;
+  /** The alt text is one of the job's stored long descriptions. */
+  isLongDescription: boolean;
+}
+
+/**
+ * Added to the accuracy prompt for a complex figure. A dense diagram's
+ * correct short alt names what the figure is and its main point; it cannot
+ * list every label, value or step, and judged as a full description it was
+ * marked inaccurate (and replaced) although it was right.
+ */
+function complexFigureVerdictNote(kind: ComplexFigureKind): string {
+  const subject = `This image is a ${kind.type.replace(/-/g, ' ')}.`;
+  if (kind.isLongDescription) {
+    return `${subject} The alt text is its long description: judge whether what it says is correct for the image. ` +
+      'It does not have to mention every detail.\n';
+  }
+  return `${subject} Its alt text is a short summary: the full detail belongs in a separate long description, ` +
+    'so the alt text is not expected to list every label, value, step or panel. Answer yes when it correctly ' +
+    'identifies what the figure is and its main subject or point, and says nothing the image contradicts. ' +
+    'Answer no only when it names the wrong kind of figure or subject, or states something the image contradicts.\n';
+}
+
 const CLASSIFY_IMAGE_SCHEMA: Schema = {
   type: SchemaType.OBJECT,
   properties: {
@@ -739,7 +765,7 @@ class PDFAltTextValidator {
     // Use AI to verify alt text matches image content
     if (useAI && image.base64 && !hasGenericText) {
       try {
-        const aiAssessment = await this.assessAltTextWithAI(image);
+        const aiAssessment = await this.assessAltTextWithAI(image, this.complexFigureKindFor(image, altText, figureAltContext));
         matchesContent = aiAssessment.matchesContent;
 
         if (!matchesContent || issues.length > 0) {
@@ -784,7 +810,7 @@ class PDFAltTextValidator {
    * @param image - Image with base64 data
    * @returns AI assessment result
    */
-  private async assessAltTextWithAI(image: ImageInfo): Promise<{
+  private async assessAltTextWithAI(image: ImageInfo, complexFigure?: ComplexFigureKind): Promise<{
     matchesContent: boolean;
     suggestedAltText: string;
   }> {
@@ -795,7 +821,7 @@ class PDFAltTextValidator {
     const prompt = `Analyze this image and evaluate the provided alternative text.
 
 Current alt text: "${image.altText}"
-
+${complexFigure ? complexFigureVerdictNote(complexFigure) : ''}
 Tasks:
 1. Determine if the alt text accurately describes the image content (yes/no)
 2. Generate an improved alt text suggestion (max 125 characters) that:
@@ -1035,15 +1061,36 @@ Respond with ONLY the alt text, no additional explanation.`;
    * descriptions; otherwise the short-alt limit.
    */
   private maxAltLengthFor(image: ImageInfo, altText: string, context: FigureAltContext): number {
-    // Stored under the image's id when it was drafted as this image, or
-    // under its Figure's id when the Figure was drafted (figureElementId).
+    return maxAltLength({
+      complexFigure: !!image.multiPanelGroup || this.storedComplexType(image, context) !== undefined,
+      isLongDescription: context.longDescriptions.has(altText.trim()),
+    });
+  }
+
+  /**
+   * The figure's stored classification type when it is a diagram or chart.
+   * Stored under the image's id when it was drafted as this image, or under
+   * its Figure's id when the Figure was drafted (figureElementId).
+   */
+  private storedComplexType(image: ImageInfo, context: FigureAltContext): string | undefined {
     const storedType =
       context.typeByImageId.get(image.id) ??
       (image.figureElementId ? context.typeByImageId.get(image.figureElementId) : undefined);
-    return maxAltLength({
-      complexFigure: !!image.multiPanelGroup || (!!storedType && DIAGRAM_OR_CHART_TYPES.has(storedType)),
-      isLongDescription: context.longDescriptions.has(altText.trim()),
-    });
+    return storedType && DIAGRAM_OR_CHART_TYPES.has(storedType) ? storedType : undefined;
+  }
+
+  /**
+   * How the AI verdict should read this figure's alt text: undefined for an
+   * ordinary image (the alt should describe it), or the kind of complex
+   * figure, whose short alt is a summary and whose detail belongs in a long
+   * description. Also set when /Alt is one of the job's stored long
+   * descriptions, which may be judged on its detail.
+   */
+  private complexFigureKindFor(image: ImageInfo, altText: string, context: FigureAltContext): ComplexFigureKind | undefined {
+    const isLongDescription = context.longDescriptions.has(altText.trim());
+    const type = this.storedComplexType(image, context) ?? (image.multiPanelGroup ? 'multi-panel figure' : undefined);
+    if (!type && !isLongDescription) return undefined;
+    return { type: type ?? 'figure', isLongDescription };
   }
 
   private getQualityImprovementSuggestion(quality: AltTextQualityAssessment): string {
