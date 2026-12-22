@@ -10432,6 +10432,18 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const failedAttempts = currentFailedAttempts + 1;
     const sameReasonAsLastRound = previousErrorReason != null && previousErrorReason === reason;
     const terminal = failedAttempts >= AiAnalysisService.MAX_APPLY_ATTEMPTS || sameReasonAsLastRound;
+    if (sameReasonAsLastRound && failedAttempts < AiAnalysisService.MAX_APPLY_ATTEMPTS) {
+      // Review finding (PR #1119): the backstop firing below the cap means
+      // failedAttempts didn't reach MAX_APPLY_ATTEMPTS on its own despite a
+      // real repeat failure -- exactly the still-unexplained placedpdf/
+      // contrast gap this PR's Follow-ups section flags. Logged so a future
+      // investigation has real occurrences to look at, not just the Q2 log.
+      logger.warn(
+        `[AiAnalysis] recordApplyFailure: same-reason backstop fired below the cap for ${issueId} ` +
+        `(failedAttempts=${failedAttempts}, cap=${AiAnalysisService.MAX_APPLY_ATTEMPTS}) -- failedAttempts ` +
+        `should have reached the cap on its own by now; reason: ${reason}`
+      );
+    }
     await prisma.aiAnalysis.update({
       where: { jobId_issueId: { jobId, issueId } },
       data: {
