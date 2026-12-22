@@ -558,6 +558,12 @@ describe('buildIssueFingerprint', () => {
     const issue = { code: 'COLOR-CONTRAST', element: undefined, pageNumber: 3, boundingBox: box(100, 450) };
     expect(buildIssueFingerprint(issue)).toBe(buildIssueFingerprint({ ...issue }));
   });
+
+  it('gives two /Configs entries missing a /Name distinct fingerprints via the element the validator now sets (CodeRabbit finding on PR #1109: both lack a pageNumber, so without this they collided)', () => {
+    const a = buildIssueFingerprint({ code: 'MATTERHORN-20-001', element: '/Configs[1]', pageNumber: undefined, boundingBox: undefined });
+    const b = buildIssueFingerprint({ code: 'MATTERHORN-20-001', element: '/Configs[2]', pageNumber: undefined, boundingBox: undefined });
+    expect(a).not.toBe(b);
+  });
 });
 
 describe('pending table rebuild review across re-analysis (QC D-24)', () => {

@@ -3455,16 +3455,39 @@ class AiAnalysisService {
 
     const existingRows = await prisma.aiAnalysis.findMany({
       where: { jobId },
-      select: { issueFingerprint: true },
+      select: { issueFingerprint: true, suggestionType: true },
     });
-    const existingFingerprints = new Set(existingRows.map(r => r.issueFingerprint));
+    const suggestionTypeByFingerprint = new Map<string, string>();
+    for (const row of existingRows) {
+      if (row.issueFingerprint) suggestionTypeByFingerprint.set(row.issueFingerprint, row.suggestionType);
+    }
 
     for (const issue of issues) {
-      if (!existingFingerprints.has(buildIssueFingerprint(issue))) {
+      const issueFingerprint = buildIssueFingerprint(issue);
+      // has()/get() deliberately kept separate: a row can legitimately
+      // carry an undefined/falsy suggestionType, which must not read the
+      // same as "no row at all" below.
+      if (!suggestionTypeByFingerprint.has(issueFingerprint)) {
         // one gap disqualifies the whole round
         logger.info(
           `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: issue "${issue.id}" (code=${issue.code}) ` +
-          `has no matching AiAnalysis row -- ${existingFingerprints.size} stored fingerprint(s), ${issues.length} issue(s) on the audit report`
+          `has no matching AiAnalysis row -- ${suggestionTypeByFingerprint.size} stored fingerprint(s), ${issues.length} issue(s) on the audit report`
+        );
+        return null;
+      }
+      const storedType = suggestionTypeByFingerprint.get(issueFingerprint);
+      // A manual-review-only row on an otherwise AI-covered code means the
+      // last analysis pass's own dispatch returned null for this issue --
+      // carryForwardReviewOnlyRow created the row purely to preserve the
+      // review, not because generation is done (CodeRabbit finding on PR
+      // #1109: without this check, reusing stale analysis here meant Auto
+      // Mode never retried generating the real suggestion). A permanently
+      // uncovered code's manual-review-only row IS its correct terminal
+      // state, so it still counts as fresh there.
+      if (storedType === 'manual-review-only' && !isIssueCodeOutsideAiCoverage(issue.code)) {
+        logger.info(
+          `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: issue "${issue.id}" (code=${issue.code}) ` +
+          `has only a manual-review-only placeholder, not a real suggestion -- retry needed`
         );
         return null;
       }
