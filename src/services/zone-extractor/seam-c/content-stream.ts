@@ -516,15 +516,38 @@ export function paintedPathBoxes(content: string, formBox?: FormBoxResolver): Pa
   const stack: Mat[] = [];
   let box: PaintedPathBox | null = null;
   let cur: [number, number] | null = null;
+  // The current subpath's start, and the subpaths left open (no `h`): a fill closes each of them with a straight edge.
+  let start: [number, number] | null = null;
+  let open: Array<{ from: [number, number]; to: [number, number] }> = [];
   const operands: Token[] = [];
+  const isUpright = (a: [number, number], b: [number, number]): boolean =>
+    Math.abs(a[0] - b[0]) <= RECTILINEAR_TOL || Math.abs(a[1] - b[1]) <= RECTILINEAR_TOL;
   // A point of the path; `from` is how it is reached: a move, a straight line, or a curve.
   const at = (x: number, y: number, from: 'move' | 'line' | 'curve'): void => {
     const X = ctm[0] * x + ctm[2] * y + ctm[4];
     const Y = ctm[1] * x + ctm[3] * y + ctm[5];
-    const upright = from === 'move' || (from === 'line' && cur !== null && (Math.abs(X - cur[0]) <= RECTILINEAR_TOL || Math.abs(Y - cur[1]) <= RECTILINEAR_TOL));
+    if (from === 'move') {
+      if (cur && start) open.push({ from: cur, to: start });
+      start = [X, Y];
+    }
+    const upright = from === 'move' || (from === 'line' && cur !== null && isUpright(cur, [X, Y]));
     if (!box) box = { x0: X, y0: Y, x1: X, y1: Y, rectilinear: upright };
     else { box.x0 = Math.min(box.x0, X); box.y0 = Math.min(box.y0, Y); box.x1 = Math.max(box.x1, X); box.y1 = Math.max(box.y1, Y); box.rectilinear &&= upright; }
     cur = [X, Y];
+  };
+  // `h`: the straight edge back to the subpath's start.
+  const closeSubpath = (): void => {
+    if (box && cur && start) box.rectilinear &&= isUpright(cur, start);
+    cur = start;
+  };
+  // A fill (or a close-and-paint) closes every open subpath; a plain stroke closes none. Then the path is emitted.
+  const paint = (closes: boolean): void => {
+    if (closes) {
+      closeSubpath();
+      for (const e of open) if (box) box.rectilinear &&= isUpright(e.from, e.to);
+    }
+    if (box) out.push(box);
+    box = null; cur = null; start = null; open = [];
   };
   const rect = (x: number, y: number, w: number, h: number): void => {
     at(x, y, 'move'); at(x + w, y, 'line'); at(x + w, y + h, 'line'); at(x, y + h, 'line'); at(x, y, 'line');
@@ -542,11 +565,10 @@ export function paintedPathBoxes(content: string, formBox?: FormBoxResolver): Pa
       case 'c': at(n(6), n(5), 'curve'); at(n(4), n(3), 'curve'); at(n(2), n(1), 'curve'); break;
       case 'v': case 'y': at(n(4), n(3), 'curve'); at(n(2), n(1), 'curve'); break;
       case 're': rect(n(4), n(3), n(2), n(1)); break;   // all four corners: under a rotated CTM it is a diamond, not upright
-      case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
-        if (box) out.push(box);
-        box = null; cur = null;
-        break;
-      case 'n': box = null; cur = null; break;
+      case 'h': closeSubpath(); break;
+      case 'S': paint(false); break;
+      case 'f': case 'F': case 'f*': case 's': case 'B': case 'B*': case 'b': case 'b*': paint(true); break;
+      case 'n': box = null; cur = null; start = null; open = []; break;
       case 'Do': {
         const nameTok = operands[operands.length - 1];
         const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;

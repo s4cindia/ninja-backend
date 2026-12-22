@@ -101,15 +101,37 @@ describe('a figure box over prose that crosses a column gutter', () => {
     expect(result.zonesSplitAtGutters).toBe(0);
   });
 
-  it('keeps a labelled diagram whole when it is drawn in a form XObject the unit square would place off the figure box', async () => {
+  /** Rows whose only drawing is in a form XObject in page space: its /BBox is the row, but the unit square sits at the page's corner. */
+  async function formRows(): Promise<{ loaded: PDFDocument; zones: OrderableZone[]; text: TextBox[] }> {
     let r = 0;
-    const { loaded, zones, text } = await twoColumnRows('figure', 8, ' aaaa bbbb cccc', 30, (page, y) => {
-      // A form in page space (identity CTM): its /BBox is the row, but the unit square sits at the page's corner.
+    return twoColumnRows('figure', 8, ' aaaa bbbb cccc', 30, (page, y) => {
       const name = `Fm${r++}`;
       const form = page.doc.context.stream(`100 ${y - 10} m 180 ${y + 5} l 230 ${y - 10} l S`, { Type: 'XObject', Subtype: 'Form', BBox: [90, y - 14, 240, y + 8] });
       page.node.setXObject(PDFName.of(name), page.doc.context.register(form));
       page.pushOperators(drawObject(name));
     });
+  }
+
+  it('keeps a labelled diagram whole when its form XObject\'s resources are inherited from the page tree', async () => {
+    const { loaded: built, zones, text } = await formRows();
+    const leaf = built.getPage(0).node;
+    leaf.Parent().set(PDFName.of('Resources'), leaf.get(PDFName.of('Resources'))!);
+    leaf.delete(PDFName.of('Resources'));
+    const loaded = await PDFDocument.load(await built.save());
+    const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
+    expect(result.proseFiguresAcrossGutters).toBe(0);
+  });
+
+  it('keeps a labelled diagram whole when its only drawing is a thin diagonal across the box (not a rule)', async () => {
+    const { loaded, zones, text } = await twoColumnRows('figure', 8, ' aaaa bbbb cccc', 30, (page, y) => {
+      page.drawLine({ start: { x: 84, y: y }, end: { x: 504, y: y - 1.5 }, thickness: 0.5 });
+    });
+    const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
+    expect(result.proseFiguresAcrossGutters).toBe(0);
+  });
+
+  it('keeps a labelled diagram whole when it is drawn in a form XObject the unit square would place off the figure box', async () => {
+    const { loaded, zones, text } = await formRows();
     const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
     expect(result.proseFiguresAcrossGutters).toBe(0);
     expect(result.zonesSplitAtGutters).toBe(0);
@@ -123,6 +145,12 @@ describe('a figure box over prose that crosses a column gutter', () => {
     expect(box.rectilinear).toBe(false);
     expect(paintedPathBoxes('0 0 20 20 re f 0 0 m 50 0 l 50 10 l S')[1].rectilinear).toBe(true);
     expect(paintedPathBoxes('0 0 m 50 10 l S')[0].rectilinear).toBe(false);
+    // A closing edge counts: `h`, a close-and-paint, and a fill's implicit closure; an open stroke has none.
+    expect(paintedPathBoxes('0 0 m 50 0 l 50 10 l h S')[0].rectilinear).toBe(false);
+    expect(paintedPathBoxes('0 0 m 50 0 l 50 10 l s')[0].rectilinear).toBe(false);
+    expect(paintedPathBoxes('0 0 m 50 0 l 50 10 l f')[0].rectilinear).toBe(false);
+    expect(paintedPathBoxes('0 0 m 50 0 l 50 10 l 60 20 m 60 30 l f')[0].rectilinear).toBe(false);
+    expect(paintedPathBoxes('0 0 m 50 0 l 50 10 l S')[0].rectilinear).toBe(true);
   });
 
   it('still splits a list whose rows have rules: a vertical rule in the gutter and a rule under each column are layout', async () => {

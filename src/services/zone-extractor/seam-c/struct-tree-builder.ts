@@ -1,5 +1,5 @@
 import {
-  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject, PDFStream,
+  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject, PDFStream, PDFPageLeaf,
   decodePDFRawStream,
 } from 'pdf-lib';
 import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, splitZoneAtGutters, type OrderableZone, type PageTextBoxes, type TextBox } from './reading-order';
@@ -536,7 +536,7 @@ const LAYOUT_PATH_MIN_SHARE = 0.8;
  * space) whose centre is inside the zone and which is not layout. Layout is
  * an upright path (rectangles and straight across or down lines only) at
  * least LAYOUT_PATH_MIN_SHARE of the zone's width (a frame or background
- * box; a wide diagonal or curved connector is a drawing), a horizontal rule that wide of a column part (rules
+ * box; a wide diagonal or curved connector is a drawing), an upright horizontal rule that wide of a column part (rules
  * between rows of a two-column list), and a vertical rule in a column
  * gutter. tagContentStream binds no path to a zone, so the figure's MCIDs
  * never show its drawing: a labelled vector diagram is found only here.
@@ -551,14 +551,14 @@ function holdsDrawing(zone: OrderableZone, parts: readonly OrderableZone[], gutt
     const w = p.x1 - p.x0;
     const h = p.y1 - p.y0;
     if (p.rectilinear && w >= LAYOUT_PATH_MIN_SHARE * b.w) return false;
-    if (h <= RULE_MAX_THICKNESS && w >= LAYOUT_PATH_MIN_SHARE * partWidth) return false;
-    if (w <= RULE_MAX_THICKNESS && gutters.some((g) => cx >= g.x0 - RULE_MAX_THICKNESS && cx <= g.x1 + RULE_MAX_THICKNESS)) return false;
+    if (p.rectilinear && h <= RULE_MAX_THICKNESS && w >= LAYOUT_PATH_MIN_SHARE * partWidth) return false;
+    if (p.rectilinear && w <= RULE_MAX_THICKNESS && gutters.some((g) => cx >= g.x0 - RULE_MAX_THICKNESS && cx <= g.x1 + RULE_MAX_THICKNESS)) return false;
     return true;
   });
 }
 
 /** A page's form XObjects' /BBox and /Matrix by resource name, for paintedPathBoxes; null for an image or a name it can't read. */
-function pageFormBoxes(doc: PDFDocument, pageNode: PDFDict): FormBoxResolver {
+function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver {
   const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
   const numbers = (o: PDFObject | undefined, n: number): number[] | null => {
     const a = look(o);
@@ -568,7 +568,7 @@ function pageFormBoxes(doc: PDFDocument, pageNode: PDFDict): FormBoxResolver {
   };
   let xobjects: PDFDict | undefined;
   try {
-    const res = look(pageNode.get(PDFName.of('Resources')));
+    const res = pageNode.Resources();   // inherited from a parent Pages node too
     const x = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
     if (x instanceof PDFDict) xobjects = x;
   } catch { xobjects = undefined; }
