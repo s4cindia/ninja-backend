@@ -378,3 +378,32 @@ describe('PdfAiAnalysisController.applySuggestion -- declined existing-content o
     expect(aiAnalysisService.recordApplyFailure).toHaveBeenCalledWith('job-1', 'issue-1', 1, 'PDF has no structure tree');
   });
 });
+
+// A text-only Figure's alt text, grounded in its own text (used as-is, or
+// AI-drafted from it): the Figure is already in the structure tree, so no
+// Figure is built first, and existing alt text is never replaced.
+describe('PdfAiAnalysisController.applySuggestion -- text-grounded alt text', () => {
+  let next: NextFunction;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    next = vi.fn();
+    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({ status: 'applied' } as any);
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
+    vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+    vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+  });
+
+  it.each(['alt-text-grounded-text-only', 'alt-text-grounded-text-only-literal'])('applies the %s suggestion to the existing Figure', async (suggestionType) => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      jobId: 'job-1', issueId: 'issue-1', suggestionType, applyMode: 'apply-to-pdf',
+      status: 'approved', failedAttempts: 0, value: 'Alpha leads to beta',
+    } as any);
+
+    await pdfAiAnalysisController.applySuggestion(makeReq(), makeRes(), next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(aiAnalysisService.ensureFigureForImages).not.toHaveBeenCalled();
+    expect(pdfModifierService.setAltText).toHaveBeenCalledWith(expect.anything(), 'issue-1', 'Alpha leads to beta', { allowReplaceExisting: false });
+  });
+});

@@ -10084,14 +10084,16 @@ markdown code fences. Your response must start with "{" and contain nothing else
             // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
             modification = await pdfModifierService.setAltText(doc, elementId, '');
           }
-        } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
+        } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-grounded-text-only' || suggestionType === 'alt-text-grounded-text-only-literal' || suggestionType === 'alt-text-strip-prefix') {
           // allowReplaceExisting only for the two types where a non-empty
           // existing /Alt is expected and safe to overwrite: improvement
           // (analyzeAltTextImprovement already gated this to apply-to-pdf
           // only when the existing text was itself generic/empty -- see its
           // own doc comment) and strip-prefix (surgically trims the SAME
           // existing text, never a wholesale replacement with different
-          // content). alt-text/alt-text-glyph/alt-text-formula-transcript
+          // content). alt-text/alt-text-glyph/alt-text-formula-transcript and
+          // the two text-grounded types (a text-only Figure's own text, used
+          // as-is or AI-drafted from it -- dispatchIssue's groundedTextAlt)
           // only ever fire for a Figure the validator found MISSING alt, so
           // existing should already be empty -- setAltText's own guard is
           // the real backstop either way.

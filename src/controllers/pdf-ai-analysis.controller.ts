@@ -916,9 +916,9 @@ export class PdfAiAnalysisController {
             : await pdfModifierService.setAltText(doc, elementId, value, {
                 allowReplaceExisting: suggestionType === 'alt-text-improvement',
               });
-        } else if (suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
-          // Unlike alt-text/alt-text-improvement, each of these only ever
-          // exists for a Figure that already has alt text (glyph/formula:
+        } else if (suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-grounded-text-only' || suggestionType === 'alt-text-grounded-text-only-literal' || suggestionType === 'alt-text-strip-prefix') {
+          // Unlike alt-text/alt-text-improvement, each of these is only ever
+          // made for a Figure already in the structure tree (glyph/formula/text-grounded:
           // pdf-figure-structtree.validator.ts's own struct-tree walk
           // already found it; strip-prefix: it's rewriting EXISTING alt
           // text) -- the element is guaranteed to exist already, so skip
