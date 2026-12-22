@@ -9346,8 +9346,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
         // got re-approved every single round forever, the exact "failing
         // rows never age out" bug the Q2 Auto Mode diagnostic rerun
         // surfaced. Now ages out via the same MAX_APPLY_ATTEMPTS path every
-        // other failure branch below already uses.
-        await this.recordApplyFailure(jobId, issueId, analysis.failedAttempts, reason, analysis.lastErrorReason);
+        // other failure branch below already uses. Wrapped the same way as
+        // every other recordApplyFailure call site in this method: its own
+        // DB write throwing (e.g. a transient connection error) must not
+        // take down the whole round -- the suggestion is already correctly
+        // counted failed above regardless of whether this persists.
+        try {
+          await this.recordApplyFailure(jobId, issueId, analysis.failedAttempts, reason, analysis.lastErrorReason);
+        } catch (recordErr) {
+          logger.error(
+            `[AiAnalysis] applyApprovedSuggestions: recordApplyFailure itself failed for ${issueId} (non-fatal -- the suggestion is still counted failed above): ` +
+            (recordErr instanceof Error ? recordErr.message : String(recordErr)),
+            recordErr
+          );
+        }
         return;
       }
 
@@ -10388,6 +10400,22 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * failedAttempts cap: it catches a row the cap should have caught but,
    * for some still-open reason (see the Q2 placedpdf-retag/contrast
    * follow-up logged separately), didn't.
+   *
+   * Review finding (PR #1119): `lastErrorReason` can also be set by a
+   * handful of NOT_APPLICABLE_STATUS writes that are not real failures
+   * (ALREADY_TAGGED_REASON, ISSUE_ID_REASSIGNED_REASON, the
+   * "declining to overwrite automatically" family) and never go through
+   * this method, so in principle a row's first REAL failure could collide
+   * with one of those as a stale `previousErrorReason` and go terminal
+   * immediately. Deliberately not guarded against: every one of those
+   * strings is a long, specific, hand-authored sentence describing that
+   * exact decline -- nothing this file's actual apply/writer failures
+   * generate is going to coincidentally reproduce one byte-for-byte. A
+   * currentFailedAttempts > 0 gate was considered and rejected: with
+   * MAX_APPLY_ATTEMPTS at 2, the gate can only ever let the backstop fire
+   * where failedAttempts has already reached the cap on its own, making it
+   * a complete no-op -- defeating the one case (failedAttempts not
+   * advancing for a still-unknown reason) this backstop exists to catch.
    */
   // Not private: pdf-ai-analysis.controller.ts's single-issue applySuggestion
   // calls this too, so a manual Retry on an already-terminal ('failed')
