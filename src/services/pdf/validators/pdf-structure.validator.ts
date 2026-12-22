@@ -885,11 +885,12 @@ class PDFStructureValidator {
 
       const spans = findOversizedArtifactSpans(content);
       if (spans.length === 0) continue;
-      perPage.push({ pageNumber, content, spans, pagination: paginationShowStarts(parsedPdf.pdfLibDoc, pageNumber, content) });
+      const pagination = paginationShowStarts(parsedPdf.pdfLibDoc, pageNumber, content);
+      perPage.push({ pageNumber, content, spans, pagination });
 
       for (const span of spans) {
         if (!span.hasPathOps || !span.hasCurves) continue;
-        if (findRealTextSegmentsInSpan(content, span).length > 0) continue;
+        if (findRealTextSegmentsInSpan(content, span, pagination).length > 0) continue;
         const signature = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
         if (!signaturePages.has(signature)) signaturePages.set(signature, new Set());
         signaturePages.get(signature)!.add(pageNumber);
@@ -913,10 +914,11 @@ class PDFStructureValidator {
       // judgment, ai-analysis.service.ts) to take a shot at.
       const isConfirmedDecorative = (span: (typeof spans)[number]): boolean => {
         // Text that is all page numbers and running heads (artifact-pagination.ts) is page furniture,
-        // simple span or complex: never freed, so nothing to report.
-        if (isPaginationOnlySpan(content, span, pagination)) return true;
-        if (!span.hasPathOps) return false; // not a complex span at all
-        if (findRealTextSegmentsInSpan(content, span).length > 0) return false; // real content -- not this tier's concern
+        // never freed. A simple span holding only that has nothing to report; a complex one still has its
+        // drawing judged below, as if it had no text, so a real diagram behind a page number stays reported.
+        const paginationOnly = isPaginationOnlySpan(content, span, pagination);
+        if (!span.hasPathOps) return paginationOnly; // not a complex span at all
+        if (!paginationOnly && findRealTextSegmentsInSpan(content, span).length > 0) return false; // real content -- not this tier's concern
         if (!span.hasCurves) return true;
         const signature = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
         const pages = signaturePages.get(signature);

@@ -623,6 +623,26 @@ describe('PDFStructureValidator', () => {
       expect(issue).toBeDefined();
     });
 
+    it('still judges the drawing of a complex span whose only text is a page number', async () => {
+      const curvedShape = `0 0 m\n10 10 20 20 30 30 c\nf\n`;
+      const pageNumber = 'BT 1 0 0 1 300 30 Tm (1)Tj ET\n';
+      const codesFor = async (drawing: string) => {
+        const pdfLibDoc = await validateWithRealPage(`/Artifact BMC\n${drawing}${pageNumber}EMC\n`);
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(createMockStructure({
+          isTaggedPDF: true, hasProperHeadingHierarchy: true, hasDocumentLanguage: true, hasLogicalReadingOrder: true,
+        }));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        return result.issues.map((i) => i.code).filter((c) => c.startsWith('ARTIFACT-SWALLOWS-CONTENT'));
+      };
+      // A one-off curve behind the number: still a possible diagram, so still reported for review.
+      expect(await codesFor(`${straightLineGrid(10)}${curvedShape}${straightLineGrid(10)}`)).toEqual(['ARTIFACT-SWALLOWS-CONTENT-COMPLEX']);
+      // Straight lines only behind the number: decorative, as without the number.
+      expect(await codesFor(straightLineGrid(17))).toEqual([]);
+    });
+
     it('does not report a curve-containing complex span whose own normalized content recurs identically across 3+ distinct pages (confirmed recurring decorative template element, not a one-off diagram)', async () => {
       const curvedShape = `0 0 m\n10 10 20 20 30 30 c\nf\n`;
       const content = `/Artifact BMC\n${straightLineGrid(10)}${curvedShape}${straightLineGrid(10)}EMC\n`;
