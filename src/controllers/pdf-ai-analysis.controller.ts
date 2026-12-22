@@ -577,7 +577,32 @@ export class PdfAiAnalysisController {
       // Resolve the element ID / original issue from the audit report
       const auditReport = (output.auditReport ?? {}) as Record<string, unknown>;
       const auditIssues = (auditReport.issues ?? []) as AuditIssue[];
-      const originalIssue = auditIssues.find((i) => i.id === issueId) ?? { id: issueId } as AuditIssue;
+      // issueId is a per-audit counter: after a re-audit the same id can name
+      // a different finding than the one this suggestion was made for, and
+      // writing it there would fix the wrong element (alt text on the wrong
+      // Figure). Same rule as applyApprovedSuggestions' resolveIssue: the
+      // finding at this id is used only when its fingerprint matches the
+      // row's; otherwise the finding with the row's fingerprint; if the id
+      // now names a different finding and none matches, nothing is written.
+      const storedFingerprint = analysis.issueFingerprint ?? null;
+      const byId = auditIssues.find((i) => i.id === issueId);
+      let originalIssue: AuditIssue;
+      if (byId && (!storedFingerprint || buildIssueFingerprint(byId) === storedFingerprint)) {
+        originalIssue = byId;
+      } else {
+        const byFingerprint = storedFingerprint ? auditIssues.find((i) => buildIssueFingerprint(i) === storedFingerprint) : undefined;
+        if (byFingerprint) {
+          originalIssue = byFingerprint;
+        } else if (byId) {
+          throw AppError.conflict(
+            'This suggestion was made for a different finding than the one now at this issue id (the document was ' +
+            're-audited since). Run the analysis again before applying it.',
+            'SUGGESTION_FINDING_CHANGED'
+          );
+        } else {
+          originalIssue = { id: issueId } as AuditIssue;
+        }
+      }
       const elementId = originalIssue.element ?? issueId;
       logger.info(`[ApplySuggestion] issueId=${issueId} element=${elementId} type=${suggestionType}`);
 
@@ -916,9 +941,9 @@ export class PdfAiAnalysisController {
             : await pdfModifierService.setAltText(doc, elementId, value, {
                 allowReplaceExisting: suggestionType === 'alt-text-improvement',
               });
-        } else if (suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
-          // Unlike alt-text/alt-text-improvement, each of these only ever
-          // exists for a Figure that already has alt text (glyph/formula:
+        } else if (suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-grounded-text-only' || suggestionType === 'alt-text-grounded-text-only-literal' || suggestionType === 'alt-text-strip-prefix') {
+          // Unlike alt-text/alt-text-improvement, each of these is only ever
+          // made for a Figure already in the structure tree (glyph/formula/text-grounded:
           // pdf-figure-structtree.validator.ts's own struct-tree walk
           // already found it; strip-prefix: it's rewriting EXISTING alt
           // text) -- the element is guaranteed to exist already, so skip
