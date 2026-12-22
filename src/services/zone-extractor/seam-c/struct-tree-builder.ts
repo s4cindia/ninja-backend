@@ -1,5 +1,5 @@
 import {
-  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject, PDFStream, PDFPageLeaf,
+  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject, PDFStream, PDFPageLeaf, type PDFPage,
   decodePDFRawStream,
 } from 'pdf-lib';
 import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, splitZoneAtGutters, type OrderableZone, type PageTextBoxes, type TextBox } from './reading-order';
@@ -53,6 +53,15 @@ export interface BuildResult {
   captionsAcrossHeadings?: number;
   /** Section-header zones whose text is body prose, tagged P. */
   proseHeadings: number;
+  /** Figure zones that hold a drawing (holdsDrawing), kept Figure by the body-prose retag. */
+  figuresWithDrawings?: number;
+  /**
+   * The struct elements of those that were built as Figures, as element ids
+   * (`<object>-<generation>` of the ref, as structure-tag-inventory's
+   * elementId), for the text-only-figure pass to keep as real figures: their
+   * drawings are Artifacts, outside their MCIDs.
+   */
+  drawnFigureIds?: string[];
 }
 
 type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
@@ -526,34 +535,31 @@ const COLUMN_MIN_LINES = 2;
 /** ...whose median width is at least this share of the part's text width (short labels spread over a diagram are not). */
 const COLUMN_MIN_LINE_SHARE = 0.5;
 
-/** A line no thicker than this (points) is a rule, not a drawing, where it sits like one (holdsDrawing). */
-const RULE_MAX_THICKNESS = 2;
-/** An upright path (straight across or down only) at least this share of the zone's width (a frame, a background, a rule across it), or a horizontal rule this share of a column part's width, is layout. */
-const LAYOUT_PATH_MIN_SHARE = 0.8;
+/** A drawing lies mostly inside its figure box: at least this share of its own box (a background running past the box is not the figure's). */
+const DRAWING_MIN_INSIDE_SHARE = 0.5;
 
 /**
- * Whether a figure zone holds a drawing: a painted path (top-left page
- * space) whose centre is inside the zone and which is not layout. Layout is
- * an upright path (rectangles and straight across or down lines only) at
- * least LAYOUT_PATH_MIN_SHARE of the zone's width (a frame or background
- * box; a wide diagonal or curved connector is a drawing), an upright horizontal rule that wide of a column part (rules
- * between rows of a two-column list), and a vertical rule in a column
- * gutter. tagContentStream binds no path to a zone, so the figure's MCIDs
- * never show its drawing: a labelled vector diagram is found only here.
+ * Whether a figure zone holds a drawing: a painted path or form (top-left
+ * page space) whose centre is inside the zone, that lies mostly inside it
+ * (DRAWING_MIN_INSIDE_SHARE), and that is not upright. An upright path --
+ * rectangles and lines straight across or down only: frames, backgrounds,
+ * cell fills, rules -- is layout. A curve, a diagonal or a rotated shape is
+ * a drawing, and so is a form XObject, which may hold anything. Diagrams
+ * drawn only in upright boxes and lines (a bar chart) are not found.
+ * tagContentStream binds no path to a zone, so the figure's MCIDs never show
+ * its drawing: a labelled vector diagram is found only here.
  */
-function holdsDrawing(zone: OrderableZone, parts: readonly OrderableZone[], gutters: readonly { x0: number; x1: number }[], paths: readonly PaintedPathBox[]): boolean {
+function holdsDrawing(zone: OrderableZone, paths: readonly PaintedPathBox[]): boolean {
   const b = zone.bbox;
-  const partWidth = Math.min(...parts.map((p) => p.bbox.w));
   return paths.some((p) => {
+    if (p.rectilinear) return false;
     const cx = (p.x0 + p.x1) / 2;
     const cy = (p.y0 + p.y1) / 2;
     if (!(cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h)) return false;
-    const w = p.x1 - p.x0;
-    const h = p.y1 - p.y0;
-    if (p.rectilinear && w >= LAYOUT_PATH_MIN_SHARE * b.w) return false;
-    if (p.rectilinear && h <= RULE_MAX_THICKNESS && w >= LAYOUT_PATH_MIN_SHARE * partWidth) return false;
-    if (p.rectilinear && w <= RULE_MAX_THICKNESS && gutters.some((g) => cx >= g.x0 - RULE_MAX_THICKNESS && cx <= g.x1 + RULE_MAX_THICKNESS)) return false;
-    return true;
+    // Extents of at least 1 pt, so a straight line is measured by its length.
+    const iw = Math.max(1, Math.min(p.x1, b.x + b.w) - Math.max(p.x0, b.x));
+    const ih = Math.max(1, Math.min(p.y1, b.y + b.h) - Math.max(p.y0, b.y));
+    return (iw * ih) / (Math.max(1, p.x1 - p.x0) * Math.max(1, p.y1 - p.y0)) >= DRAWING_MIN_INSIDE_SHARE;
   });
 }
 
@@ -580,6 +586,29 @@ function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver
     const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
     return { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number] };
   };
+}
+
+/** A page's painted paths and forms (paintedPathBoxes) in zone space (top-left origin, points). */
+function pagePathsInZoneSpace(doc: PDFDocument, page: PDFPage, content: string): PaintedPathBox[] {
+  return paintedPathBoxes(content, pageFormBoxes(doc, page.node)).map((p) => {
+    const r = deviceToZone(page, p.x0, p.x1, p.y1, p.y0);
+    return { ...p, x0: r.x, x1: r.x + r.w, y0: r.y, y1: r.y + r.h };
+  });
+}
+
+/**
+ * The figure zones on a page that hold a drawing (holdsDrawing), by zone index.
+ * Their drawings are Artifacts, outside their MCIDs, so a check of the MCIDs
+ * alone takes a labelled vector diagram for text.
+ */
+function figureZonesWithDrawings(doc: PDFDocument, page: PDFPage, figures: ReadonlyArray<{ zone: OrderableZone; index: number }>, content: string): Set<number> {
+  const out = new Set<number>();
+  if (figures.length === 0) return out;
+  const paths = pagePathsInZoneSpace(doc, page, content);
+  for (const f of figures) {
+    if (holdsDrawing(f.zone, paths)) out.add(f.index);
+  }
+  return out;
 }
 
 /**
@@ -650,11 +679,8 @@ export function proseFiguresAcrossGutters(doc: PDFDocument, zones: readonly Orde
     if (candidates.length === 0) continue;
     const content = pageContent(doc, page.node);
     if (content === null) continue;
-    const paths = paintedPathBoxes(content, pageFormBoxes(doc, page.node)).map((p) => {
-      const r = deviceToZone(page, p.x0, p.x1, p.y1, p.y0);
-      return { ...p, x0: r.x, x1: r.x + r.w, y0: r.y, y1: r.y + r.h };
-    });
-    const crossing = candidates.filter(({ z, parts }) => !holdsDrawing(z, parts, gutters, paths)).map(({ z }) => z);
+    const paths = pagePathsInZoneSpace(doc, page, content);
+    const crossing = candidates.filter(({ z }) => !holdsDrawing(z, paths)).map(({ z }) => z);
     if (crossing.length === 0) continue;
     const bands: ZoneBand[] = pageZones.map((z, i) => {
       const m = canonicalToTag(z.zoneType);
@@ -789,6 +815,9 @@ export function buildStructTreeFromZones(
   const proseHeadingZones = new Set<number>();
   // Caption zones with a heading between them and any figure or table on their page, tagged P instead (key = zone index).
   const captionZonesAsP = new Set<number>();
+  // Figure zones that hold a drawing (figureZonesWithDrawings), never tagged P for their text (key = zone index).
+  const drawnFigureZones = new Set<number>();
+  const drawnFigureIds: string[] = [];
   const taggedByPage = new Map<number, TaggedZone[]>();
   for (const t of tagged) {
     const arr = taggedByPage.get(t.zone.pageNumber); if (arr) arr.push(t); else taggedByPage.set(t.zone.pageNumber, [t]);
@@ -836,6 +865,11 @@ export function buildStructTreeFromZones(
     }
     const { content: initiallyTagged, assignments, zoneText } = tagContentStream(content, bands, 0);
     const fontTraits = pageFontTraits(page);
+    const pageFigures = pageZones.flatMap((z) => {
+      const m = zoneMeta.get(z);
+      return m && m.tag === 'Figure' ? [{ zone: z, index: m.index }] : [];
+    });
+    for (const i of figureZonesWithDrawings(doc, page, pageFigures, content)) drawnFigureZones.add(i);
 
     // Real bug, 2026-11-25 (see git log): tagContentStream assigns an MCID
     // to a zone whenever ANY marked content falls inside its bbox -- but
@@ -870,7 +904,7 @@ export function buildStructTreeFromZones(
         (!hasImageOrVector && combinedText.length === 0) ||
         (isFigureZone && !hasImageOrVector && looksLikeProductionStamp(combinedText));
       if (!shouldDemote) {
-        if (isFigureZone && !hasImageOrVector && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
+        if (isFigureZone && !hasImageOrVector && !drawnFigureZones.has(zoneIndex) && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
           for (const m of mcids) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
           proseFigureZones.add(zoneIndex);
         }
@@ -992,6 +1026,7 @@ export function buildStructTreeFromZones(
         const { ref, dict } = makeElem(tag, parentRef);
         bindLeaf(ref, dict, node.zone);
         if (tag === 'Figure' || tag === 'Formula') setLayoutBBox(dict, node.zone);
+        if (tag === 'Figure' && drawnFigureZones.has(meta.index)) drawnFigureIds.push(`${ref.objectNumber}-${ref.generationNumber}`);
         return ref;
       }
       case 'table': {
@@ -1094,5 +1129,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds };
 }
