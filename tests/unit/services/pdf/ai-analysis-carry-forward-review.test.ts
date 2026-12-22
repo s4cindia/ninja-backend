@@ -69,12 +69,35 @@ describe('carryForwardReviewOnlyRow', () => {
     nextId = 1;
   });
 
-  it('no-ops for a code AI dispatch actually covers -- a transient dispatch failure must not get a manual-review-only placeholder', async () => {
+  it('no-ops for a covered code with no existing review (nothing to carry forward)', async () => {
     const issue = { id: 'issue-7', code: 'ALT-TEXT-MISSING', element: undefined, pageNumber: 3, boundingBox: undefined };
 
     await carryForwardReviewOnlyRow('job-1', issue, snapshotFrom(rows));
 
     expect(rows).toHaveLength(0);
+  });
+
+  it('re-keys a review on an otherwise AI-covered code when dispatch returns null this round (CodeRabbit finding on PR #1109: tenant mode disabling LINK-GENERIC-TEXT must not drop its review)', async () => {
+    // LINK-GENERIC-TEXT is normally dispatched for a real suggestion -- NOT
+    // in AI_DISPATCH_UNCOVERED_CODES -- but linkTextMode: 'disabled' makes
+    // dispatchIssue return null for it this round, same `!suggestion`
+    // branch a permanently-uncovered code takes.
+    rows = [{
+      id: 'row-old', jobId: 'job-1', issueId: 'link-2',
+      issueFingerprint: 'LINK-GENERIC-TEXT:link_r3',
+      reviewedAt: REVIEWED_AT, reviewedBy: 'user-1', reviewReason: 'Confirmed descriptive enough', reviewDecision: 'resolved',
+    }];
+    const snapshot = snapshotFrom(rows);
+    // Same finding (identical fingerprint), reassigned to link-1 this round.
+    const issue = { id: 'link-1', code: 'LINK-GENERIC-TEXT', element: 'link_r3', pageNumber: 2, boundingBox: undefined };
+
+    await carryForwardReviewOnlyRow('job-1', issue, snapshot);
+
+    const atNewId = rows.find((r) => r.issueId === 'link-1');
+    expect(atNewId).toBeDefined();
+    expect(atNewId).toMatchObject({
+      reviewedAt: REVIEWED_AT, reviewedBy: 'user-1', reviewReason: 'Confirmed descriptive enough', reviewDecision: 'resolved',
+    });
   });
 
   it('no-ops when the row already sits correctly at the current id (fingerprint matches)', async () => {

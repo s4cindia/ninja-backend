@@ -433,6 +433,11 @@ describe('isIssueCodeOutsideAiCoverage / canReviewIssue', () => {
     expect(isIssueCodeOutsideAiCoverage('ALT-TEXT-MISSING')).toBe(false);
   });
 
+  it('reports both missing-name optional-content codes as outside coverage (CodeRabbit finding on PR #1109)', () => {
+    expect(isIssueCodeOutsideAiCoverage('MATTERHORN-20-001')).toBe(true);
+    expect(isIssueCodeOutsideAiCoverage('MATTERHORN-20-002')).toBe(true);
+  });
+
   it('canReviewIssue allows a materialized row that is guidance-only', () => {
     expect(canReviewIssue({ applyMode: 'guidance-only', requiresManualReview: false }, 'ALT-TEXT-MISSING')).toBe(true);
   });

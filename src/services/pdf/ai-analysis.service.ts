@@ -1372,6 +1372,17 @@ export function resolveCarriedManualReviewCompletedAt(
  * row before this call could read it (Codex finding on PR #1109: the first
  * snapshot fix only protected the no-suggestion path, leaving this,
  * the real-suggestion path, still vulnerable to the identical race).
+ *
+ * Deliberately NOT guarded against an operator's POST/DELETE review call
+ * landing between the snapshot and this upsert (a second Codex finding on
+ * PR #1109): same accepted-risk class as the pre-existing applySuggestion
+ * race documented a few lines above this function's call site ("Not
+ * transactional... accepted for now") -- no shared lock exists anywhere in
+ * this codebase between a review write and an analysis pass on the same
+ * job, and a human reviewing an issue in the exact window a full
+ * re-analysis is mid-run on that same issue is a narrow race to begin with.
+ * Worth a real per-job lock, or a conditional write guarded by updatedAt,
+ * if it turns out to matter in practice -- not a last-minute addition here.
  */
 export function resolveCarriedReviewFields(
   reviewedRowsByFingerprint: Map<string, { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null }>,
@@ -1422,6 +1433,8 @@ export const AI_DISPATCH_UNCOVERED_CODES = new Set([
   // pdf-supplemental.validator.ts -- none of its codes have any dispatch branch
   'MATTERHORN-19-003',
   'MATTERHORN-19-004',
+  'MATTERHORN-20-001',
+  'MATTERHORN-20-002',
   'MATTERHORN-20-003',
   'MATTERHORN-21-001',
   'MATTERHORN-25-001',
@@ -1552,11 +1565,17 @@ export async function clearStaleRowForReusedId(jobId: string, issue: Pick<AuditI
  * delete the review-only row sitting at the OLD id -- even though the
  * underlying finding, by fingerprint, never changed.
  *
- * No-ops immediately for any code dispatchIssue can actually produce a
- * suggestion for -- a transient dispatch failure (e.g. a missing parsed
- * PDF) on an otherwise-covered code must NOT get a 'manual-review-only'
- * placeholder row; the next successful dispatch upserts the real
- * suggestion there and carries review fields forward itself.
+ * Deliberately NOT gated on isIssueCodeOutsideAiCoverage (CodeRabbit finding
+ * on PR #1109: an otherwise-covered code -- e.g. LINK-GENERIC-TEXT with
+ * linkTextMode set to 'disabled' -- also takes this `!suggestion` branch,
+ * and an earlier version of this gate meant ITS review was never re-keyed
+ * either, so the very next stale-id prune deleted it outright). The
+ * byFingerprint check below already limits this to issues that actually
+ * have a prior review, covered or not, so there is nothing AI-coverage-only
+ * about skipping it here; creating a placeholder is harmless even for a
+ * covered code, since the next successful dispatch's own upsert finds this
+ * row (by issueId) and overwrites its suggestion-specific fields with the
+ * real suggestion, still carrying the review fields forward by fingerprint.
  *
  * reviewedRowsByFingerprint is a snapshot taken ONCE before analyzeJob's
  * concurrent dispatch loop starts (not a live per-issue query) -- issues
@@ -1571,18 +1590,16 @@ export async function carryForwardReviewOnlyRow(
   issue: Pick<AuditIssue, 'id' | 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>,
   reviewedRowsByFingerprint: Map<string, { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null }>
 ): Promise<void> {
-  if (!isIssueCodeOutsideAiCoverage(issue.code)) return;
-
   const issueFingerprint = buildIssueFingerprint(issue);
+  const byFingerprint = reviewedRowsByFingerprint.get(issueFingerprint);
+  if (!byFingerprint) return; // nothing reviewed exists for this finding -- common case, no query needed
+
   const atCurrentId = await prisma.aiAnalysis.findUnique({
     where: { jobId_issueId: { jobId, issueId: issue.id } },
   });
   // Already correctly placed (clearStaleRowForReusedId just confirmed any
   // mismatched row at this id was removed) -- nothing to re-key.
   if (atCurrentId && atCurrentId.issueFingerprint === issueFingerprint) return;
-
-  const byFingerprint = reviewedRowsByFingerprint.get(issueFingerprint);
-  if (!byFingerprint) return; // nothing reviewed exists for this finding
 
   if (atCurrentId) {
     // A row already occupies the current id for an unrelated finding
@@ -1597,7 +1614,7 @@ export async function carryForwardReviewOnlyRow(
       issueId: issue.id,
       suggestionType: 'manual-review-only',
       confidence: 0,
-      rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
+      rationale: 'No suggestion was generated for this issue on the latest analysis pass; created to preserve a manual review decision.',
       model: 'none',
       applyMode: 'guidance-only',
       requiresManualReview: false,
