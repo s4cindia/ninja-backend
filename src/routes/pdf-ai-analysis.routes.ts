@@ -156,4 +156,27 @@ router.post(
   pdfAiAnalysisController.keepShortAlt.bind(pdfAiAnalysisController)
 );
 
+/**
+ * POST /pdf/:jobId/ai-analysis/:issueId/review
+ * "Mark reviewed": record a human review decision on a guidance-only or
+ * requiresManualReview issue. Body: { decision: 'resolved' | 'acknowledged', reason: string }
+ */
+router.post(
+  '/:jobId/ai-analysis/:issueId/review',
+  authenticate,
+  authorizeJob,
+  pdfAiAnalysisController.markReviewed.bind(pdfAiAnalysisController)
+);
+
+/**
+ * DELETE /pdf/:jobId/ai-analysis/:issueId/review
+ * Clear a previously recorded "Mark reviewed" decision.
+ */
+router.delete(
+  '/:jobId/ai-analysis/:issueId/review',
+  authenticate,
+  authorizeJob,
+  pdfAiAnalysisController.unmarkReviewed.bind(pdfAiAnalysisController)
+);
+
 export default router;

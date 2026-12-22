@@ -930,6 +930,14 @@ const TOC_STRUCTURE_MISSING_CODES = new Set(['TOC-STRUCTURE-MISSING']);
 // auto-fix), so it falls through to this file's existing generic
 // guidance-only default, same as every other un-special-cased code.
 const CITATION_MISSING_LINK_CODES = new Set(['CITATION-MISSING-LINK']);
+// pdf-link-completeness.validator.ts's LINK-URI-DIFFERS-FROM-TEXT: advisory,
+// detect-only (uriDiffersFromText's own doc comment -- the URI is never
+// changed), so unlike LINK_CODES above it is never dispatched for an AI
+// suggestion and must NOT be added there. Only used by buildIssueFingerprint
+// below -- a page can carry several of these (one per mismatched link), each
+// with its own real boundingBox but no `element`, which would otherwise all
+// collapse onto the same `${code}:${pageNumber}` fallback fingerprint.
+const LINK_URI_DIFFERS_FINGERPRINT_CODES = new Set(['LINK-URI-DIFFERS-FROM-TEXT']);
 // pdf-link-tagging.validator.ts: an EXISTING Link annotation not nested in a
 // Link element (28-011), or a Link element holding only the annotation and
 // none of the link's text (28-001). Guidance-only until a fixer exists.
@@ -1079,7 +1087,8 @@ export function buildIssueFingerprint(
       LINK_MISSING_ANNOTATION_CODES.has(issue.code) ||
       LINK_MISSING_DESCRIPTION_CODES.has(issue.code) ||
       TOC_LINK_MISSING_CODES.has(issue.code) ||
-      LINK_ANNOT_TAGGING_CODES.has(issue.code)) &&
+      LINK_ANNOT_TAGGING_CODES.has(issue.code) ||
+      LINK_URI_DIFFERS_FINGERPRINT_CODES.has(issue.code)) &&
     issue.boundingBox
   ) {
     // CROSS_REFERENCE_MISSING_LINK_CODES/CITATION_MISSING_LINK_CODES: same
@@ -1360,6 +1369,146 @@ export function resolveCarriedManualReviewCompletedAt(
 }
 
 /**
+ * "Mark reviewed" (design approved 2026-12-22): carry-forward for the four
+ * review* columns, keyed on issueFingerprint alone -- same fingerprint-only
+ * convention as resolveCarriedManualReviewCompletedAt/appliedButUnresolved
+ * above, not the broader suggestionType+value `unchanged` check, so the AI
+ * regenerating slightly different wording for the SAME underlying finding
+ * never spuriously clears a human's review. Only a genuinely different
+ * finding at this id (a new fingerprint) clears all four back to null.
+ *
+ * Takes the SAME pre-loop reviewedRowsByFingerprint snapshot
+ * carryForwardReviewOnlyRow uses (see its own doc comment), not a live
+ * per-issue query -- a live lookup here raced against a sibling issue's own
+ * concurrent clearStaleRowForReusedId call deleting/overwriting this exact
+ * row before this call could read it (Codex finding on PR #1109: the first
+ * snapshot fix only protected the no-suggestion path, leaving this,
+ * the real-suggestion path, still vulnerable to the identical race).
+ *
+ * Deliberately NOT guarded against an operator's POST/DELETE review call
+ * landing between the snapshot and this upsert (a second Codex finding on
+ * PR #1109): same accepted-risk class as the pre-existing applySuggestion
+ * race documented a few lines above this function's call site ("Not
+ * transactional... accepted for now") -- no shared lock exists anywhere in
+ * this codebase between a review write and an analysis pass on the same
+ * job, and a human reviewing an issue in the exact window a full
+ * re-analysis is mid-run on that same issue is a narrow race to begin with.
+ * Worth a real per-job lock, or a conditional write guarded by updatedAt,
+ * if it turns out to matter in practice -- not a last-minute addition here.
+ */
+export function resolveCarriedReviewFields(
+  reviewedRowsByFingerprint: Map<string, { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null }>,
+  issueFingerprint: string
+): { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null } {
+  const found = reviewedRowsByFingerprint.get(issueFingerprint);
+  return found
+    ? {
+        reviewedAt: found.reviewedAt,
+        reviewedBy: found.reviewedBy,
+        reviewReason: found.reviewReason,
+        reviewDecision: found.reviewDecision,
+      }
+    : { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null };
+}
+
+/**
+ * "Mark reviewed": issue codes dispatchIssue (below) structurally never
+ * dispatches a suggestion for -- not a transient failure, a permanent gap
+ * (either a validator whose finding has no automated-fix/AI-guidance path
+ * at all, or the deliberately-undispatched "-MANUAL" sibling of an
+ * auto-fixable code). An issue at one of these codes can never get an
+ * AiAnalysis row through the normal analyzeJob path, so "Mark reviewed"
+ * must be reachable for it even with no row to check applyMode/
+ * requiresManualReview against -- see canReviewIssue below.
+ *
+ * Derived by direct audit of dispatchIssue's branches and every validator
+ * under services/pdf/validators/ as of 2026-12-22 (medium-high confidence,
+ * not guaranteed exhaustive -- a validator assigning `code` via a shared
+ * constant rather than a literal string could have been missed). An
+ * unlisted code simply defaults to not-reviewable until it has a real
+ * AiAnalysis row, the same safe default as any other code -- this list
+ * only ever WIDENS what's reviewable, never narrows it, so an omission
+ * here is a minor UX gap, not a correctness risk.
+ */
+export const AI_DISPATCH_UNCOVERED_CODES = new Set([
+  // pdf-audit.service.ts's own generic fallback codes -- distinct strings
+  // from the validator-specific codes dispatchIssue actually checks.
+  'PDF-NO-LANGUAGE',
+  'PDF-NO-TITLE',
+  'PDF-IMAGE-NO-ALT',
+  'PDF-TABLE-INACCESSIBLE',
+  // pdf-structure.validator.ts
+  'MATTERHORN-01-007',
+  'STRUCTURE-DANGLING-REFERENCE',
+  'CONTENT-STREAM-MALFORMED-OPERATOR',
+  'PDF-UNTAGGED',
+  // pdf-supplemental.validator.ts -- none of its codes have any dispatch branch
+  'MATTERHORN-19-003',
+  'MATTERHORN-19-004',
+  'MATTERHORN-20-001',
+  'MATTERHORN-20-002',
+  'MATTERHORN-20-003',
+  'MATTERHORN-21-001',
+  'MATTERHORN-25-001',
+  'MATTERHORN-26-001',
+  'MATTERHORN-26-002',
+  'MATTERHORN-30-001',
+  // pdf-link-completeness.validator.ts
+  'LINK-URI-DIFFERS-FROM-TEXT',
+  'INDEX-ENTRY-MISSING-PAGE-LINK',
+  // pdf-heading-plan-plausibility.validator.ts
+  'HEADING-PLAN-IMPLAUSIBLE',
+  // pdf-header-footer-content.validator.ts's base code -- only its -FIXED/
+  // -VARYING children are dispatched
+  'HEADER-FOOTER-TAGGED-AS-CONTENT',
+  // Deliberately-undispatched "-MANUAL" siblings of an auto-fixable code
+  // (see each one's own auto-fix _CODES Set definition for why the -MANUAL
+  // variant is excluded on purpose).
+  'HEADING-IN-PARAGRAPH-MANUAL',
+  'TABLE-IN-PARAGRAPH-MANUAL',
+  'SPAN-ILLEGAL-NESTING-MANUAL',
+  'READING-ORDER-FLOAT-INTERRUPTION-MANUAL',
+]);
+
+export function isIssueCodeOutsideAiCoverage(code: string): boolean {
+  return AI_DISPATCH_UNCOVERED_CODES.has(code);
+}
+
+/**
+ * "Mark reviewed"'s controller guard, shared between the POST/DELETE
+ * endpoints and the GET list response's own per-row `canReview` field so
+ * neither reimplements the rule. A materialized AiAnalysis row is allowed
+ * only when it's guidance-only -- Mark Reviewed exists for issues Ninja has
+ * no automatic fix for at all. An issue with no row at all (never analyzed,
+ * or permanently outside AI dispatch -- see AI_DISPATCH_UNCOVERED_CODES
+ * above) falls back to the code-level classification, since there's no row
+ * to check applyMode against.
+ *
+ * Deliberately does NOT also admit requiresManualReview===true rows
+ * (dropped 2026-12-22, frontend-reported bug on PR #1109 before merge): an
+ * apply-to-pdf row flagged requiresManualReview (the short-alt/long-
+ * description complex-image baseline review flow) already has its own
+ * purpose-built completion path -- keepShortAlt, applySuggestion's own
+ * manualReviewCompleted flag, or a reject -- all three gated on the real
+ * alt text actually existing (or a deliberate "no good description exists"
+ * decision) before manualReviewCompletedAt is set. Mark Reviewed has no
+ * such gate: it would let an operator record reviewedAt/reviewDecision:
+ * 'resolved' on a Figure whose automatic fix never actually ran (still
+ * 'pending'/'approved', no alt text written at all), with nothing to stop
+ * it. Letting canReview admit these rows made that bypass reachable from
+ * the UI; excluding every apply-to-pdf row (not just the ones currently
+ * flagged requiresManualReview) closes it without touching the real
+ * review flow's own three completion paths.
+ */
+export function canReviewIssue(
+  row: { applyMode: string; requiresManualReview: boolean } | null,
+  issueCode: string
+): boolean {
+  if (row) return row.applyMode === 'guidance-only';
+  return isIssueCodeOutsideAiCoverage(issueCode);
+}
+
+/**
  * A pending table review (applied rebuild, review not completed) on the same
  * finding survives re-analysis: the suggestion generator doesn't recreate
  * that apply-time work, so its fresh requiresManualReview/guidance would
@@ -1427,6 +1576,82 @@ export async function clearStaleRowForReusedId(jobId: string, issue: Pick<AuditI
       jobId,
       issueId: issue.id,
       OR: [{ issueFingerprint: { not: issueFingerprint } }, { issueFingerprint: null }],
+    },
+  });
+}
+
+/**
+ * "Mark reviewed" companion to clearStaleRowForReusedId, called from the
+ * same dispatchIssue `!suggestion` branch -- the only path through
+ * analyzeJob's dispatch loop that never reaches the main upsert below (and
+ * so never reaches resolveCarriedReviewFields either). An issue outside AI
+ * dispatch coverage (isIssueCodeOutsideAiCoverage) always takes this
+ * branch, so a human review recorded on it would otherwise be silently
+ * dropped the moment a re-audit reshuffles issue.id: clearStaleRowForReusedId
+ * has already removed any mismatched-fingerprint row squatting at THIS id
+ * by the time this runs, and the dispatch loop's own post-pass
+ * (staleSuggestionPruneWhere, keyed on the fresh issue-id set) would then
+ * delete the review-only row sitting at the OLD id -- even though the
+ * underlying finding, by fingerprint, never changed.
+ *
+ * Deliberately NOT gated on isIssueCodeOutsideAiCoverage (CodeRabbit finding
+ * on PR #1109: an otherwise-covered code -- e.g. LINK-GENERIC-TEXT with
+ * linkTextMode set to 'disabled' -- also takes this `!suggestion` branch,
+ * and an earlier version of this gate meant ITS review was never re-keyed
+ * either, so the very next stale-id prune deleted it outright). The
+ * byFingerprint check below already limits this to issues that actually
+ * have a prior review, covered or not, so there is nothing AI-coverage-only
+ * about skipping it here; creating a placeholder is harmless even for a
+ * covered code, since the next successful dispatch's own upsert finds this
+ * row (by issueId) and overwrites its suggestion-specific fields with the
+ * real suggestion, still carrying the review fields forward by fingerprint.
+ *
+ * reviewedRowsByFingerprint is a snapshot taken ONCE before analyzeJob's
+ * concurrent dispatch loop starts (not a live per-issue query) -- issues
+ * are processed concurrently (pLimit), so a live lookup here would race
+ * against a SIBLING issue's own clearStaleRowForReusedId call deleting
+ * this exact finding's still-under-its-old-id row before this call gets a
+ * chance to read it. The snapshot is immune: every issue this round reads
+ * the SAME consistent, pre-mutation view, regardless of processing order.
+ */
+export async function carryForwardReviewOnlyRow(
+  jobId: string,
+  issue: Pick<AuditIssue, 'id' | 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>,
+  reviewedRowsByFingerprint: Map<string, { reviewedAt: Date | null; reviewedBy: string | null; reviewReason: string | null; reviewDecision: string | null }>
+): Promise<void> {
+  const issueFingerprint = buildIssueFingerprint(issue);
+  const byFingerprint = reviewedRowsByFingerprint.get(issueFingerprint);
+  if (!byFingerprint) return; // nothing reviewed exists for this finding -- common case, no query needed
+
+  const atCurrentId = await prisma.aiAnalysis.findUnique({
+    where: { jobId_issueId: { jobId, issueId: issue.id } },
+  });
+  // Already correctly placed (clearStaleRowForReusedId just confirmed any
+  // mismatched row at this id was removed) -- nothing to re-key.
+  if (atCurrentId && atCurrentId.issueFingerprint === issueFingerprint) return;
+
+  if (atCurrentId) {
+    // A row already occupies the current id for an unrelated finding
+    // (reassigned this same round) -- left alone rather than overwritten;
+    // same narrow race the controller's own review lookup tolerates.
+    return;
+  }
+
+  await prisma.aiAnalysis.create({
+    data: {
+      jobId,
+      issueId: issue.id,
+      suggestionType: 'manual-review-only',
+      confidence: 0,
+      rationale: 'No suggestion was generated for this issue on the latest analysis pass; created to preserve a manual review decision.',
+      model: 'none',
+      applyMode: 'guidance-only',
+      requiresManualReview: false,
+      issueFingerprint,
+      reviewedAt: byFingerprint.reviewedAt,
+      reviewedBy: byFingerprint.reviewedBy,
+      reviewReason: byFingerprint.reviewReason,
+      reviewDecision: byFingerprint.reviewDecision,
     },
   });
 }
@@ -3259,16 +3484,39 @@ class AiAnalysisService {
 
     const existingRows = await prisma.aiAnalysis.findMany({
       where: { jobId },
-      select: { issueFingerprint: true },
+      select: { issueFingerprint: true, suggestionType: true },
     });
-    const existingFingerprints = new Set(existingRows.map(r => r.issueFingerprint));
+    const suggestionTypeByFingerprint = new Map<string, string>();
+    for (const row of existingRows) {
+      if (row.issueFingerprint) suggestionTypeByFingerprint.set(row.issueFingerprint, row.suggestionType);
+    }
 
     for (const issue of issues) {
-      if (!existingFingerprints.has(buildIssueFingerprint(issue))) {
+      const issueFingerprint = buildIssueFingerprint(issue);
+      // has()/get() deliberately kept separate: a row can legitimately
+      // carry an undefined/falsy suggestionType, which must not read the
+      // same as "no row at all" below.
+      if (!suggestionTypeByFingerprint.has(issueFingerprint)) {
         // one gap disqualifies the whole round
         logger.info(
           `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: issue "${issue.id}" (code=${issue.code}) ` +
-          `has no matching AiAnalysis row -- ${existingFingerprints.size} stored fingerprint(s), ${issues.length} issue(s) on the audit report`
+          `has no matching AiAnalysis row -- ${suggestionTypeByFingerprint.size} stored fingerprint(s), ${issues.length} issue(s) on the audit report`
+        );
+        return null;
+      }
+      const storedType = suggestionTypeByFingerprint.get(issueFingerprint);
+      // A manual-review-only row on an otherwise AI-covered code means the
+      // last analysis pass's own dispatch returned null for this issue --
+      // carryForwardReviewOnlyRow created the row purely to preserve the
+      // review, not because generation is done (CodeRabbit finding on PR
+      // #1109: without this check, reusing stale analysis here meant Auto
+      // Mode never retried generating the real suggestion). A permanently
+      // uncovered code's manual-review-only row IS its correct terminal
+      // state, so it still counts as fresh there.
+      if (storedType === 'manual-review-only' && !isIssueCodeOutsideAiCoverage(issue.code)) {
+        logger.info(
+          `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: issue "${issue.id}" (code=${issue.code}) ` +
+          `has only a manual-review-only placeholder, not a real suggestion -- retry needed`
         );
         return null;
       }
@@ -3557,6 +3805,26 @@ class AiAnalysisService {
       // every code this fix already covers.
       const cacheKeyIssueIds = new Map<string, Set<string>>();
 
+      // "Mark reviewed" carry-forward snapshot, taken ONCE before the
+      // concurrent loop below starts. carryForwardReviewOnlyRow needs to
+      // know "is finding X (by fingerprint) currently reviewed" -- a LIVE
+      // per-issue query for that would race against sibling issues'
+      // concurrent clearStaleRowForReusedId calls: issue C's cleanup can
+      // delete issue B's still-under-its-old-id reviewed row before B's
+      // own callback gets a chance to read and re-key it, permanently
+      // losing the review even though B's fingerprint never changed. A
+      // snapshot taken before any callback runs is immune to this --
+      // every issue this round decides what to carry forward from the
+      // SAME consistent, pre-mutation view.
+      const reviewedRowsSnapshot = await prisma.aiAnalysis.findMany({
+        where: { jobId, reviewedAt: { not: null } },
+        select: { issueFingerprint: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+      });
+      const reviewedRowsByFingerprint = new Map<string, typeof reviewedRowsSnapshot[number]>();
+      for (const row of reviewedRowsSnapshot) {
+        if (row.issueFingerprint) reviewedRowsByFingerprint.set(row.issueFingerprint, row);
+      }
+
       // Process up to aiConfig.suggestionConcurrency issues concurrently
       // (AI_SUGGESTION_CONCURRENCY, default 10 -- see that config field's
       // own doc comment for why raising it is low-risk).
@@ -3645,6 +3913,10 @@ class AiAnalysisService {
             await clearStaleRowForReusedId(jobId, issue).catch((err) => {
               logger.warn(`[AiAnalysis] Failed to clear a stale row for reused issue id ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
             });
+            // "Mark reviewed" -- see carryForwardReviewOnlyRow's own doc comment.
+            await carryForwardReviewOnlyRow(jobId, issue, reviewedRowsByFingerprint).catch((err) => {
+              logger.warn(`[AiAnalysis] Failed to carry forward a review-only row for issue ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+            });
             return;
           }
 
@@ -3684,7 +3956,7 @@ class AiAnalysisService {
           const issueFingerprint = buildIssueFingerprint(issue);
           let existing = await prisma.aiAnalysis.findUnique({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true },
+            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
           });
           // Fallback: issue.id can be stale even for THIS issue. An intervening
           // re-audit (e.g. applyAll's internal reauditAndCompare) regenerates every
@@ -3699,7 +3971,7 @@ class AiAnalysisService {
           if (!existing || existing.issueFingerprint !== issueFingerprint) {
             const byFingerprint = await prisma.aiAnalysis.findFirst({
               where: { jobId, issueFingerprint },
-              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true },
+              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
               // Stale rows can accumulate under successive old ids sharing this
               // fingerprint across repeated re-audits — take the most recently
               // written one, not an arbitrary one.
@@ -3719,6 +3991,7 @@ class AiAnalysisService {
           const carriedLastErrorReason = resolveCarriedLastErrorReason(existing, resetFailedAttempts);
           const carriedAppliedAt = resolveCarriedAppliedAt(existing, findingUnchanged);
           const carriedManualReviewCompletedAt = resolveCarriedManualReviewCompletedAt(existing, reviewCompleted);
+          const carriedReviewFields = resolveCarriedReviewFields(reviewedRowsByFingerprint, issueFingerprint);
           // QC brief Theme B3: once a human has completed review
           // (reviewCompleted), a FRESH analysis pass's own re-derived
           // suggestion -- draftComplexImageBaseline runs again every time --
@@ -3772,6 +4045,7 @@ class AiAnalysisService {
               appliedButUnresolved,
               manualReviewCompletedAt: carriedManualReviewCompletedAt,
               rejectedBaselineHistory: effectiveRejectedBaselineHistory,
+              ...carriedReviewFields,
               updatedAt: new Date(),
             },
             update: {
@@ -3792,6 +4066,7 @@ class AiAnalysisService {
               appliedButUnresolved,
               manualReviewCompletedAt: carriedManualReviewCompletedAt,
               rejectedBaselineHistory: effectiveRejectedBaselineHistory,
+              ...carriedReviewFields,
               updatedAt: new Date(),
             },
           });

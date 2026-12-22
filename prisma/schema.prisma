@@ -2554,6 +2554,30 @@ model AiAnalysis {
   /// {alt, groundingText, rejectedAt}. Null when this issue was never
   /// routed through draftComplexImageBaseline, or never hit the guard.
   rejectedBaselineHistory Json?
+  /// "Mark reviewed" (design approved 2026-12-22): set when an operator
+  /// records a review decision via POST .../ai-analysis/:issueId/review --
+  /// independent of whether this row has an AI-generated suggestion to
+  /// apply (e.g. resolved manually in Acrobat Pro, or reviewed and accepted
+  /// as-is). All four reviewedAt/reviewedBy/reviewReason/reviewDecision are
+  /// written and cleared together. Carried forward across re-analysis by
+  /// issueFingerprint match alone -- see resolveCarriedReviewFields's own
+  /// doc comment (same fingerprint-only convention as
+  /// manualReviewCompletedAt/appliedButUnresolved); a changed fingerprint
+  /// clears all four back to null. Columns added by migration
+  /// 20261222030000 (#1107), confirmed applied on staging ahead of this
+  /// code (#1100/#1103's own two-PR pattern).
+  reviewedAt           DateTime?
+  /// The user id who recorded the review decision -- resolved to a display
+  /// name at READ time (never stored), see reviewedByName in the mark/
+  /// unmark endpoints' own response and the GET list response.
+  reviewedBy           String?
+  /// Free-text operator note for the review decision (required by the POST
+  /// endpoint's own validation).
+  reviewReason         String?  @db.Text
+  /// 'resolved' (fixed manually, out-of-tool) | 'acknowledged' (reviewed,
+  /// accepted as-is/no further action) -- see reviewSchema in
+  /// pdf-ai-analysis.controller.ts for the exact allowed set.
+  reviewDecision       String?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 

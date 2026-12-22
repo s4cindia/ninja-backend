@@ -15,12 +15,15 @@ import { Response } from 'express';
 import { pdfRemediationController } from '../../../src/controllers/pdf-remediation.controller';
 import { AuthenticatedRequest } from '../../../src/types/authenticated-request';
 import prisma from '../../../src/lib/prisma';
+import { buildIssueFingerprint } from '../../../src/services/pdf/ai-analysis.service';
 
 vi.mock('../../../src/lib/prisma', () => ({
   default: {
     job: { findFirst: vi.fn() },
     pdfAutoRemediationRun: { findUnique: vi.fn() },
     teamReview: { findFirst: vi.fn() },
+    aiAnalysis: { findMany: vi.fn() },
+    user: { findMany: vi.fn() },
   },
 }));
 vi.mock('../../../src/lib/logger', () => ({
@@ -44,6 +47,7 @@ function makeReq(): AuthenticatedRequest {
 describe('PdfRemediationController.getHandoffNote', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([] as any);
   });
 
   it('returns 404 when the job does not exist or belongs to another tenant', async () => {
@@ -144,6 +148,82 @@ describe('PdfRemediationController.getHandoffNote', () => {
     });
     expect(payload.data.teamReview.outcome).toBe('OK');
     expect(payload.data.teamReview.reviewedBy).toBe('Ambai Venkatesa');
+  });
+
+  it('lists individually reviewed issues separately, without removing them from remainingIssues (not resolved, just reviewed)', async () => {
+    vi.mocked(prisma.job.findFirst).mockResolvedValue({
+      id: 'job-1',
+      input: { fileName: 'doc.pdf' },
+      output: {
+        score: 97,
+        combinedIssues: [{ code: 'HEADING-IN-PARAGRAPH-MANUAL', triage: { disposition: 'manual' } }],
+        auditReport: { issues: [{ id: 'issue-1', code: 'HEADING-IN-PARAGRAPH-MANUAL', pageNumber: 4 }] },
+      },
+    } as any);
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(null);
+    vi.mocked(prisma.teamReview.findFirst).mockResolvedValue(null);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      {
+        issueId: 'issue-1', issueFingerprint: buildIssueFingerprint({ code: 'HEADING-IN-PARAGRAPH-MANUAL', pageNumber: 4 } as any),
+        reviewedAt: new Date('2026-12-22T10:00:00Z'), reviewedBy: 'user-1',
+        reviewReason: 'Fixed manually in Acrobat Pro', reviewDecision: 'resolved',
+      },
+    ] as any);
+    vi.mocked(prisma.user.findMany).mockResolvedValue([
+      { id: 'user-1', firstName: 'Ada', lastName: 'Lovelace', email: 'ada@example.com' },
+    ] as any);
+
+    const req = makeReq();
+    const res = makeRes();
+    await pdfRemediationController.getHandoffNote(req, res);
+
+    const payload = (res.json as any).mock.calls[0][0];
+    expect(payload.data.remainingIssues).toEqual([
+      { code: 'HEADING-IN-PARAGRAPH-MANUAL', disposition: 'manual', count: 1 },
+    ]);
+    expect(payload.data.reviewedIssues).toEqual([
+      {
+        issueId: 'issue-1', code: 'HEADING-IN-PARAGRAPH-MANUAL', page: 4,
+        decision: 'resolved', reason: 'Fixed manually in Acrobat Pro',
+        reviewedByName: 'Ada Lovelace', reviewedAt: new Date('2026-12-22T10:00:00Z'),
+      },
+    ]);
+  });
+
+  it('matches a reviewed row by fingerprint, not its stored issueId, when a re-audit reassigned the finding a new id', async () => {
+    const fingerprint = buildIssueFingerprint({ code: 'HEADING-IN-PARAGRAPH-MANUAL', pageNumber: 4 } as any);
+    vi.mocked(prisma.job.findFirst).mockResolvedValue({
+      id: 'job-1',
+      input: { fileName: 'doc.pdf' },
+      output: {
+        score: 97,
+        combinedIssues: [{ code: 'HEADING-IN-PARAGRAPH-MANUAL', triage: { disposition: 'manual' } }],
+        // The finding now sits at "issue-7" this round -- the stored
+        // AiAnalysis row below is still tagged with the OLD "issue-1".
+        auditReport: { issues: [{ id: 'issue-7', code: 'HEADING-IN-PARAGRAPH-MANUAL', pageNumber: 4 }] },
+      },
+    } as any);
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(null);
+    vi.mocked(prisma.teamReview.findFirst).mockResolvedValue(null);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      {
+        issueId: 'issue-1', issueFingerprint: fingerprint,
+        reviewedAt: new Date('2026-12-22T10:00:00Z'), reviewedBy: 'user-1',
+        reviewReason: 'Fixed manually in Acrobat Pro', reviewDecision: 'resolved',
+      },
+    ] as any);
+    vi.mocked(prisma.user.findMany).mockResolvedValue([
+      { id: 'user-1', firstName: 'Ada', lastName: 'Lovelace', email: 'ada@example.com' },
+    ] as any);
+
+    const req = makeReq();
+    const res = makeRes();
+    await pdfRemediationController.getHandoffNote(req, res);
+
+    const payload = (res.json as any).mock.calls[0][0];
+    expect(payload.data.reviewedIssues).toEqual([
+      expect.objectContaining({ issueId: 'issue-7', code: 'HEADING-IN-PARAGRAPH-MANUAL', page: 4 }),
+    ]);
   });
 
   it('falls back to the reviewer\'s email when no first/last name is on file', async () => {
