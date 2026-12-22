@@ -19,7 +19,7 @@ import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from '../zone-extractor/seam-c/p
 
 /** Other pages a band line's text must also sit in that band on to be a running head. */
 const RUNNING_HEAD_OTHER_PAGES = 2;
-/** Shows whose baselines differ by at most this many points, one after another, are one line. */
+/** Shows whose baseline y values differ by at most this many points, one after another, are one line. */
 const LINE_Y_TOLERANCE_PT = 2;
 /** A running head has words: a line with fewer letters (a lone bullet or symbol) is never one. */
 const RUNNING_HEAD_MIN_LETTERS = 2;
