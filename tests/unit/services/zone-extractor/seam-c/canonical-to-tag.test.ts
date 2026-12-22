@@ -237,6 +237,28 @@ describe('inferHeadingLevels', () => {
     expect(levels).toEqual([1, 2, 2, 1]);
   });
 
+  it('never skips a level across an anchor that is not a part (regression, Codex PR #1126)', () => {
+    // A heading can be pinned to H1 as an anchor two ways: a real part, or
+    // merely sharing the document's own tallest band without being sparse
+    // (an ordinary heading reusing the part/front-matter size, on a dense
+    // page -- page 5 here). Clamping the non-anchor remainder in true
+    // isolation (ignoring where such a non-part anchor falls in reading
+    // order) let the heading right after it skip a level in the final,
+    // shifted sequence -- H1 on p.5 directly followed by H3, skipping H2.
+    const density = new Map([[1, 5], [2, 500], [3, 5], [4, 500], [5, 500]]);
+    const headers = [
+      H(1, 100), // real part-opener (sparse + oversized/recurring)
+      H(2, 30), H(2, 18),
+      H(3, 100), // real part-opener 2
+      H(4, 30),
+      H(5, 100), // NOT sparse -- an ordinary heading sharing the part band, still an anchor via legacy level 1
+      H(5, 18),  // must clamp relative to p.5's own anchor, not skip to H3
+    ];
+    const { levels, hasParts } = inferHeadingLevels(headers, density);
+    expect(hasParts).toBe(true);
+    expect(levels).toEqual([1, 2, 3, 1, 2, 1, 2]);
+  });
+
   it('reports every heading the H6 cap affects once parts shift the remainder down a level', () => {
     // 6 distinct recurring-enough-to-separate body tiers below the part
     // (50,40,32,25,19,14): in isolation they land on legacy levels 1..6, so

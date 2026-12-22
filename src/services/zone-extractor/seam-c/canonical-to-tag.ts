@@ -194,6 +194,53 @@ function legacyHeightClampLevels(headers: Array<{ bbox: BBox }>, config: Heading
 }
 
 /**
+ * The non-anchor remainder's own level, pre-shift, banded from only the
+ * remainder's own heights (so its own tallest band is level 1, same as
+ * `legacyHeightClampLevels` would compute for any document) but clamped in
+ * the FULL, true reading order, resetting the no-skip clamp's `prev` to 0 at
+ * every anchor -- not run on the filtered remainder in isolation. An anchor
+ * (always level 1, part or front/back matter) sits between two remainder
+ * headings as often as not; a remainder heading right after one must clamp
+ * relative to the anchor's own level, not to some earlier, non-adjacent
+ * remainder heading the isolated-subsequence clamp would otherwise still be
+ * "remembering" -- confirmed via a real counterexample (two part-adjacent
+ * anchors sharing the document's tallest band with a shallower heading
+ * between them): clamping the remainder in isolation let a heading right
+ * after an anchor skip a level in the final, shifted sequence.
+ */
+function remainderLevelsAcrossAnchors(
+  headers: Array<{ bbox: BBox }>,
+  isAnchor: boolean[],
+  config: HeadingLevelConfig,
+): number[] {
+  const remainderHeights = headers.filter((_, i) => !isAnchor[i]).map((h) => h.bbox.h);
+  if (remainderHeights.length === 0) return [];
+
+  const uniqueDesc = [...new Set(remainderHeights)].sort((a, b) => b - a);
+  const heightToLevel = new Map<number, number>();
+  let level = 1;
+  let bandTop = uniqueDesc[0];
+  for (const h of uniqueDesc) {
+    if (bandTop - h > config.tol * bandTop) {
+      level = Math.min(level + 1, config.maxLevel);
+      bandTop = h;
+    }
+    heightToLevel.set(h, level);
+  }
+
+  const levels: number[] = [];
+  let prev = 0;
+  for (let i = 0; i < headers.length; i++) {
+    if (isAnchor[i]) { prev = 0; continue; }
+    const raw = heightToLevel.get(headers[i].bbox.h) as number;
+    const lvl = Math.max(1, Math.min(raw, prev + 1));
+    levels.push(lvl);
+    prev = lvl;
+  }
+  return levels;
+}
+
+/**
  * Infer a heading level (1..6) per section-header zone.
  *
  * Minimal-change design (approved 2026-12-23, after an earlier size-based
@@ -238,14 +285,19 @@ function legacyHeightClampLevels(headers: Array<{ bbox: BBox }>, config: Heading
  *
  * Everything else -- the book's real body: chapters and their own cascading
  * subheadings -- is NOT simply "legacy level + 1". It is the legacy
- * algorithm RE-RUN from scratch on just that non-anchor remainder, in its
- * own relative reading order, as if the anchors were never in the document
- * at all (so the remainder's own tallest band becomes ITS level 1, same as
- * the legacy algorithm does for any document), and only then is every
- * resulting level shifted down by one and capped at `maxLevel` -- "same
- * clamp, starting at H2" (a chapter-opener's own legacy-in-isolation level is
- * always 1, being the remainder's tallest band, so it always lands on H2
- * after the shift, regardless of where the removed anchors used to sit).
+ * algorithm's own banding, recomputed from only that non-anchor remainder's
+ * heights (so the remainder's own tallest band becomes ITS level 1, same as
+ * the legacy algorithm does for any document), but clamped in the FULL true
+ * reading order rather than on the remainder in isolation -- the no-skip
+ * clamp's `prev` resets to 0 at every anchor, so a remainder heading right
+ * after one clamps relative to the anchor's own level, not to some earlier,
+ * non-adjacent remainder heading (see `remainderLevelsAcrossAnchors`; fixed
+ * after a real counterexample showed the isolated-subsequence version could
+ * let a heading right after an anchor skip a level in the final sequence).
+ * Every resulting level is then shifted down by one and capped at
+ * `maxLevel` -- "same clamp, starting at H2" (a chapter-opener's own
+ * remainder level is always 1, being the remainder's tallest band, so it
+ * always lands on H2 after the shift, regardless of where the anchors sit).
  * Every heading the H6 cap actually affects (its shifted level would have
  * exceeded 6) is reported in `cappedHeadings`, by page.
  *
@@ -347,7 +399,7 @@ export function inferHeadingLevels(
   const isAnchor = headers.map((_, i) => isPart[i] || legacyLevels[i] === 1);
 
   const restIndices = headers.map((_, i) => i).filter((i) => !isAnchor[i]);
-  const restLevels = legacyHeightClampLevels(restIndices.map((i) => ({ bbox: headers[i].bbox })), config);
+  const restLevels = remainderLevelsAcrossAnchors(headers, isAnchor, config);
   const restLevelByIndex = new Map<number, number>();
   restIndices.forEach((origIndex, j) => restLevelByIndex.set(origIndex, restLevels[j]));
 
