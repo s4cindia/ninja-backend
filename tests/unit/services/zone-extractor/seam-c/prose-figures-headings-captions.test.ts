@@ -6,7 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, StandardFonts, type PDFFont, type PDFPage } from 'pdf-lib';
 import { synthesizeReadingOrder, type OrderableZone, type TextBox } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
-import { buildStructTreeFromZones, captionsAcrossHeadings } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { buildStructTreeFromZones, captionsAcrossHeadings, captionCheckElements } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
 import { decodePageContent } from '../../../../../src/services/pdf/pdf-content-stream-io';
@@ -31,8 +31,8 @@ async function elementTexts(loaded: PDFDocument): Promise<Array<{ tag: string; t
   return (tree[0].children || []).map((c) => ({ tag: c.tag, text: (c.mcids ?? []).map(lineOf).join(' ') }));
 }
 
-/** Six rows, each two lines in each column (x 76 and 310), all inside one box of the given type per row. */
-async function twoColumnRows(zoneType: CanonicalZoneType, size = 10, tail = '', body = 0): Promise<{ loaded: PDFDocument; zones: OrderableZone[]; text: TextBox[] }> {
+/** Six rows, each two lines in each column (x 76 and 310), all inside one box of the given type per row; `draw` adds paths to each row (y = its first line's baseline). */
+async function twoColumnRows(zoneType: CanonicalZoneType, size = 10, tail = '', body = 0, draw?: (page: PDFPage, y: number) => void): Promise<{ loaded: PDFDocument; zones: OrderableZone[]; text: TextBox[] }> {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const page = doc.addPage([600, 800]);
@@ -48,6 +48,7 @@ async function twoColumnRows(zoneType: CanonicalZoneType, size = 10, tail = '', 
       }
     }
     zones.push({ pageNumber: 1, zoneType, bbox: { x: 74, y: 800 - y - 10, w: 440, h: 26 } });
+    draw?.(page, y);
   }
   return { loaded: await PDFDocument.load(await doc.save()), zones, text };
 }
@@ -75,6 +76,40 @@ describe('a figure box over prose that crosses a column gutter', () => {
     const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
     expect(result.proseFiguresAcrossGutters).toBe(6);
     expect(result.zonesSplitAtGutters).toBe(6);
+  });
+
+  it('keeps a labelled vector diagram whole and a Figure: its drawing is in no MCID, so the page\'s paths are checked', async () => {
+    // Each row: labels on both sides of the gutter, a box round the left label and a stroke joining it to the right one.
+    const { loaded, zones, text } = await twoColumnRows('figure', 8, ' aaaa bbbb cccc', 30, (page, y) => {
+      page.drawRectangle({ x: 72, y: y - 16, width: 120, height: 26, borderWidth: 1 });
+      page.drawLine({ start: { x: 192, y: y - 3 }, end: { x: 308, y: y - 9 }, thickness: 1 });
+    });
+    const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
+    expect(result.proseFiguresAcrossGutters).toBe(0);
+    expect(result.zonesSplitAtGutters).toBe(0);
+    // The six rows stay Figures; the body text under them is the one P.
+    expect((await elementTexts(loaded)).map((e) => e.tag)).toEqual([...Array(6).fill('Figure'), 'P']);
+  });
+
+  it('still splits a list whose rows have rules: a vertical rule in the gutter and a rule under each column are layout', async () => {
+    const { loaded, zones, text } = await twoColumnRows('figure', 10, '', 0, (page, y) => {
+      page.drawLine({ start: { x: 293, y: y + 10 }, end: { x: 293, y: y - 16 }, thickness: 0.5 });
+      for (const x of [76, 310]) page.drawLine({ start: { x, y: y - 15 }, end: { x: x + 200, y: y - 15 }, thickness: 0.5 });
+    });
+    const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
+    expect(result.proseFiguresAcrossGutters).toBe(6);
+    expect(result.zonesSplitAtGutters).toBe(6);
+  });
+
+  it('leaves text in both a split figure box and a heading zone to the heading, as when the box was a figure', async () => {
+    const { loaded, zones, text } = await twoColumnRows('figure');
+    // A heading zone over the first left line of the first row, listed after the figure boxes.
+    zones.push({ pageNumber: 1, zoneType: 'section-header', bbox: { x: 74, y: 90, w: 204, h: 13 } });
+    const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
+    expect(result.proseFiguresAcrossGutters).toBe(6);
+    const texts = (await elementTexts(loaded)).map((e) => e.text);
+    expect(texts).toContain('left 00');
+    expect(texts).toContain('left 01');
   });
 
   it('keeps a figure box whole when one side of the gutter holds short labels, not column lines', async () => {
@@ -217,6 +252,15 @@ describe('a heading below both columns of a two-column block', () => {
 });
 
 describe('captions that caption nothing', () => {
+  it('skips a zone with no tagging record when listing a page\'s elements, instead of failing the build', () => {
+    const a: OrderableZone = { pageNumber: 1, zoneType: 'caption', bbox: { x: 0, y: 100, w: 10, h: 10 } };
+    const missing: OrderableZone = { pageNumber: 1, zoneType: 'figure', bbox: { x: 0, y: 200, w: 10, h: 10 } };
+    const b: OrderableZone = { pageNumber: 1, zoneType: 'section-header', bbox: { x: 0, y: 300, w: 10, h: 10 } };
+    const meta = new Map([[a, { tag: 'Caption', isArtifact: false, index: 0 }], [b, { tag: 'H1', isArtifact: false, index: 2 }]]);
+    const els = captionCheckElements([{ zone: a }, { zone: missing }, { zone: b }], meta, () => true, (_, tag) => tag);
+    expect(els).toEqual([{ index: 0, tag: 'Caption', y: 105 }, { index: 2, tag: 'H1', y: 305 }]);
+  });
+
   // Elements stacked down the page in reading order, 20 pt apart (each one's middle).
   const tags = (seq: string[]): string[] => {
     const hit = captionsAcrossHeadings(seq.map((tag, i) => ({ tag, y: 100 + i * 20 })));

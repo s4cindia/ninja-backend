@@ -6,7 +6,7 @@ import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, spl
 import { tagOrderedZones, assembleHierarchy, type StructNode, type TaggedZone } from './hierarchy';
 import { canonicalToTag } from './canonical-to-tag';
 import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
-import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
+import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 
@@ -526,6 +526,36 @@ const COLUMN_MIN_LINES = 2;
 /** ...whose median width is at least this share of the part's text width (short labels spread over a diagram are not). */
 const COLUMN_MIN_LINE_SHARE = 0.5;
 
+/** A line no thicker than this (points) is a rule, not a drawing, where it sits like one (holdsDrawing). */
+const RULE_MAX_THICKNESS = 2;
+/** A path at least this share of the zone's width (a frame, a background, a rule across it), or a horizontal rule this share of a column part's width, is layout. */
+const LAYOUT_PATH_MIN_SHARE = 0.8;
+
+/**
+ * Whether a figure zone holds a drawing: a painted path (top-left page
+ * space) whose centre is inside the zone and which is not layout. Layout is
+ * a path at least LAYOUT_PATH_MIN_SHARE of the zone's width (a frame or
+ * background box), a horizontal rule that wide of a column part (rules
+ * between rows of a two-column list), and a vertical rule in a column
+ * gutter. tagContentStream binds no path to a zone, so the figure's MCIDs
+ * never show its drawing: a labelled vector diagram is found only here.
+ */
+function holdsDrawing(zone: OrderableZone, parts: readonly OrderableZone[], gutters: readonly { x0: number; x1: number }[], paths: readonly PaintedPathBox[]): boolean {
+  const b = zone.bbox;
+  const partWidth = Math.min(...parts.map((p) => p.bbox.w));
+  return paths.some((p) => {
+    const cx = (p.x0 + p.x1) / 2;
+    const cy = (p.y0 + p.y1) / 2;
+    if (!(cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h)) return false;
+    const w = p.x1 - p.x0;
+    const h = p.y1 - p.y0;
+    if (w >= LAYOUT_PATH_MIN_SHARE * b.w) return false;
+    if (h <= RULE_MAX_THICKNESS && w >= LAYOUT_PATH_MIN_SHARE * partWidth) return false;
+    if (w <= RULE_MAX_THICKNESS && gutters.some((g) => cx >= g.x0 - RULE_MAX_THICKNESS && cx <= g.x1 + RULE_MAX_THICKNESS)) return false;
+    return true;
+  });
+}
+
 /**
  * Whether the glyph boxes inside `part` read as column lines: COLUMN_MIN_LINES
  * or more lines (boxes grouped by baseline), and the median line as wide as
@@ -559,8 +589,8 @@ function looksLikeColumnLines(part: OrderableZone, text: readonly TextBox[]): bo
 
 /**
  * Figure zones whose text lies on both sides of one of the page's column
- * gutters (findColumnGutters) and which hold text and no image or drawing,
- * either body prose (isBodyProse, the test the build applies after tagging)
+ * gutters (findColumnGutters) and which hold text and no image (on a trial
+ * tagging) or drawing (holdsDrawing, from the page's painted paths), either body prose (isBodyProse, the test the build applies after tagging)
  * or a block of TEXT_BLOCK_MIN_CHARS or more in any size: found on a trial
  * tagging of the page. Each part the split would make must hold column lines
  * (looksLikeColumnLines), so a diagram's labels on both sides of a gutter
@@ -584,14 +614,19 @@ export function proseFiguresAcrossGutters(doc: PDFDocument, zones: readonly Orde
     if (!page || text.length === 0 || !pageZones.some((z) => z.zoneType === 'figure')) continue;
     const gutters = findColumnGutters(text);
     if (gutters.length === 0) continue;
-    const crossing = pageZones.filter((z) => {
-      if (z.zoneType !== 'figure') return false;
-      const parts = splitZoneAtGutters(z, text, gutters);
-      return parts.length > 1 && parts.every((part) => looksLikeColumnLines(part, text));
-    });
-    if (crossing.length === 0) continue;
+    const candidates = pageZones
+      .filter((z) => z.zoneType === 'figure')
+      .map((z) => ({ z, parts: splitZoneAtGutters(z, text, gutters) }))
+      .filter(({ parts }) => parts.length > 1 && parts.every((part) => looksLikeColumnLines(part, text)));
+    if (candidates.length === 0) continue;
     const content = pageContent(doc, page.node);
     if (content === null) continue;
+    const paths = paintedPathBoxes(content).map((p) => {
+      const r = deviceToZone(page, p.x0, p.x1, p.y1, p.y0);
+      return { ...p, x0: r.x, x1: r.x + r.w, y0: r.y, y1: r.y + r.h };
+    });
+    const crossing = candidates.filter(({ z, parts }) => !holdsDrawing(z, parts, gutters, paths)).map(({ z }) => z);
+    if (crossing.length === 0) continue;
     const bands: ZoneBand[] = pageZones.map((z, i) => {
       const m = canonicalToTag(z.zoneType);
       return { zoneIndex: i, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact };
@@ -607,6 +642,25 @@ export function proseFiguresAcrossGutters(doc: PDFDocument, zones: readonly Orde
     }
   }
   return out;
+}
+
+/**
+ * One page's elements for captionsAcrossHeadings, in reading order: each
+ * tagged zone that is not an Artifact and that `keep` keeps (it has content
+ * left), with its final tag (`tagOf`) and the middle of its box. A zone with
+ * no entry in `meta` is skipped, not trusted to exist.
+ */
+export function captionCheckElements(
+  page: ReadonlyArray<{ zone: OrderableZone }>,
+  meta: ReadonlyMap<OrderableZone, { tag: string; isArtifact: boolean; index: number }>,
+  keep: (index: number) => boolean,
+  tagOf: (index: number, tag: string) => string,
+): Array<{ index: number; tag: string; y: number }> {
+  return page.flatMap(({ zone }) => {
+    const m = meta.get(zone);
+    if (!m || m.isArtifact || !keep(m.index)) return [];
+    return [{ index: m.index, tag: tagOf(m.index, m.tag), y: zone.bbox.y + zone.bbox.h / 2 }];
+  });
 }
 
 /**
@@ -677,7 +731,8 @@ export function buildStructTreeFromZones(
   // A figure box over body prose that crosses a column gutter is a paragraph, so it splits too.
   const bodySize = documentBodySize(doc);
   const proseAcross = proseFiguresAcrossGutters(doc, relabelled, pageText, bodySize);
-  const retyped = relabelled.map((z) => (proseAcross.has(z) ? { ...z, zoneType: 'paragraph' as const } : z));
+  // yieldsToText: the parts keep the figure's place behind other text zones in content tagging (regionFor).
+  const retyped = relabelled.map((z) => (proseAcross.has(z) ? { ...z, zoneType: 'paragraph' as const, yieldsToText: true } : z));
   // Then a text zone holding a line from each column is split at the gutter.
   const zones = splitZonesAtTextGutters(retyped, pageText);
 
@@ -736,6 +791,7 @@ export function buildStructTreeFromZones(
         ...zoneToDevice(page, z.bbox),
         tag: m.tag,
         isArtifact: m.isArtifact,
+        yieldsToText: (z as { yieldsToText?: boolean }).yieldsToText === true,
       };
     });
 
@@ -805,14 +861,12 @@ export function buildStructTreeFromZones(
 
     // The page's elements in reading order, as they will be tagged: a Caption
     // that captions nothing on it is tagged P, in the content too.
-    const pageElements = (taggedByPage.get(pageNum) ?? [])
-      .map((t) => ({ zone: t.zone, m: zoneMeta.get(t.zone)! }))
-      .filter(({ m }) => !m.isArtifact && mcidsByZoneIndex.has(m.index) && !droppedZoneIndexes.has(m.index))
-      .map(({ zone, m }) => ({
-        index: m.index,
-        tag: proseFigureZones.has(m.index) || proseHeadingZones.has(m.index) ? 'P' : m.tag,
-        y: zone.bbox.y + zone.bbox.h / 2,
-      }));
+    const pageElements = captionCheckElements(
+      taggedByPage.get(pageNum) ?? [],
+      zoneMeta,
+      (index) => mcidsByZoneIndex.has(index) && !droppedZoneIndexes.has(index),
+      (index, tag) => (proseFigureZones.has(index) || proseHeadingZones.has(index) ? 'P' : tag),
+    );
     for (const k of captionsAcrossHeadings(pageElements)) {
       const zoneIndex = pageElements[k].index;
       for (const m of mcidsByZoneIndex.get(zoneIndex) ?? []) tagged2 = tagged2.replace(`/Caption <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);

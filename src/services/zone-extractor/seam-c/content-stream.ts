@@ -27,6 +27,8 @@ export interface ZoneBand {
   /** PDF tag for the BDC (e.g. 'P', 'H1'); artifacts use 'Artifact' with no MCID. */
   tag: string;
   isArtifact?: boolean;
+  /** A text zone made from a detector figure box (struct-tree-builder): text in it and in another text zone goes to the other zone, as it did while this was a figure. */
+  yieldsToText?: boolean;
 }
 
 export interface McidAssignment {
@@ -346,12 +348,17 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   if (Number.isNaN(x) || Number.isNaN(y)) return null;
   // Inside several zones (detector boxes overlap): a text zone over a figure
   // box, so text in a paragraph the figure box reaches over stays a paragraph.
+  // A band that yields to text (a figure box made a paragraph) comes after
+  // the other text bands and before figures.
   let containing: ZoneBand | null = null;
+  let yielding: ZoneBand | null = null;
   for (const b of bands) {
     if (!(x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom)) continue;
-    if (b.tag !== 'Figure') return b;
-    containing ??= b;
+    if (b.tag !== 'Figure' && !b.yieldsToText) return b;
+    if (b.tag !== 'Figure') yielding ??= b;
+    else containing ??= b;
   }
+  if (yielding) return yielding;
   if (containing) return containing;
   let best: ZoneBand | null = null;
   let bestDist = Infinity;
@@ -482,6 +489,60 @@ export interface UnzonedTextLine {
   endX: number;
   y: number;
   size: number;
+}
+
+/** A painted path's device-space box (bottom-left origin). */
+export interface PaintedPathBox { x0: number; y0: number; x1: number; y1: number }
+
+/**
+ * The device-space box of every painted path on the page itself (fill,
+ * stroke or both; a clipping-only path is skipped), under the CTM of q/Q/cm.
+ * Paths inside form XObjects are not walked. tagContentStream binds no path
+ * to a zone, so this is how a caller sees whether a zone holds a drawing.
+ */
+export function paintedPathBoxes(content: string): PaintedPathBox[] {
+  const tokens = tokenize(content);
+  const out: PaintedPathBox[] = [];
+  let ctm: Mat = IDENTITY;
+  const stack: Mat[] = [];
+  let box: PaintedPathBox | null = null;
+  const operands: Token[] = [];
+  const at = (x: number, y: number): void => {
+    const X = ctm[0] * x + ctm[2] * y + ctm[4];
+    const Y = ctm[1] * x + ctm[3] * y + ctm[5];
+    if (!box) box = { x0: X, y0: Y, x1: X, y1: Y };
+    else { box.x0 = Math.min(box.x0, X); box.y0 = Math.min(box.y0, Y); box.x1 = Math.max(box.x1, X); box.y1 = Math.max(box.y1, Y); }
+  };
+  const n = (back: number): number => num(operands[operands.length - back]);
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    switch (tk.v) {
+      case 'q': stack.push(ctm); break;
+      case 'Q': ctm = stack.pop() ?? ctm; break;
+      case 'cm': if (operands.length >= 6) ctm = matMul([n(6), n(5), n(4), n(3), n(2), n(1)], ctm); break;
+      case 'm': case 'l': at(n(2), n(1)); break;
+      case 'c': at(n(6), n(5)); at(n(4), n(3)); at(n(2), n(1)); break;
+      case 'v': case 'y': at(n(4), n(3)); at(n(2), n(1)); break;
+      case 're': { const [x, y, w, h] = [n(4), n(3), n(2), n(1)]; at(x, y); at(x + w, y + h); break; }
+      case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
+        if (box) out.push(box);
+        box = null;
+        break;
+      case 'n': box = null; break;
+      case 'BI': {
+        const idm = /\bID\b/.exec(content.slice(tk.end));
+        const from = idm ? tk.end + idm.index + 2 : tk.end;
+        const eim = /\sEI\b/.exec(content.slice(from));
+        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+        break;
+      }
+      default: break;
+    }
+    operands.length = 0;
+  }
+  return out;
 }
 
 /**
