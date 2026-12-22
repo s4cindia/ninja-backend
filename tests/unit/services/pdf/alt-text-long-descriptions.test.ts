@@ -466,4 +466,31 @@ describe('stored drafts survive a re-audit and appear in the Figures panel, for 
     expect(vector.longDescription).toBe(vectorDraft.long);
     expect(vector.longDescriptionSource).toBe('ai');
   });
+
+  it('returns each figure\'s stored type and complexity, for both id shapes, and null where none is stored', async () => {
+    storage.pdf = await buildPdf();
+    db.tables.aiAnalysis = [];
+    db.tables.figureImageClassification = [
+      { jobId: 'job-1', imageId: 'img_p1_0_Im0', type: 'illustration', complexity: 'simple' },
+      { jobId: 'job-1', imageId: 'figure_p1_mc7', type: 'diagram', complexity: 'complex' },
+      { jobId: 'job-2', imageId: 'figure_p1_mc3', type: 'photo', complexity: 'simple' },
+    ];
+
+    const res: any = { status: vi.fn().mockReturnThis(), json: vi.fn().mockReturnThis() };
+    await pdfFiguresController.listFigures(
+      { params: { jobId: 'job-1' }, job: { id: 'job-1', output: { auditReport: { issues: [] } } }, user: { id: 'u1' } } as any,
+      res, vi.fn(),
+    );
+    const [image, vector] = [...res.json.mock.calls[0][0].data.figures].sort((a: any, b: any) => a.bbox.x - b.bbox.x);
+    expect(image.classification).toEqual({ type: 'illustration', complexity: 'simple' });
+    expect(vector.classification).toEqual({ type: 'diagram', complexity: 'complex' });
+
+    db.tables.figureImageClassification = [];
+    const empty: any = { status: vi.fn().mockReturnThis(), json: vi.fn().mockReturnThis() };
+    await pdfFiguresController.listFigures(
+      { params: { jobId: 'job-1' }, job: { id: 'job-1', output: { auditReport: { issues: [] } } }, user: { id: 'u1' } } as any,
+      empty, vi.fn(),
+    );
+    expect(empty.json.mock.calls[0][0].data.figures.map((f: any) => f.classification)).toEqual([null, null]);
+  });
 });

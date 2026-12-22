@@ -1033,7 +1033,8 @@ export class PdfAiAnalysisController {
           jobId,
           issueId,
           analysis.failedAttempts,
-          modification.error ?? 'Failed to apply modification'
+          modification.error ?? 'Failed to apply modification',
+          analysis.lastErrorReason
         );
         throw AppError.unprocessable(modification.error ?? 'Failed to apply modification');
       }

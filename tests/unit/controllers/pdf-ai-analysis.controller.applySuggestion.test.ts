@@ -120,7 +120,7 @@ describe('PdfAiAnalysisController.applySuggestion -- retry-on-failure bookkeepin
 
     await pdfAiAnalysisController.applySuggestion(makeReq(), res, next);
 
-    expect(aiAnalysisService.recordApplyFailure).toHaveBeenCalledWith('job-1', 'issue-1', 3, 'still ambiguous');
+    expect(aiAnalysisService.recordApplyFailure).toHaveBeenCalledWith('job-1', 'issue-1', 3, 'still ambiguous', undefined);
     expect(next).toHaveBeenCalledTimes(1);
     expect((next as any).mock.calls[0][0].message).toContain('still ambiguous');
     expect(res.json).not.toHaveBeenCalled();
@@ -377,7 +377,7 @@ describe('PdfAiAnalysisController.applySuggestion -- declined existing-content o
     await pdfAiAnalysisController.applySuggestion(makeReq(), makeRes(), next);
 
     expect(next).toHaveBeenCalled();
-    expect(aiAnalysisService.recordApplyFailure).toHaveBeenCalledWith('job-1', 'issue-1', 1, 'PDF has no structure tree');
+    expect(aiAnalysisService.recordApplyFailure).toHaveBeenCalledWith('job-1', 'issue-1', 1, 'PDF has no structure tree', undefined);
   });
 });
 
