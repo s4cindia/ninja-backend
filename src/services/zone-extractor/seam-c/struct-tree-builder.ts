@@ -523,7 +523,9 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
         // Unreadable font resources: treated as CID, so the zone stays an Artifact.
         if (unreadable === null || line.fonts.some((f) => unreadable.composite.has(f))) cid = true;
         if (unreadable && line.fonts.some((f) => unreadable.remapped.has(f))) remapped = true;
-        const band = verdicts.find((v) => Math.abs(v.y - line.y) <= 2);
+        // The band line on this line's baseline: the closest within 2 pt, so a nearby line's verdict is never borrowed.
+        const band = verdicts.reduce<(typeof verdicts)[number] | undefined>((best, v) =>
+          (Math.abs(v.y - line.y) <= 2 && (!best || Math.abs(v.y - line.y) < Math.abs(best.y - line.y)) ? v : best), undefined);
         const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
           : band?.kind === 'running-head' ? 'running-head'
           : isHeaderFooterStamp(line.bytes.trim()) ? 'stamp' : 'text';
