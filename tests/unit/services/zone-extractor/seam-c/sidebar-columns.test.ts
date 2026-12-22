@@ -220,14 +220,61 @@ describe('page numbers the detector labelled as text', () => {
     for (const pz of zones) expect([...got.keys()].filter((z) => pz.includes(z))).toEqual([pz[0]]);
   });
 
-  it('never marks a list item, or a number inside a table, figure or list item zone', async () => {
+  it('never marks a list item, or a number inside a table or list item zone; one inside a figure zone counts', async () => {
     // Running numbers 20..26 on pages 1..7. Pages 1-3: inside a table, a figure and a list item zone.
     // Page 7: the number is itself a list item. Pages 4-6 are bare and run with the pages.
     const { doc, zones } = await book([0, 1, 2, 3, 4, 5, 6].map((i) => [{ text: String(20 + i), x: 190, y: 30, zoneType: i === 6 ? 'list-item' as const : 'paragraph' as const }]));
     const containers: OrderableZone['zoneType'][] = ['table', 'figure', 'list-item'];
     for (let i = 0; i < 3; i++) zones[i].push({ pageNumber: i + 1, zoneType: containers[i], bbox: { x: 170, y: 540, w: 60, h: 50 } });
     const got = pageNumberZones(doc, zones.flat());
-    expect([...got.keys()].map((z) => z.pageNumber).sort()).toEqual([4, 5, 6]);
+    expect([...got.keys()].map((z) => z.pageNumber).sort()).toEqual([2, 4, 5, 6]);
+  });
+
+  /** Pages whose figure box runs down over the footer, holding a label and the page number; no zone of its own for the number. */
+  async function figureOverFooter(numbers: string[]) {
+    const { doc, zones } = await book(numbers.map((n) => [
+      body,
+      { text: 'Label', x: 60, y: 120, zoneType: 'figure' as const },
+      { text: n, x: 190, y: 30 },
+    ]));
+    for (const pz of zones) {
+      pz[1].bbox = { x: 40, y: 460, w: 320, h: 135 };
+      pz.pop();
+    }
+    return { doc, zones };
+  }
+
+  it('finds a page number inside a figure box in the band, as a new zone over its line', async () => {
+    const { doc, zones } = await figureOverFooter(['31', '32', '33']);
+    const got = pageNumberZones(doc, zones.flat());
+    expect(got.size).toBe(3);
+    const input = new Set(zones.flat());
+    for (const [z, region] of got) {
+      expect(input.has(z)).toBe(false);
+      expect(region).toBe('footer');
+      // Over the number's line only (x 190, baseline 30 -> zone-space top near 560), not the figure.
+      expect(z.bbox.x).toBeGreaterThan(185);
+      expect(z.bbox.x + z.bbox.w).toBeLessThan(215);
+      expect(z.bbox.y).toBeGreaterThan(555);
+    }
+  });
+
+  it('keeps a number inside a figure box that does not run with the pages (a label)', async () => {
+    const { doc, zones } = await figureOverFooter(['5', '5', '5']);
+    expect(pageNumberZones(doc, zones.flat()).size).toBe(0);
+  });
+
+  it('the built tree tags a page number inside a figure box as an Artifact and keeps the figure', async () => {
+    const { doc, zones } = await figureOverFooter(['31', '32', '33']);
+    const result = buildStructTreeFromZones(doc, zones.flat());
+    expect(result.pageNumberZones).toBe(3);
+    for (let p = 1; p <= 3; p++) {
+      const content = decodePageContent(doc, p)!;
+      // The number's show (hex "3x") sits in an Artifact run; the label still opens a Figure run.
+      expect(content).toMatch(/\/Artifact BMC[^]*?<33\d\d> Tj/);
+      expect(content).not.toMatch(/\/Figure <<\/MCID \d+>> BDC (?:(?!EMC)[^])*<33\d\d> Tj/);
+      expect(content).toMatch(/\/Figure <<\/MCID \d+>> BDC/);
+    }
   });
 
   it('the built tree leaves the page numbers out of the pages\' structure', async () => {

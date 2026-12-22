@@ -4,7 +4,8 @@ import {
 } from 'pdf-lib';
 import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, type OrderableZone, type PageTextBoxes } from './reading-order';
 import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
-import { tagContentStream, findUnzonedTextLines, zoneTexts, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
+import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
+import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 
@@ -232,12 +233,7 @@ function linkDescription(doc: PDFDocument, annot: PDFDict): string {
   return 'Link';
 }
 
-/**
- * Running-head bands: the top 12% and bottom 10% of the visible page
- * (CropBox) -- artifact-marker.ts's HEADER/FOOTER_HEIGHT_RATIO, the bands
- * the header/footer-content validator judges running text by.
- */
-export const RUNNING_HEAD_BANDS = { header: 0.12, footer: 0.10 } as const;
+export { RUNNING_HEAD_BANDS };
 // The header/footer-content validator's own thresholds, so a running head
 // Seam-C tags as an Artifact is exactly one the validator would flag as
 // content. Exact text: on >= 5 pages and >= 50% of the document's pages.
@@ -335,15 +331,12 @@ export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone
 }
 
 /** Zone types a page number can arrive as when the detector labels no header/footer. List items are never
- *  candidates (a numbered item's number is content), nor is a zone inside a table, figure, list item,
- *  formula or TOC zone (PAGE_NUMBER_CONTAINER_TYPES). */
+ *  candidates (a numbered item's number is content), nor is a zone inside a table, list item, formula or TOC
+ *  zone (PAGE_NUMBER_CONTAINER_TYPES). A figure zone is no such container: the detector's figure box often
+ *  reaches into the footer over the page number (see pageNumberZones). */
 const PAGE_NUMBER_ZONE_TYPES: ReadonlySet<string> = new Set(['paragraph', 'section-header', 'caption', 'footnote']);
 /** Zones whose content a page number zone inside them belongs to. */
-const PAGE_NUMBER_CONTAINER_TYPES: ReadonlySet<string> = new Set(['table', 'figure', 'list-item', 'formula', 'toci']);
-/** A page number: up to four digits, or a well-formed roman numeral from i to lxxxix (front matter), in one
- *  case, alone. A lone letter that is not such a numeral (a figure's "c") is not one. */
-const ROMAN_1_TO_89 = '(?=[ivxl])(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})';
-const PAGE_NUMBER_TEXT = new RegExp(`^\\s*(?:\\d{1,4}|${ROMAN_1_TO_89}|${ROMAN_1_TO_89.toUpperCase()})\\s*$`);
+const PAGE_NUMBER_CONTAINER_TYPES: ReadonlySet<string> = new Set(['table', 'list-item', 'formula', 'toci']);
 /** Pages a band's numbers must run on, in step with the page index, to be pagination. */
 const PAGE_NUMBER_MIN_PAGES = 3;
 
@@ -376,6 +369,16 @@ function pageNumberValue(text: string): number {
  * page number. Arabic and roman numbering are matched separately, as their
  * offsets differ. The text is read from the shows' bytes, so a page number in
  * a two-byte (CID) font is not recognised and is left as it is.
+ *
+ * A figure zone that reaches into a band can hold the page number itself (the
+ * detector's figure box often runs down over the footer). Its text is read
+ * line by line (zoneTextLines: the shows tagging would put in the figure), and
+ * each line in the band that is a page number alone is a candidate, counted
+ * with the text zones' candidates under the same in-step rule. Such a number
+ * gets a new zone over just its line, returned in the map though it is not one
+ * of `zones`: a non-figure zone wins the text it shares with a figure box
+ * (content-stream.ts regionFor), so the number is tagged as an Artifact and the
+ * rest of the figure is left as it was.
  */
 export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<OrderableZone, 'header' | 'footer'> {
   const out = new Map<OrderableZone, 'header' | 'footer'>();
@@ -393,18 +396,36 @@ export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<O
     const headerFloor = top - RUNNING_HEAD_BANDS.header * crop.height;
     const footerCeiling = crop.y + RUNNING_HEAD_BANDS.footer * crop.height;
     const candidates: number[] = [];
+    const figures: number[] = [];
     const bands: ZoneBand[] = pageZones.map((z, index) => {
       const d = zoneToDevice(page, z.bbox);
       const cx = z.bbox.x + z.bbox.w / 2;
       const cy = z.bbox.y + z.bbox.h / 2;
       const inside = pageZones.some((o) => o !== z && PAGE_NUMBER_CONTAINER_TYPES.has(o.zoneType)
         && cx >= o.bbox.x && cx <= o.bbox.x + o.bbox.w && cy >= o.bbox.y && cy <= o.bbox.y + o.bbox.h);
-      if (PAGE_NUMBER_ZONE_TYPES.has(z.zoneType) && !inside && (d.yTop + 2 >= headerFloor || d.yBottom - 2 <= footerCeiling)) candidates.push(index);
-      return { zoneIndex: index, tag: 'P', ...d };
+      const inBand = d.yTop + 2 >= headerFloor || d.yBottom - 2 <= footerCeiling;
+      if (PAGE_NUMBER_ZONE_TYPES.has(z.zoneType) && !inside && inBand) candidates.push(index);
+      if (z.zoneType === 'figure' && inBand) figures.push(index);
+      // Figure zones carry the Figure tag, so a show both boxes hold goes to the text zone, as in tagging.
+      return { zoneIndex: index, tag: z.zoneType === 'figure' ? 'Figure' : 'P', ...d };
     });
-    if (candidates.length === 0) continue;
+    if (candidates.length === 0 && figures.length === 0) continue;
     const content = pageContent(doc, page.node);
     if (content === null) continue;
+    for (const index of figures) {
+      for (const line of zoneTextLines(content, bands, index)) {
+        if (!PAGE_NUMBER_TEXT.test(line.bytes)) continue;
+        const region = line.y >= headerFloor ? 'header' : line.y <= footerCeiling ? 'footer' : null;
+        if (!region) continue;
+        const roman = !/\d/.test(line.bytes);
+        const zone: OrderableZone = {
+          pageNumber, zoneType: 'paragraph',
+          bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + line.size, line.y - 0.3 * line.size),
+        };
+        found.push({ zone, region, page: pageNumber, key: `${region}:${roman ? 'r' : 'a'}:${pageNumberValue(line.bytes) - pageNumber}` });
+      }
+    }
+    if (candidates.length === 0) continue;
     const texts = zoneTexts(content, bands);
     for (const index of candidates) {
       const t = texts.get(index);
@@ -508,13 +529,16 @@ export function buildStructTreeFromZones(
   // A section-header that is really a running head becomes a header/footer
   // zone, so it is tagged as an Artifact rather than a heading.
   const runningHeads = recurringBandHeadingZones(doc, detectedZones);
-  // A page number the detector labelled as text is pagination too.
+  // A page number the detector labelled as text is pagination too, and so is
+  // one inside a figure box (a new zone over its line).
   const pageNumbers = pageNumberZones(doc, detectedZones.filter((z) => !runningHeads.has(z)));
+  const detectedSet = new Set(detectedZones);
+  const figurePageNumbers = [...pageNumbers].filter(([z]) => !detectedSet.has(z)).map(([z, region]) => ({ ...z, zoneType: region }));
   // Then a text zone holding a line from each column is split at the gutter.
-  const retyped = detectedZones.map((z) => {
+  const retyped = [...detectedZones.map((z) => {
     const region = runningHeads.get(z) ?? pageNumbers.get(z);
     return region ? { ...z, zoneType: region } : z;
-  });
+  }), ...figurePageNumbers];
   const zones = splitZonesAtTextGutters(retyped, pageText);
 
   const unzoned = paragraphZonesForUnzonedText(doc, zones, pageText);

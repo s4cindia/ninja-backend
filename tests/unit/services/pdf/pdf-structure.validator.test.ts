@@ -501,6 +501,30 @@ describe('PDFStructureValidator', () => {
       expect(issue?.message).toContain('vector graphics');
     });
 
+    it('does not flag an oversized span whose only text is a running head and page number; flags it when the head does not recur', async () => {
+      // A running head set letter by letter (one show per letter, 16+ ops) and a page number, in the bands.
+      const letters = 'Part Two Notes'.split('').map((c) => `(${c})Tj\n`).join('');
+      const spanFor = (n: number) => `/Artifact BMC\nBT\n1 0 0 1 72 760 Tm\n${letters}(.)Tj\n(.)Tj\n(.)Tj\nET\nBT 1 0 0 1 300 30 Tm (${n})Tj ET\nEMC\n`;
+      const run = async (headOnOtherPages: boolean) => {
+        const pdfLibDoc = await PDFDocument.create();
+        for (let p = 1; p <= 3; p++) {
+          pdfLibDoc.addPage([612, 792]);
+          writePageContent(pdfLibDoc, p, p === 1 || headOnOtherPages ? spanFor(10 + p) : `BT 1 0 0 1 300 30 Tm (${10 + p})Tj ET\n`);
+        }
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(createMockStructure({
+          isTaggedPDF: true, hasProperHeadingHierarchy: true, hasDocumentLanguage: true, hasLogicalReadingOrder: true,
+        }));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        return result.issues.filter((i) => i.code === 'ARTIFACT-SWALLOWS-CONTENT' || i.code === 'ARTIFACT-SWALLOWS-CONTENT-COMPLEX');
+      };
+      expect(await run(true)).toHaveLength(0);
+      const flagged = await run(false);
+      expect(flagged.map((i) => [i.code, i.pageNumber])).toEqual([['ARTIFACT-SWALLOWS-CONTENT', 1]]);
+    });
+
     it('does not flag a small legitimate Artifact span (e.g. a real page number + running head)', async () => {
       const content = `/Artifact BMC\nBT\n(5)Tj\n(Running Head)Tj\nET\nEMC\n`;
       const pdfLibDoc = await validateWithRealPage(content);
@@ -597,6 +621,26 @@ describe('PDFStructureValidator', () => {
 
       const issue = result.issues.find(i => i.code === 'ARTIFACT-SWALLOWS-CONTENT-COMPLEX');
       expect(issue).toBeDefined();
+    });
+
+    it('still judges the drawing of a complex span whose only text is a page number', async () => {
+      const curvedShape = `0 0 m\n10 10 20 20 30 30 c\nf\n`;
+      const pageNumber = 'BT 1 0 0 1 300 30 Tm (1)Tj ET\n';
+      const codesFor = async (drawing: string) => {
+        const pdfLibDoc = await validateWithRealPage(`/Artifact BMC\n${drawing}${pageNumber}EMC\n`);
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(createMockStructure({
+          isTaggedPDF: true, hasProperHeadingHierarchy: true, hasDocumentLanguage: true, hasLogicalReadingOrder: true,
+        }));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        return result.issues.map((i) => i.code).filter((c) => c.startsWith('ARTIFACT-SWALLOWS-CONTENT'));
+      };
+      // A one-off curve behind the number: still a possible diagram, so still reported for review.
+      expect(await codesFor(`${straightLineGrid(10)}${curvedShape}${straightLineGrid(10)}`)).toEqual(['ARTIFACT-SWALLOWS-CONTENT-COMPLEX']);
+      // Straight lines only behind the number: decorative, as without the number.
+      expect(await codesFor(straightLineGrid(17))).toEqual([]);
     });
 
     it('does not report a curve-containing complex span whose own normalized content recurs identically across 3+ distinct pages (confirmed recurring decorative template element, not a one-off diagram)', async () => {
