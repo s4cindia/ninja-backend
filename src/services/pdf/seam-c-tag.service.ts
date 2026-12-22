@@ -214,7 +214,7 @@ export class SeamCTagService {
     // out to be text-only (no image, no vector paint) into what it really
     // is -- see retag-text-only-figures.ts. Only ever runs on the tree this
     // call just built (tagPdf already refused above if one pre-existed).
-    const textOnlyFiguresRetagged = retagTextOnlyFigures(doc);
+    const textOnlyFiguresRetagged = retagTextOnlyFigures(doc, { drawnFigures: new Set(buildResult.drawnFigureIds ?? []) });
     if (textOnlyFiguresRetagged.retaggedCount > 0) {
       logger.info(
         `[SeamC] job ${jobId}: retagged ${textOnlyFiguresRetagged.retaggedCount} text-only Figure(s) ` +

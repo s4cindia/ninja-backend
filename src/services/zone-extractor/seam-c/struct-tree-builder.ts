@@ -1,10 +1,12 @@
 import {
-  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject,
+  PDFDocument, PDFName, PDFNumber, PDFString, PDFRef, PDFArray, PDFDict, PDFRawStream, PDFObject, PDFStream, PDFPageLeaf, type PDFPage,
   decodePDFRawStream,
 } from 'pdf-lib';
-import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, type OrderableZone, type PageTextBoxes } from './reading-order';
-import { tagOrderedZones, assembleHierarchy, type StructNode } from './hierarchy';
-import { tagContentStream, findUnzonedTextLines, zoneTexts, textSizeHistogram, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
+import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, splitZoneAtGutters, type OrderableZone, type PageTextBoxes, type TextBox } from './reading-order';
+import { tagOrderedZones, assembleHierarchy, type StructNode, type TaggedZone } from './hierarchy';
+import { canonicalToTag } from './canonical-to-tag';
+import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
+import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 
@@ -45,8 +47,21 @@ export interface BuildResult {
   zonesSplitAtGutters?: number;
   /** Figure zones holding body-text prose and no image, tagged P instead. */
   proseFigures: number;
+  /** Of those, the ones whose text lies on both sides of a column gutter, made paragraph zones before the gutter split (proseFiguresAcrossGutters). */
+  proseFiguresAcrossGutters?: number;
+  /** Caption zones with a heading between them and any figure or table on their page, tagged P (captionsAcrossHeadings). */
+  captionsAcrossHeadings?: number;
   /** Section-header zones whose text is body prose, tagged P. */
   proseHeadings: number;
+  /** Figure zones that hold a drawing (holdsDrawing), kept Figure by the body-prose retag. */
+  figuresWithDrawings?: number;
+  /**
+   * The struct elements of those that were built as Figures, as element ids
+   * (`<object>-<generation>` of the ref, as structure-tag-inventory's
+   * elementId), for the text-only-figure pass to keep as real figures: their
+   * drawings are Artifacts, outside their MCIDs.
+   */
+  drawnFigureIds?: string[];
 }
 
 type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
@@ -232,12 +247,7 @@ function linkDescription(doc: PDFDocument, annot: PDFDict): string {
   return 'Link';
 }
 
-/**
- * Running-head bands: the top 12% and bottom 10% of the visible page
- * (CropBox) -- artifact-marker.ts's HEADER/FOOTER_HEIGHT_RATIO, the bands
- * the header/footer-content validator judges running text by.
- */
-export const RUNNING_HEAD_BANDS = { header: 0.12, footer: 0.10 } as const;
+export { RUNNING_HEAD_BANDS };
 // The header/footer-content validator's own thresholds, so a running head
 // Seam-C tags as an Artifact is exactly one the validator would flag as
 // content. Exact text: on >= 5 pages and >= 50% of the document's pages.
@@ -335,15 +345,12 @@ export function recurringBandHeadingZones(doc: PDFDocument, zones: OrderableZone
 }
 
 /** Zone types a page number can arrive as when the detector labels no header/footer. List items are never
- *  candidates (a numbered item's number is content), nor is a zone inside a table, figure, list item,
- *  formula or TOC zone (PAGE_NUMBER_CONTAINER_TYPES). */
+ *  candidates (a numbered item's number is content), nor is a zone inside a table, list item, formula or TOC
+ *  zone (PAGE_NUMBER_CONTAINER_TYPES). A figure zone is no such container: the detector's figure box often
+ *  reaches into the footer over the page number (see pageNumberZones). */
 const PAGE_NUMBER_ZONE_TYPES: ReadonlySet<string> = new Set(['paragraph', 'section-header', 'caption', 'footnote']);
 /** Zones whose content a page number zone inside them belongs to. */
-const PAGE_NUMBER_CONTAINER_TYPES: ReadonlySet<string> = new Set(['table', 'figure', 'list-item', 'formula', 'toci']);
-/** A page number: up to four digits, or a well-formed roman numeral from i to lxxxix (front matter), in one
- *  case, alone. A lone letter that is not such a numeral (a figure's "c") is not one. */
-const ROMAN_1_TO_89 = '(?=[ivxl])(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})';
-const PAGE_NUMBER_TEXT = new RegExp(`^\\s*(?:\\d{1,4}|${ROMAN_1_TO_89}|${ROMAN_1_TO_89.toUpperCase()})\\s*$`);
+const PAGE_NUMBER_CONTAINER_TYPES: ReadonlySet<string> = new Set(['table', 'list-item', 'formula', 'toci']);
 /** Pages a band's numbers must run on, in step with the page index, to be pagination. */
 const PAGE_NUMBER_MIN_PAGES = 3;
 
@@ -376,6 +383,16 @@ function pageNumberValue(text: string): number {
  * page number. Arabic and roman numbering are matched separately, as their
  * offsets differ. The text is read from the shows' bytes, so a page number in
  * a two-byte (CID) font is not recognised and is left as it is.
+ *
+ * A figure zone that reaches into a band can hold the page number itself (the
+ * detector's figure box often runs down over the footer). Its text is read
+ * line by line (zoneTextLines: the shows tagging would put in the figure), and
+ * each line in the band that is a page number alone is a candidate, counted
+ * with the text zones' candidates under the same in-step rule. Such a number
+ * gets a new zone over just its line, returned in the map though it is not one
+ * of `zones`: a non-figure zone wins the text it shares with a figure box
+ * (content-stream.ts regionFor), so the number is tagged as an Artifact and the
+ * rest of the figure is left as it was.
  */
 export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<OrderableZone, 'header' | 'footer'> {
   const out = new Map<OrderableZone, 'header' | 'footer'>();
@@ -393,18 +410,36 @@ export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<O
     const headerFloor = top - RUNNING_HEAD_BANDS.header * crop.height;
     const footerCeiling = crop.y + RUNNING_HEAD_BANDS.footer * crop.height;
     const candidates: number[] = [];
+    const figures: number[] = [];
     const bands: ZoneBand[] = pageZones.map((z, index) => {
       const d = zoneToDevice(page, z.bbox);
       const cx = z.bbox.x + z.bbox.w / 2;
       const cy = z.bbox.y + z.bbox.h / 2;
       const inside = pageZones.some((o) => o !== z && PAGE_NUMBER_CONTAINER_TYPES.has(o.zoneType)
         && cx >= o.bbox.x && cx <= o.bbox.x + o.bbox.w && cy >= o.bbox.y && cy <= o.bbox.y + o.bbox.h);
-      if (PAGE_NUMBER_ZONE_TYPES.has(z.zoneType) && !inside && (d.yTop + 2 >= headerFloor || d.yBottom - 2 <= footerCeiling)) candidates.push(index);
-      return { zoneIndex: index, tag: 'P', ...d };
+      const inBand = d.yTop + 2 >= headerFloor || d.yBottom - 2 <= footerCeiling;
+      if (PAGE_NUMBER_ZONE_TYPES.has(z.zoneType) && !inside && inBand) candidates.push(index);
+      if (z.zoneType === 'figure' && inBand) figures.push(index);
+      // Figure zones carry the Figure tag, so a show both boxes hold goes to the text zone, as in tagging.
+      return { zoneIndex: index, tag: z.zoneType === 'figure' ? 'Figure' : 'P', ...d };
     });
-    if (candidates.length === 0) continue;
+    if (candidates.length === 0 && figures.length === 0) continue;
     const content = pageContent(doc, page.node);
     if (content === null) continue;
+    for (const index of figures) {
+      for (const line of zoneTextLines(content, bands, index)) {
+        if (!PAGE_NUMBER_TEXT.test(line.bytes)) continue;
+        const region = line.y >= headerFloor ? 'header' : line.y <= footerCeiling ? 'footer' : null;
+        if (!region) continue;
+        const roman = !/\d/.test(line.bytes);
+        const zone: OrderableZone = {
+          pageNumber, zoneType: 'paragraph',
+          bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + line.size, line.y - 0.3 * line.size),
+        };
+        found.push({ zone, region, page: pageNumber, key: `${region}:${roman ? 'r' : 'a'}:${pageNumberValue(line.bytes) - pageNumber}` });
+      }
+    }
+    if (candidates.length === 0) continue;
     const texts = zoneTexts(content, bands);
     for (const index of candidates) {
       const t = texts.get(index);
@@ -488,6 +523,237 @@ export function isProseHeading(stats: ZoneTextStats | undefined, bodySize: numbe
   return lines >= PROSE_HEADING_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS || endsSentence;
 }
 
+/**
+ * A text-only figure with at least this many characters is a block of text,
+ * not a label: retag-text-only-figures.ts (the pass after the build) never
+ * merges one into a neighbour and tags it P on its own. Same threshold.
+ */
+const TEXT_BLOCK_MIN_CHARS = 60;
+
+/** Column lines: each part of a split figure holds at least this many lines... */
+const COLUMN_MIN_LINES = 2;
+/** ...whose median width is at least this share of the part's text width (short labels spread over a diagram are not). */
+const COLUMN_MIN_LINE_SHARE = 0.5;
+
+/** A drawing lies mostly inside its figure box: at least this share of its own box (a background running past the box is not the figure's). */
+const DRAWING_MIN_INSIDE_SHARE = 0.5;
+
+/**
+ * Whether a figure zone holds a drawing: a painted path or form (top-left
+ * page space) whose centre is inside the zone, that lies mostly inside it
+ * (DRAWING_MIN_INSIDE_SHARE), and that is not upright. An upright path --
+ * rectangles and lines straight across or down only: frames, backgrounds,
+ * cell fills, rules -- is layout. A curve, a diagonal or a rotated shape is
+ * a drawing, and so is a form XObject, which may hold anything. Diagrams
+ * drawn only in upright boxes and lines (a bar chart) are not found.
+ * tagContentStream binds no path to a zone, so the figure's MCIDs never show
+ * its drawing: a labelled vector diagram is found only here.
+ */
+function holdsDrawing(zone: OrderableZone, paths: readonly PaintedPathBox[]): boolean {
+  const b = zone.bbox;
+  return paths.some((p) => {
+    if (p.rectilinear) return false;
+    const cx = (p.x0 + p.x1) / 2;
+    const cy = (p.y0 + p.y1) / 2;
+    if (!(cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h)) return false;
+    // Extents of at least 1 pt, so a straight line is measured by its length.
+    const iw = Math.max(1, Math.min(p.x1, b.x + b.w) - Math.max(p.x0, b.x));
+    const ih = Math.max(1, Math.min(p.y1, b.y + b.h) - Math.max(p.y0, b.y));
+    return (iw * ih) / (Math.max(1, p.x1 - p.x0) * Math.max(1, p.y1 - p.y0)) >= DRAWING_MIN_INSIDE_SHARE;
+  });
+}
+
+/** A page's form XObjects' /BBox and /Matrix by resource name, for paintedPathBoxes; null for an image or a name it can't read. */
+function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver {
+  const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+  const numbers = (o: PDFObject | undefined, n: number): number[] | null => {
+    const a = look(o);
+    if (!(a instanceof PDFArray) || a.size() !== n) return null;
+    const v = Array.from({ length: n }, (_, i) => look(a.get(i)));
+    return v.every((x) => x instanceof PDFNumber) ? v.map((x) => (x as PDFNumber).asNumber()) : null;
+  };
+  let xobjects: PDFDict | undefined;
+  try {
+    const res = pageNode.Resources();   // inherited from a parent Pages node too
+    const x = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
+    if (x instanceof PDFDict) xobjects = x;
+  } catch { xobjects = undefined; }
+  return (name) => {
+    const s = look(xobjects?.get(PDFName.of(name)));
+    if (!(s instanceof PDFStream) || s.dict.get(PDFName.of('Subtype'))?.toString() !== '/Form') return null;
+    const bbox = numbers(s.dict.get(PDFName.of('BBox')), 4);
+    if (!bbox) return null;
+    const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
+    return { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number] };
+  };
+}
+
+/** A page's painted paths and forms (paintedPathBoxes) in zone space (top-left origin, points). */
+function pagePathsInZoneSpace(doc: PDFDocument, page: PDFPage, content: string): PaintedPathBox[] {
+  return paintedPathBoxes(content, pageFormBoxes(doc, page.node)).map((p) => {
+    const r = deviceToZone(page, p.x0, p.x1, p.y1, p.y0);
+    return { ...p, x0: r.x, x1: r.x + r.w, y0: r.y, y1: r.y + r.h };
+  });
+}
+
+/**
+ * The figure zones on a page that hold a drawing (holdsDrawing), by zone index.
+ * Their drawings are Artifacts, outside their MCIDs, so a check of the MCIDs
+ * alone takes a labelled vector diagram for text.
+ */
+function figureZonesWithDrawings(doc: PDFDocument, page: PDFPage, figures: ReadonlyArray<{ zone: OrderableZone; index: number }>, content: string): Set<number> {
+  const out = new Set<number>();
+  if (figures.length === 0) return out;
+  const paths = pagePathsInZoneSpace(doc, page, content);
+  for (const f of figures) {
+    if (holdsDrawing(f.zone, paths)) out.add(f.index);
+  }
+  return out;
+}
+
+/**
+ * Whether the glyph boxes inside `part` read as column lines: COLUMN_MIN_LINES
+ * or more lines (boxes grouped by baseline), and the median line as wide as
+ * COLUMN_MIN_LINE_SHARE of all the part's text. A diagram's scattered short
+ * labels fail it; a column of running text passes.
+ */
+function looksLikeColumnLines(part: OrderableZone, text: readonly TextBox[]): boolean {
+  const b = part.bbox;
+  const own = text
+    .filter((t) => {
+      const cx = (t.x0 + t.x1) / 2;
+      const cy = (t.y0 + t.y1) / 2;
+      return cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h && t.y1 > t.y0;
+    })
+    .sort((p, q) => (p.y0 + p.y1) - (q.y0 + q.y1));
+  if (own.length === 0) return false;
+  const heights = own.map((t) => t.y1 - t.y0).sort((p, q) => p - q);
+  const tol = heights[heights.length >> 1] / 2;
+  const lines: Array<{ cy: number; x0: number; x1: number }> = [];
+  for (const t of own) {
+    const cy = (t.y0 + t.y1) / 2;
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(cy - last.cy) <= tol) { last.x0 = Math.min(last.x0, t.x0); last.x1 = Math.max(last.x1, t.x1); }
+    else lines.push({ cy, x0: t.x0, x1: t.x1 });
+  }
+  if (lines.length < COLUMN_MIN_LINES) return false;
+  const width = Math.max(...lines.map((l) => l.x1)) - Math.min(...lines.map((l) => l.x0));
+  const widths = lines.map((l) => l.x1 - l.x0).sort((p, q) => p - q);
+  return width > 0 && widths[widths.length >> 1] >= COLUMN_MIN_LINE_SHARE * width;
+}
+
+/**
+ * Figure zones to make paragraph zones before splitZonesAtTextGutters, so
+ * each column's text is read in its own column instead of across the gutter
+ * line by line. A zone qualifies when:
+ * - its text lies on both sides of one of the page's column gutters
+ *   (findColumnGutters), and each part the split would make holds column
+ *   lines (looksLikeColumnLines), so a diagram's scattered labels stay
+ *   together;
+ * - it holds no drawing (holdsDrawing, from the page's painted paths) and,
+ *   on a trial tagging of the page, no image;
+ * - its text is body prose (isBodyProse, the test the build applies after
+ *   tagging) or a block of TEXT_BLOCK_MIN_CHARS or more in any size. Such a
+ *   zone ends up P anyway, here or in the text-only figure pass after the
+ *   build.
+ * Figure zones that do not cross a gutter are left to the usual path.
+ */
+export function proseFiguresAcrossGutters(doc: PDFDocument, zones: readonly OrderableZone[], pageText: PageTextBoxes | undefined, bodySize: number): Set<OrderableZone> {
+  const out = new Set<OrderableZone>();
+  if (!pageText || !(bodySize > 0)) return out;
+  const pages = doc.getPages();
+  const byPage = new Map<number, OrderableZone[]>();
+  for (const z of zones) {
+    const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
+  }
+  for (const [pageNumber, pageZones] of byPage) {
+    const page = pages[pageNumber - 1];
+    const text = pageText.get(pageNumber) ?? [];
+    if (!page || text.length === 0 || !pageZones.some((z) => z.zoneType === 'figure')) continue;
+    const gutters = findColumnGutters(text);
+    if (gutters.length === 0) continue;
+    const candidates = pageZones
+      .filter((z) => z.zoneType === 'figure')
+      .map((z) => ({ z, parts: splitZoneAtGutters(z, text, gutters) }))
+      .filter(({ parts }) => parts.length > 1 && parts.every((part) => looksLikeColumnLines(part, text)));
+    if (candidates.length === 0) continue;
+    const content = pageContent(doc, page.node);
+    if (content === null) continue;
+    const paths = pagePathsInZoneSpace(doc, page, content);
+    const crossing = candidates.filter(({ z }) => !holdsDrawing(z, paths)).map(({ z }) => z);
+    if (crossing.length === 0) continue;
+    const bands: ZoneBand[] = pageZones.map((z, i) => {
+      const m = canonicalToTag(z.zoneType);
+      return { zoneIndex: i, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact };
+    });
+    const { content: tagged, assignments, zoneText } = tagContentStream(content, bands, 0);
+    for (const z of crossing) {
+      const i = pageZones.indexOf(z);
+      const mcids = assignments.filter((a) => a.zoneIndex === i).map((a) => a.mcid);
+      if (mcids.length === 0 || mcids.some((m) => mcidHasImageOrVectorContent(tagged, m))) continue;
+      const combined = mcids.map((m) => extractMcidText(tagged, m)).join(' ').trim();
+      if (combined.length === 0 || looksLikeProductionStamp(combined)) continue;
+      if (combined.length >= TEXT_BLOCK_MIN_CHARS || isBodyProse(zoneText.get(i), bodySize)) out.add(z);
+    }
+  }
+  return out;
+}
+
+/**
+ * One page's elements for captionsAcrossHeadings, in reading order: each
+ * tagged zone that is not an Artifact and that `keep` keeps (it has content
+ * left), with its final tag (`tagOf`) and the middle of its box. A zone with
+ * no entry in `meta` is skipped, not trusted to exist.
+ */
+export function captionCheckElements(
+  page: ReadonlyArray<{ zone: OrderableZone }>,
+  meta: ReadonlyMap<OrderableZone, { tag: string; isArtifact: boolean; index: number }>,
+  keep: (index: number) => boolean,
+  tagOf: (index: number, tag: string) => string,
+): Array<{ index: number; tag: string; y: number }> {
+  return page.flatMap(({ zone }) => {
+    const m = meta.get(zone);
+    if (!m || m.isArtifact || !keep(m.index)) return [];
+    return [{ index: m.index, tag: tagOf(m.index, m.tag), y: zone.bbox.y + zone.bbox.h / 2 }];
+  });
+}
+
+/**
+ * Captions cut off from their figure, to tag P: given one page's elements in
+ * reading order (their final tags, only those with content, and the middle
+ * of each one's box from the top of the page), the indexes of the Captions
+ * with a heading between them and the nearest Figure or Table on one side,
+ * both in reading order and on the page (the heading's middle lies between
+ * theirs), and on the other side no Figure or Table that is not cut off the
+ * same way. A detector caption label on a sidebar's text, under a heading
+ * below the sidebar's picture, is one. A caption with no Figure or Table on
+ * its page is left as it is, and so is one that reading order alone puts a
+ * heading next to (the other column's first heading).
+ */
+export function captionsAcrossHeadings(page: ReadonlyArray<{ tag: string; y: number }>): Set<number> {
+  const isTarget = (tag: string): boolean => tag === 'Figure' || tag === 'Table';
+  // What a caption meets going one way: a Figure/Table first, one with a heading between them on the page, or neither.
+  const side = (i: number, step: 1 | -1): 'target' | 'heading-then-target' | 'no-target' => {
+    const headingYs: number[] = [];
+    for (let j = i + step; j >= 0 && j < page.length; j += step) {
+      if (HEADING_TAG.test(page[j].tag)) headingYs.push(page[j].y);
+      else if (isTarget(page[j].tag)) {
+        const lo = Math.min(page[i].y, page[j].y);
+        const hi = Math.max(page[i].y, page[j].y);
+        return headingYs.some((y) => y > lo && y < hi) ? 'heading-then-target' : 'target';
+      }
+    }
+    return 'no-target';
+  };
+  const out = new Set<number>();
+  page.forEach((t, i) => {
+    if (t.tag !== 'Caption') return;
+    const sides = [side(i, -1), side(i, 1)];
+    if (!sides.includes('target') && sides.includes('heading-then-target')) out.add(i);
+  });
+  return out;
+}
+
 export function buildStructTreeFromZones(
   doc: PDFDocument,
   detectedZones: OrderableZone[],
@@ -508,13 +774,21 @@ export function buildStructTreeFromZones(
   // A section-header that is really a running head becomes a header/footer
   // zone, so it is tagged as an Artifact rather than a heading.
   const runningHeads = recurringBandHeadingZones(doc, detectedZones);
-  // A page number the detector labelled as text is pagination too.
+  // A page number the detector labelled as text is pagination too, and so is
+  // one inside a figure box (a new zone over its line).
   const pageNumbers = pageNumberZones(doc, detectedZones.filter((z) => !runningHeads.has(z)));
-  // Then a text zone holding a line from each column is split at the gutter.
-  const retyped = detectedZones.map((z) => {
+  const detectedSet = new Set(detectedZones);
+  const figurePageNumbers = [...pageNumbers].filter(([z]) => !detectedSet.has(z)).map(([z, region]) => ({ ...z, zoneType: region }));
+  const relabelled = [...detectedZones.map((z) => {
     const region = runningHeads.get(z) ?? pageNumbers.get(z);
     return region ? { ...z, zoneType: region } : z;
-  });
+  }), ...figurePageNumbers];
+  // A figure box over body prose that crosses a column gutter is a paragraph, so it splits too.
+  const bodySize = documentBodySize(doc);
+  const proseAcross = proseFiguresAcrossGutters(doc, relabelled, pageText, bodySize);
+  // yieldsToText: the parts keep the figure's place behind other text zones in content tagging (regionFor).
+  const retyped = relabelled.map((z) => (proseAcross.has(z) ? { ...z, zoneType: 'paragraph' as const, yieldsToText: true } : z));
+  // Then a text zone holding a line from each column is split at the gutter.
   const zones = splitZonesAtTextGutters(retyped, pageText);
 
   const unzoned = paragraphZonesForUnzonedText(doc, zones, pageText);
@@ -539,7 +813,15 @@ export function buildStructTreeFromZones(
   const proseFigureZones = new Set<number>();
   // Section-header zones whose text is body prose, tagged P instead (key = zone index).
   const proseHeadingZones = new Set<number>();
-  const bodySize = documentBodySize(doc);
+  // Caption zones with a heading between them and any figure or table on their page, tagged P instead (key = zone index).
+  const captionZonesAsP = new Set<number>();
+  // Figure zones that hold a drawing (figureZonesWithDrawings), never tagged P for their text (key = zone index).
+  const drawnFigureZones = new Set<number>();
+  const drawnFigureIds: string[] = [];
+  const taggedByPage = new Map<number, TaggedZone[]>();
+  for (const t of tagged) {
+    const arr = taggedByPage.get(t.zone.pageNumber); if (arr) arr.push(t); else taggedByPage.set(t.zone.pageNumber, [t]);
+  }
   const parentTree = new Map<number, PDFRef[]>();     // pageIdx → [elemRef by mcid]
 
   const zonesByPage = new Map<number, OrderableZone[]>();
@@ -567,6 +849,7 @@ export function buildStructTreeFromZones(
         ...zoneToDevice(page, z.bbox),
         tag: m.tag,
         isArtifact: m.isArtifact,
+        yieldsToText: (z as { yieldsToText?: boolean }).yieldsToText === true,
       };
     });
 
@@ -582,6 +865,11 @@ export function buildStructTreeFromZones(
     }
     const { content: initiallyTagged, assignments, zoneText } = tagContentStream(content, bands, 0);
     const fontTraits = pageFontTraits(page);
+    const pageFigures = pageZones.flatMap((z) => {
+      const m = zoneMeta.get(z);
+      return m && m.tag === 'Figure' ? [{ zone: z, index: m.index }] : [];
+    });
+    for (const i of figureZonesWithDrawings(doc, page, pageFigures, content)) drawnFigureZones.add(i);
 
     // Real bug, 2026-11-25 (see git log): tagContentStream assigns an MCID
     // to a zone whenever ANY marked content falls inside its bbox -- but
@@ -616,7 +904,7 @@ export function buildStructTreeFromZones(
         (!hasImageOrVector && combinedText.length === 0) ||
         (isFigureZone && !hasImageOrVector && looksLikeProductionStamp(combinedText));
       if (!shouldDemote) {
-        if (isFigureZone && !hasImageOrVector && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
+        if (isFigureZone && !hasImageOrVector && !drawnFigureZones.has(zoneIndex) && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
           for (const m of mcids) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
           proseFigureZones.add(zoneIndex);
         }
@@ -632,6 +920,20 @@ export function buildStructTreeFromZones(
         const retag = retagMcidToArtifact(tagged2, m);
         if (retag.retagged) tagged2 = retag.content;
       }
+    }
+
+    // The page's elements in reading order, as they will be tagged: a Caption
+    // that captions nothing on it is tagged P, in the content too.
+    const pageElements = captionCheckElements(
+      taggedByPage.get(pageNum) ?? [],
+      zoneMeta,
+      (index) => mcidsByZoneIndex.has(index) && !droppedZoneIndexes.has(index),
+      (index, tag) => (proseFigureZones.has(index) || proseHeadingZones.has(index) ? 'P' : tag),
+    );
+    for (const k of captionsAcrossHeadings(pageElements)) {
+      const zoneIndex = pageElements[k].index;
+      for (const m of mcidsByZoneIndex.get(zoneIndex) ?? []) tagged2 = tagged2.replace(`/Caption <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
+      captionZonesAsP.add(zoneIndex);
     }
 
     // swap the page's content stream
@@ -720,10 +1022,11 @@ export function buildStructTreeFromZones(
           // end-to-end in production). Drop the zone instead.
           return null;
         }
-        const tag = (node.tag === 'Figure' && proseFigureZones.has(meta.index)) || proseHeadingZones.has(meta.index) ? 'P' : node.tag;
+        const tag = (node.tag === 'Figure' && proseFigureZones.has(meta.index)) || proseHeadingZones.has(meta.index) || captionZonesAsP.has(meta.index) ? 'P' : node.tag;
         const { ref, dict } = makeElem(tag, parentRef);
         bindLeaf(ref, dict, node.zone);
         if (tag === 'Figure' || tag === 'Formula') setLayoutBBox(dict, node.zone);
+        if (tag === 'Figure' && drawnFigureZones.has(meta.index)) drawnFigureIds.push(`${ref.objectNumber}-${ref.generationNumber}`);
         return ref;
       }
       case 'table': {
@@ -826,5 +1129,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size, proseHeadings: proseHeadingZones.size };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds };
 }

@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON } from '../services/pdf/ai-analysis.service';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON, canReviewIssue, buildIssueFingerprint, AI_DISPATCH_UNCOVERED_CODES } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -81,6 +81,33 @@ const logManualRemediationTimeSchema = z.object({
   minutes: z.number().positive(),
   note: z.string().trim().optional(),
 });
+
+const reviewSchema = z.object({
+  decision: z.enum(['resolved', 'acknowledged']),
+  reason: z.string().trim().min(1).max(1000),
+});
+
+/**
+ * "Mark reviewed": resolves reviewedBy user ids to a display name at READ
+ * time (never stored -- a later name change must never go stale). Same
+ * fallback convention as getHandoffNote's own TeamReview.reviewer lookup
+ * (pdf-remediation.controller.ts): full name, or email if no name, absent
+ * from the map entirely if the user id can't be resolved (e.g. deleted).
+ */
+export async function resolveReviewerNames(userIds: Array<string | null | undefined>): Promise<Map<string, string>> {
+  const distinctIds = [...new Set(userIds.filter((id): id is string => !!id))];
+  if (distinctIds.length === 0) return new Map();
+  const users = await prisma.user.findMany({
+    where: { id: { in: distinctIds } },
+    select: { id: true, firstName: true, lastName: true, email: true },
+  });
+  const map = new Map<string, string>();
+  for (const u of users) {
+    const name = [u.firstName, u.lastName].filter(Boolean).join(' ').trim();
+    map.set(u.id, name || u.email);
+  }
+  return map;
+}
 
 // ─── Controller ──────────────────────────────────────────────────────────────
 
@@ -185,10 +212,25 @@ export class PdfAiAnalysisController {
 
       const jobId = req.job!.id;
 
-      const suggestions = await prisma.aiAnalysis.findMany({
+      const rawSuggestions = await prisma.aiAnalysis.findMany({
         where: { jobId },
         orderBy: { createdAt: 'asc' },
       });
+
+      // "Mark reviewed": canReview uses the exact same guard as the POST
+      // .../review endpoint (every row here already exists, so the no-row/
+      // code-level fallback branch never applies); reviewedByName is
+      // resolved in one batch rather than per row.
+      const reviewerNames = await resolveReviewerNames(rawSuggestions.map((s) => s.reviewedBy));
+      const suggestions = rawSuggestions.map((s) => ({
+        ...s,
+        // Every row here already exists, so canReviewIssue's no-row/
+        // code-level fallback branch never runs -- the second argument is
+        // unused whenever the first is truthy, so there's no real issue
+        // code to pass here.
+        canReview: canReviewIssue(s, ''),
+        reviewedByName: s.reviewedBy ? (reviewerNames.get(s.reviewedBy) ?? null) : null,
+      }));
 
       const analyzed = suggestions.length;
       const output = (req.job!.output ?? {}) as Record<string, unknown>;
@@ -230,6 +272,14 @@ export class PdfAiAnalysisController {
           status,
           stats,
           hasRemediatedFile,
+          // "Mark reviewed": issue codes that never get an AiAnalysis row at
+          // all (outside AI dispatch coverage -- see
+          // AI_DISPATCH_UNCOVERED_CODES's own doc comment). The frontend
+          // checks membership for an audit issue with no entry in
+          // `suggestions` to decide whether Mark Reviewed applies to it,
+          // without reimplementing the classification itself. A fixed,
+          // job-independent list, not computed per job.
+          manualOnlyIssueCodes: [...AI_DISPATCH_UNCOVERED_CODES],
           guidanceAcknowledgment: (output.guidanceAcknowledgment as Record<string, unknown> | undefined) ?? null,
           unresolvedManualReviewFigures: {
             count: unresolvedManualReview.length,
@@ -958,7 +1008,8 @@ export class PdfAiAnalysisController {
           jobId,
           issueId,
           analysis.failedAttempts,
-          modification.error ?? 'Failed to apply modification'
+          modification.error ?? 'Failed to apply modification',
+          analysis.lastErrorReason
         );
         throw AppError.unprocessable(modification.error ?? 'Failed to apply modification');
       }
@@ -1064,6 +1115,234 @@ export class PdfAiAnalysisController {
       });
 
       res.json({ success: true, data: updated });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /pdf/:jobId/ai-analysis/:issueId/review
+   *
+   * "Mark reviewed" (design approved 2026-12-22): records a human review
+   * decision for a guidance-only issue -- one Ninja has no automatic fix
+   * for at all -- independent of whether it has an AI-generated suggestion
+   * to apply, e.g. an operator who resolved it manually in Acrobat Pro, or
+   * who reviewed it and is accepting it as-is. Same canReviewIssue guard as
+   * the GET list response's own per-row `canReview` field. An issue with no
+   * AiAnalysis row at all (outside AI dispatch coverage --
+   * AI_DISPATCH_UNCOVERED_CODES) gets one created here purely to carry the
+   * review decision.
+   *
+   * Deliberately excludes apply-to-pdf rows even when requiresManualReview
+   * is set (canReviewIssue's own doc comment has the full reasoning): those
+   * already have a purpose-built completion path -- keepShortAlt,
+   * applySuggestion's manualReviewCompleted flag, or a reject -- this must
+   * never become a second, ungated way to close them out.
+   */
+  async markReviewed(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      if (!req.user) throw AppError.unauthorized('Not authenticated');
+
+      const job = req.job!;
+      const jobId = job.id;
+      const { issueId } = req.params;
+
+      const parsed = reviewSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw AppError.badRequest('Invalid request body: ' + parsed.error.message);
+      }
+      const { decision, reason } = parsed.data;
+
+      const output = (job.output ?? {}) as Record<string, unknown>;
+      const auditReport = (output.auditReport ?? {}) as Record<string, unknown>;
+      const auditIssues = (auditReport.issues ?? []) as AuditIssue[];
+      const originalIssue = auditIssues.find((i) => i.id === issueId);
+      if (!originalIssue) throw AppError.notFound('Issue not found in this job\'s current audit report');
+
+      // issueId is a per-audit sequential counter (buildIssueFingerprint's
+      // own doc comment) -- a row sitting at this exact id can describe a
+      // completely different finding than originalIssue after a re-audit
+      // reshuffles ids. Only trust a row found at this id if its own
+      // fingerprint matches; otherwise fall back to the job-wide
+      // fingerprint lookup (the same two-step convention analyzeJob's own
+      // upsert uses) to find this finding's real row, wherever its id
+      // currently sits.
+      const issueFingerprint = buildIssueFingerprint(originalIssue);
+      const existingById = await prisma.aiAnalysis.findUnique({
+        where: { jobId_issueId: { jobId, issueId } },
+      });
+      let existing = existingById && existingById.issueFingerprint === issueFingerprint ? existingById : null;
+      if (!existing) {
+        existing = await prisma.aiAnalysis.findFirst({
+          where: { jobId, issueFingerprint },
+          orderBy: { updatedAt: 'desc' },
+        });
+      }
+
+      if (!canReviewIssue(existing, originalIssue.code)) {
+        throw AppError.badRequest(
+          existing
+            ? 'This suggestion is not guidance-only, so it cannot be marked reviewed'
+            : 'This issue has not been analyzed yet and is not one Ninja always leaves for manual review'
+        );
+      }
+
+      const reanalyzedConflict = () =>
+        AppError.conflict('This issue was just reanalyzed; refresh and try again.');
+
+      const now = new Date();
+      let updated;
+      if (existing) {
+        if (existingById && existingById.id !== existing.id) {
+          // existing was found only via the fingerprint fallback (sitting
+          // under a stale id) while a DIFFERENT, unrelated row already
+          // occupies the current request's id -- re-keying onto it would
+          // collide with that row's own unique (jobId, issueId) constraint.
+          throw reanalyzedConflict();
+        }
+        // updateMany + a fingerprint-conditional where (not a plain
+        // update-by-id) so a concurrent analyzeJob pass reassigning this
+        // exact row to a DIFFERENT finding between the read above and this
+        // write is caught as a conflict instead of silently overwriting
+        // that other finding's row with this review. issueId is re-keyed
+        // onto the CURRENT request id too -- existing may have been found
+        // only via the fallback, and leaving it at a stale id would make it
+        // unaddressable by a later id-based lookup (unmarkReviewed, the GET
+        // list, getHandoffNote) even though this write just confirmed it's
+        // the same finding.
+        let result;
+        try {
+          result = await prisma.aiAnalysis.updateMany({
+            where: { id: existing.id, issueFingerprint },
+            data: { issueId, reviewedAt: now, reviewedBy: req.user.id, reviewReason: reason, reviewDecision: decision, updatedAt: now },
+          });
+        } catch (err) {
+          // The row's own id already changed hands to another finding in
+          // the same narrow window (vanishingly rare) -- a clean conflict
+          // reads better than a raw unique-constraint 500.
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            throw reanalyzedConflict();
+          }
+          throw err;
+        }
+        if (result.count === 0) throw reanalyzedConflict();
+        updated = await prisma.aiAnalysis.findUnique({ where: { id: existing.id } });
+      } else if (existingById) {
+        // A row already occupies this exact (jobId, issueId) but for an
+        // unrelated finding (reassigned to this id this same round) --
+        // can't create a second row at the same composite key, and writing
+        // onto the unrelated row would corrupt it. Vanishingly narrow (the
+        // audit report would have to have been re-run between this
+        // request's own read and this write); surfaced rather than risked.
+        throw reanalyzedConflict();
+      } else {
+        try {
+          updated = await prisma.aiAnalysis.create({
+            data: {
+              jobId,
+              issueId,
+              // No AI suggestion exists for this issue type at all (see
+              // AI_DISPATCH_UNCOVERED_CODES) -- this row exists purely to
+              // carry the review decision, never to be applied.
+              suggestionType: 'manual-review-only',
+              confidence: 0,
+              rationale: 'No AI suggestion exists for this issue type; created to record a manual review decision.',
+              model: 'none',
+              applyMode: 'guidance-only',
+              requiresManualReview: false,
+              issueFingerprint,
+              reviewedAt: now,
+              reviewedBy: req.user.id,
+              reviewReason: reason,
+              reviewDecision: decision,
+            },
+          });
+        } catch (err) {
+          // Both existingById and the fingerprint lookup came back empty
+          // above, but a concurrent analyzeJob pass (or a double-click of
+          // this same request) can still create a row at this exact
+          // (jobId, issueId) in the gap between that read and this create --
+          // same narrow race as the updateMany branch's own P2002 catch
+          // above, just on the insert side instead of the re-key side.
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            throw reanalyzedConflict();
+          }
+          throw err;
+        }
+      }
+
+      // The review itself is already committed at this point -- a failure
+      // resolving the display name must not report the whole operation as
+      // failed when it actually succeeded.
+      let reviewedByName: string | null = null;
+      try {
+        const reviewerNames = await resolveReviewerNames([req.user.id]);
+        reviewedByName = reviewerNames.get(req.user.id) ?? null;
+      } catch (err) {
+        logger.warn(`[AiAnalysis] Failed to resolve reviewer display name (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      res.json({ success: true, data: { ...updated, reviewedByName } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * DELETE /pdf/:jobId/ai-analysis/:issueId/review
+   * Clears a previously recorded "Mark reviewed" decision.
+   */
+  async unmarkReviewed(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      if (!req.user) throw AppError.unauthorized('Not authenticated');
+
+      const job = req.job!;
+      const jobId = job.id;
+      const { issueId } = req.params;
+
+      // Same fingerprint-then-id lookup as markReviewed -- the reviewed row
+      // may have been re-keyed onto a different id by a re-audit since it
+      // was last written. Falls back to the plain id lookup when the issue
+      // itself is no longer in the current audit report at all (nothing to
+      // compute a fresh fingerprint from).
+      const output = (job.output ?? {}) as Record<string, unknown>;
+      const auditReport = (output.auditReport ?? {}) as Record<string, unknown>;
+      const auditIssues = (auditReport.issues ?? []) as AuditIssue[];
+      const originalIssue = auditIssues.find((i) => i.id === issueId);
+
+      const existingById = await prisma.aiAnalysis.findUnique({
+        where: { jobId_issueId: { jobId, issueId } },
+      });
+      let existing = existingById;
+      if (originalIssue) {
+        const issueFingerprint = buildIssueFingerprint(originalIssue);
+        if (!existingById || existingById.issueFingerprint !== issueFingerprint) {
+          existing = await prisma.aiAnalysis.findFirst({
+            where: { jobId, issueFingerprint },
+            orderBy: { updatedAt: 'desc' },
+          });
+        }
+      }
+
+      if (!existing) throw AppError.notFound('AI analysis record not found');
+      if (!existing.reviewedAt) throw AppError.badRequest('This issue has not been marked reviewed');
+
+      // updateMany + a fingerprint-conditional where (not a plain update-by-id)
+      // for the same reason as markReviewed's own write: a concurrent
+      // analyzeJob pass re-keying or deleting this exact row between the
+      // read above and this write must read as a conflict, not a raw
+      // Prisma "record not found" 500. Guards on existing.issueFingerprint
+      // (the value already read above) rather than recomputing it, since
+      // originalIssue may not exist in the current audit report at all.
+      const result = await prisma.aiAnalysis.updateMany({
+        where: { id: existing.id, issueFingerprint: existing.issueFingerprint },
+        data: { reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null, updatedAt: new Date() },
+      });
+      if (result.count === 0) {
+        throw AppError.conflict('This issue was just reanalyzed; refresh and try again.');
+      }
+      const updated = await prisma.aiAnalysis.findUnique({ where: { id: existing.id } });
+
+      res.json({ success: true, data: { ...updated, reviewedByName: null } });
     } catch (error) {
       next(error);
     }

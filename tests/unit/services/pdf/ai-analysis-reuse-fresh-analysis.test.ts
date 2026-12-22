@@ -148,6 +148,41 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
     expect(prisma.job.update).not.toHaveBeenCalled();
   });
 
+  // CodeRabbit finding on PR #1109: without checking suggestionType, a
+  // manual-review-only placeholder (created solely to preserve a review
+  // across a round where dispatch returned null for an otherwise AI-covered
+  // code -- see carryForwardReviewOnlyRow) looked identical to a real,
+  // completed suggestion to this fingerprint-only check, so Auto Mode never
+  // retried generating the real suggestion.
+  it('returns null when a covered code\'s only row is a manual-review-only placeholder, not a real suggestion', async () => {
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueFingerprint: 'FIGURE-NO-ALT:fig-1', suggestionType: 'manual-review-only' },
+      { issueFingerprint: 'FIGURE-NO-ALT:fig-2', suggestionType: 'add-alt-text' },
+    ] as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toBeNull();
+    expect(prisma.job.update).not.toHaveBeenCalled();
+  });
+
+  it('still reuses when a permanently-uncovered code\'s row is manual-review-only -- that is its correct terminal state, not a stalled generation', async () => {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+      output: {
+        fileName: 'doc.pdf',
+        auditReport: { issues: [{ id: 'issue-3', code: 'HEADING-IN-PARAGRAPH-MANUAL', element: 'h1_r9', pageNumber: 5 }] },
+        effectiveAiRemediationModes: DEFAULT_MODES,
+      },
+    }) as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueFingerprint: 'HEADING-IN-PARAGRAPH-MANUAL:h1_r9', suggestionType: 'manual-review-only' },
+    ] as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).not.toBeNull();
+  });
+
   it('returns null when the job has no issues at all (lets analyzeJob\'s own cheap zero-issues path run instead)', async () => {
     vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({ output: { fileName: 'doc.pdf', auditReport: { issues: [] } } }) as any);
 

@@ -215,6 +215,16 @@ class PdfSupplementalValidator {
           suggestion:
             'Add a descriptive text string as the /Name entry for each optional content configuration dictionary.',
           context: `OC Config Dict location: ${location}`,
+          // `location` (e.g. "/D", "/Configs[2]") is already a per-entry
+          // discriminator -- set here as `element` too, since none of these
+          // codes carry a pageNumber and buildIssueFingerprint's generic
+          // fallback is `${code}:${element ?? pageNumber ?? ''}`. Without
+          // it, every /Configs entry missing a /Name collapses onto the
+          // identical `${code}:` fingerprint, and reviewing a second one
+          // overwrites the first's review decision (CodeRabbit finding on
+          // PR #1109, confirmed real once MATTERHORN-20-001/20-002 became
+          // reviewable).
+          element: location,
         })
       );
     }
@@ -232,6 +242,8 @@ class PdfSupplementalValidator {
           suggestion:
             'Remove the /AS (AutoState) entry from all optional content configuration dictionaries.',
           context: `OC Config Dict location: ${location}`,
+          // Same fingerprint-collision risk and fix as missingNameCode above.
+          element: location,
         })
       );
     }
@@ -555,6 +567,7 @@ class PdfSupplementalValidator {
     context?: string;
     pageNumber?: number;
     wcagCriteria?: string[];
+    element?: string;
   }): AuditIssue {
     return {
       id: `supplemental-${++this.issueCounter}`,
@@ -570,6 +583,7 @@ class PdfSupplementalValidator {
       suggestion: opts.suggestion,
       context: opts.context,
       pageNumber: opts.pageNumber,
+      element: opts.element,
     };
   }
 }

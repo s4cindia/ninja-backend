@@ -340,6 +340,14 @@ function sideOfGutter(zone: OrderableZone, g: Gutter, text: readonly TextBox[]):
  * Column-major order around a text gutter. Spanners (zones crossing it)
  * split the page into bands: each band's left column, then its right
  * column, then the spanner below it. Null when one side has no zone.
+ *
+ * Within a band that a spanner closes, a heading on the side read first whose
+ * text starts below all of the other side's text is read after both sides,
+ * with the zones on its side below it: it opens what follows the columns (the
+ * spanner below), not the rest of its own column. Only headings move this
+ * way; a column that simply runs longer than the other keeps its place, and
+ * so does the last band, where the columns run to the region's end (a
+ * sidebar beside the main column is still read after it).
  */
 function cutAtTextGutter<T extends OrderableZone>(zones: T[], config: OrderConfig, text: readonly TextBox[], g: Gutter, first: 'left' | 'right' = 'left'): T[] | null {
   const left: T[] = [];
@@ -356,11 +364,37 @@ function cutAtTextGutter<T extends OrderableZone>(zones: T[], config: OrderConfi
   const out: T[] = [];
   for (let k = 0; k <= spanners.length; k++) {
     const [a, b] = first === 'left' ? [left, right] : [right, left];
-    out.push(...xyCut(a.filter((z) => band(z) === k), config, text));
-    out.push(...xyCut(b.filter((z) => band(z) === k), config, text));
+    const aBand = a.filter((z) => band(z) === k);
+    const bBand = b.filter((z) => band(z) === k);
+    const after = k < spanners.length ? zonesAfterBothColumns(aBand, bBand, text) : new Set<T>();
+    out.push(...xyCut(aBand.filter((z) => !after.has(z)), config, text));
+    out.push(...xyCut(bBand, config, text));
+    out.push(...xyCut(aBand.filter((z) => after.has(z)), config, text));
     if (k < spanners.length) out.push(spanners[k]);
   }
   return out;
+}
+
+/**
+ * The zones of `first` (the side read first) to read after `other` too: the
+ * highest heading of `first` whose own text starts below all of `other`'s
+ * text, and every zone of `first` whose text (or, with none, box) starts at
+ * or below that heading's. Empty when there is no such heading or `other`
+ * has no text.
+ */
+function zonesAfterBothColumns<T extends OrderableZone>(first: T[], other: T[], text: readonly TextBox[]): Set<T> {
+  const tol = GUTTER_EDGE_TOLERANCE;
+  const otherExts = other.map((z) => ownTextExtent(z, text)).filter((e): e is TextBox => e !== null);
+  if (otherExts.length === 0) return new Set();
+  const otherBottom = Math.max(...otherExts.map((e) => e.y1));
+  const top = (z: T): number => ownTextExtent(z, text)?.y0 ?? z.bbox.y;
+  const headingTops = first
+    .filter((z) => z.zoneType === 'section-header' && ownTextExtent(z, text) !== null)
+    .map(top)
+    .filter((y) => y >= otherBottom - tol);
+  if (headingTops.length === 0) return new Set();
+  const from = Math.min(...headingTops);
+  return new Set(first.filter((z) => top(z) >= from - tol));
 }
 
 interface Gap { pos: number; size: number; }
@@ -581,34 +615,43 @@ export function splitZonesAtTextGutters<T extends OrderableZone>(zones: readonly
     if (!SPLITTABLE_ZONE_TYPES.has(zone.zoneType) || text.length < GUTTER_MIN_BOXES) { out.push(zone); continue; }
     let gutters = guttersByPage.get(zone.pageNumber);
     if (!gutters) { gutters = findColumnGutters(text); guttersByPage.set(zone.pageNumber, gutters); }
-    let parts: T[] = [zone];
-    for (const g of gutters) {
-      const next: T[] = [];
-      for (const part of parts) {
-        const b = part.bbox;
-        const own = text.filter((t) => {
-          const cx = (t.x0 + t.x1) / 2;
-          const cy = (t.y0 + t.y1) / 2;
-          return cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h && t.y1 > t.y0;
-        });
-        // The gutter search allows a little text into the band, so the zone's
-        // own text decides where it splits: what ends before the band's right
-        // edge reads left, what starts after its left edge reads right, and
-        // the left text must end before the right text starts.
-        const left = own.filter((t) => t.x0 < g.x0 && t.x1 <= g.x1 - GUTTER_EDGE_TOLERANCE);
-        const right = own.filter((t) => t.x1 > g.x1 && t.x0 >= g.x0 + GUTTER_EDGE_TOLERANCE);
-        const leftEnd = Math.max(...left.map((t) => t.x1));
-        const rightStart = Math.min(...right.map((t) => t.x0));
-        const mid = (leftEnd + rightStart) / 2;
-        if (left.length === 0 || right.length === 0 || left.length + right.length !== own.length || !(leftEnd < rightStart) || !(b.x < mid && mid < b.x + b.w)) {
-          next.push(part);
-          continue;
-        }
-        next.push({ ...part, bbox: { ...b, w: mid - b.x } }, { ...part, bbox: { ...b, x: mid, w: b.x + b.w - mid } });
-      }
-      parts = next;
-    }
-    out.push(...parts);
+    out.push(...splitZoneAtGutters(zone, text, gutters));
   }
   return out;
+}
+
+/**
+ * One zone split at the given gutters of its page (splitZonesAtTextGutters'
+ * rule, whatever the zone's type): the zone itself, alone, when its text does
+ * not lie on both sides of any of them.
+ */
+export function splitZoneAtGutters<T extends OrderableZone>(zone: T, text: readonly TextBox[], gutters: readonly Gutter[]): T[] {
+  let parts: T[] = [zone];
+  for (const g of gutters) {
+    const next: T[] = [];
+    for (const part of parts) {
+      const b = part.bbox;
+      const own = text.filter((t) => {
+        const cx = (t.x0 + t.x1) / 2;
+        const cy = (t.y0 + t.y1) / 2;
+        return cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h && t.y1 > t.y0;
+      });
+      // The gutter search allows a little text into the band, so the zone's
+      // own text decides where it splits: what ends before the band's right
+      // edge reads left, what starts after its left edge reads right, and
+      // the left text must end before the right text starts.
+      const left = own.filter((t) => t.x0 < g.x0 && t.x1 <= g.x1 - GUTTER_EDGE_TOLERANCE);
+      const right = own.filter((t) => t.x1 > g.x1 && t.x0 >= g.x0 + GUTTER_EDGE_TOLERANCE);
+      const leftEnd = Math.max(...left.map((t) => t.x1));
+      const rightStart = Math.min(...right.map((t) => t.x0));
+      const mid = (leftEnd + rightStart) / 2;
+      if (left.length === 0 || right.length === 0 || left.length + right.length !== own.length || !(leftEnd < rightStart) || !(b.x < mid && mid < b.x + b.w)) {
+        next.push(part);
+        continue;
+      }
+      next.push({ ...part, bbox: { ...b, w: mid - b.x } }, { ...part, bbox: { ...b, x: mid, w: b.x + b.w - mid } });
+    }
+    parts = next;
+  }
+  return parts;
 }

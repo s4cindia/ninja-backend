@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { carriedPendingTableReview, staleSuggestionPruneWhere, resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
+import { carriedPendingTableReview, staleSuggestionPruneWhere, resolveSuggestionStatus, buildIssueFingerprint, resolveCarriedFailedAttempts, resolveCarriedLastErrorReason, resolveCarriedAppliedAt, resolveCarriedManualReviewCompletedAt, resolveCarriedReviewFields, isIssueCodeOutsideAiCoverage, canReviewIssue, NOT_APPLICABLE_STATUS, linkAutoSwitchOffReason, isLinkAutoSwitchOffDecline } from '../../../../src/services/pdf/ai-analysis.service';
 
 const FP = 'MATTERHORN-13-001:img_p150_0_Im0';
 
@@ -396,6 +396,75 @@ describe('resolveCarriedManualReviewCompletedAt', () => {
   });
 });
 
+describe('resolveCarriedReviewFields', () => {
+  it('carries all four review fields forward when the snapshot has this fingerprint', () => {
+    const reviewedAt = new Date('2026-12-20T10:00:00Z');
+    const snapshot = new Map([[FP, { reviewedAt, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' }]]);
+    expect(resolveCarriedReviewFields(snapshot, FP)).toEqual({
+      reviewedAt, reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved',
+    });
+  });
+
+  it('stays at null when the snapshot has no entry for this fingerprint (a genuinely different finding, or never reviewed)', () => {
+    const snapshot = new Map([[FP, { reviewedAt: new Date(), reviewedBy: 'user-1', reviewReason: 'Fixed in Acrobat Pro', reviewDecision: 'resolved' }]]);
+    expect(resolveCarriedReviewFields(snapshot, 'DIFFERENT-CODE:img_p9_0_Im0')).toEqual({
+      reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null,
+    });
+  });
+
+  it('starts a genuinely new row (empty snapshot) at null', () => {
+    expect(resolveCarriedReviewFields(new Map(), FP)).toEqual({
+      reviewedAt: null, reviewedBy: null, reviewReason: null, reviewDecision: null,
+    });
+  });
+});
+
+describe('isIssueCodeOutsideAiCoverage / canReviewIssue', () => {
+  it('reports HEADING-STYLE-MISMATCH as covered (dispatches to heading-promote-fix)', () => {
+    expect(isIssueCodeOutsideAiCoverage('HEADING-STYLE-MISMATCH')).toBe(false);
+  });
+
+  it('reports the deliberately-undispatched -MANUAL siblings as outside coverage', () => {
+    expect(isIssueCodeOutsideAiCoverage('HEADING-IN-PARAGRAPH-MANUAL')).toBe(true);
+    expect(isIssueCodeOutsideAiCoverage('TABLE-IN-PARAGRAPH-MANUAL')).toBe(true);
+  });
+
+  it('reports an ordinary covered code (e.g. a made-up one) as not outside coverage', () => {
+    expect(isIssueCodeOutsideAiCoverage('ALT-TEXT-MISSING')).toBe(false);
+  });
+
+  it('reports both missing-name optional-content codes as outside coverage (CodeRabbit finding on PR #1109)', () => {
+    expect(isIssueCodeOutsideAiCoverage('MATTERHORN-20-001')).toBe(true);
+    expect(isIssueCodeOutsideAiCoverage('MATTERHORN-20-002')).toBe(true);
+  });
+
+  it('canReviewIssue allows a materialized row that is guidance-only', () => {
+    expect(canReviewIssue({ applyMode: 'guidance-only', requiresManualReview: false }, 'ALT-TEXT-MISSING')).toBe(true);
+  });
+
+  // Frontend-reported bug on PR #1109 before merge (2026-12-22): this used
+  // to return true, which let Mark Reviewed record reviewedAt/
+  // reviewDecision:'resolved' on a Figure whose apply-to-pdf fix never
+  // actually ran -- a short-alt/long-description complex-image baseline
+  // row flagged requiresManualReview already has its own purpose-built
+  // completion path (keepShortAlt / applySuggestion's manualReviewCompleted
+  // flag / reject), all gated on real alt text existing first; Mark
+  // Reviewed had no such gate. canReviewIssue's own doc comment has the
+  // full reasoning.
+  it('canReviewIssue disallows a materialized row flagged requiresManualReview when it is apply-to-pdf', () => {
+    expect(canReviewIssue({ applyMode: 'apply-to-pdf', requiresManualReview: true }, 'ALT-TEXT-MISSING')).toBe(false);
+  });
+
+  it('canReviewIssue disallows a materialized row that is neither guidance-only nor requiresManualReview', () => {
+    expect(canReviewIssue({ applyMode: 'apply-to-pdf', requiresManualReview: false }, 'ALT-TEXT-MISSING')).toBe(false);
+  });
+
+  it('canReviewIssue falls back to the code-level classification when there is no row at all', () => {
+    expect(canReviewIssue(null, 'HEADING-IN-PARAGRAPH-MANUAL')).toBe(true);
+    expect(canReviewIssue(null, 'ALT-TEXT-MISSING')).toBe(false);
+  });
+});
+
 // Real, live-confirmed incident, 2026-11-05 (T4.pdf):
 // 18-20 suggestions failed to apply EVERY single Auto Mode round, never
 // shrinking, across 10+ rounds -- MAX_APPLY_ATTEMPTS (2) never actually
@@ -497,6 +566,18 @@ describe('buildIssueFingerprint', () => {
   it('gives the same contrast issue the same fingerprint on repeat calls', () => {
     const issue = { code: 'COLOR-CONTRAST', element: undefined, pageNumber: 3, boundingBox: box(100, 450) };
     expect(buildIssueFingerprint(issue)).toBe(buildIssueFingerprint({ ...issue }));
+  });
+
+  it('gives two /Configs entries missing a /Name distinct fingerprints via the element the validator now sets (CodeRabbit finding on PR #1109: both lack a pageNumber, so without this they collided)', () => {
+    const a = buildIssueFingerprint({ code: 'MATTERHORN-20-001', element: '/Configs[1]', pageNumber: undefined, boundingBox: undefined });
+    const b = buildIssueFingerprint({ code: 'MATTERHORN-20-001', element: '/Configs[2]', pageNumber: undefined, boundingBox: undefined });
+    expect(a).not.toBe(b);
+  });
+
+  it('gives two LINK-URI-DIFFERS-FROM-TEXT findings on the same page distinct fingerprints by position (claude-review finding on PR #1109: this code has no element, only a real per-instance boundingBox)', () => {
+    const a = buildIssueFingerprint({ code: 'LINK-URI-DIFFERS-FROM-TEXT', element: undefined, pageNumber: 4, boundingBox: box(50, 100) });
+    const b = buildIssueFingerprint({ code: 'LINK-URI-DIFFERS-FROM-TEXT', element: undefined, pageNumber: 4, boundingBox: box(50, 400) });
+    expect(a).not.toBe(b);
   });
 });
 

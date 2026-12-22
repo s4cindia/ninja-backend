@@ -27,6 +27,8 @@ export interface ZoneBand {
   /** PDF tag for the BDC (e.g. 'P', 'H1'); artifacts use 'Artifact' with no MCID. */
   tag: string;
   isArtifact?: boolean;
+  /** A text zone made from a detector figure box (struct-tree-builder): text in it and in another text zone goes to the other zone, as it did while this was a figure. */
+  yieldsToText?: boolean;
 }
 
 export interface McidAssignment {
@@ -346,12 +348,17 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   if (Number.isNaN(x) || Number.isNaN(y)) return null;
   // Inside several zones (detector boxes overlap): a text zone over a figure
   // box, so text in a paragraph the figure box reaches over stays a paragraph.
+  // A band that yields to text (a figure box made a paragraph) comes after
+  // the other text bands and before figures.
   let containing: ZoneBand | null = null;
+  let yielding: ZoneBand | null = null;
   for (const b of bands) {
     if (!(x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom)) continue;
-    if (b.tag !== 'Figure') return b;
-    containing ??= b;
+    if (b.tag !== 'Figure' && !b.yieldsToText) return b;
+    if (b.tag !== 'Figure') yielding ??= b;
+    else containing ??= b;
   }
+  if (yielding) return yielding;
   if (containing) return containing;
   let best: ZoneBand | null = null;
   let bestDist = Infinity;
@@ -434,6 +441,39 @@ export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneT
   return out;
 }
 
+/** One line of a zone's text: device-space left x, rough right x, baseline y, font size, and its shows' bytes. */
+export interface ZoneTextLine { bytes: string; x: number; endX: number; y: number; size: number }
+
+/**
+ * The lines of one zone's text on this page, built from the shows tagging
+ * would put in that zone (showBands, so a text zone over the box keeps its
+ * own text). Consecutive shows form a line while they share a baseline (within
+ * 0.3 of the font size) and run on with a gap of at most one em; a wider gap
+ * starts a new line, so a number set apart on a footer's baseline is a line of
+ * its own. Bytes are compared, never read as text.
+ */
+export function zoneTextLines(content: string, bands: ZoneBand[], zoneIndex: number): ZoneTextLine[] {
+  const lines: ZoneTextLine[] = [];
+  for (const u of walkContent(content, tokenize(content))) {
+    if (u.kind !== 'text' || !u.obj) continue;
+    const zoned = showBands(bands, u.obj.shows);
+    let cur: ZoneTextLine | null = null;
+    u.obj.shows.forEach((s, i) => {
+      if (zoned[i]?.zoneIndex !== zoneIndex) { cur = null; return; }
+      const em = Math.max(s.size, cur?.size ?? 0);
+      if (cur && Math.abs(s.y - cur.y) < 0.3 * em && s.x >= cur.x - em && s.x - cur.endX <= em) {
+        cur.bytes += s.raw;
+        cur.endX = Math.max(cur.endX, s.endX);
+        cur.size = Math.max(cur.size, s.size);
+        return;
+      }
+      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size };
+      lines.push(cur);
+    });
+  }
+  return lines;
+}
+
 /** Text runs on this page by font size (0.5 pt bins): for the document's body size. */
 export function textSizeHistogram(content: string, into: Map<number, number> = new Map()): Map<number, number> {
   for (const u of walkContent(content, tokenize(content))) {
@@ -449,6 +489,111 @@ export interface UnzonedTextLine {
   endX: number;
   y: number;
   size: number;
+}
+
+/** A painted path's device-space box (bottom-left origin), and whether every segment of it runs straight across or down the page (rectangles, rules). */
+export interface PaintedPathBox { x0: number; y0: number; x1: number; y1: number; rectilinear: boolean }
+
+/** Device-space points closer than this count as one x or one y (an upright segment). */
+const RECTILINEAR_TOL = 0.5;
+
+/** A form XObject's /BBox and /Matrix, by its resource name (without the slash); null for an image or an unknown name. */
+export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number] } | null;
+
+/**
+ * The device-space box of every painted path on the page itself (fill,
+ * stroke or both; a clipping-only path is skipped), under the CTM of q/Q/cm,
+ * and of every form XObject painted (`Do`, its /BBox under its /Matrix and
+ * the CTM; given `formBox`), which may hold any drawing and so is never
+ * upright. Paths inside forms are not walked. tagContentStream binds no path
+ * to a zone, and places a form by the unit square as if it were an image,
+ * so this is how a caller sees whether a zone holds a drawing.
+ */
+export function paintedPathBoxes(content: string, formBox?: FormBoxResolver): PaintedPathBox[] {
+  const tokens = tokenize(content);
+  const out: PaintedPathBox[] = [];
+  let ctm: Mat = IDENTITY;
+  const stack: Mat[] = [];
+  let box: PaintedPathBox | null = null;
+  let cur: [number, number] | null = null;
+  // The current subpath's start, and the subpaths left open (no `h`): a fill closes each of them with a straight edge.
+  let start: [number, number] | null = null;
+  let open: Array<{ from: [number, number]; to: [number, number] }> = [];
+  const operands: Token[] = [];
+  const isUpright = (a: [number, number], b: [number, number]): boolean =>
+    Math.abs(a[0] - b[0]) <= RECTILINEAR_TOL || Math.abs(a[1] - b[1]) <= RECTILINEAR_TOL;
+  // A point of the path; `from` is how it is reached: a move, a straight line, or a curve.
+  const at = (x: number, y: number, from: 'move' | 'line' | 'curve'): void => {
+    const X = ctm[0] * x + ctm[2] * y + ctm[4];
+    const Y = ctm[1] * x + ctm[3] * y + ctm[5];
+    if (from === 'move') {
+      if (cur && start) open.push({ from: cur, to: start });
+      start = [X, Y];
+    }
+    const upright = from === 'move' || (from === 'line' && cur !== null && isUpright(cur, [X, Y]));
+    if (!box) box = { x0: X, y0: Y, x1: X, y1: Y, rectilinear: upright };
+    else { box.x0 = Math.min(box.x0, X); box.y0 = Math.min(box.y0, Y); box.x1 = Math.max(box.x1, X); box.y1 = Math.max(box.y1, Y); box.rectilinear &&= upright; }
+    cur = [X, Y];
+  };
+  // `h`: the straight edge back to the subpath's start.
+  const closeSubpath = (): void => {
+    if (box && cur && start) box.rectilinear &&= isUpright(cur, start);
+    cur = start;
+  };
+  // A fill (or a close-and-paint) closes every open subpath; a plain stroke closes none. Then the path is emitted.
+  const paint = (closes: boolean): void => {
+    if (closes) {
+      closeSubpath();
+      for (const e of open) if (box) box.rectilinear &&= isUpright(e.from, e.to);
+    }
+    if (box) out.push(box);
+    box = null; cur = null; start = null; open = [];
+  };
+  const rect = (x: number, y: number, w: number, h: number): void => {
+    at(x, y, 'move'); at(x + w, y, 'line'); at(x + w, y + h, 'line'); at(x, y + h, 'line'); at(x, y, 'line');
+  };
+  const n = (back: number): number => num(operands[operands.length - back]);
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    switch (tk.v) {
+      case 'q': stack.push(ctm); break;
+      case 'Q': ctm = stack.pop() ?? ctm; break;
+      case 'cm': if (operands.length >= 6) ctm = matMul([n(6), n(5), n(4), n(3), n(2), n(1)], ctm); break;
+      case 'm': at(n(2), n(1), 'move'); break;
+      case 'l': at(n(2), n(1), 'line'); break;
+      case 'c': at(n(6), n(5), 'curve'); at(n(4), n(3), 'curve'); at(n(2), n(1), 'curve'); break;
+      case 'v': case 'y': at(n(4), n(3), 'curve'); at(n(2), n(1), 'curve'); break;
+      case 're': rect(n(4), n(3), n(2), n(1)); break;   // all four corners: under a rotated CTM it is a diamond, not upright
+      case 'h': closeSubpath(); break;
+      case 'S': paint(false); break;
+      case 'f': case 'F': case 'f*': case 's': case 'B': case 'B*': case 'b': case 'b*': paint(true); break;
+      case 'n': box = null; cur = null; start = null; open = []; break;
+      case 'Do': {
+        const nameTok = operands[operands.length - 1];
+        const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;
+        if (!form) break;
+        const [llx, lly, urx, ury] = form.bbox;
+        const m = matMul(form.matrix, ctm);
+        const corners = [[llx, lly], [urx, lly], [llx, ury], [urx, ury]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+        const xs = corners.map((c) => c[0]);
+        const ys = corners.map((c) => c[1]);
+        out.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), rectilinear: false });
+        break;
+      }
+      case 'BI': {
+        const idm = /\bID\b/.exec(content.slice(tk.end));
+        const from = idm ? tk.end + idm.index + 2 : tk.end;
+        const eim = /\sEI\b/.exec(content.slice(from));
+        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+        break;
+      }
+      default: break;
+    }
+    operands.length = 0;
+  }
+  return out;
 }
 
 /**

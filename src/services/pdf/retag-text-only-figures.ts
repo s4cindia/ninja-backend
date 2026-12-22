@@ -15,7 +15,10 @@
  * left untouched here. This pass is the general catch-all for everything
  * that slips past it: ANY /Figure whose content is text-only (no image
  * XObject, no vector paint, anywhere under it) gets retagged into what it
- * actually is:
+ * actually is. A Figure the build lists as holding a drawing
+ * (options.drawnFigures) is real whatever its MCIDs hold: Seam-C marks every
+ * painted path an Artifact, so a labelled diagram's Figure holds only text.
+ * The cases:
  *   1. A label sitting near a real (image/vector) Figure becomes part of
  *      THAT Figure's own content -- its eventual alt text should cover the
  *      label, not a nearby paragraph.
@@ -86,7 +89,17 @@ function flatten(map: Map<number, number[]>): number[] {
   return [...map.values()].flat();
 }
 
-export function retagTextOnlyFigures(doc: PDFDocument): RetagTextOnlyFiguresResult {
+export interface RetagTextOnlyFiguresOptions {
+  /**
+   * Figures (elementId) that hold a drawing their MCIDs don't show: Seam-C
+   * marks every painted path an Artifact, so a labelled vector diagram's
+   * Figure holds only its labels. struct-tree-builder lists them
+   * (BuildResult.drawnFigureIds); they are real figures here.
+   */
+  drawnFigures?: ReadonlySet<string>;
+}
+
+export function retagTextOnlyFigures(doc: PDFDocument, options: RetagTextOnlyFiguresOptions = {}): RetagTextOnlyFiguresResult {
   const result: RetagTextOnlyFiguresResult = {
     retaggedCount: 0,
     mergedIntoFigureCount: 0,
@@ -122,7 +135,7 @@ export function retagTextOnlyFigures(doc: PDFDocument): RetagTextOnlyFiguresResu
     for (const fig of figures) {
       const mcids = mcidsOfElement(fig.elementId);
       if (mcids.length === 0) continue;
-      if (mcids.some((m) => mcidHasImageOrVectorContent(content, m))) {
+      if (options.drawnFigures?.has(fig.elementId) || mcids.some((m) => mcidHasImageOrVectorContent(content, m))) {
         realFigures.push(fig);
         continue;
       }

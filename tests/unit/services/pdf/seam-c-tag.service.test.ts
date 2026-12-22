@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { PDFDocument, StandardFonts, PDFName } from 'pdf-lib';
+import { PDFDocument, StandardFonts, PDFName, PDFDict, rgb } from 'pdf-lib';
 import { SeamCTagService, type SeamCDeps } from '../../../../src/services/pdf/seam-c-tag.service';
 
 const H = 600;
@@ -63,6 +63,74 @@ describe('SeamCTagService.tagPdf', () => {
     expect(deps.detect).toHaveBeenCalledWith('s3://bucket/seam-c-temp/job.pdf', 'job1');
     expect(deps.deleteTemp).toHaveBeenCalledWith('s3://bucket/seam-c-temp/job.pdf');
     expect(deps.touchIdle).toHaveBeenCalledOnce();
+  });
+
+  /**
+   * A labelled diagram: a figure zone whose drawing (a box and a diagonal) is
+   * painted on the page and whose labels are text, `size` pt, over the same
+   * page as makeUntaggedPdf's heading and body line.
+   */
+  async function labelledDiagramPdf(size: number, drawing: boolean | 'upright' | 'background'): Promise<Buffer> {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([450, H]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Heading', { x: 50, y: 558, size: 16, font });
+    for (let k = 0; k < 6; k++) page.drawText('Body paragraph line of text.', { x: 50, y: 520 - k * 14, size: 12, font });
+    for (let k = 0; k < 3; k++) page.drawText('label aaaa bbbb cccc dddd', { x: 60, y: 380 - k * 30, size, font });
+    if (drawing === true) {
+      page.drawRectangle({ x: 55, y: 300, width: 150, height: 95, borderWidth: 1 });
+      page.drawLine({ start: { x: 205, y: 390 }, end: { x: 380, y: 305 }, thickness: 1 });
+    } else if (drawing === 'upright') {
+      // Table-like layout only: a shaded cell, rules across and a rule down.
+      page.drawRectangle({ x: 55, y: 372, width: 150, height: 20, color: rgb(0.9, 0.9, 0.9) });
+      for (const y of [340, 310]) page.drawLine({ start: { x: 55, y }, end: { x: 205, y }, thickness: 0.5 });
+      page.drawLine({ start: { x: 210, y: 300 }, end: { x: 210, y: 395 }, thickness: 0.5 });
+    } else if (drawing === 'background') {
+      // A decorative curve behind the box, most of it outside it.
+      page.drawEllipse({ x: 220, y: 330, xScale: 230, yScale: 200, color: rgb(1, 0.95, 0.7) });
+    }
+    return Buffer.from(await doc.save());
+  }
+  const diagramDeps = (): SeamCDeps => mockDeps({
+    detect: vi.fn(async () => ({
+      zones: [
+        DETECT_RESPONSE.zones[0],
+        { page: 1, bbox: { x: 45, y: 70, w: 360, h: 90 }, label: 'paragraph' },
+        { page: 1, bbox: { x: 50, y: 200, w: 340, h: 102 }, label: 'figure' },
+      ],
+    })),
+  });
+  const tagsIn = (pdf: Buffer): Promise<string[]> => PDFDocument.load(pdf).then((d) =>
+    d.context.enumerateIndirectObjects().map(([, o]) => o).filter((o): o is PDFDict => o instanceof PDFDict && o.get(PDFName.of('S')) !== undefined && o.get(PDFName.of('Type'))?.toString() !== '/StructTreeRoot').map((o) => o.get(PDFName.of('S'))!.toString()));
+
+  it('keeps a labelled diagram a Figure when its labels are a 60+ character text block (the text-only-figure pass sees the drawing)', async () => {
+    const res = await svc.tagPdf(await labelledDiagramPdf(8, true), 'job-d1', undefined, diagramDeps());
+    expect(res.buildResult.figuresWithDrawings).toBe(1);
+    expect(await tagsIn(res.taggedPdfBuffer)).toContain('/Figure');
+  });
+
+  it('keeps a labelled diagram a Figure when its labels are set in the body size (the body-prose retag sees the drawing)', async () => {
+    const res = await svc.tagPdf(await labelledDiagramPdf(12, true), 'job-d2', undefined, diagramDeps());
+    expect(res.buildResult.proseFigures).toBe(0);
+    expect(await tagsIn(res.taggedPdfBuffer)).toContain('/Figure');
+  });
+
+  it('still tags the same labels P when nothing is drawn under them', async () => {
+    const res = await svc.tagPdf(await labelledDiagramPdf(8, false), 'job-d3', undefined, diagramDeps());
+    expect(res.buildResult.figuresWithDrawings ?? 0).toBe(0);
+    expect(await tagsIn(res.taggedPdfBuffer)).not.toContain('/Figure');
+  });
+
+  it('still tags the labels P when the only paths are upright layout (a shaded cell and rules)', async () => {
+    const res = await svc.tagPdf(await labelledDiagramPdf(8, 'upright'), 'job-d4', undefined, diagramDeps());
+    expect(res.buildResult.figuresWithDrawings ?? 0).toBe(0);
+    expect(await tagsIn(res.taggedPdfBuffer)).not.toContain('/Figure');
+  });
+
+  it('still tags the labels P when the only drawing is a background mostly outside the figure box', async () => {
+    const res = await svc.tagPdf(await labelledDiagramPdf(8, 'background'), 'job-d5', undefined, diagramDeps());
+    expect(res.buildResult.figuresWithDrawings ?? 0).toBe(0);
+    expect(await tagsIn(res.taggedPdfBuffer)).not.toContain('/Figure');
   });
 
   it('does not count a figure zone the struct-tree builder dropped for having no bound content', async () => {

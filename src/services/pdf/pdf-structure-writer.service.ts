@@ -67,6 +67,7 @@ import {
   extractArtifactTextRuns,
   applyArtifactUnwrap,
   findRealTextSegmentsInSpan,
+  isPaginationOnlySpan,
   buildArtifactSplitEdits,
   findPlacedPdfSpans,
   buildPlacedPdfRetagEdit,
@@ -86,6 +87,7 @@ import {
   type CellCoverageResult,
 } from './table-content-tagger';
 import { placedPdfSpanContent } from './placed-pdf-content';
+import { paginationShowStarts } from './artifact-pagination';
 import type { TableCell, TableInfo } from './structure-analyzer.service';
 import { planLayoutTableRows } from './layout-table-rows';
 import {
@@ -9294,7 +9296,10 @@ export class PdfStructureWriterService {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Page ${pageNumber} has no content stream` };
     }
 
-    const spans = findOversizedArtifactSpans(originalContent);
+    // Page numbers and running heads are never freed (artifact-pagination.ts); a span holding only them is
+    // page furniture, dropped here exactly as the analysis dropped it, so the span counts still match.
+    const pagination = paginationShowStarts(doc, pageNumber, originalContent);
+    const spans = findOversizedArtifactSpans(originalContent).filter((s) => !isPaginationOnlySpan(originalContent!, s, pagination));
     if (spans.length === 0) {
       return { issueId: issue.id, success: false, before: 'oversized Artifact span(s) present', after: 'unknown', error: 'No oversized Artifact spans found on this page (already fixed or moved)' };
     }
@@ -9306,13 +9311,30 @@ export class PdfStructureWriterService {
     }
 
     const realContentStarts: number[] = [];
+    // Where the freed text ends, when pagination follows it inside the span: the Artifact reopens there.
+    const freeEnds: Array<number | undefined> = [];
     for (let i = 0; i < spans.length; i++) {
       const runs = extractArtifactTextRuns(originalContent, spans[i].contentStart, spans[i].closeOpStart);
       const match = runs.find((r) => r.text === confirmedSnippets[i]);
       if (!match) {
         return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Could not relocate span ${i + 1}'s confirmed real-content text on the current page -- it may have changed since analysis` };
       }
+      if (pagination.has(match.start)) {
+        return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Span ${i + 1}'s confirmed real-content text is a page number or running head -- declining rather than freeing pagination` };
+      }
+      // Everything from the boundary to the span's end is freed, so pagination after the boundary may only
+      // trail the freed text; pagination between freed lines would need a cut this fix does not make.
+      const after = [...pagination].filter((s) => s > match.start && s < spans[i].closeOpStart);
+      let freeEnd: number | undefined;
+      if (after.length > 0) {
+        const realEnd = Math.max(...findRealTextSegmentsInSpan(originalContent, spans[i], pagination).filter((s) => s.end > match.start).map((s) => s.end));
+        if (!Number.isFinite(realEnd) || after.some((s) => s < realEnd)) {
+          return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Span ${i + 1} has a page number or running head between the real lines to free -- declining rather than freeing pagination` };
+        }
+        freeEnd = realEnd;
+      }
       realContentStarts.push(match.start);
+      freeEnds.push(freeEnd);
     }
 
     const structRoot = this.getStructTreeRoot(doc);
@@ -9390,11 +9412,13 @@ export class PdfStructureWriterService {
       nextMcid++;
     }
 
-    const sortedByOffsetDesc = [...planned].sort((a, b) => b.insertOffset - a.insertOffset);
-    let newContent = originalContent;
-    for (const p of sortedByOffsetDesc) {
-      newContent = applyArtifactUnwrap(newContent, p.insertOffset, p.mcid);
+    // Right to left: each span's unwrap, and the Artifact reopening before any trailing pagination.
+    const edits: Array<{ offset: number; apply: (c: string) => string }> = planned.map((p) => ({ offset: p.insertOffset, apply: (c: string) => applyArtifactUnwrap(c, p.insertOffset, p.mcid) }));
+    for (const end of freeEnds) {
+      if (end !== undefined) edits.push({ offset: end, apply: (c: string) => `${c.slice(0, end)} EMC /Artifact BMC ${c.slice(end)}` });
     }
+    let newContent = originalContent;
+    for (const e of edits.sort((a, b) => b.offset - a.offset)) newContent = e.apply(newContent);
 
     const pageRef = doc.getPages()[pageNumber - 1].ref;
     const createdRefs: PDFRef[] = [];
@@ -9502,6 +9526,8 @@ export class PdfStructureWriterService {
     if (spans.length === 0) {
       return { issueId: issue.id, success: false, before: 'oversized Artifact span(s) present', after: 'unknown', error: 'No complex oversized Artifact spans found on this page (already fixed or moved)' };
     }
+    // Page numbers and running heads stay inside the Artifact (artifact-pagination.ts).
+    const pagination = paginationShowStarts(doc, pageNumber, originalContent);
 
     const structRoot = this.getStructTreeRoot(doc);
     if (!structRoot) {
@@ -9545,8 +9571,8 @@ export class PdfStructureWriterService {
     let totalSegments = 0;
 
     for (const span of spans) {
-      const segments = findRealTextSegmentsInSpan(originalContent, span);
-      if (segments.length === 0) continue; // pure decorative span after all -- leave untouched
+      const segments = findRealTextSegmentsInSpan(originalContent, span, pagination);
+      if (segments.length === 0) continue; // pure decorative span (or only pagination) after all -- leave untouched
 
       const leftCandidate = [...positionedMcids].reverse().find((p) => p.start < segments[0].start);
       const rightCandidate = positionedMcids.find((p) => p.start > span.closeOpEnd);

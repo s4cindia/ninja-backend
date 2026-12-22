@@ -3481,6 +3481,19 @@ describe('extra round for Figures a stalled round created without alt text', () 
 
   const extraRoundEvents = () =>
     vi.mocked(remediationCycleHistoryService.logEvent).mock.calls.filter(([e]) => e.action === 'extra_round_new_figures');
+  const leftWithoutAltEvents = () =>
+    vi.mocked(remediationCycleHistoryService.logEvent).mock.calls.filter(([e]) => e.action === 'figures_left_without_alt');
+  const summaryMessage = () =>
+    vi.mocked(remediationCycleHistoryService.logEvent).mock.calls.find(([e]) => e.action === 'auto_loop_summary')?.[0].errorMessage;
+
+  /** A re-audit with real net progress (so no stall); `newly` are this round's newly revealed issues. */
+  function progressReaudit(newly: unknown[] = []) {
+    const r = stalledReaudit(newly);
+    return {
+      ...r,
+      metrics: { ...r.metrics, totalNew: 848 + newly.length, resolvedCount: 100, remainingCount: 848, resolutionRate: 10.5 },
+    };
+  }
 
   const stoppedWith = (reason: string) =>
     expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
@@ -3545,21 +3558,117 @@ describe('extra round for Figures a stalled round created without alt text', () 
 
     expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(3);
     expect(extraRoundEvents()).toHaveLength(1);
+    // It was drafted (and declined), so it is not reported as left undrafted.
+    expect(leftWithoutAltEvents()).toHaveLength(0);
     stoppedWith('stalled');
   });
 
-  it('never runs the extra round past the round limit', async () => {
-    // Round 3 is the last the limit allows: its own new Figure gets no fourth round.
+  it('goes at most one round past the round limit for new Figures, and flags the ones that round leaves', async () => {
+    // Round 3 is the last the limit allows: its new Figure gets a fourth
+    // round, past the cap. Round 4 creates another, which gets no fifth.
     mockRounds(3, [
       stalledReaudit(),
       stalledReaudit([figureNoAlt('figure-a')]),
       stalledReaudit([figureNoAlt('figure-b', 300)]),
+      stalledReaudit([figureNoAlt('figure-c', 450)]),
     ]);
 
     await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
 
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(4);
+    expect(extraRoundEvents()).toHaveLength(2);
+    const left = leftWithoutAltEvents();
+    expect(left).toHaveLength(1);
+    expect(left[0][0].errorMessage).toMatch(/^1 Figure\(s\) created by round 4 have no alt text and were not drafted before the run stopped \(stalled\): figure-c$/);
+    stoppedWith('stalled');
+  });
+
+  it('runs one round past the limit when the last allowed round created a Figure with no alt text', async () => {
+    mockRounds(2, [progressReaudit(), progressReaudit([figureNoAlt('figure-new')])]);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    // Round 3 drafts it; then the run stops at its limit, with nothing left undrafted.
     expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(3);
-    expect(extraRoundEvents()).toHaveLength(1);
+    const events = extraRoundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0][0].errorMessage).toMatch(/one more drafting round instead of stopping 'round_limit' \(figure-new\)/);
+    expect(leftWithoutAltEvents()).toHaveLength(0);
+    stoppedWith('round_limit');
+  });
+
+  it('runs one round past the limit when the run stalls in its last allowed round having created a Figure', async () => {
+    mockRounds(2, [stalledReaudit(), stalledReaudit([figureNoAlt('figure-new')])]);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(3);
+    const events = extraRoundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0][0].errorMessage).toMatch(/instead of stopping 'stalled' \(figure-new\)/);
+    expect(leftWithoutAltEvents()).toHaveLength(0);
+    stoppedWith('stalled');
+  });
+
+  it.each([
+    ['round_limit', () => progressReaudit()],
+    ['stalled', () => stalledReaudit()],
+  ] as const)('runs no round past the limit once the budget is spent, and flags the Figures (stop: %s)', async (reason, round1) => {
+    // Round 2 is the last allowed and creates a Figure; the budget is spent by then ($1 a round, $1.50 limit).
+    mockRounds(2, [round1(), reason === 'stalled' ? stalledReaudit([figureNoAlt('figure-new')]) : progressReaudit([figureNoAlt('figure-new')])]);
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoMaxRounds: 2, autoCostLimitUsd: 1.5 }) as any);
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      id: 'job-1', tenantId: 'tenant-1', output: { aiAnalysisStats: { gemini: { estimatedCostUsd: 1 } } },
+    } as any);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(2);
+    expect(extraRoundEvents()).toHaveLength(0);
+    const left = leftWithoutAltEvents();
+    expect(left).toHaveLength(1);
+    expect(left[0][0].errorMessage).toBe(`1 Figure(s) created by round 2 have no alt text and were not drafted before the run stopped (${reason}): figure-new`);
+    expect(summaryMessage()).toMatch(new RegExp(`stopped: ${reason}; 1 Figure\\(s\\) created by round 2`));
+    stoppedWith(reason);
+  });
+
+  it('runs no extra round at the budget limit, and records the undrafted Figures and a summary note', async () => {
+    mockRounds(10, [progressReaudit(), progressReaudit([figureNoAlt('figure-new')])]);
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoMaxRounds: 10, autoCostLimitUsd: 1.5 }) as any);
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      id: 'job-1', tenantId: 'tenant-1', output: { aiAnalysisStats: { gemini: { estimatedCostUsd: 1 } } },
+    } as any);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(2);
+    expect(extraRoundEvents()).toHaveLength(0);
+    const left = leftWithoutAltEvents();
+    expect(left).toHaveLength(1);
+    expect(left[0][0]).toMatchObject({ source: 'auto_loop', status: 'completed', newlyRevealedByCode: { 'MATTERHORN-13-001': 1 } });
+    expect(left[0][0].errorMessage).toMatch(/^1 Figure\(s\) created by round 2 have no alt text and were not drafted before the run stopped \(budget_limit\): figure-new$/);
+    expect(summaryMessage()).toMatch(/stopped: budget_limit; 1 Figure\(s\) created by round 2 have no alt text/);
+    stoppedWith('budget_limit');
+  });
+
+  it('runs no extra round after a manual stop, and records the undrafted Figures and a summary note', async () => {
+    mockRounds(10, [progressReaudit([figureNoAlt('figure-new')])]);
+    // Call 1: the initial lookup; 2: round 1's pre-check; 3: round 2's, which finds the stop request.
+    let call = 0;
+    vi.mocked(prisma.comparisonTrial.findUnique).mockImplementation(() => {
+      call++;
+      return Promise.resolve(makeTrial({ autoMaxRounds: 10, autoStopRequested: call > 2 }) as any);
+    });
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(1);
+    expect(extraRoundEvents()).toHaveLength(0);
+    const left = leftWithoutAltEvents();
+    expect(left).toHaveLength(1);
+    expect(left[0][0].errorMessage).toMatch(/^1 Figure\(s\) created by round 1 have no alt text and were not drafted before the run stopped \(manual_stop\): figure-new$/);
+    expect(summaryMessage()).toMatch(/stopped: manual_stop; 1 Figure\(s\) created by round 1/);
+    stoppedWith('manual_stop');
   });
 
   it('leaves a converged stop unchanged: the next round\'s analysis has already drafted the new Figures', async () => {
