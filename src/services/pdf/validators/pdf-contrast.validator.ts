@@ -20,6 +20,7 @@ import { pdfConfig } from '../../../config/pdf.config';
 import { prepareClipExclusionCheck } from '../contrast-content-stream';
 import { measureItemsByStream, type StreamContrast, type StreamItemBox } from '../contrast-stream-measure';
 import { decodePageContent } from '../pdf-content-stream-io';
+import { findMarkedBackplateBoxes, type PlateBox } from '../contrast-backplate-marker';
 import { colorContrastRenderWorkerPool } from '../render-worker-pool.service';
 
 // Same options loadWithPdfjs (pdf-parser.service.ts) uses to build the
@@ -74,6 +75,48 @@ interface ContrastPageRenderResult {
    * couldn't be read, or the page is rotated.
    */
   streamContrast?: Array<StreamContrast | null>;
+}
+
+/**
+ * Canvas-pixel rectangles (inclusive x0/y0, exclusive x1/y1) whose pixels
+ * the pixel sampler leaves out: the contrast writer's own backplates drawn
+ * behind other runs. Pixels carry no marker, so a plate is masked by its
+ * rectangle, read from the content stream (contrast-backplate-marker.ts).
+ */
+export type PixelMask = ReadonlyArray<{ x0: number; y0: number; x1: number; y1: number }>;
+
+function isMasked(mask: PixelMask | undefined, px: number, py: number): boolean {
+  if (!mask) return false;
+  for (const r of mask) if (px >= r.x0 && px < r.x1 && py >= r.y0 && py < r.y1) return true;
+  return false;
+}
+
+/**
+ * The marked backplates a text item's pixel sampling must leave out: every
+ * plate except one covering the item's own glyph interior (its x-height
+ * band across its full width), which is the item's own backplate and so
+ * its real background. `plates` are page-space boxes; `viewportTransform`
+ * maps page space to canvas pixels. Each plate is masked out to whole
+ * pixels, its anti-aliased edge included.
+ */
+export function backplateMaskFor(
+  plates: ReadonlyArray<PlateBox>,
+  itemBox: { x: number; y: number; w: number; h: number },
+  viewportTransform: number[],
+): PixelMask | undefined {
+  if (plates.length === 0) return undefined;
+  const [a, b, c, d, e, f] = viewportTransform;
+  const core = { x0: itemBox.x, y0: itemBox.y + 0.45 * itemBox.h, x1: itemBox.x + itemBox.w, y1: itemBox.y + 0.85 * itemBox.h };
+  const out: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+  for (const [px0, py0, px1, py1] of plates) {
+    const pts = [[px0, py0], [px1, py0], [px0, py1], [px1, py1]].map(([x, y]) => [a * x + c * y + e, b * x + d * y + f]);
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const box = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+    const own = box.x0 <= core.x0 + 1 && box.y0 <= core.y0 + 1 && box.x1 >= core.x1 - 1 && box.y1 >= core.y1 - 1;
+    if (!own) out.push({ x0: Math.floor(box.x0), y0: Math.floor(box.y0), x1: Math.ceil(box.x1), y1: Math.ceil(box.y1) });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /**
@@ -616,6 +659,9 @@ export class PdfContrastValidator {
     const isClippedOut = (contentStream !== null && page.rotation === 0)
       ? prepareClipExclusionCheck(contentStream)
       : (): boolean => false;
+    // Backplates the contrast writer drew (contrast-backplate-marker.ts):
+    // each item's pixel sampling leaves out every plate but its own.
+    const plates = findMarkedBackplateBoxes(contentStream);
 
     // Every item is measured, and each visual line is reported once, by its
     // worst item. Measuring only the first item of a line (the previous
@@ -680,6 +726,7 @@ export class PdfContrastValidator {
       // only, where that measurement is available.
       let pixel: { ratio: number; text: RgbColor; background: RgbColor } | null = null;
       let noDetectableInk: RgbColor | null = null;
+      const mask = backplateMaskFor(plates, itemBox, viewportTransform);
       if (str.trim().length >= 3) {
         // Background: same tiered/flat-variance search sampleBackgroundRobust
         // already does for fix-verification (PR #513/#514) -- a single fixed
@@ -695,13 +742,13 @@ export class PdfContrastValidator {
         const otherTextBoxes = allItemBoxes.filter(
           (b, i): b is { x: number; y: number; w: number; h: number } => b !== null && i !== textItemIndex
         );
-        const bgSample = this.sampleBackgroundRobust(data, canvasX, top, itemW, itemH, cw, ch, undefined, backgroundSignatureCounts, otherTextBoxes);
+        const bgSample = this.sampleBackgroundRobust(data, canvasX, top, itemW, itemH, cw, ch, undefined, backgroundSignatureCounts, otherTextBoxes, mask);
         if (bgSample) {
           signaturesSeenThisPage.add(bgSample.signature);
           // Text color: darkest ink-like pixels within the text bbox,
           // adaptive to actual ink density via the already-sampled
           // background (see sampleDark's own doc comment).
-          const textColor = this.sampleDark(data, canvasX, top, itemW, itemH, cw, ch, bgSample.color);
+          const textColor = this.sampleDark(data, canvasX, top, itemW, itemH, cw, ch, bgSample.color, mask);
           if (textColor) {
             // The ENTIRE box is a single flat color, pixel for pixel (see
             // isRegionUniform): nothing was actually measured. This could be
@@ -709,7 +756,7 @@ export class PdfContrastValidator {
             // pipeline draws without ink; flagged for manual review, with no
             // fabricated ratio and no contrastData (so the contrast writer
             // never auto-"fixes" a colour that was never measured).
-            if (this.isRegionUniform(data, canvasX, top, itemW, itemH, cw, ch)) {
+            if (this.isRegionUniform(data, canvasX, top, itemW, itemH, cw, ch, mask)) {
               noDetectableInk = bgSample.color;
             } else {
               pixel = { ratio: this.calculateContrastRatio(textColor, bgSample.color), text: textColor, background: bgSample.color };
@@ -1010,11 +1057,13 @@ export class PdfContrastValidator {
   isRegionUniform(
     data: Uint8ClampedArray,
     x: number, y: number, w: number, h: number,
-    cw: number, ch: number
+    cw: number, ch: number,
+    mask?: PixelMask
   ): boolean {
     let minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
     for (let py = Math.max(0, y); py < Math.min(y + h, ch); py++) {
       for (let px = Math.max(0, x); px < Math.min(x + w, cw); px++) {
+        if (isMasked(mask, px, py)) continue;
         const i = (py * cw + px) * 4;
         const r = data[i], g = data[i + 1], b = data[i + 2];
         if (r < minR) minR = r; if (r > maxR) maxR = r;
@@ -1134,12 +1183,14 @@ export class PdfContrastValidator {
     data: Uint8ClampedArray,
     x: number, y: number, w: number, h: number,
     cw: number, ch: number,
-    background?: RgbColor
+    background?: RgbColor,
+    mask?: PixelMask
   ): RgbColor | null {
     const pixels: Array<{ lum: number; r: number; g: number; b: number; px: number; py: number }> = [];
 
     for (let py = Math.max(0, y); py < Math.min(y + h, ch); py++) {
       for (let px = Math.max(0, x); px < Math.min(x + w, cw); px++) {
+        if (isMasked(mask, px, py)) continue;
         const i = (py * cw + px) * 4;
         const r = data[i], g = data[i + 1], b = data[i + 2];
         pixels.push({ lum: this.getLuminance(r, g, b), r, g, b, px, py });
@@ -1399,7 +1450,8 @@ export class PdfContrastValidator {
     cw: number, ch: number,
     expectedBackground?: RgbColor,
     pageRecurrenceCounts?: Map<string, number>,
-    otherTextBoxes?: Array<{ x: number; y: number; w: number; h: number }>
+    otherTextBoxes?: Array<{ x: number; y: number; w: number; h: number }>,
+    mask?: PixelMask
   ): { color: RgbColor; variance: number; signature: string } | null {
     // Tier 0 keeps its original two-candidate order (above, then right) --
     // this is the well-reviewed PR #513 behavior for the common case and
@@ -1424,7 +1476,7 @@ export class PdfContrastValidator {
 
     const samples = candidates
       .map(c => {
-        const s = this.sampleWithVariance(data, c.x, c.y, c.w, c.h, cw, ch);
+        const s = this.sampleWithVariance(data, c.x, c.y, c.w, c.h, cw, ch, mask);
         return s ? { ...s, signature: this.buildSignature(c.x, c.y, s.color), box: c } : null;
       })
       .filter((s): s is { color: RgbColor; variance: number; signature: string; box: { x: number; y: number; w: number; h: number } } => s !== null);
@@ -1500,11 +1552,13 @@ export class PdfContrastValidator {
   private sampleWithVariance(
     data: Uint8ClampedArray,
     x: number, y: number, w: number, h: number,
-    cw: number, ch: number
+    cw: number, ch: number,
+    mask?: PixelMask
   ): { color: RgbColor; variance: number } | null {
     const pixels: Array<{ lum: number; r: number; g: number; b: number }> = [];
     for (let py = Math.max(0, y); py < Math.min(y + h, ch); py++) {
       for (let px = Math.max(0, x); px < Math.min(x + w, cw); px++) {
+        if (isMasked(mask, px, py)) continue;
         const i = (py * cw + px) * 4;
         const r = data[i], g = data[i + 1], b = data[i + 2];
         pixels.push({ lum: this.getLuminance(r, g, b), r, g, b });

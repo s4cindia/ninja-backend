@@ -21,6 +21,7 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument } from 'pdf-lib';
 import { writePageContent } from './pdf-content-stream-io';
 import { logger } from '../../lib/logger';
+import { BACKPLATE_SEQUENCE_TAGS, isMarkedPlate, type PlateBox } from './contrast-backplate-marker';
 
 const { OPS } = pdfjsLib;
 const PDFJS_LOAD_OPTIONS = { useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true };
@@ -181,11 +182,19 @@ const SQUARE_CAP_REACH = Math.SQRT2;
  * `core`, since its un-clipped extent no longer says what is under the
  * text. A clip that contains `core` (a page-sized clip, say) cannot change
  * what is painted there, so it is ignored.
+ *
+ * `plates` are the page's marked backplates (findMarkedBackplateBoxes in
+ * contrast-backplate-marker.ts). A fill inside an Artifact or NinjaBackplate
+ * sequence that is exactly one of them, and does not cover the whole of `core`, was drawn
+ * behind some other run: it is skipped, so it neither makes this run's
+ * background unknown nor stops the measurement. A plate that covers `core`
+ * is this run's own backplate, and is its background like any other fill.
  */
 export function solidBackgroundFromOperatorList(
   ops: PageOperatorList,
   core: Box,
-  text?: { first: number; last: number }
+  text?: { first: number; last: number },
+  plates?: ReadonlyArray<PlateBox>,
 ): SolidBackground | null {
   let ctm: Mat = [1, 0, 0, 1, 0, 0];
   let fill: string | null = '#000000';
@@ -201,6 +210,8 @@ export function solidBackgroundFromOperatorList(
   const stack: Array<{ ctm: Mat; fill: string | null; lineWidth: number; miterLimit: number; lineJoin: number; clipped: boolean; transparent: boolean }> = [];
   const push = (): void => { stack.push({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped, transparent }); };
   const pop = (): void => { const g = stack.pop(); if (g) ({ ctm, fill, lineWidth, miterLimit, lineJoin, clipped, transparent } = g); };
+  // One entry per open marked-content sequence: whether a marked backplate can be drawn in it.
+  const marked: boolean[] = [];
   // Scoped mode: a paint whose extent overlaps `core`. Over the text, or
   // composited with transparency, it leaves no single known background.
   // Returns 'stop' (no measurement), 'unknown' (background unknown from
@@ -251,6 +262,15 @@ export function solidBackgroundFromOperatorList(
         pendingClip = true;
         break;
       case OPS.paintFormXObjectEnd: pop(); break;
+      case OPS.beginMarkedContent:
+      case OPS.beginMarkedContentProps: {
+        // The tag arrives as a string, or as a Name-like { name } object.
+        const tag = a?.[0];
+        const name = typeof tag === 'string' ? tag : (tag as { name?: unknown } | null | undefined)?.name;
+        marked.push(typeof name === 'string' && BACKPLATE_SEQUENCE_TAGS.has(name));
+        break;
+      }
+      case OPS.endMarkedContent: marked.pop(); break;
       case OPS.setLineWidth: lineWidth = typeof a?.[0] === 'number' ? (a[0] as number) : lineWidth; break;
       case OPS.setMiterLimit: miterLimit = typeof a?.[0] === 'number' ? (a[0] as number) : miterLimit; break;
       case OPS.setLineJoin: lineJoin = typeof a?.[0] === 'number' ? (a[0] as number) : lineJoin; break;
@@ -313,6 +333,10 @@ export function solidBackgroundFromOperatorList(
           }
           break;
         }
+        // Another run's marked backplate (see `plates` above): not paint
+        // this run is measured against.
+        if (plates && plates.length > 0 && isFill && !isStroke && subpaths.length === 1 && subpaths[0].isRect
+          && marked.includes(true) && isMarkedPlate(subpaths[0].box, plates) && !contains(subpaths[0].box, core)) break;
         // Once any part of this path makes the background under the text
         // unknown, it stays unknown: B/b paint the stroke over the fill, so
         // the fill colour is not what is under a stroke that covers the text.
@@ -505,10 +529,11 @@ export async function findSolidBackgroundUnder(
 /** findSolidBackgroundUnder on an operator list already in hand (e.g. cached per page). */
 export function findSolidBackgroundInOperatorList(
   ops: PageOperatorList,
-  boundingBox: { x: number; y: number; width: number; height: number; pageHeight: number }
+  boundingBox: { x: number; y: number; width: number; height: number; pageHeight: number },
+  plates?: ReadonlyArray<PlateBox>,
 ): SolidBackground | null {
   if (!(boundingBox.width > 0) || !(boundingBox.height > 0)) return null;
-  return solidBackgroundFromOperatorList(ops, glyphCoreBox(boundingBox));
+  return solidBackgroundFromOperatorList(ops, glyphCoreBox(boundingBox), undefined, plates);
 }
 
 /** Bound on pdfjsRenderedFillRgb's cache; the oldest entry goes first. */
