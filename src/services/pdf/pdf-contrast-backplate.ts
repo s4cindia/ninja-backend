@@ -159,11 +159,37 @@ export function computeBackplateRect(
     height: height + topPad + descentPad,
   };
   if (!neighbours || neighbours.length === 0) return rect;
-  return clipToNeighbours(rect, { left: boundingBox.x, right: boundingBox.x + width, bottom: baseline, top: baseline + height }, neighbours);
+  return clipToNeighbours(rect, { left: boundingBox.x, right: boundingBox.x + width, baseline, top: baseline + height }, neighbours);
 }
 
-/** A text item on the page: left edge and baseline (PDF points, bottom-left origin), advance width, font size. */
-export interface BackplateNeighbour { x: number; baselineY: number; width: number; height: number }
+/**
+ * A text item on the page: left edge and baseline (PDF points, bottom-left
+ * origin), advance width, font size. `drawnBefore`: its text is drawn
+ * earlier in the content stream than the plate would be, so the plate
+ * would paint over it.
+ */
+export interface BackplateNeighbour { x: number; baselineY: number; width: number; height: number; drawnBefore?: boolean }
+
+/**
+ * Whether `rect` covers the whole of the run a backplate is for: its glyph
+ * box with the minimum sizes computeBackplateRect applies, from its
+ * descender line (the descender padding below the baseline) to the top of
+ * its box. A plate clipped short of that (computeBackplateRect, for text
+ * drawn earlier that it must not paint over) would leave part of the run on
+ * its original background while verification, which samples from the
+ * baseline up, reports the fix complete -- so such a plate is not drawn.
+ */
+export function backplateCoversRun(
+  rect: BackplateRect,
+  boundingBox: { x: number; y: number; width: number; height: number; pageHeight: number },
+): boolean {
+  const width = Math.max(boundingBox.width, MIN_CANVAS_WIDTH_PX / RENDER_SCALE);
+  const height = Math.max(boundingBox.height, MIN_CANVAS_HEIGHT_PX / RENDER_SCALE);
+  const baseline = boundingBox.pageHeight - boundingBox.y;
+  const tol = 0.01;
+  return rect.x <= boundingBox.x + tol && rect.x + rect.width >= boundingBox.x + width - tol
+    && rect.y <= baseline - height * DESCENDER_PADDING_FRACTION + tol && rect.y + rect.height >= baseline + height - tol;
+}
 
 // Two boxes this close (PDF points) count as touching, not overlapping.
 const EDGE_EPSILON_PT = 0.5;
@@ -171,30 +197,42 @@ const EDGE_EPSILON_PT = 0.5;
 /**
  * Trims the plate's padding so it stops at every other text item's box
  * (baseline to baseline + font size, left edge to left edge + width): the
- * line above stops its top at that line's baseline, the line below stops
- * its bottom at that line's top, and text beside it on the same line stops
- * its right (or left) edge where that text begins (or ends) -- including the
- * rest of an item the run is only part of. On a page with
- * tight leading the padding otherwise reaches into the next line, which is
- * then measured against the plate and flagged in turn.
+ * line above stops its top at that line's baseline, and text beside it on
+ * the same line stops its right (or left) edge where that text begins (or
+ * ends) -- including the rest of an item the run is only part of. On a page
+ * with tight leading the padding otherwise reaches into the next line, which
+ * was then measured against the plate and flagged in turn.
  *
- * Only padding is trimmed: the plate never shrinks inside the run's own
- * glyph box (`own`), so where lines are set closer than their font size the
- * overlap that their glyph boxes already have remains. An item on the same
+ * The bottom is not raised for a line below drawn after the plate: it stays
+ * at the run's own descender line (descentPad below the baseline). Raising
+ * it would leave the run's descenders (g, p, y) on the original background
+ * while verification, which samples from the baseline up, reports the fix
+ * as complete. Where the next line is set closer than that, the plate
+ * reaches into the top of its box by at most the descender padding; that
+ * line is painted over the plate, and still measured correctly, since the
+ * contrast check leaves marked plates out (contrast-backplate-marker.ts).
+ *
+ * Text drawn earlier in the stream than the plate (`drawnBefore`) is never
+ * painted over: the plate stops at that text's box whatever it leaves of the
+ * run uncovered, and backplateCoversRun then reports the plate short.
+ *
+ * Otherwise only padding is trimmed: the plate never shrinks inside the
+ * run's own glyph box (`own`), so where lines are set closer than their font
+ * size the overlap that their glyph boxes already have remains. An item on the same
  * line lying within the run's own extent (the run itself) is left alone.
  * Items count as on the same line when their baselines are
  * within half the smaller font size of each other.
  */
 function clipToNeighbours(
   rect: BackplateRect,
-  own: { left: number; right: number; bottom: number; top: number },
+  own: { left: number; right: number; baseline: number; top: number },
   neighbours: ReadonlyArray<BackplateNeighbour>,
 ): BackplateRect {
   let left = rect.x;
   let right = rect.x + rect.width;
   let bottom = rect.y;
   let top = rect.y + rect.height;
-  const ownHeight = own.top - own.bottom;
+  const ownHeight = own.top - own.baseline;
   for (const n of neighbours) {
     if (!(n.width > 0) || !(n.height > 0)) continue;
     const nLeft = n.x;
@@ -204,17 +242,21 @@ function clipToNeighbours(
     const overlapsPlate = nLeft < right - EDGE_EPSILON_PT && nRight > left + EDGE_EPSILON_PT
       && nBottom < top - EDGE_EPSILON_PT && nTop > bottom + EDGE_EPSILON_PT;
     if (!overlapsPlate) continue;
-    const sameLine = Math.abs(n.baselineY - own.bottom) < 0.5 * Math.min(n.height, ownHeight);
-    if (!sameLine && n.baselineY > own.bottom) {
-      top = Math.max(own.top, Math.min(top, nBottom));
+    const sameLine = Math.abs(n.baselineY - own.baseline) < 0.5 * Math.min(n.height, ownHeight);
+    if (!sameLine && n.baselineY > own.baseline) {
+      top = n.drawnBefore ? Math.min(top, nBottom) : Math.max(own.top, Math.min(top, nBottom));
     } else if (!sameLine) {
-      bottom = Math.min(own.bottom, Math.max(bottom, nTop));
+      // A line below: drawn first, the plate stops at its top; otherwise the
+      // bottom stays at the descender line (see above).
+      if (n.drawnBefore) bottom = Math.max(bottom, nTop);
     } else if (nRight > own.right + EDGE_EPSILON_PT) {
       // Text continues to the right: the next run, or the rest of an item
       // this run is only the first part of.
-      right = Math.max(own.right, Math.min(right, Math.max(nLeft, own.right)));
+      right = n.drawnBefore && nLeft >= own.right - EDGE_EPSILON_PT
+        ? Math.min(right, nLeft)
+        : Math.max(own.right, Math.min(right, Math.max(nLeft, own.right)));
     } else if (nRight <= own.left + EDGE_EPSILON_PT) {
-      left = Math.min(own.left, Math.max(left, nRight));
+      left = n.drawnBefore ? Math.max(left, nRight) : Math.min(own.left, Math.max(left, nRight));
     }
   }
   return { x: left, y: bottom, width: right - left, height: top - bottom };

@@ -6,13 +6,14 @@
  * sequence inside it), which the contrast check leaves out both when it
  * measures by page colours and when it samples pixels. Synthetic pages only.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument, PDFName, PDFDict, StandardFonts } from 'pdf-lib';
-import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { textItemsOf } from '../../../../src/services/pdf/contrast-solid-background';
 import { locateEnclosingTextObject } from '../../../../src/services/pdf/contrast-content-stream';
 import {
+  backplateCoversRun,
   computeBackplateRect,
   dedupeStackedBackplates,
   findPrecedingBackplate,
@@ -20,6 +21,20 @@ import {
   type BackplateRect,
 } from '../../../../src/services/pdf/pdf-contrast-backplate';
 import { pdfAuditService } from '../../../../src/services/pdf/pdf-audit.service';
+import { pdfContrastWriterService } from '../../../../src/services/pdf/pdf-contrast-writer.service';
+import { verifyContrastInRegion, verifyBackplateContrast } from '../../../../src/services/pdf/color-contrast-verification';
+
+// Pass-through by default; one writer test below steers the recolour tiers
+// to fail (uncertain) so the writer reaches its backplate tier, the same way
+// pdf-contrast-writer.test.ts's backplate tests do.
+vi.mock('../../../../src/services/pdf/color-contrast-verification', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/services/pdf/color-contrast-verification')>();
+  return {
+    ...actual,
+    verifyContrastInRegion: vi.fn(actual.verifyContrastInRegion),
+    verifyBackplateContrast: vi.fn(actual.verifyBackplateContrast),
+  };
+});
 
 const SIZE = 300;
 const GREEN = '0.1 0.42 0.23';
@@ -77,18 +92,70 @@ describe('backplate on tight leading', () => {
     return { items, middle, rect: computeBackplateRect(box, items) };
   }
 
-  it('stops the plate at the lines above and below, and keeps the run\'s own glyph box covered', async () => {
+  it('stops the plate at the line above, keeps the line below\'s glyphs clear, and keeps the run covered', async () => {
     const { items, middle, rect } = await plate();
-    for (const other of items.filter((it) => it !== middle)) expect(overlaps(rect, other)).toBe(false);
+    const above = items.filter((it) => it.baselineY > middle.baselineY + 1);
+    const below = items.filter((it) => it.baselineY < middle.baselineY - 1);
+    for (const other of above) expect(overlaps(rect, other)).toBe(false);
+    // The line below: only the run's own descender padding reaches into its
+    // box, never the body of its glyphs (above ~0.55 of the font size).
+    for (const other of below) expect(rect.y).toBeGreaterThanOrEqual(other.baselineY + 0.55 * other.height);
     expect(rect.x).toBeLessThanOrEqual(middle.x);
     expect(rect.x + rect.width).toBeGreaterThanOrEqual(middle.x + middle.width);
-    expect(rect.y).toBeLessThanOrEqual(middle.baselineY);
+    expect(rect.y).toBeLessThanOrEqual(middle.baselineY - 0.3 * middle.height + 0.01);
     expect(rect.y + rect.height).toBeGreaterThanOrEqual(middle.baselineY + middle.height);
+  });
+
+  it('keeps the run\'s descenders covered when the line below is set at the font size', () => {
+    // 11 pt on 11 pt: the line below's box reaches right up to the run's baseline.
+    const run = { x: 40, baselineY: 167, width: 60, height: 11 };
+    const below = { x: 40, baselineY: 156, width: 60, height: 11 };
+    const rect = computeBackplateRect({ x: run.x, y: SIZE - run.baselineY, width: run.width, height: run.height, pageHeight: SIZE }, [run, below]);
+    expect(rect.y).toBeLessThanOrEqual(run.baselineY - 0.3 * run.height + 0.01);
   });
 
   it('leaves the neighbouring lines passing once the plate is drawn', async () => {
     const { rect } = await plate();
     expect(await contrastIssues(withPlate(content, '(delta', rect))).toEqual([]);
+  });
+});
+
+describe('backplate with the line below drawn first (11 pt on 11 pt)', () => {
+  const run = { x: 40, baselineY: 167, width: 60, height: 11 };
+  const runBox = { x: run.x, y: SIZE - run.baselineY, width: run.width, height: run.height, pageHeight: SIZE };
+  const below = { x: 40, baselineY: 156, width: 60, height: 11 };
+
+  it('stops the plate at the earlier line\'s top, so its ascenders stay visible, and reports the run not covered', () => {
+    const rect = computeBackplateRect(runBox, [run, { ...below, drawnBefore: true }]);
+    expect(rect.y).toBeGreaterThanOrEqual(below.baselineY + below.height - 0.01);
+    expect(backplateCoversRun(rect, runBox)).toBe(false);
+    // Drawn after the plate instead, the line below is painted over it: the descenders stay covered.
+    expect(backplateCoversRun(computeBackplateRect(runBox, [run, below]), runBox)).toBe(true);
+  });
+
+  it('does not report the run fixed by a backplate that would leave its descenders uncovered', async () => {
+    const doc = await PDFDocument.load(await pdf([
+      'BT /F1 11 Tf 0 0 0 rg 1 0 0 1 40 156 Tm (zeta eta theta) Tj ET',
+      'BT /F1 11 Tf 0.62 0.62 0.62 rg 1 0 0 1 40 167 Tm (gypsy quay) Tj ET',
+    ].join('\n')));
+    const report = await pdfAuditService.runAuditFromBuffer(Buffer.from(await doc.save()), 'backplate-descender-test', 'test.pdf', 'custom', ['contrast']);
+    const issue = report.issues.find((i) => i.code === 'COLOR-CONTRAST' && i.context?.includes('gypsy'));
+    expect(issue).toBeDefined();
+    const before = decodePageContent(doc, 1);
+
+    vi.mocked(verifyContrastInRegion).mockClear();
+    vi.mocked(verifyBackplateContrast).mockClear();
+    vi.mocked(verifyContrastInRegion)
+      .mockResolvedValueOnce({ ratio: 3.0, passes: false, foreground: '#9e9e9e', background: '#ffffff', uncertain: true, variance: 0.05 })
+      .mockResolvedValueOnce({ ratio: 6.0, passes: false, foreground: '#000000', background: '#ffffff', uncertain: true, variance: 0.05 });
+    vi.mocked(verifyBackplateContrast).mockResolvedValueOnce({ ratio: 18.0, passes: true, foreground: '#9e9e9e', background: '#000000', uncertain: false, variance: 0 });
+
+    const result = await pdfContrastWriterService.fixColorContrast(doc, issue!);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('did not draw a backplate');
+    expect(vi.mocked(verifyBackplateContrast)).not.toHaveBeenCalled();
+    expect(decodePageContent(doc, 1)).toBe(before);
   });
 });
 

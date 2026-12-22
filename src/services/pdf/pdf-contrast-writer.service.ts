@@ -68,11 +68,11 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFNumber, PDFSt
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
-import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, findRunsInItemBox, textRenderModesInRange, findLabelLines, mergeLabelSpan, LABEL_MAX_LINES, type LabelLine, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
+import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, findRunsInItemBox, findRunsInItemBoxes, textRenderModesInRange, findLabelLines, mergeLabelSpan, LABEL_MAX_LINES, type LabelLine, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
 import { computeCompliantColor, contrastRatioOfHex } from './color-contrast-correction';
 import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, textShowFillColors, textItemsOf, type PageOperatorList, type PageTextItem } from './contrast-solid-background';
 import { verifyContrastInRegion, verifyBackplateContrast, measureAgainstSurroundings, type SurroundingsMeasurement } from './color-contrast-verification';
-import { computeBackplateRect, spliceBackplate, findPrecedingBackplate } from './pdf-contrast-backplate';
+import { computeBackplateRect, spliceBackplate, findPrecedingBackplate, backplateCoversRun, type BackplateNeighbour } from './pdf-contrast-backplate';
 import { BUSY_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
 import { decodeStreamBytes } from './image-extractor.service';
 import { evaluatePostScriptFunction } from './postscript-function-evaluator';
@@ -1100,9 +1100,14 @@ export class PdfContrastWriterService {
    * an earlier round is recognised by position. Unclipped on a rotated page,
    * where the text items' positions are not in page space, or when the
    * page's text cannot be read.
+   *
+   * `btStart` is where the plate would be inserted in `content`: text whose
+   * first run starts before it is drawn before the plate, which must never
+   * paint over it (BackplateNeighbour.drawnBefore).
    */
   private async backplateRectFor(
     doc: PDFDocument, pageNumber: number, boundingBox: NonNullable<AuditIssue['boundingBox']>,
+    content: string, btStart: number | undefined,
   ): Promise<ReturnType<typeof computeBackplateRect>> {
     let byPage = pageTextItemCache.get(doc);
     if (!byPage) {
@@ -1116,7 +1121,13 @@ export class PdfContrastWriterService {
       items = buffer ? await textItemsOf(buffer) : null;
       byPage.set(pageNumber, items);
     }
-    return computeBackplateRect(boundingBox, items ?? undefined);
+    if (!items) return computeBackplateRect(boundingBox);
+    let neighbours: BackplateNeighbour[] = items;
+    if (btStart !== undefined) {
+      const runs = findRunsInItemBoxes(content, items);
+      neighbours = items.map((it, k) => ({ ...it, drawnBefore: runs[k].some((r) => r.start < btStart) }));
+    }
+    return computeBackplateRect(boundingBox, neighbours);
   }
 
   /** The page's pdfjs operator list and the content it was read from, cached per document (pageOperatorListCache). */
@@ -1332,7 +1343,7 @@ export class PdfContrastWriterService {
     if (runs.length === 0 || (runs.length === 1 && runs[0].start === match.start)) return null;
     // A backplate this writer drew earlier is re-verified by fixOneRun's own tier.
     const enclosing = locateEnclosingTextObject(content, match.start);
-    if (enclosing && findPrecedingBackplate(content, enclosing.btStart, await this.backplateRectFor(doc, pageNumber, boundingBox))) return null;
+    if (enclosing && findPrecedingBackplate(content, enclosing.btStart, await this.backplateRectFor(doc, pageNumber, boundingBox, content, enclosing.btStart))) return null;
     const ops = (await this.pageOperatorEntry(doc, pageNumber)).ops;
     const solid = ops ? findSolidBackgroundInOperatorList(ops, boundingBox) : null;
     if (!solid || !solid.fromFill || solid.rgb.every((v) => v >= 0.98)) return null;
@@ -1826,7 +1837,7 @@ export class PdfContrastWriterService {
     // page's own fill.
     const enclosingForSolid = locateEnclosingTextObject(content, match.start);
     const ownBackplate = enclosingForSolid
-      ? findPrecedingBackplate(content, enclosingForSolid.btStart, await this.backplateRectFor(doc, pageNumber, boundingBox))
+      ? findPrecedingBackplate(content, enclosingForSolid.btStart, await this.backplateRectFor(doc, pageNumber, boundingBox, content, enclosingForSolid.btStart))
       : null;
     const pageOps = ownBackplate ? null : (await this.pageOperatorEntry(doc, pageNumber)).ops;
     const solid = pageOps ? findSolidBackgroundInOperatorList(pageOps, boundingBox) : null;
@@ -1964,7 +1975,7 @@ export class PdfContrastWriterService {
       // without restoreColorOverride falls through to originalRgb below,
       // same as a run with no internal op at all: both correctly mean
       // "nothing of this run's own overrides the ambient color").
-      const rect = await this.backplateRectFor(doc, pageNumber, boundingBox);
+      const rect = await this.backplateRectFor(doc, pageNumber, boundingBox, content, enclosing?.btStart);
 
       // An earlier round (or an earlier fix in this same batch) may have
       // already backplated this exact run -- verify it in place rather than
@@ -2017,10 +2028,19 @@ export class PdfContrastWriterService {
         return { issueId, success: false, before, after: 'unknown', error: 'Could not determine the text run\'s true color for backplate contrast' };
       }
       const backplateColorHex = computeCompliantColor(cd.background, unitRgbToHex(trueTextRgb), EXTREME_TARGET_RATIO).color;
-      const spliced = enclosing
+      // A plate clipped short of the run (it stops at text drawn earlier,
+      // which it must not paint over) is not drawn: verification samples
+      // from the baseline up and would report the run fixed with its
+      // descenders still on the original background. The issue stays open.
+      const coversRun = backplateCoversRun(rect, boundingBox);
+      if (enclosing && !coversRun) {
+        backplateFailureDetail = 'did not draw a backplate: text drawn earlier sits too close to this run for a plate to ' +
+          'cover all of it (its descenders) without painting over that text';
+      }
+      const spliced = enclosing && coversRun
         ? spliceBackplate(content, enclosing, rect, hexToUnitRgb(backplateColorHex), (csName, nums) => resolveSourceColor(doc, pageNumber, csName, nums))
         : null;
-      if (enclosing && !spliced) {
+      if (enclosing && coversRun && !spliced) {
         backplateFailureDetail = 'also tried a backplate, but the splice itself failed';
       }
 
