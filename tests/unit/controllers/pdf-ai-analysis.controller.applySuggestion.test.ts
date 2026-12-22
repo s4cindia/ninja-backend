@@ -57,6 +57,8 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
     ensureFigureForImages: vi.fn().mockResolvedValue(new Set()),
   },
   CONTRAST_CODES: new Set(),
+  // Stand-in: a finding's identity is its code and element.
+  buildIssueFingerprint: (i: { code?: string; element?: string }) => `${i.code}|${i.element}`,
   NOT_APPLICABLE_STATUS: 'not-applicable',
   ALREADY_TAGGED_REASON: 'Not applicable: the image is already inside tagged content',
   isDeclinedExistingOverwrite: (reason: string | undefined) => reason?.includes('declining to overwrite automatically') ?? false,
@@ -405,5 +407,43 @@ describe('PdfAiAnalysisController.applySuggestion -- text-grounded alt text', ()
     expect(next).not.toHaveBeenCalled();
     expect(aiAnalysisService.ensureFigureForImages).not.toHaveBeenCalled();
     expect(pdfModifierService.setAltText).toHaveBeenCalledWith(expect.anything(), 'issue-1', 'Alpha leads to beta', { allowReplaceExisting: false });
+  });
+
+  /** A request whose job's current audit has these findings. */
+  const reqWithAudit = (issues: Array<{ id: string; code: string; element: string }>) => {
+    const req = makeReq() as any;
+    req.job = { id: 'job-1', output: { auditReport: { issues } } };
+    return req as Request;
+  };
+  const groundedRow = {
+    jobId: 'job-1', issueId: 'issue-1', suggestionType: 'alt-text-grounded-text-only', applyMode: 'apply-to-pdf',
+    status: 'approved', failedAttempts: 0, value: 'Alpha leads to beta',
+    issueFingerprint: 'MATTERHORN-13-001|figure_p4_mc2',
+  };
+
+  it('writes to the Figure the suggestion was made for when a re-audit has moved it to another issue id', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(groundedRow as any);
+    const req = reqWithAudit([
+      { id: 'issue-1', code: 'MATTERHORN-13-001', element: 'figure_p9_mc7' }, // a different Figure now holds this id
+      { id: 'issue-5', code: 'MATTERHORN-13-001', element: 'figure_p4_mc2' },
+    ]);
+
+    await pdfAiAnalysisController.applySuggestion(req, makeRes(), next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(pdfModifierService.setAltText).toHaveBeenCalledTimes(1);
+    expect(pdfModifierService.setAltText).toHaveBeenCalledWith(expect.anything(), 'figure_p4_mc2', 'Alpha leads to beta', { allowReplaceExisting: false });
+  });
+
+  it('writes nothing when the issue id now names a different Figure and the one it was made for is gone', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(groundedRow as any);
+    const req = reqWithAudit([{ id: 'issue-1', code: 'MATTERHORN-13-001', element: 'figure_p9_mc7' }]);
+
+    await pdfAiAnalysisController.applySuggestion(req, makeRes(), next);
+
+    expect((next as any).mock.calls[0][0].statusCode).toBe(409);
+    expect(pdfModifierService.setAltText).not.toHaveBeenCalled();
+    expect(pdfModifierService.savePDF).not.toHaveBeenCalled();
+    expect(aiAnalysisService.recordApplyFailure).not.toHaveBeenCalled();
   });
 });
