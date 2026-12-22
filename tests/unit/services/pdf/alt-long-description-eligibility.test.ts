@@ -204,6 +204,30 @@ describe('drafting a long description beyond diagrams and charts', () => {
 describe('a wanted long description that comes back missing', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it('still checks the language of the short alt it applies', async () => {
+    // Applied, though flagged for review because its long description is missing.
+    const flagged = { suggestionType: 'alt-text', value: 'A loop of four shapes.', applyMode: 'apply-to-pdf', requiresManualReview: true };
+    vi.spyOn(svc, 'isInTargetLanguage').mockResolvedValue(false);
+    const generate = vi.fn().mockResolvedValue(flagged);
+
+    const res = await svc.generateWithLanguageEnforcement('de', generate);
+
+    expect(generate).toHaveBeenCalledTimes(2); // redrafted once with the stronger instruction
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.altTextLanguageRejected).toBe(true);
+    expect(res.value).toBeUndefined();
+  });
+
+  it('leaves a review-only draft that is not applied unchecked, as before', async () => {
+    const reviewOnly = { suggestionType: 'alt-text', value: 'A loop of four shapes.', applyMode: 'guidance-only', requiresManualReview: true };
+    const detect = vi.spyOn(svc, 'isInTargetLanguage').mockResolvedValue(false);
+    const generate = vi.fn().mockResolvedValue(reviewOnly);
+
+    expect(await svc.generateWithLanguageEnforcement('de', generate)).toBe(reviewOnly);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(detect).not.toHaveBeenCalled();
+  });
+
   it('asks once more, saying it is required, and keeps the retry when it has one', async () => {
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'simple', usage: { promptTokens: 2, completionTokens: 1 } });
     const spy = mockDrafts(
@@ -220,6 +244,21 @@ describe('a wanted long description that comes back missing', () => {
     expect(res.requiresManualReview).toBeUndefined();
     // Both drafting calls counted, the classification once.
     expect(res.usage).toEqual({ promptTokens: 2 + 10 + 10, completionTokens: 1 + 5 + 5 });
+  });
+
+  it('a retry that fails keeps the first draft, applied, with the figure on the manual-review list', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'simple' });
+    const spy = mockDrafts({ altText: 'A loop of four shapes.' });
+    spy.mockRejectedValueOnce(new Error('request timed out'));
+
+    const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1');
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(res.value).toBe('A loop of four shapes.');
+    expect(res.applyMode).toBe('apply-to-pdf');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toBe(NO_LONG_DESCRIPTION_GUIDANCE);
+    expect(res.usage).toEqual(USAGE);
   });
 
   it('still none: applies the short alt and puts the figure on the manual-review list', async () => {

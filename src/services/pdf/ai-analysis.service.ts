@@ -6225,9 +6225,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // the missing long description is seen rather than silently dropped.
     const withLongDescription = async (result: AiSuggestionResult, withSubjectContext: boolean): Promise<AiSuggestionResult> => {
       if (!wantsLong || result.suggestionType !== 'alt-text' || result.extendedAlt) return result;
-      const retry = await attemptPlainAltText(withSubjectContext, true);
-      const retryUsage = 'blocked' in retry ? undefined : subtractUsage(retry.usage, classification?.usage);
-      if (!('blocked' in retry) && retry.suggestionType === 'alt-text' && retry.extendedAlt) {
+      // A retry that fails (timeout, unparseable reply) keeps the first
+      // draft, just as a blocked or incomplete retry does: it was a valid
+      // short alt, and is still applied.
+      let retry: Awaited<ReturnType<typeof attemptPlainAltText>> | null = null;
+      try {
+        retry = await attemptPlainAltText(withSubjectContext, true);
+      } catch (retryErr) {
+        logger.warn(
+          `[AiAnalysis] analyzeAltText long-description retry failed for issue ${issue.id}, keeping the first draft: ` +
+          `${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+        );
+      }
+      const retryUsage = !retry || 'blocked' in retry ? undefined : subtractUsage(retry.usage, classification?.usage);
+      if (retry && !('blocked' in retry) && retry.suggestionType === 'alt-text' && retry.extendedAlt) {
         return { ...retry, usage: addUsage(result.usage, retryUsage) };
       }
       return {
@@ -7192,21 +7203,27 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * No-ops entirely (returns the first attempt as-is) when `targetLanguage`
    * is unset (the overwhelming common English-document case -- no extra
    * detection call), when the first attempt drafted nothing to validate, or
-   * when it's `requiresManualReview` -- that's the separate, out-of-scope
-   * standalone Alt-Text Generator's own English-only draft (a human reviews
-   * and edits it in Acrobat Pro regardless, so rejecting it here would only
-   * hide an otherwise-useful starting point, not improve anything).
+   * when it's `requiresManualReview` and not applied automatically -- that's
+   * the separate, out-of-scope standalone Alt-Text Generator's own
+   * English-only draft (a human reviews and edits it in Acrobat Pro
+   * regardless, so rejecting it here would only hide an otherwise-useful
+   * starting point, not improve anything). A result flagged for review but
+   * still applied is checked like any other.
    */
   private async generateWithLanguageEnforcement(
     targetLanguage: string | undefined,
     generate: (forceStrong: boolean) => Promise<AiSuggestionResult | null>
   ): Promise<AiSuggestionResult | null> {
+    // A manual-review result is exempt only when it will not be applied
+    // automatically: one flagged for review but still applied (a short alt
+    // whose long description came back missing) is checked like any other.
+    const exempt = (r: AiSuggestionResult): boolean => r.requiresManualReview === true && r.applyMode !== 'apply-to-pdf';
     const first = await generate(false);
-    if (!targetLanguage || !first?.value || first.requiresManualReview) return first;
+    if (!targetLanguage || !first?.value || exempt(first)) return first;
     if (await this.isInTargetLanguage(first.value, targetLanguage)) return first;
 
     const retried = await generate(true);
-    if (!retried?.value || retried.requiresManualReview) return retried;
+    if (!retried?.value || exempt(retried)) return retried;
     if (await this.isInTargetLanguage(retried.value, targetLanguage)) return retried;
 
     return {
