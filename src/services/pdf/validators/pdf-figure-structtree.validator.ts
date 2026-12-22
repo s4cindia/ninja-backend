@@ -113,6 +113,14 @@ import { decodePageContent } from '../pdf-content-stream-io';
 import { locateMcidBoundingBoxes, type FormXObjectInfo } from '../mcid-bounding-box';
 import { logger } from '../../../lib/logger';
 import { documentRoleResolver, elementRole } from '../structure-role';
+import { figureElementId, firstFigureMcid } from '../figure-element-id';
+import {
+  EMPTY_FIGURE_ALT_CONTEXT,
+  LONG_DESCRIPTION_NEEDED_CODE,
+  LONG_DESCRIPTION_NEEDED_SUGGESTION,
+  longDescriptionStillNeeded,
+  type FigureAltContext,
+} from '../figure-image-classification-store';
 
 export interface FigureStructTreeValidationResult {
   issues: AuditIssue[];
@@ -133,12 +141,13 @@ interface PageInfo {
 class PdfFigureStructTreeValidator {
   private issueCounter = 0;
 
-  async validate(parsedPdf: ParsedPDF): Promise<FigureStructTreeValidationResult> {
+  async validate(parsedPdf: ParsedPDF, figureAltContext: FigureAltContext = EMPTY_FIGURE_ALT_CONTEXT): Promise<FigureStructTreeValidationResult> {
     this.issueCounter = 0;
     const doc = parsedPdf.pdfLibDoc;
     const issues: AuditIssue[] = [];
     let totalFigures = 0;
     let withAlternate = 0;
+    let missingAlternate = 0;
 
     const root = this.getStructTreeRoot(doc);
     if (!root) {
@@ -194,7 +203,24 @@ class PdfFigureStructTreeValidator {
         totalFigures++;
         if (this.hasAlternate(node)) {
           withAlternate++;
+          // A drawn Figure (the image path decides the rest) whose short alt
+          // went in without the long description it needs
+          // (figure-image-classification-store.ts).
+          if (!coveredFigures.has(node)) {
+            const content = this.resolveContentRef(node, ownPage, doc, pageInfoFor);
+            if (content.mcid !== undefined && content.pageInfo) {
+              const element = figureElementId(content.pageInfo.pageNumber, content.mcid);
+              const alt = node.get(PDFName.of('Alt'));
+              const altText = alt instanceof PDFString || alt instanceof PDFHexString ? alt.decodeText() : undefined;
+              if (longDescriptionStillNeeded(figureAltContext, [element], altText)) {
+                const issue = this.buildLongDescriptionNeededIssue(content.pageInfo.pageNumber, element, altText!);
+                issues.push(issue);
+                pendingBoxLookup.push({ issue, pageNumber: content.pageInfo.pageNumber, mcid: content.mcid });
+              }
+            }
+          }
         } else if (!coveredFigures.has(node)) {
+          missingAlternate++;
           const content = this.resolveContentRef(node, ownPage, doc, pageInfoFor);
           const issue = this.buildIssue(content.pageInfo, content.mcid, perPageIndex);
           issues.push(issue);
@@ -214,7 +240,7 @@ class PdfFigureStructTreeValidator {
 
     logger.info(
       `[PdfFigureStructTreeValidator] ${totalFigures} figure(s): ${withAlternate} with alternate, ` +
-      `${coveredFigures.size} covered by the image-extraction path, ${issues.length} missing (struct-tree-only)`,
+      `${coveredFigures.size} covered by the image-extraction path, ${missingAlternate} missing (struct-tree-only)`,
     );
 
     return {
@@ -223,7 +249,7 @@ class PdfFigureStructTreeValidator {
         totalFigures,
         figuresWithAlternate: withAlternate,
         figuresCoveredByImagePath: coveredFigures.size,
-        figuresMissingAlternate: issues.length,
+        figuresMissingAlternate: missingAlternate,
       },
     };
   }
@@ -348,6 +374,24 @@ class PdfFigureStructTreeValidator {
     return false;
   }
 
+  private buildLongDescriptionNeededIssue(pageNumber: number, element: string, altText: string): AuditIssue {
+    return {
+      id: `pdf-figure-structtree-${++this.issueCounter}`,
+      source: 'pdf-figure-structtree',
+      severity: 'minor',
+      code: LONG_DESCRIPTION_NEEDED_CODE,
+      // The element id keeps the message distinct per Figure (finding 5 above).
+      message: `Long description still needed for the Figure "${element}" on page ${pageNumber}`,
+      wcagCriteria: ['1.1.1'],
+      location: `Page ${pageNumber}`,
+      suggestion: LONG_DESCRIPTION_NEEDED_SUGGESTION,
+      category: 'alt-text',
+      element,
+      context: `Current alt text: "${altText}"`,
+      pageNumber,
+    };
+  }
+
   private buildIssue(
     pageInfo: PageInfo | undefined,
     mcid: number | undefined,
@@ -358,7 +402,7 @@ class PdfFigureStructTreeValidator {
     const positional = perPageIndex.get(pageNumber) ?? 0;
     perPageIndex.set(pageNumber, positional + 1);
 
-    const element = mcid !== undefined ? `figure_p${pageNumber}_mc${mcid}` : `figure_p${pageNumber}_${positional}`;
+    const element = mcid !== undefined ? figureElementId(pageNumber, mcid) : `figure_p${pageNumber}_${positional}`;
 
     return {
       id: `pdf-figure-structtree-${++this.issueCounter}`,
@@ -397,23 +441,9 @@ class PdfFigureStructTreeValidator {
     doc: ParsedPDF['pdfLibDoc'],
     pageInfoFor: (pgEntry: unknown) => PageInfo | undefined,
   ): { pageInfo: PageInfo | undefined; mcid: number | undefined } {
-    const k = elem.get(PDFName.of('K'));
-    const items = k instanceof PDFArray ? k.asArray() : k === undefined ? [] : [k];
-
-    for (const raw of items) {
-      const item = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
-      if (item instanceof PDFNumber) {
-        return { pageInfo: inheritedPage, mcid: item.asNumber() };
-      }
-      if (item instanceof PDFDict) {
-        const mcidEntry = item.get(PDFName.of('MCID'));
-        if (mcidEntry instanceof PDFNumber) {
-          const pageInfo = pageInfoFor(item.get(PDFName.of('Pg'))) ?? inheritedPage;
-          return { pageInfo, mcid: mcidEntry.asNumber() };
-        }
-      }
-    }
-    return { pageInfo: inheritedPage, mcid: undefined };
+    const first = firstFigureMcid(doc, elem);
+    if (!first) return { pageInfo: inheritedPage, mcid: undefined };
+    return { pageInfo: (first.pg !== undefined ? pageInfoFor(first.pg) : undefined) ?? inheritedPage, mcid: first.mcid };
   }
 
   private getStructTreeRoot(doc: ParsedPDF['pdfLibDoc']): PDFDict | undefined {

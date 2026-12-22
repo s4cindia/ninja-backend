@@ -2392,7 +2392,7 @@ class AutoRemediationLoopService {
       await prisma.aiAnalysis.updateMany({
         where: {
           jobId,
-          suggestionType: { in: ['alt-text', 'alt-text-glyph', 'alt-text-formula-transcript', 'alt-text-improvement'] },
+          suggestionType: { in: ['alt-text', 'alt-text-glyph', 'alt-text-formula-transcript', 'alt-text-grounded-text-only', 'alt-text-grounded-text-only-literal', 'alt-text-improvement'] },
           applyMode: 'apply-to-pdf',
           status: { in: ['pending', 'approved'] },
         },

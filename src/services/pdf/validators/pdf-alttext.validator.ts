@@ -18,7 +18,7 @@ import { logger } from '../../../lib/logger';
 import { pdfConfig } from '../../../config/pdf.config';
 import { DIAGRAM_OR_CHART_TYPES } from '../image-type-classifier';
 import { ALT_TEXT_MIN_LENGTH, SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, maxAltLength } from '../alt-text-length-rules';
-import { EMPTY_FIGURE_ALT_CONTEXT, type FigureAltContext } from '../figure-image-classification-store';
+import { EMPTY_FIGURE_ALT_CONTEXT, LONG_DESCRIPTION_NEEDED_CODE, LONG_DESCRIPTION_NEEDED_SUGGESTION, longDescriptionStillNeeded, type FigureAltContext } from '../figure-image-classification-store';
 
 // Gemini-side schema (forces valid JSON matching this shape — no markdown
 // fences, no preamble, no truncated-before-closing-brace responses) plus a
@@ -561,6 +561,33 @@ class PDFAltTextValidator {
       return issues;
     }
 
+    // A short alt was applied without the long description this figure
+    // needs (figure-image-classification-store.ts): kept open for review
+    // until /Alt holds one of the job's stored long descriptions.
+    if (longDescriptionStillNeeded(figureAltContext, [image.id, image.figureElementId], image.altText)) {
+      issues.push(this.createIssue({
+        source: 'pdf-alttext',
+        severity: 'minor',
+        code: LONG_DESCRIPTION_NEEDED_CODE,
+        message: `Long description still needed for the Figure on page ${image.pageNumber}${sharedNote}`,
+        wcagCriteria: ['1.1.1'],
+        location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
+        suggestion: LONG_DESCRIPTION_NEEDED_SUGGESTION,
+        category: 'alt-text',
+        element: image.id,
+        context: `Current alt text: "${image.altText}"${sharedNote}`,
+        pageNumber: image.pageNumber,
+        boundingBox: {
+          x: image.position.x,
+          y: image.position.y,
+          width: image.position.width,
+          height: image.position.height,
+          pageWidth: pageSize.width,
+          pageHeight: pageSize.height,
+        },
+      }));
+    }
+
     // Assess alt text quality. useAI gated on !isShared -- see this
     // method's own isShared doc comment above. Also gated on
     // !writeTargetUnresolved -- an AI-drafted replacement would only be
@@ -1008,7 +1035,11 @@ Respond with ONLY the alt text, no additional explanation.`;
    * descriptions; otherwise the short-alt limit.
    */
   private maxAltLengthFor(image: ImageInfo, altText: string, context: FigureAltContext): number {
-    const storedType = context.typeByImageId.get(image.id);
+    // Stored under the image's id when it was drafted as this image, or
+    // under its Figure's id when the Figure was drafted (figureElementId).
+    const storedType =
+      context.typeByImageId.get(image.id) ??
+      (image.figureElementId ? context.typeByImageId.get(image.figureElementId) : undefined);
     return maxAltLength({
       complexFigure: !!image.multiPanelGroup || (!!storedType && DIAGRAM_OR_CHART_TYPES.has(storedType)),
       isLongDescription: context.longDescriptions.has(altText.trim()),
