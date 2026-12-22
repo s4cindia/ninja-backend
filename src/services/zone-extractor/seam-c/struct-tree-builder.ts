@@ -588,17 +588,20 @@ function looksLikeColumnLines(part: OrderableZone, text: readonly TextBox[]): bo
 }
 
 /**
- * Figure zones whose text lies on both sides of one of the page's column
- * gutters (findColumnGutters) and which hold text and no image (on a trial
- * tagging) or drawing (holdsDrawing, from the page's painted paths), either body prose (isBodyProse, the test the build applies after tagging)
- * or a block of TEXT_BLOCK_MIN_CHARS or more in any size: found on a trial
- * tagging of the page. Each part the split would make must hold column lines
- * (looksLikeColumnLines), so a diagram's labels on both sides of a gutter
- * found elsewhere on the page stay together. Both end up P anyway (here, or in the text-only
- * figure pass after the build); made paragraph zones before
- * splitZonesAtTextGutters, each column's text is read in its own column
- * instead of across the gutter line by line. Figure zones that do not cross
- * a gutter are left to the usual path.
+ * Figure zones to make paragraph zones before splitZonesAtTextGutters, so
+ * each column's text is read in its own column instead of across the gutter
+ * line by line. A zone qualifies when:
+ * - its text lies on both sides of one of the page's column gutters
+ *   (findColumnGutters), and each part the split would make holds column
+ *   lines (looksLikeColumnLines), so a diagram's scattered labels stay
+ *   together;
+ * - it holds no drawing (holdsDrawing, from the page's painted paths) and,
+ *   on a trial tagging of the page, no image;
+ * - its text is body prose (isBodyProse, the test the build applies after
+ *   tagging) or a block of TEXT_BLOCK_MIN_CHARS or more in any size. Such a
+ *   zone ends up P anyway, here or in the text-only figure pass after the
+ *   build.
+ * Figure zones that do not cross a gutter are left to the usual path.
  */
 export function proseFiguresAcrossGutters(doc: PDFDocument, zones: readonly OrderableZone[], pageText: PageTextBoxes | undefined, bodySize: number): Set<OrderableZone> {
   const out = new Set<OrderableZone>();

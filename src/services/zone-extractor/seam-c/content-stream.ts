@@ -524,7 +524,7 @@ export function paintedPathBoxes(content: string): PaintedPathBox[] {
       case 'm': case 'l': at(n(2), n(1)); break;
       case 'c': at(n(6), n(5)); at(n(4), n(3)); at(n(2), n(1)); break;
       case 'v': case 'y': at(n(4), n(3)); at(n(2), n(1)); break;
-      case 're': { const [x, y, w, h] = [n(4), n(3), n(2), n(1)]; at(x, y); at(x + w, y + h); break; }
+      case 're': { const [x, y, w, h] = [n(4), n(3), n(2), n(1)]; at(x, y); at(x + w, y); at(x, y + h); at(x + w, y + h); break; }   // all four corners: a rotated CTM
       case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
         if (box) out.push(box);
         box = null;

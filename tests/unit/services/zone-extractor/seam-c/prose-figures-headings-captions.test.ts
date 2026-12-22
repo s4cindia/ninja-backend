@@ -10,6 +10,7 @@ import { buildStructTreeFromZones, captionsAcrossHeadings, captionCheckElements 
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
 import { decodePageContent } from '../../../../../src/services/pdf/pdf-content-stream-io';
+import { paintedPathBoxes } from '../../../../../src/services/zone-extractor/seam-c/content-stream';
 
 type Z = OrderableZone & { id: string };
 const zone = (id: string, x: number, y: number, w: number, h: number, zoneType: CanonicalZoneType = 'paragraph'): Z =>
@@ -89,6 +90,13 @@ describe('a figure box over prose that crosses a column gutter', () => {
     expect(result.zonesSplitAtGutters).toBe(0);
     // The six rows stay Figures; the body text under them is the one P.
     expect((await elementTexts(loaded)).map((e) => e.tag)).toEqual([...Array(6).fill('Figure'), 'P']);
+  });
+
+  it('bounds a rectangle drawn under a rotated CTM by all four corners (a diamond is not a thin rule)', () => {
+    const c = Math.SQRT1_2;
+    const [box] = paintedPathBoxes(`q ${c} ${c} ${-c} ${c} 300 300 cm 0 0 20 20 re S Q`);
+    expect(box.x1 - box.x0).toBeCloseTo(20 * Math.SQRT2, 3);
+    expect(box.y1 - box.y0).toBeCloseTo(20 * Math.SQRT2, 3);
   });
 
   it('still splits a list whose rows have rules: a vertical rule in the gutter and a rule under each column are layout', async () => {
