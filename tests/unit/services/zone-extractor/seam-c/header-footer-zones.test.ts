@@ -68,6 +68,24 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
     for (const p of [1, 2, 3]) expect(tagOf(doc, p, 'Shared Running Head')).toBe('Artifact');
   });
 
+  it('keeps a hex-string copy of a running head set as literal strings on other pages an Artifact', async () => {
+    const head = 'Shared Running Head';
+    const hex = [...head].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+    const src = await PDFDocument.create();
+    const font = src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica' }));
+    for (const shown of [`(${head})`, `(${head})`, `(${head})`, `<${hex}>`]) {
+      const page = src.addPage([400, 600]);
+      page.node.setFontDictionary(PDFName.of('F1'), font);
+      page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream(`BT /F1 10 Tf 50 570 Td ${shown} Tj ET BT /F1 10 Tf 50 300 Td (Body text) Tj ET`)));
+    }
+    const doc = await PDFDocument.load(await src.save());
+    const zones: OrderableZone[] = [1, 2, 3, 4].flatMap((p) => [
+      { pageNumber: p, zoneType: 'header' as const, bbox: { x: 49, y: 19, w: 120, h: 14 } },
+      { pageNumber: p, zoneType: 'paragraph' as const, bbox: { x: 49, y: 289, w: 120, h: 14 } },
+    ]);
+    expect([...headerFooterZoneVerdicts(doc, zones).values()].map((v) => v.outcome)).toEqual(['artifact', 'artifact', 'artifact', 'artifact']);
+  });
+
   it('keeps a running head whose words change but whose folio runs with the page index as an Artifact', async () => {
     const titles = ['Alpha Part', 'Beta Part', 'Gamma Part'];
     const { doc, zones } = await book(titles.map((t, i) => [{ zoneType: 'header' as const, lines: [{ text: `${t}  ${i + 11}`, x: 50, y: 570 }] }, body]));

@@ -536,7 +536,9 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
           zone: { pageNumber, zoneType: z.zoneType, bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + 0.3 * line.size, line.y - 0.3 * line.size) },
         };
         lines.push(entry);
-        if (kind === 'text') {
+        // Running heads PR 2's band lines already found count as evidence too (a hex-string copy of the
+        // same head is invisible to them); only lines still classed as text are relabelled below.
+        if (kind === 'text' || kind === 'running-head') {
           const text = normalizeRunningText(line.bytes);
           if ((text.match(/[a-z]/g)?.length ?? 0) >= RUNNING_HEAD_MIN_LETTERS) repeated.push({ line: entry, key: `${z.zoneType}:${text}` });
         }
@@ -562,7 +564,7 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
     const s = repeatPages.get(r.key); if (s) s.add(r.line.zone.pageNumber); else repeatPages.set(r.key, new Set([r.line.zone.pageNumber]));
   }
   for (const r of repeated) {
-    if ((repeatPages.get(r.key)?.size ?? 0) - 1 >= RUNNING_HEAD_OTHER_PAGES) r.line.kind = 'running-head';
+    if (r.line.kind === 'text' && (repeatPages.get(r.key)?.size ?? 0) - 1 >= RUNNING_HEAD_OTHER_PAGES) r.line.kind = 'running-head';
   }
   const folioPages = new Map<string, Set<number>>();
   for (const c of folioCandidates) {
