@@ -1123,13 +1123,20 @@ export class PdfAiAnalysisController {
    * POST /pdf/:jobId/ai-analysis/:issueId/review
    *
    * "Mark reviewed" (design approved 2026-12-22): records a human review
-   * decision for a guidance-only or requiresManualReview issue, independent
-   * of whether it has an AI-generated suggestion to apply -- e.g. an
-   * operator who resolved it manually in Acrobat Pro, or who reviewed it and
-   * is accepting it as-is. Same canReviewIssue guard as the GET list
-   * response's own per-row `canReview` field. An issue with no AiAnalysis
-   * row at all (outside AI dispatch coverage -- AI_DISPATCH_UNCOVERED_CODES)
-   * gets one created here purely to carry the review decision.
+   * decision for a guidance-only issue -- one Ninja has no automatic fix
+   * for at all -- independent of whether it has an AI-generated suggestion
+   * to apply, e.g. an operator who resolved it manually in Acrobat Pro, or
+   * who reviewed it and is accepting it as-is. Same canReviewIssue guard as
+   * the GET list response's own per-row `canReview` field. An issue with no
+   * AiAnalysis row at all (outside AI dispatch coverage --
+   * AI_DISPATCH_UNCOVERED_CODES) gets one created here purely to carry the
+   * review decision.
+   *
+   * Deliberately excludes apply-to-pdf rows even when requiresManualReview
+   * is set (canReviewIssue's own doc comment has the full reasoning): those
+   * already have a purpose-built completion path -- keepShortAlt,
+   * applySuggestion's manualReviewCompleted flag, or a reject -- this must
+   * never become a second, ungated way to close them out.
    */
   async markReviewed(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
@@ -1174,7 +1181,7 @@ export class PdfAiAnalysisController {
       if (!canReviewIssue(existing, originalIssue.code)) {
         throw AppError.badRequest(
           existing
-            ? 'This suggestion is not guidance-only or flagged for manual review, so it cannot be marked reviewed'
+            ? 'This suggestion is not guidance-only, so it cannot be marked reviewed'
             : 'This issue has not been analyzed yet and is not one Ninja always leaves for manual review'
         );
       }

@@ -442,8 +442,17 @@ describe('isIssueCodeOutsideAiCoverage / canReviewIssue', () => {
     expect(canReviewIssue({ applyMode: 'guidance-only', requiresManualReview: false }, 'ALT-TEXT-MISSING')).toBe(true);
   });
 
-  it('canReviewIssue allows a materialized row flagged requiresManualReview even if apply-to-pdf', () => {
-    expect(canReviewIssue({ applyMode: 'apply-to-pdf', requiresManualReview: true }, 'ALT-TEXT-MISSING')).toBe(true);
+  // Frontend-reported bug on PR #1109 before merge (2026-12-22): this used
+  // to return true, which let Mark Reviewed record reviewedAt/
+  // reviewDecision:'resolved' on a Figure whose apply-to-pdf fix never
+  // actually ran -- a short-alt/long-description complex-image baseline
+  // row flagged requiresManualReview already has its own purpose-built
+  // completion path (keepShortAlt / applySuggestion's manualReviewCompleted
+  // flag / reject), all gated on real alt text existing first; Mark
+  // Reviewed had no such gate. canReviewIssue's own doc comment has the
+  // full reasoning.
+  it('canReviewIssue disallows a materialized row flagged requiresManualReview when it is apply-to-pdf', () => {
+    expect(canReviewIssue({ applyMode: 'apply-to-pdf', requiresManualReview: true }, 'ALT-TEXT-MISSING')).toBe(false);
   });
 
   it('canReviewIssue disallows a materialized row that is neither guidance-only nor requiresManualReview', () => {

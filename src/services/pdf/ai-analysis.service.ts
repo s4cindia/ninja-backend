@@ -1466,16 +1466,33 @@ export function isIssueCodeOutsideAiCoverage(code: string): boolean {
  * "Mark reviewed"'s controller guard, shared between the POST/DELETE
  * endpoints and the GET list response's own per-row `canReview` field so
  * neither reimplements the rule. A materialized AiAnalysis row is allowed
- * when it's guidance-only or already flagged for manual review; an issue
- * with no row at all (never analyzed, or permanently outside AI dispatch --
- * see AI_DISPATCH_UNCOVERED_CODES above) falls back to the code-level
- * classification, since there's no row to check applyMode against.
+ * only when it's guidance-only -- Mark Reviewed exists for issues Ninja has
+ * no automatic fix for at all. An issue with no row at all (never analyzed,
+ * or permanently outside AI dispatch -- see AI_DISPATCH_UNCOVERED_CODES
+ * above) falls back to the code-level classification, since there's no row
+ * to check applyMode against.
+ *
+ * Deliberately does NOT also admit requiresManualReview===true rows
+ * (dropped 2026-12-22, frontend-reported bug on PR #1109 before merge): an
+ * apply-to-pdf row flagged requiresManualReview (the short-alt/long-
+ * description complex-image baseline review flow) already has its own
+ * purpose-built completion path -- keepShortAlt, applySuggestion's own
+ * manualReviewCompleted flag, or a reject -- all three gated on the real
+ * alt text actually existing (or a deliberate "no good description exists"
+ * decision) before manualReviewCompletedAt is set. Mark Reviewed has no
+ * such gate: it would let an operator record reviewedAt/reviewDecision:
+ * 'resolved' on a Figure whose automatic fix never actually ran (still
+ * 'pending'/'approved', no alt text written at all), with nothing to stop
+ * it. Letting canReview admit these rows made that bypass reachable from
+ * the UI; excluding every apply-to-pdf row (not just the ones currently
+ * flagged requiresManualReview) closes it without touching the real
+ * review flow's own three completion paths.
  */
 export function canReviewIssue(
   row: { applyMode: string; requiresManualReview: boolean } | null,
   issueCode: string
 ): boolean {
-  if (row) return row.applyMode === 'guidance-only' || row.requiresManualReview === true;
+  if (row) return row.applyMode === 'guidance-only';
   return isIssueCodeOutsideAiCoverage(issueCode);
 }
 

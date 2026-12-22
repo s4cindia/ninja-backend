@@ -1,10 +1,13 @@
 /**
  * PdfAiAnalysisController.markReviewed / unmarkReviewed ("Mark reviewed",
  * design approved 2026-12-22): records a human review decision for a
- * guidance-only or requiresManualReview issue, independent of whether it
- * has an AI-generated suggestion -- including issues with no AiAnalysis
- * row at all (outside AI dispatch coverage), which get one created purely
- * to carry the decision.
+ * guidance-only issue -- one Ninja has no automatic fix for at all --
+ * independent of whether it has an AI-generated suggestion, including
+ * issues with no AiAnalysis row at all (outside AI dispatch coverage),
+ * which get one created purely to carry the decision. Deliberately
+ * excludes apply-to-pdf rows even when requiresManualReview is set (see
+ * canReviewIssue's own doc comment): those already have a purpose-built
+ * completion path of their own.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -90,21 +93,27 @@ describe('PdfAiAnalysisController.markReviewed', () => {
     });
   });
 
-  it('marks an existing requiresManualReview row reviewed even if apply-to-pdf', async () => {
+  // Frontend-reported bug on PR #1109 before merge (2026-12-22): this row
+  // used to be accepted, which let Mark Reviewed record reviewedAt/
+  // reviewDecision:'resolved' on a Figure whose apply-to-pdf fix never
+  // actually ran. requiresManualReview rows already have their own
+  // purpose-built completion path (keepShortAlt / applySuggestion's
+  // manualReviewCompleted flag / reject) -- see canReviewIssue's own doc
+  // comment for the full reasoning.
+  it('rejects with 400 for a requiresManualReview row that is apply-to-pdf -- it has its own completion path, not this one', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
       id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: true,
       issueFingerprint: defaultIssueFingerprint,
     } as any);
-    vi.mocked(prisma.aiAnalysis.updateMany).mockResolvedValue({ count: 1 } as any);
     const res = makeRes();
 
     await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
 
-    expect(next).not.toHaveBeenCalled();
-    expect(prisma.aiAnalysis.updateMany).toHaveBeenCalled();
+    expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
   });
 
-  it('rejects with 400 when the existing row is neither guidance-only nor requiresManualReview', async () => {
+  it('rejects with 400 when the existing row is not guidance-only (plain apply-to-pdf, no manual review flag either)', async () => {
     vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
       id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'apply-to-pdf', requiresManualReview: false,
       issueFingerprint: defaultIssueFingerprint,
