@@ -2159,6 +2159,102 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
         },
       });
     });
+
+    // Q2 Auto Mode stall follow-up (2026-12-22): a suggestionType genuinely
+    // missing from STRUCTURE_WRITER_TYPES used to just bump the round's
+    // local `failed` counter here and return -- never calling
+    // recordApplyFailure -- so the row stayed 'approved' and got
+    // re-approved every single round forever (a pure code gap: no retry
+    // ever fixes it). Confirmed live on the Q2 diagnostic rerun: 19 rows
+    // failed identically every round from round 1 through round 7.
+    it('ages out a suggestionType missing from STRUCTURE_WRITER_TYPES via the retry cap, instead of staying approved forever', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'gap-1', suggestionType: 'totally-made-up-writer-type', value: null, failedAttempts: 1 },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+      expect(result.failed).toBe(1);
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'gap-1' } },
+        data: {
+          failedAttempts: 2,
+          lastErrorReason: 'No value and not a structure-writer type',
+          status: 'failed',
+          updatedAt: expect.any(Date),
+        },
+      });
+    });
+
+    // Same follow-up: an independent backstop for the 2 placedpdf-retag-fix
+    // + 1 color-contrast-fix rows the Q2 rerun also found stuck 'approved'
+    // forever, where failedAttempts itself was NOT reaching the cap (root
+    // cause still open -- see the PR's own follow-up note). A suggestion
+    // that fails with the IDENTICAL error text two rounds running has
+    // already proven itself unfixable regardless of what failedAttempts
+    // currently reads, so this goes terminal on reason match alone.
+    it('goes terminal on a repeated identical failure reason even when failedAttempts has not reached the cap', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        {
+          issueId: 'issue-1',
+          suggestionType: 'alt-text',
+          value: 'A red apple',
+          failedAttempts: 0,
+          lastErrorReason: 'The PDF structure tree has no Figure elements',
+        },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({
+        success: false,
+        error: 'The PDF structure tree has no Figure elements',
+      } as any);
+
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+        data: {
+          failedAttempts: 1,
+          lastErrorReason: 'The PDF structure tree has no Figure elements',
+          status: 'failed',
+          updatedAt: expect.any(Date),
+        },
+      });
+    });
+
+    it('does NOT go terminal early when this round\'s failure reason differs from the stored lastErrorReason', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        {
+          issueId: 'issue-1',
+          suggestionType: 'alt-text',
+          value: 'A red apple',
+          failedAttempts: 0,
+          lastErrorReason: 'Some earlier, unrelated failure',
+        },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({
+        success: false,
+        error: 'The PDF structure tree has no Figure elements',
+      } as any);
+
+      await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'issue-1' } },
+        data: {
+          failedAttempts: 1,
+          lastErrorReason: 'The PDF structure tree has no Figure elements',
+          updatedAt: expect.any(Date),
+        },
+      });
+    });
   });
 
   // QC brief Theme B (internal 2026-11-23 QC brief): a
