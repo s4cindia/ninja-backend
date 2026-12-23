@@ -3907,7 +3907,7 @@ class AiAnalysisService {
       // this per-issue dispatch loop.
       const contrastIssuesForBatch = issues.filter(i => CONTRAST_CODES.has(i.code));
       const contrastMatchByIssueId = parsed.parsedPdf
-        ? resolveColorContrastTargets(parsed.parsedPdf.pdfLibDoc, contrastIssuesForBatch)
+        ? await resolveColorContrastTargets(parsed.parsedPdf.pdfLibDoc, contrastIssuesForBatch)
         : new Map<string, TextRunMatch | null>();
 
       // Suggestion cache — see buildSuggestionCacheKey for the keying rules.
@@ -4251,6 +4251,21 @@ class AiAnalysisService {
             }`
           );
           skipped++;
+        } finally {
+          // Real incident, 2026-12-24 (Q1 rerun, 805 pages, round 1
+          // ai_analysis): same class of bug as timingBySuggestionTypeMs's
+          // own 2026-11-28 incident (that one hit cycle1_apply_fixes) --
+          // this pLimit-gated loop's "concurrency" only bounds how many
+          // async chains are in flight; the actual CPU-bound work inside
+          // dispatchIssue (decodePageContent, canvas rendering, etc.) still
+          // runs on this one JS thread, chained back-to-back by Promise
+          // microtasks with no yield point anywhere in this loop. A long
+          // enough run of that starves the worker's own raw health-check
+          // listener (same event loop, same process) for longer than ECS's
+          // retry budget, and the task gets replaced -- exit code 0, not
+          // OOM. finally (not the end of try) so every issue yields exactly
+          // once regardless of the early return above or a thrown error.
+          await new Promise<void>(resolve => setImmediate(resolve));
         }
       })));
 
@@ -9856,7 +9871,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // suggestion step already confirmed was eligible.
     const colorContrastIssues = auditIssues.filter(i => CONTRAST_CODES.has(i.code));
     let preResolvedContrastMatches =
-      colorContrastIssues.length > 0 ? resolveColorContrastTargets(doc, colorContrastIssues) : undefined;
+      colorContrastIssues.length > 0 ? await resolveColorContrastTargets(doc, colorContrastIssues) : undefined;
     // Byte offsets in preResolvedContrastMatches are only valid against the
     // CURRENT page content -- CodeRabbit finding on PR #563, confirmed real:
     // a successful fix rewrites the page's content stream (spliceColorFix
@@ -10581,7 +10596,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
             : { success: false, error: `Not applicable: ${FONT_TOUNICODE_EXTEND_NO_OP_MARKER} (composite font, unmappable symbol/math encoding, unparseable CMap, or no safe insertion point)` };
         } else if (suggestionType === 'color-contrast-fix') {
           if (originalIssue.pageNumber !== undefined && pagesRewrittenSincePreResolve.has(originalIssue.pageNumber)) {
-            preResolvedContrastMatches = resolveColorContrastTargets(doc, colorContrastIssues);
+            preResolvedContrastMatches = await resolveColorContrastTargets(doc, colorContrastIssues);
           }
           let backplateExclusionRects: Array<{ x: number; y: number; width: number; height: number }> | undefined;
           if (originalIssue.pageNumber !== undefined) {
@@ -10916,6 +10931,14 @@ markdown code fences. Your response must start with "{" and contain nothing else
                     recordErr
                   );
                 }
+              } finally {
+                // Backport of the sequential pass's own 2026-11-28 yield fix
+                // (see timedApply's call site above) -- this concurrent,
+                // page-local branch never got it, so a document with many
+                // color-contrast-fix suggestions spread across many pages
+                // could still block the event loop for its own long,
+                // unbroken stretch, same failure mode, just here instead.
+                await new Promise<void>(resolve => setImmediate(resolve));
               }
             }
           })

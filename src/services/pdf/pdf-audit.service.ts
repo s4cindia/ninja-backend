@@ -990,7 +990,7 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             logger.info(`[PdfAudit] Running PdfContrastValidator...`);
             const contrastValidator = new PdfContrastValidator();
             const contrastIssues = await contrastValidator.validate(parsed, onContrastPageProgress);
-            const reconciledContrastIssues = this.reconcileContrastFalsePositives(
+            const reconciledContrastIssues = await this.reconcileContrastFalsePositives(
               contrastIssues,
               parsedPdf.pdfLibDoc
             );
@@ -1387,13 +1387,13 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
    * real T2.pdf cluster) avoids compounding it, rather than
    * trying to solve a separate, pre-existing limitation here.
    */
-  private reconcileContrastFalsePositives(
+  private async reconcileContrastFalsePositives(
     contrastIssues: AuditIssue[],
     pdfLibDoc: PDFDocument | undefined
-  ): AuditIssue[] {
+  ): Promise<AuditIssue[]> {
     if (!pdfLibDoc || contrastIssues.length === 0) return contrastIssues;
 
-    const matches = resolveColorContrastTargets(pdfLibDoc, contrastIssues);
+    const matches = await resolveColorContrastTargets(pdfLibDoc, contrastIssues);
     const contentByPage = new Map<number, string | null>();
     const getContent = (pageNumber: number): string | null => {
       if (!contentByPage.has(pageNumber)) {

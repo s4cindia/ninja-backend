@@ -38,7 +38,7 @@ describe('PdfAuditService.reconcileContrastFalsePositives', () => {
     const doc = await buildDoc('BT\n1 0 0 1 50 150 Tm\n1 1 1 rg\n(Whole) Tj\nET');
     const issue = contrastIssue('c1', 50);
 
-    const result = svc.reconcileContrastFalsePositives([issue], doc);
+    const result = await svc.reconcileContrastFalsePositives([issue], doc);
     expect(result).toEqual([]);
   });
 
@@ -51,7 +51,7 @@ describe('PdfAuditService.reconcileContrastFalsePositives', () => {
       contrastData: { foreground: '#707176', background: '#707176', ratio: 1, requiredRatio: 4.5, isLargeText: false, measuredBy: 'page-colours' },
     });
 
-    const result = svc.reconcileContrastFalsePositives([issue], doc);
+    const result = await svc.reconcileContrastFalsePositives([issue], doc);
     expect(result).toHaveLength(1);
   });
 
@@ -59,7 +59,7 @@ describe('PdfAuditService.reconcileContrastFalsePositives', () => {
     const doc = await buildDoc('BT\n1 0 0 1 50 150 Tm\n0.4 0.4 0.42 rg\n(Whole) Tj\nET');
     const issue = contrastIssue('c1', 50);
 
-    const result = svc.reconcileContrastFalsePositives([issue], doc);
+    const result = await svc.reconcileContrastFalsePositives([issue], doc);
     expect(result).toHaveLength(1);
     expect(result[0].id).toBe('c1');
   });
@@ -83,7 +83,7 @@ ET
       contrastData: { foreground: '#262626', background: '#707176', ratio: 3.12, requiredRatio: 4.5, isLargeText: false },
     });
 
-    const result = svc.reconcileContrastFalsePositives([issue], doc);
+    const result = await svc.reconcileContrastFalsePositives([issue], doc);
     expect(result).toHaveLength(1);
     expect(result[0].id).toBe('c1');
   });
@@ -94,13 +94,13 @@ ET
     const doc = await buildDoc('BT\n1 0 0 1 50 150 Tm\n1 1 1 rg\n0 0 0 rg\n(Whole) Tj\nET');
     const issue = contrastIssue('c1', 50);
 
-    const result = svc.reconcileContrastFalsePositives([issue], doc);
+    const result = await svc.reconcileContrastFalsePositives([issue], doc);
     expect(result).toHaveLength(1);
   });
 
   it('passes issues through unchanged when no pdf-lib document is available', async () => {
     const issue = contrastIssue('c1', 50);
-    const result = svc.reconcileContrastFalsePositives([issue], undefined);
+    const result = await svc.reconcileContrastFalsePositives([issue], undefined);
     expect(result).toEqual([issue]);
   });
 
@@ -118,7 +118,7 @@ ET
       boundingBox: { x: 50, y: 700 - 150, width: 200, height: 14, pageWidth: 500, pageHeight: 700 },
     });
 
-    const result = svc.reconcileContrastFalsePositives([issue], doc);
+    const result = await svc.reconcileContrastFalsePositives([issue], doc);
     expect(result).toHaveLength(1);
     expect(result[0].id).toBe('c1');
   });
@@ -128,7 +128,7 @@ ET
     const noContrastData = contrastIssue('c1', 50, { contrastData: undefined });
     const noPage = contrastIssue('c2', 50, { pageNumber: undefined });
 
-    const result = svc.reconcileContrastFalsePositives([noContrastData, noPage], doc);
+    const result = await svc.reconcileContrastFalsePositives([noContrastData, noPage], doc);
     expect(result).toEqual([noContrastData, noPage]);
   });
 });

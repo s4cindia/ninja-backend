@@ -214,7 +214,7 @@ describe('analyzeColorContrast — apply-to-pdf eligibility (Phase B3)', () => {
   it('emits a color-contrast-fix suggestion when the text run is confidently located', async () => {
     const doc = await buildDoc(100, 450, 14);
     const issue = contrastIssue();
-    const matches = resolveColorContrastTargets(doc, [issue]);
+    const matches = await resolveColorContrastTargets(doc, [issue]);
 
     const res = svc.analyzeColorContrast(issue, matches, 'apply-to-pdf');
 
@@ -232,7 +232,7 @@ describe('analyzeColorContrast — apply-to-pdf eligibility (Phase B3)', () => {
     const issue = contrastIssue({
       boundingBox: { x: 300, y: 600 - 50, width: 100, height: 14, pageWidth: 400, pageHeight: 600 },
     });
-    const matches = resolveColorContrastTargets(doc, [issue]);
+    const matches = await resolveColorContrastTargets(doc, [issue]);
 
     const res = svc.analyzeColorContrast(issue, matches, 'apply-to-pdf');
     expect(res.suggestionType).toBe('color-contrast');
@@ -242,7 +242,7 @@ describe('analyzeColorContrast — apply-to-pdf eligibility (Phase B3)', () => {
   it('falls back to guidance-only on a rotated page', async () => {
     const doc = await buildDoc(100, 450, 14, 90);
     const issue = contrastIssue();
-    const matches = resolveColorContrastTargets(doc, [issue]);
+    const matches = await resolveColorContrastTargets(doc, [issue]);
 
     const res = svc.analyzeColorContrast(issue, matches, 'apply-to-pdf');
     expect(res.suggestionType).toBe('color-contrast');
@@ -252,7 +252,7 @@ describe('analyzeColorContrast — apply-to-pdf eligibility (Phase B3)', () => {
   it('stays guidance-only when mode is guidance-only, even if the text would be locatable', async () => {
     const doc = await buildDoc(100, 450, 14);
     const issue = contrastIssue();
-    const matches = resolveColorContrastTargets(doc, [issue]);
+    const matches = await resolveColorContrastTargets(doc, [issue]);
 
     const res = svc.analyzeColorContrast(issue, matches, 'guidance-only');
     expect(res.suggestionType).toBe('color-contrast');
