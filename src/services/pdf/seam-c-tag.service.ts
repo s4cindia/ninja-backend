@@ -100,7 +100,9 @@ export class SeamCTagService {
    * `options.cacheKeyBuffer`: the bytes the zone-detection cache is keyed by, when they differ from the
    * bytes being tagged. The strip-and-retag passes the original file here: stripping removes only
    * marked-content operators, so every page renders (and detects) exactly as before, and the
-   * original's cached detection is reused instead of a fresh one for the stripped copy.
+   * original's cached detection is reused instead of a fresh one for the stripped copy. Only pass bytes
+   * that render exactly like `pdfBuffer`: cached zones are page boxes, so a different rendering would
+   * silently misplace every tag.
    */
   async tagPdf(pdfBuffer: Buffer, jobId: string, tenantId?: string, deps: SeamCDeps = defaultDeps, options: { cacheKeyBuffer?: Buffer } = {}): Promise<SeamCTagResult> {
     const cacheKeyBuffer = options.cacheKeyBuffer ?? pdfBuffer;

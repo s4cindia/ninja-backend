@@ -310,6 +310,40 @@ describe('processPdfAccessibility — auto-tag / strip-and-retag wiring', () => 
     );
   });
 
+  it('still gives Adobe the original when the strip cannot proceed and Adobe is enabled', async () => {
+    const originalBuffer = await buildGenuinelyTaggedDoc(); // heading shell, nothing to strip
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
+    vi.mocked(adobeAutoTagService.tagPdf).mockResolvedValueOnce({
+      taggedPdfBuffer: Buffer.from('adobe-pdf'), reportBuffer: null, wordBuffer: null, elementCounts: {}, parsedFlags: [],
+    } as any);
+    (aiConfig as any).adobe.enabled = true;
+    try {
+      const result = await processAccessibilityJob(makeJob());
+      expect(seamCTagService.tagPdf).not.toHaveBeenCalled();
+      expect(vi.mocked(adobeAutoTagService.tagPdf).mock.calls[0][0]).toBe(originalBuffer);
+      expect(result.data?.autoTagStatus).toBe('complete');
+      expect(result.data?.taggerSource).toBe('adobe');
+    } finally {
+      (aiConfig as any).adobe.enabled = false;
+    }
+  });
+
+  it('still strips and retags a shell Seam C refuses when the pre-check did not see it as tagged, keyed by the original bytes', async () => {
+    const originalBuffer = await buildEmptyShellTaggedDoc({ withMarkedContent: true });
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: false } } } as any);
+    vi.mocked(seamCTagService.tagPdf)
+      .mockRejectedValueOnce(new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot'))
+      .mockResolvedValueOnce({ taggedPdfBuffer: Buffer.from('retagged-pdf'), reportBuffer: null, wordBuffer: null, elementCounts: { P: 1 }, parsedFlags: {} } as any);
+
+    const result = await processAccessibilityJob(makeJob());
+
+    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(seamCTagService.tagPdf).mock.calls[1][4]).toEqual({ cacheKeyBuffer: originalBuffer });
+    expect(result.data?.retagOutcome).toBe('success');
+  });
+
   it('keeps Seam C\'s error as seamCError when Adobe then tags the document', async () => {
     const originalBuffer = await buildUntaggedDoc();
     vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);

@@ -192,7 +192,9 @@ export async function autoTagIfNeeded(
     // Seam C's own error when Adobe then tagged the document instead -- kept on the job (seamCError).
     let seamCError: string | null = null;
     // cacheKeyBuffer: the bytes Seam C's zone-detection cache is keyed by (the original file, on a retag).
-    const tagAndPersist = async (bufferToTag: Buffer, cacheKeyBuffer?: Buffer): Promise<void> => {
+    // adobeOnly: skip Seam C (which refuses a file that still has its tree) and go straight to Adobe.
+    const tagAndPersist = async (bufferToTag: Buffer, opts: { cacheKeyBuffer?: Buffer; adobeOnly?: boolean } = {}): Promise<void> => {
+      const { cacheKeyBuffer, adobeOnly = false } = opts;
       let autoTagResult: {
         taggedPdfBuffer: Buffer;
         reportBuffer: Buffer | null;
@@ -204,7 +206,7 @@ export async function autoTagIfNeeded(
       };
       let taggerSource: 'seam-c' | 'adobe' = 'adobe';
       autoTagResult = await runWithJobHeartbeat(dbJobId, async () => {
-        if (aiConfig.seamC.enabled) {
+        if (aiConfig.seamC.enabled && !adobeOnly) {
           try {
             const result = cacheKeyBuffer
               ? await seamCTagService.tagPdf(bufferToTag, dbJobId, ejStart?.tenantId, undefined, { cacheKeyBuffer })
@@ -312,7 +314,7 @@ export async function autoTagIfNeeded(
           return { succeeded: false, meta: { ...completenessMeta, retagOutcome: 'failed-strip-bailed', autoTagError } };
         }
         const strippedBuffer = Buffer.from(await doc.save());
-        await tagAndPersist(strippedBuffer, fileBuffer);
+        await tagAndPersist(strippedBuffer, { cacheKeyBuffer: fileBuffer });
         autoTagMeta = { ...autoTagMeta, retagOutcome: 'success', ...completenessMeta };
         logger.info(`[PdfAutoTagOrchestrator] Strip-and-retag succeeded for job ${dbJobId} (${prepResult.pagesStripped}/${prepResult.totalPages} pages stripped)`);
         return { succeeded: true, meta: completenessMeta };
@@ -327,7 +329,19 @@ export async function autoTagIfNeeded(
       // Strip first: tagging the claimed-tagged original would only be refused (SEAM_C_ALREADY_TAGGED).
       const reason = upfrontCompleteness?.isEmptyShell ? 'an empty shell' : 'missing heading tags';
       const retag = await stripAndRetag({ structureTreeCompleteness: upfrontCompleteness }, reason);
-      if (!retag.succeeded) {
+      let tagged = retag.succeeded;
+      // The strip could not proceed: Adobe needs no strip, so it still gets the original, as it did when
+      // the original was tried first (directly, or as Seam C's fallback after its refusal).
+      if (!tagged && retag.meta.retagOutcome === 'failed-strip-bailed' && aiConfig.adobe.enabled) {
+        try {
+          await tagAndPersist(fileBuffer, { adobeOnly: true });
+          autoTagMeta = { ...autoTagMeta, structureTreeCompleteness: upfrontCompleteness };
+          tagged = true;
+        } catch (adobeErr) {
+          logger.warn(`[PdfAutoTagOrchestrator] Adobe AutoTag failed after the strip could not proceed for job ${dbJobId}: ${errorText(adobeErr)}`);
+        }
+      }
+      if (!tagged) {
         logger.info(`[PdfAutoTagOrchestrator] Document already has real structure — proceeding with audit of existing tagging for job ${dbJobId}`);
         await recordNotTagged(true, retag.meta, '');
       }

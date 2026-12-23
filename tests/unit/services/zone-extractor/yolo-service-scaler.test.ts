@@ -130,6 +130,28 @@ describe('ensureYoloServiceUp retry on YOLO_SCALE_TIMEOUT', () => {
     expect(updateCalls()).toHaveLength(1); // still at 1 on the recheck, so not scaled again
   });
 
+  it('scales to 1 again before the retry when the service was scaled back to 0 during the first wait', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    let desired = 0;
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'UpdateService') { desired = cmd.input.desiredCount; return Promise.resolve({}); }
+      // Something sets it back to 0 during the first wait.
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: Date.now() - start >= READY_MS ? 0 : desired }] });
+      if (cmd.__type === 'ListTasks') return Promise.resolve({ taskArns: Date.now() - start > READY_MS + POLL_MS ? ['t1'] : [] });
+      if (cmd.__type === 'DescribeTasks') return Promise.resolve({ tasks: [{ lastStatus: 'RUNNING', healthStatus: 'HEALTHY' }] });
+      return Promise.resolve({});
+    });
+
+    const p = ensureYoloServiceUp();
+    await vi.advanceTimersByTimeAsync(READY_MS + 3 * POLL_MS);
+    await p;
+
+    const up = updateCalls();
+    expect(up).toHaveLength(2);
+    expect(up[1][0].input.desiredCount).toBe(1);
+  });
+
   it('throws YOLO_SCALE_TIMEOUT after the retry also times out', async () => {
     vi.useFakeTimers();
     sendMock.mockImplementation((cmd) => {
