@@ -239,6 +239,24 @@ describe('(3) a figure with text drawn over its image', () => {
     expect(ai.mock.calls[0][2]).toContain(`The current alt text for this image is: "${quoted}"`);
   });
 
+  it('falls back to the figure\'s own image, never the whole page, when no crop can be made', async () => {
+    vi.mocked(extractStructureTagsForPage).mockReturnValue([{ elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never]);
+    vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
+    vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha Beta Gamma)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
+    vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE);
+    vi.spyOn(svc as any, 'renderClippedRegionToBase64').mockResolvedValue(null);
+    vi.spyOn(svc as any, 'cropBase64Region').mockResolvedValue(null);
+    const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
+      data: { keepExisting: true, confidence: 0.9, rationale: 'r' }, usage: USAGE, attempts: 1,
+    } as never);
+
+    await dispatch(qualityIssue(['does not accurately describe image content']), [image()]);
+
+    expect(ai).toHaveBeenCalled();
+    for (const call of ai.mock.calls) expect(call[0]).toBe(RAW_IMAGE);
+  });
+
   it('uses the raw image when nothing is drawn over it (guard)', async () => {
     const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
       data: { keepExisting: true, confidence: 0.9, rationale: 'r' }, usage: USAGE, attempts: 1,

@@ -4770,8 +4770,14 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
+      // A figure with its own image never falls back to the whole page: if
+      // the crop can't be made, it is judged from that image instead (a
+      // whole page would set the alt against everything else on it).
       const rendered =
-        img?.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, improveIssue, parsed, pageRenderCache);
+        img?.base64 && !preferCrop
+          ? img
+          : ((await this.fallbackToPageRender(img, improveIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 })) ??
+            (img?.base64 ? img : null));
       if (!rendered) return null;
       // A page render carries no alt text; keep the image's own, which the
       // prompt judges (the issue-context fallback stops at a quote mark).
@@ -8541,7 +8547,11 @@ markdown code fences. Your response must start with "{" and contain nothing else
     img: ImageInfo | undefined,
     issue: AuditIssue,
     parsed: PdfParseResult,
-    pageRenderCache: Map<number, Promise<string | null>>
+    pageRenderCache: Map<number, Promise<string | null>>,
+    // cropOnly: return null rather than the whole page when no crop of the
+    // region can be made -- for a caller that has the figure's own image to
+    // fall back on, so nothing outside the figure is sent or judged.
+    opts: { cropOnly?: boolean } = {}
   ): Promise<ImageInfo | null> {
     const pageNumber = issue.pageNumber ?? img?.pageNumber;
     if (!pageNumber || !parsed.parsedPdf) return null;
@@ -8597,6 +8607,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // the real cause of a 283-issue category's round-over-round yield
     // collapsing to near zero after Auto Mode's first pass.
     const croppedBase64 = region ? await this.cropBase64Region(pageBase64, region) : null;
+    if (opts.cropOnly && croppedBase64 === null) return null;
     return asImage(croppedBase64 ?? pageBase64, croppedBase64 !== null, 'from the scale-1 page render');
   }
 
