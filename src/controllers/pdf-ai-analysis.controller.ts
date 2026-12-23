@@ -40,7 +40,7 @@ import { repairNestedListsInItems } from '../services/pdf/list-structure-legalit
 const REVIEWED_APPLY_SUGGESTION_TYPES = new Set(['table-struct-summary-fix']);
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { aiConfig } from '../config/ai.config';
-import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
+import { remediationCycleLockService, assertNotLocked } from '../services/pdf/remediation-cycle-lock.service';
 import { remediationCycleHistoryService } from '../services/pdf/remediation-cycle-history.service';
 import { notificationService } from '../services/notification/notification.service';
 import { buildRegressionDetailsJson, capReauditComparisonForStatus } from '../services/pdf/regression-details';
@@ -319,6 +319,8 @@ export class PdfAiAnalysisController {
       if (!existing) {
         throw AppError.notFound('AI analysis record not found');
       }
+
+      await assertNotLocked(jobId);
 
       const updated = await prisma.aiAnalysis.update({
         where: { jobId_issueId: { jobId, issueId } },
@@ -1212,6 +1214,8 @@ export class PdfAiAnalysisController {
         );
       }
 
+      await assertNotLocked(jobId);
+
       const reanalyzedConflict = () =>
         AppError.conflict('This issue was just reanalyzed; refresh and try again.');
 
@@ -1350,6 +1354,8 @@ export class PdfAiAnalysisController {
 
       if (!existing) throw AppError.notFound('AI analysis record not found');
       if (!existing.reviewedAt) throw AppError.badRequest('This issue has not been marked reviewed');
+
+      await assertNotLocked(jobId);
 
       // updateMany + a fingerprint-conditional where (not a plain update-by-id)
       // for the same reason as markReviewed's own write: a concurrent

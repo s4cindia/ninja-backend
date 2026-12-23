@@ -21,6 +21,7 @@
 
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
+import { AppError } from '../../utils/app-error';
 
 export type RemediationCycleSource =
   | 'apply_all'
@@ -209,3 +210,37 @@ class RemediationCycleLockService {
 }
 
 export const remediationCycleLockService = new RemediationCycleLockService();
+
+/**
+ * 409 for any caller that finds the lock held, worded so the UI can show who
+ * holds it and when it's expected to clear. Shared by every call site (both
+ * the ones that refuse to let Auto Mode's own cycle start over another, and
+ * the ones that refuse a human review write while Auto Mode's cycle is the
+ * one holding it) so the wording and error code stay in one place.
+ */
+export function lockHeldError(lockStatus: Pick<LockStatus, 'lockedAt' | 'source'>): AppError {
+  const retryAt = lockStatus.lockedAt ? new Date(lockStatus.lockedAt.getTime() + STALE_LOCK_MS) : undefined;
+  const retryHint = retryAt ? ` Try again after ${retryAt.toISOString()} if nothing resolves it sooner.` : '';
+  return AppError.conflict(
+    `Another remediation cycle (source: ${lockStatus.source ?? 'unknown'}) currently holds this job's lock -- the loop cannot start yet.${retryHint}`,
+    'REMEDIATION_CYCLE_LOCK_HELD'
+  );
+}
+
+/**
+ * Rejects a human review write (approve/reject a suggestion, mark/unmark
+ * reviewed, edit a figure's alt text) with a 409 while Auto Mode's
+ * apply-reaudit-analyze cycle holds this job's lock. Without this, a
+ * reviewer's write can land mid-cycle and be silently overwritten by (or
+ * itself silently clobber) whatever Auto Mode's own read-modify-write of
+ * job.output does next -- the same class of lost-update race the lock was
+ * built to close for overlapping cycles, just with a human on one side.
+ * Read-only: unlike acquireLock's callers, a review write never becomes a
+ * cycle of its own, so there is nothing here to release.
+ */
+export async function assertNotLocked(jobId: string): Promise<void> {
+  const status = await remediationCycleLockService.getLockStatus(jobId);
+  if (status.inProgress) {
+    throw lockHeldError(status);
+  }
+}
