@@ -430,6 +430,13 @@ export class PdfRemediationController {
 
         logger.info(`[PDF Remediation] Saved remediated PDF to ${remediatedFileUrl}`);
 
+        // Re-check: runAutoRemediation above can take long enough for Auto
+        // Mode to have acquired the lock since the earlier check, and we're
+        // about to do the same job.output read-modify-write that guard
+        // exists to prevent -- narrows the race rather than leaving the
+        // whole method's runtime inside one window.
+        await assertNotLocked(jobId);
+
         // Prisma handles JSON serialization automatically for JSONB columns
 
         // Update job output with remediated file URL
@@ -949,6 +956,14 @@ export class PdfRemediationController {
             // Don't fail the transaction if logging fails
           }
         }
+
+        // Re-check: the PDF load/modify/save work above (plus the S3 write)
+        // can take long enough for Auto Mode to have acquired the lock since
+        // the earlier check, and we're about to do the same job.output
+        // read-modify-write that guard exists to prevent -- narrows the race
+        // rather than leaving this transaction's whole runtime inside one
+        // window.
+        await assertNotLocked(jobId);
 
         // Update parent job output with remediated file URL
         const currentOutput = (job.output as Record<string, unknown>) || {};

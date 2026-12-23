@@ -76,7 +76,23 @@ describe('PdfRemediationController.executeAutoRemediation lock guard', () => {
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
       success: false,
       data: {},
-      error: expect.objectContaining({ code: 'REMEDIATION_CYCLE_LOCK_HELD' }),
+      error: expect.objectContaining({ code: 'REMEDIATION_CYCLE_LOCK_HELD', details: null }),
+    }));
+    expect(prisma.job.update).not.toHaveBeenCalled();
+  });
+
+  it('still falls through to the pre-existing generic 500 for a non-lock error', async () => {
+    // Not an AppError -- confirms the new `instanceof AppError` branch added
+    // for the lock guard doesn't swallow or misroute an unrelated failure.
+    vi.mocked(prisma.job.findUnique).mockRejectedValue(new Error('db unavailable'));
+
+    const res = makeRes();
+    await pdfRemediationController.executeAutoRemediation(makeReq(), res);
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+      success: false,
+      error: expect.objectContaining({ code: 'INTERNAL_SERVER_ERROR' }),
     }));
     expect(prisma.job.update).not.toHaveBeenCalled();
   });
@@ -105,7 +121,24 @@ describe('PdfRemediationController.applyQuickFix lock guard', () => {
     expect(res.status).toHaveBeenCalledWith(409);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
       success: false,
-      error: expect.objectContaining({ code: 'REMEDIATION_CYCLE_LOCK_HELD' }),
+      error: expect.objectContaining({ code: 'REMEDIATION_CYCLE_LOCK_HELD', details: null }),
+    }));
+    expect(prisma.job.update).not.toHaveBeenCalled();
+  });
+
+  it('still falls through to the pre-existing generic 500 for a non-lock error', async () => {
+    vi.mocked(prisma.job.findUnique).mockRejectedValue(new Error('db unavailable'));
+
+    const res = makeRes();
+    await pdfRemediationController.applyQuickFix(
+      makeReq({ body: { field: 'language', value: 'en-US' } } as any),
+      res
+    );
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+      success: false,
+      error: expect.objectContaining({ message: 'Failed to apply fix' }),
     }));
     expect(prisma.job.update).not.toHaveBeenCalled();
   });
