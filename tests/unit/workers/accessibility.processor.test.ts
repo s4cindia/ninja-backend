@@ -329,6 +329,22 @@ describe('processPdfAccessibility — auto-tag / strip-and-retag wiring', () => 
     }
   });
 
+  it('records Adobe\'s error too when the strip cannot proceed and Adobe then fails', async () => {
+    const originalBuffer = await buildGenuinelyTaggedDoc();
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
+    vi.mocked(adobeAutoTagService.tagPdf).mockRejectedValueOnce(new Error('Adobe quota exceeded'));
+    (aiConfig as any).adobe.enabled = true;
+    try {
+      const result = await processAccessibilityJob(makeJob());
+      expect(result.data?.autoTagStatus).toBe('skipped');
+      expect(result.data?.retagOutcome).toBe('failed-strip-bailed');
+      expect(result.data?.autoTagError).toBe('strip-and-retag aborted: no marked content to strip; Adobe AutoTag failed: Adobe quota exceeded');
+    } finally {
+      (aiConfig as any).adobe.enabled = false;
+    }
+  });
+
   it('still strips and retags a shell Seam C refuses when the pre-check did not see it as tagged, keyed by the original bytes', async () => {
     const originalBuffer = await buildEmptyShellTaggedDoc({ withMarkedContent: true });
     vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);

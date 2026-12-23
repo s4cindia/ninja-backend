@@ -283,14 +283,14 @@ export async function autoTagIfNeeded(
       const eiFail = ejFail?.input && typeof ejFail.input === 'object' && !Array.isArray(ejFail.input)
         ? ejFail.input as Record<string, unknown> : {};
       const prevFail = eiFail.autoTagProgress as Record<string, unknown> ?? {};
-      const error = alreadyTagged ? meta.autoTagError : errMessage;
+      const error = alreadyTagged ? meta.autoTagError : truncateError(errMessage);
       await prisma.job.update({
         where: { id: dbJobId },
         data: { input: { ...eiFail, autoTagProgress: { ...prevFail, completedAt: new Date().toISOString(), status: alreadyTagged ? 'skipped' : 'failed', ...(error ? { error } : {}) } } as Prisma.InputJsonObject },
       });
       autoTagMeta = alreadyTagged
         ? { autoTagStatus: 'skipped', autoTagSkipReason: 'already-tagged', ...meta }
-        : { autoTagStatus: 'failed', autoTagError: errMessage };
+        : { autoTagStatus: 'failed', autoTagError: truncateError(errMessage) };
     };
 
     /**
@@ -330,6 +330,7 @@ export async function autoTagIfNeeded(
       const reason = upfrontCompleteness?.isEmptyShell ? 'an empty shell' : 'missing heading tags';
       const retag = await stripAndRetag({ structureTreeCompleteness: upfrontCompleteness }, reason);
       let tagged = retag.succeeded;
+      let meta = retag.meta;
       // The strip could not proceed: Adobe needs no strip, so it still gets the original, as it did when
       // the original was tried first (directly, or as Seam C's fallback after its refusal).
       if (!tagged && retag.meta.retagOutcome === 'failed-strip-bailed' && aiConfig.adobe.enabled) {
@@ -339,11 +340,12 @@ export async function autoTagIfNeeded(
           tagged = true;
         } catch (adobeErr) {
           logger.warn(`[PdfAutoTagOrchestrator] Adobe AutoTag failed after the strip could not proceed for job ${dbJobId}: ${errorText(adobeErr)}`);
+          meta = { ...meta, autoTagError: truncateError(`${String(meta.autoTagError)}; Adobe AutoTag failed: ${errorText(adobeErr)}`) };
         }
       }
       if (!tagged) {
         logger.info(`[PdfAutoTagOrchestrator] Document already has real structure — proceeding with audit of existing tagging for job ${dbJobId}`);
-        await recordNotTagged(true, retag.meta, '');
+        await recordNotTagged(true, meta, '');
       }
     } else {
       try {
