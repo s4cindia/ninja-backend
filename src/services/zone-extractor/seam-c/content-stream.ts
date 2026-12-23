@@ -29,6 +29,8 @@ export interface ZoneBand {
   isArtifact?: boolean;
   /** A text zone made from a detector figure box (struct-tree-builder): text in it and in another text zone goes to the other zone, as it did while this was a figure. */
   yieldsToText?: boolean;
+  /** A pagination line split out of a mixed header/footer zone (struct-tree-builder): it wins the text it shares with any other band. */
+  splitPagination?: boolean;
 }
 
 export interface McidAssignment {
@@ -224,7 +226,8 @@ function glyphCount(operands: Token[]): number {
  */
 function walkContent(content: string, tokens: Token[]): WalkUnit[] {
   let ctm: Mat = IDENTITY;
-  const ctmStack: Mat[] = [];
+  // q/Q save and restore the graphics state, which holds the text state's font, size and leading as well as the CTM.
+  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number }> = [];
   let obj: TextObject | null = null;
   let tld = 0;                // text leading (TL)
   let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
@@ -245,8 +248,8 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
     const op = tk.v;
     const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
-      case 'q': ctmStack.push(ctm); break;
-      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'q': stateStack.push({ ctm, fontSize, fontName, tld }); break;
+      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld } = p); break; }
       case 'cm': if (operands.length >= 6) ctm = matMul(lastSix(), ctm); break;
       case 'BT':
         obj = { start: tk.start, end: tk.end, shows: [] };
@@ -350,6 +353,10 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   // box, so text in a paragraph the figure box reaches over stays a paragraph.
   // A band that yields to text (a figure box made a paragraph) comes after
   // the other text bands and before figures.
+  // A pagination line split out of a mixed header/footer zone comes first.
+  for (const b of bands) {
+    if (b.splitPagination && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+  }
   let containing: ZoneBand | null = null;
   let yielding: ZoneBand | null = null;
   for (const b of bands) {
@@ -442,7 +449,13 @@ export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneT
 }
 
 /** One line of a zone's text: device-space left x, rough right x, baseline y, font size, and its shows' bytes. */
-export interface ZoneTextLine { bytes: string; x: number; endX: number; y: number; size: number }
+export interface ZoneTextLine {
+  bytes: string; x: number; endX: number; y: number; size: number;
+  /** Font resource names (no slash) of the line's shows. */
+  fonts: string[];
+  /** Each show's bytes, in order: a line's words and its number may be separate shows with no space byte between. */
+  shows: string[];
+}
 
 /**
  * The lines of one zone's text on this page, built from the shows tagging
@@ -463,11 +476,13 @@ export function zoneTextLines(content: string, bands: ZoneBand[], zoneIndex: num
       const em = Math.max(s.size, cur?.size ?? 0);
       if (cur && Math.abs(s.y - cur.y) < 0.3 * em && s.x >= cur.x - em && s.x - cur.endX <= em) {
         cur.bytes += s.raw;
+        cur.shows.push(s.raw);
         cur.endX = Math.max(cur.endX, s.endX);
         cur.size = Math.max(cur.size, s.size);
+        if (!cur.fonts.includes(s.font)) cur.fonts.push(s.font);
         return;
       }
-      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size };
+      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size, fonts: [s.font], shows: [s.raw] };
       lines.push(cur);
     });
   }
