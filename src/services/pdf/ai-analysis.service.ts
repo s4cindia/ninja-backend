@@ -2694,6 +2694,30 @@ export function wholeFigureRegion(
   return { ...issueBox, x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
+/** Appended when a figure over several image placements was drafted from one of them. */
+export const PARTIAL_FIGURE_GUIDANCE =
+  'This figure spans several image placements and their combined crop could not be made, so it was drafted from one placement only -- ' +
+  'the alt text may cover only part of the figure. Check it against the whole figure.';
+
+/** The guidance for a decorative verdict judged from one placement of a multi-placement figure. */
+export const PARTIAL_FIGURE_DECORATIVE_GUIDANCE =
+  'This figure spans several image placements and their combined crop could not be made, so it was judged decorative from one placement only -- ' +
+  'it is not marked decorative. Check the whole figure: mark it decorative only if every placement is, otherwise write alt text for it.';
+
+/**
+ * A result drafted from one placement of a multi-placement figure (its
+ * combined crop failed): applied as usual, but put on the manual-review
+ * list with PARTIAL_FIGURE_GUIDANCE, as a missing long description is.
+ */
+export function flagPartialFigure<T extends AiSuggestionResult | null>(result: T): T {
+  if (!result) return result;
+  return {
+    ...result,
+    requiresManualReview: true,
+    guidance: result.guidance ? `${result.guidance} ${PARTIAL_FIGURE_GUIDANCE}` : PARTIAL_FIGURE_GUIDANCE,
+  };
+}
+
 /** Appended to a figure's drafted short alt when a wanted long description could not be drafted. */
 export const NO_LONG_DESCRIPTION_GUIDANCE =
   'No long description was drafted for this figure, which shows more than a short alt can carry -- write one in the Figures panel.';
@@ -4671,10 +4695,11 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
-      const imgWithBase64 =
-        img?.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, draftIssue, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, draftIssue, preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
-      const visionSuggestion = await this.generateWithLanguageEnforcement(
+      // Several placements, yet their own image came back: the combined crop failed.
+      const partialFigure = !!wholeFigureBox && imgWithBase64 === img;
+      const drafted = await this.generateWithLanguageEnforcement(
         targetLanguage,
         (forceStrong) => this.analyzeAltText(
           draftIssue,
@@ -4687,6 +4712,7 @@ class AiAnalysisService {
           forceStrong
         )
       );
+      const visionSuggestion = partialFigure ? flagPartialFigure(drafted) : drafted;
       // A "decorative" verdict judges the image; text drawn inside the same
       // Figure (labels over a picture) is still content. Retagging it as an
       // Artifact, or clearing its /Alt, would hide that text (QC T2
@@ -4694,7 +4720,10 @@ class AiAnalysisService {
       if (visionSuggestion?.suggestionType === 'alt-text-decorative' && issue.element && parsed.parsedPdf) {
         const own = pdfStructureWriterService.figureOwnText(parsed.parsedPdf.pdfLibDoc, issue.element);
         if (own.text.length > 0) {
-          return groundedTextAlt(own.text, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+          const grounded = await groundedTextAlt(own.text, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+          // The decorative verdict came from one placement only: the other
+          // placements were never seen, so this alt goes on the review list too.
+          return partialFigure ? flagPartialFigure(grounded) : grounded;
         }
         if (own.hasText) {
           // Text that can't be decoded: the retag would refuse it anyway, so
@@ -4705,6 +4734,17 @@ class AiAnalysisService {
             guidance: 'The image looks decorative, but this figure also has text drawn with it that could not be read automatically -- write alt text covering that text rather than marking the figure decorative.',
           };
         }
+      }
+      // Judged from one placement only: the other placements may carry
+      // content, so the Figure is never retagged as an Artifact on that
+      // verdict -- it waits for a person to check the whole figure.
+      if (partialFigure && visionSuggestion?.suggestionType === 'alt-text-decorative') {
+        return {
+          ...visionSuggestion,
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+          guidance: PARTIAL_FIGURE_DECORATIVE_GUIDANCE,
+        };
       }
       return visionSuggestion;
     }
@@ -4739,11 +4779,12 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
-      const imgWithBase64 =
-        img.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, draftIssue, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, draftIssue, preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
-      return this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
+      const longDraft = await this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
+      // Several placements, yet their own image came back: the combined crop failed.
+      return wholeFigureBox && imgWithBase64 === img ? flagPartialFigure(longDraft) : longDraft;
     }
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
@@ -4770,24 +4811,19 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
-      // A figure with its own image never falls back to the whole page: if
-      // the crop can't be made, it is judged from that image instead (a
-      // whole page would set the alt against everything else on it).
-      const rendered =
-        img?.base64 && !preferCrop
-          ? img
-          : ((await this.fallbackToPageRender(img, improveIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 })) ??
-            (img?.base64 ? img : null));
+      const rendered = await this.figureImageFor(img, improveIssue, preferCrop, parsed, pageRenderCache);
       if (!rendered) return null;
       // A page render carries no alt text; keep the image's own, which the
       // prompt judges (the issue-context fallback stops at a quote mark).
       const imgWithBase64 = rendered.altText === undefined && img?.altText !== undefined ? { ...rendered, altText: img.altText } : rendered;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const targetLanguage = languageInstruction(effectiveLanguage) ? effectiveLanguage : undefined;
-      return this.generateWithLanguageEnforcement(
+      const improvement = await this.generateWithLanguageEnforcement(
         targetLanguage,
         (forceStrong) => this.analyzeAltTextImprovement(issue, imgWithBase64, config.altTextMode, effectiveLanguage, forceStrong, jobId)
       );
+      // Several placements, yet their own image came back: the combined crop failed.
+      return wholeFigureBox && rendered === img ? flagPartialFigure(improvement) : improvement;
     }
 
     if (ALT_TEXT_REDUNDANT_PREFIX_CODES.has(code)) {
@@ -8543,6 +8579,27 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * When an image can't be directly extracted (e.g. JPX/JBIG2 format), fall back to a
    * full-page render and return a synthetic ImageInfo with the page PNG as base64.
    */
+  /**
+   * The image a figure is drafted or judged from: its own image, or -- when
+   * preferCrop (text drawn over the image, or one Figure over several
+   * placements) -- a crop of the page render. A figure with an image of its
+   * own never falls back to the whole page: when no crop can be made it is
+   * seen through that image, since a whole page would set the alt against
+   * everything else on it. A figure with no image of its own still gets the
+   * page render, as before.
+   */
+  private async figureImageFor(
+    img: ImageInfo | undefined,
+    cropIssue: AuditIssue,
+    preferCrop: boolean,
+    parsed: PdfParseResult,
+    pageRenderCache: Map<number, Promise<string | null>>
+  ): Promise<ImageInfo | null> {
+    if (img?.base64 && !preferCrop) return img;
+    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 });
+    return rendered ?? (img?.base64 ? img : null);
+  }
+
   private async fallbackToPageRender(
     img: ImageInfo | undefined,
     issue: AuditIssue,
