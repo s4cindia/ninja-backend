@@ -216,6 +216,22 @@ describe('PdfRemediationController.executeAutoRemediation lock guard', () => {
     expect(prisma.job.update).not.toHaveBeenCalled();
     expectLockReleased();
   });
+
+  it('releases the lock on an early 400 return (no PDF file found), not just on throw', async () => {
+    mockLockAcquired('execute_auto_remediation');
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(null as any);
+    vi.mocked(fileStorageService.downloadFile).mockResolvedValue(null as any);
+
+    const res = makeRes();
+    await pdfRemediationController.executeAutoRemediation(makeReq(), res);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+      error: expect.objectContaining({ code: 'MISSING_FILE' }),
+    }));
+    expect(pdfAutoRemediationService.runAutoRemediation).not.toHaveBeenCalled();
+    expectLockReleased();
+  });
 });
 
 describe('PdfRemediationController.applyQuickFix lock guard', () => {
@@ -319,6 +335,24 @@ describe('PdfRemediationController.applyQuickFix lock guard', () => {
     expect(res.status).toHaveBeenCalledWith(500);
     expect(prisma.job.update).not.toHaveBeenCalled();
     expect(logChangeMock).not.toHaveBeenCalled();
+    expectLockReleased();
+  });
+
+  it('releases the lock on an early 400 return (empty title value), not just on throw', async () => {
+    mockLockAcquired('apply_quick_fix');
+    vi.mocked(fileStorageService.getRemediatedFile).mockRejectedValue(new Error('no remediated file'));
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(Buffer.from('original-bytes'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({ fake: 'doc' } as any);
+
+    const res = makeRes();
+    await pdfRemediationController.applyQuickFix(
+      makeReq({ body: { field: 'title', value: '  ' } } as any),
+      res
+    );
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(pdfModifierService.addTitle).not.toHaveBeenCalled();
+    expect(prisma.job.update).not.toHaveBeenCalled();
     expectLockReleased();
   });
 });
