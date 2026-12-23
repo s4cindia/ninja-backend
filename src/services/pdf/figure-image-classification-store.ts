@@ -15,6 +15,7 @@
  */
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
+import { DIAGRAM_OR_CHART_TYPES } from './image-type-classifier';
 
 export interface FigureAltContext {
   /** imageId -> stored classification type ("diagram", "bar-chart", ...). */
@@ -23,9 +24,16 @@ export interface FigureAltContext {
   longDescriptions: ReadonlySet<string>;
   /** imageIds whose short alt was applied without the long description they need (longDescriptionNeeded true). */
   longDescriptionNeeded: ReadonlySet<string>;
+  /** imageIds with a stored long-description draft of their own (draftLongDescription), waiting in the Figures panel. */
+  longDescriptionDrafted: ReadonlySet<string>;
 }
 
-export const EMPTY_FIGURE_ALT_CONTEXT: FigureAltContext = { typeByImageId: new Map(), longDescriptions: new Set(), longDescriptionNeeded: new Set() };
+export const EMPTY_FIGURE_ALT_CONTEXT: FigureAltContext = {
+  typeByImageId: new Map(),
+  longDescriptions: new Set(),
+  longDescriptionNeeded: new Set(),
+  longDescriptionDrafted: new Set(),
+};
 
 /**
  * A guidance-only alt-text issue: the figure has alt text, but it shows more
@@ -34,6 +42,68 @@ export const EMPTY_FIGURE_ALT_CONTEXT: FigureAltContext = { typeByImageId: new M
  * call), and closed by Mark reviewed or by /Alt holding a long description.
  */
 export const LONG_DESCRIPTION_NEEDED_CODE = 'ALT-TEXT-LONG-DESCRIPTION-NEEDED';
+
+/**
+ * An alt-text issue for a diagram or chart whose alt text (from the source)
+ * the audit accepted as its short alt, but which has no long description
+ * and none drafted. Dispatched to a draft-only step that drafts one for the
+ * Figures panel and never replaces /Alt; when it cannot, the figure is
+ * flagged and LONG_DESCRIPTION_NEEDED_CODE takes over.
+ */
+export const LONG_DESCRIPTION_MISSING_CODE = 'ALT-TEXT-LONG-DESCRIPTION-MISSING';
+
+/** The verdict's kinds of figure that carry more than a short alt can (pdf-alttext.validator.ts). */
+const LONG_DESCRIPTION_FIGURE_KINDS = new Set(['diagram', 'chart']);
+
+/**
+ * Whether a figure whose alt text the audit accepted is a diagram or chart
+ * whose /Alt is not one of the job's stored long descriptions, and not
+ * already flagged (that is LONG_DESCRIPTION_NEEDED_CODE). A stored draft
+ * does not close it: the draft still has to be accepted into /Alt (see
+ * longDescriptionDraftedFor for the message). Its stored classification
+ * type decides when there is one; otherwise the verdict's `figureKind` does.
+ */
+export function longDescriptionMissing(
+  context: FigureAltContext,
+  ids: ReadonlyArray<string | undefined>,
+  altText: string | undefined,
+  figureKind: string | undefined,
+): boolean {
+  const alt = altText?.trim();
+  if (!alt || context.longDescriptions.has(alt)) return false;
+  const figureIds = ids.filter((id): id is string => id !== undefined);
+  if (figureIds.some((id) => context.longDescriptionNeeded.has(id))) return false;
+  const storedType = figureIds.map((id) => context.typeByImageId.get(id)).find((t) => t !== undefined && t !== UNCLASSIFIED_TYPE);
+  if (storedType !== undefined) return DIAGRAM_OR_CHART_TYPES.has(storedType);
+  return figureKind !== undefined && LONG_DESCRIPTION_FIGURE_KINDS.has(figureKind);
+}
+
+/** Whether a long-description draft of its own is stored for the figure (under any of `ids`). */
+export function longDescriptionDraftedFor(context: FigureAltContext, ids: ReadonlyArray<string | undefined>): boolean {
+  return ids.some((id) => id !== undefined && context.longDescriptionDrafted.has(id));
+}
+
+export const LONG_DESCRIPTION_MISSING_SUGGESTION =
+  'This figure shows more than its alt text can carry. A long description will be drafted for review in the Figures panel; ' +
+  'its alt text is kept as it is.';
+
+export const LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION =
+  'A drafted long description is waiting in the Figures panel. Review it and apply it there, ' +
+  'or mark this issue reviewed once a long description is written.';
+
+/** The figure's stored long-description draft, or null (none, or on any read failure). */
+export async function loadFigureLongDescriptionDraft(jobId: string, imageId: string): Promise<string | null> {
+  try {
+    const row = await prisma.figureImageClassification.findUnique({
+      where: { jobId_imageId: { jobId, imageId } },
+      select: { draftLongDescription: true },
+    });
+    return row?.draftLongDescription?.trim() || null;
+  } catch (err) {
+    logger.warn(`[FigureImageClassificationStore] could not read the long-description draft for ${imageId}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
 
 export const LONG_DESCRIPTION_NEEDED_SUGGESTION =
   'This figure shows more than a short alt can carry. Write its long description in the Figures panel ' +
@@ -184,6 +254,7 @@ export async function loadFigureAltContext(jobId: string): Promise<FigureAltCont
     longDescriptions,
     // Null is read as false: only a recorded true raises the issue.
     longDescriptionNeeded: new Set(classifications.filter((c) => c.longDescriptionNeeded === true).map((c) => c.imageId)),
+    longDescriptionDrafted: new Set(classifications.filter((c) => !!c.draftLongDescription?.trim()).map((c) => c.imageId)),
   };
 }
 
