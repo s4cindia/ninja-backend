@@ -151,6 +151,33 @@ describe('dispatchIssue -> draftComplexImageBaseline: crop vs. raw image selecti
     expect(sentBase64).not.toBe(WHOLE_PAGE_BASE64); // and not the uncropped whole page either -- a real crop of it
   });
 
+  it('falls back to the raw embedded image, never the whole page, when no crop can be made', async () => {
+    vi.mocked(extractStructureTagsForPage).mockReturnValue([
+      { elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never,
+    ]);
+    vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
+    vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha Beta)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
+
+    vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE_BASE64);
+    vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null); // neither crop route
+    vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null); // can produce a crop
+    const classify = vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'complex' });
+    const visionSpy = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
+      data: { shortAlt: 'A red square beside a blue circle', confidence: 0.8, rationale: 'r' },
+      usage: { promptTokens: 10, completionTokens: 20 },
+    } as never);
+
+    const imageById = new Map([['img_p1_0_Im0', buildImage()]]);
+    await svc.dispatchIssue(
+      buildIssue(), buildParsed(), CONFIG, imageById, new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'doc.pdf', async () => undefined
+    );
+
+    expect(visionSpy).toHaveBeenCalled();
+    for (const call of visionSpy.mock.calls) expect(call[0]).toBe(RAW_IMAGE_BASE64);
+    for (const call of classify.mock.calls) expect(call[0]).toBe(RAW_IMAGE_BASE64);
+  });
+
   it('sends the raw embedded image when the Figure has no overlaid content at all', async () => {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([]); // neither signal fires
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'complex' });

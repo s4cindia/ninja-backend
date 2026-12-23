@@ -4671,8 +4671,7 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
-      const imgWithBase64 =
-        img?.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, draftIssue, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, draftIssue, preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       const visionSuggestion = await this.generateWithLanguageEnforcement(
         targetLanguage,
@@ -4739,8 +4738,7 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
-      const imgWithBase64 =
-        img.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, draftIssue, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, draftIssue, preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       return this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
@@ -4770,14 +4768,7 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
-      // A figure with its own image never falls back to the whole page: if
-      // the crop can't be made, it is judged from that image instead (a
-      // whole page would set the alt against everything else on it).
-      const rendered =
-        img?.base64 && !preferCrop
-          ? img
-          : ((await this.fallbackToPageRender(img, improveIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 })) ??
-            (img?.base64 ? img : null));
+      const rendered = await this.figureImageFor(img, improveIssue, preferCrop, parsed, pageRenderCache);
       if (!rendered) return null;
       // A page render carries no alt text; keep the image's own, which the
       // prompt judges (the issue-context fallback stops at a quote mark).
@@ -8543,6 +8534,27 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * When an image can't be directly extracted (e.g. JPX/JBIG2 format), fall back to a
    * full-page render and return a synthetic ImageInfo with the page PNG as base64.
    */
+  /**
+   * The image a figure is drafted or judged from: its own image, or -- when
+   * preferCrop (text drawn over the image, or one Figure over several
+   * placements) -- a crop of the page render. A figure with an image of its
+   * own never falls back to the whole page: when no crop can be made it is
+   * seen through that image, since a whole page would set the alt against
+   * everything else on it. A figure with no image of its own still gets the
+   * page render, as before.
+   */
+  private async figureImageFor(
+    img: ImageInfo | undefined,
+    cropIssue: AuditIssue,
+    preferCrop: boolean,
+    parsed: PdfParseResult,
+    pageRenderCache: Map<number, Promise<string | null>>
+  ): Promise<ImageInfo | null> {
+    if (img?.base64 && !preferCrop) return img;
+    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 });
+    return rendered ?? (img?.base64 ? img : null);
+  }
+
   private async fallbackToPageRender(
     img: ImageInfo | undefined,
     issue: AuditIssue,
