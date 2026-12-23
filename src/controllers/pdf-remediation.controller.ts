@@ -25,7 +25,8 @@ import {
   extractWcagLevel,
   extractSeverity,
 } from '../services/comparison';
-import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
+import { remediationCycleLockService, assertNotLocked } from '../services/pdf/remediation-cycle-lock.service';
+import { AppError } from '../utils/app-error';
 import { remediationCycleHistoryService } from '../services/pdf/remediation-cycle-history.service';
 import { getActiveReviewBlock } from '../services/team-review/review-gate.service';
 import { classifyApplyFailureReason } from '../services/pdf/apply-failure-classification';
@@ -358,6 +359,13 @@ export class PdfRemediationController {
         });
       }
 
+      // This legacy flow's own job.output write (below) races the same
+      // read-modify-write hazard the remediation-cycle lock exists to
+      // prevent on the apply/re-audit/AI-analysis side -- refuse it outright
+      // while any cycle (including Auto Mode's own) holds the lock, rather
+      // than silently losing whichever write lands second.
+      await assertNotLocked(jobId);
+
       // Get original PDF from storage
       const jobInput = job.input as { fileName?: string; fileUrl?: string; size?: number };
       const fileName = jobInput?.fileName || 'document.pdf';
@@ -463,6 +471,18 @@ export class PdfRemediationController {
         },
       });
     } catch (error) {
+      if (error instanceof AppError) {
+        return res.status(error.statusCode).json({
+          success: false,
+          data: {},
+          error: {
+            code: error.code ?? 'ERROR',
+            message: error.message,
+            details: error.details ?? null,
+          },
+        });
+      }
+
       logger.error('Failed to execute auto-remediation', {
         error: error instanceof Error ? error.message : 'Unknown error',
         jobId: req.params.jobId,
@@ -671,6 +691,11 @@ export class PdfRemediationController {
           error: { message: 'Job is not a PDF accessibility job' },
         });
       }
+
+      // See executeAutoRemediation's own assertNotLocked call for why: this
+      // flow's final job.output write (below) races Auto Mode's own
+      // concurrent job.output writes the same way.
+      await assertNotLocked(jobId);
 
       // Get current PDF file using same pattern as executeAutoRemediation
       const jobInput = job.input as { fileName?: string; fileUrl?: string; size?: number };
@@ -951,6 +976,17 @@ export class PdfRemediationController {
         },
       });
     } catch (error) {
+      if (error instanceof AppError) {
+        return res.status(error.statusCode).json({
+          success: false,
+          error: {
+            code: error.code ?? 'ERROR',
+            message: error.message,
+            details: error.details ?? null,
+          },
+        });
+      }
+
       logger.error('[PDF Remediation] Quick-fix failed', { error });
       return res.status(500).json({
         success: false,
