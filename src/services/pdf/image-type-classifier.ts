@@ -11,6 +11,7 @@
 import { z } from 'zod';
 import { SchemaType, Schema } from '@google/generative-ai';
 import { geminiService } from '../ai/gemini.service';
+import { logger } from '../../lib/logger';
 import { SHORT_ALT_MAX_LENGTH } from './alt-text-length-rules';
 
 /** The values the classifier returns for a chart ('chart' itself is never one). */
@@ -23,24 +24,80 @@ export const CHART_TYPES: ReadonlySet<string> = new Set(['bar-chart', 'line-char
  */
 export const DIAGRAM_OR_CHART_TYPES: ReadonlySet<string> = new Set(['diagram', ...CHART_TYPES]);
 
+/** The types the classifier stores. Anything else it answers is mapped onto one of these (mapImageType). */
+export const IMAGE_TYPES = ['bar-chart', 'line-chart', 'pie-chart', 'equation', 'circuit', 'diagram', 'photo', 'illustration', 'other'] as const;
+const IMAGE_COMPLEXITIES = ['simple', 'complex'] as const;
+
 // Schema-constrained, with a 2048-token budget: smaller budgets truncated
-// live (finishReason MAX_TOKENS) on diagram and chart responses.
+// live (finishReason MAX_TOKENS) on diagram and chart responses. The enums
+// keep the model to the stored types, as the alt-text verdict's figureKind
+// enum does: without them it was free to answer "flowchart" or "map".
 export const IMAGE_CLASSIFICATION_SCHEMA: Schema = {
   type: SchemaType.OBJECT,
   properties: {
-    type: { type: SchemaType.STRING },
-    complexity: { type: SchemaType.STRING },
+    type: { type: SchemaType.STRING, format: 'enum', enum: [...IMAGE_TYPES] },
+    complexity: { type: SchemaType.STRING, format: 'enum', enum: [...IMAGE_COMPLEXITIES] },
     labelCount: { type: SchemaType.INTEGER },
   },
   required: ['type', 'complexity'],
 };
 
+// Strings, not enums: an answer outside the list is mapped (mapImageType),
+// never a failed parse. A failed parse used to discard the whole
+// classification, so drafting treated a flowchart as a plain image (no long
+// description), while the audit's verdict called it a diagram.
 export const ImageClassificationResult = z.object({
-  type: z.enum(['bar-chart', 'line-chart', 'pie-chart', 'equation', 'circuit', 'diagram', 'photo', 'illustration', 'other']),
-  complexity: z.enum(['simple', 'complex']),
+  type: z.string(),
+  complexity: z.string(),
   // Optional: a response without it (or with a non-number) still classifies.
   labelCount: z.number().nonnegative().optional().catch(undefined),
 });
+
+/** An off-list answer with at least this many printed labels is stored as a diagram. */
+export const OFF_LIST_DIAGRAM_MIN_LABELS = 5;
+
+const normalise = (s: string): string => s.toLowerCase().replace(/[-_/]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+/**
+ * Off-list answers, normalised (lower case, hyphens as spaces), by the
+ * stored type. Errs towards a long description: anything diagram-like is a
+ * diagram, and a chart with no chart type of its own is a diagram too.
+ */
+const OFF_LIST_TYPES: ReadonlyMap<string, (typeof IMAGE_TYPES)[number]> = new Map([
+  ...[
+    'flowchart', 'flow chart', 'process', 'process diagram', 'cycle', 'cycle diagram', 'schematic', 'schematic diagram',
+    'concept map', 'mind map', 'mindmap', 'timeline', 'infographic', 'map',
+    'anatomical illustration', 'anatomical diagram', 'labelled illustration', 'labeled illustration',
+    'org chart', 'organization chart', 'organisation chart', 'organizational chart', 'organisational chart',
+    'chart', 'graph', 'plot', 'histogram', 'scatter', 'scatter plot', 'scatterplot', 'scatter chart',
+  ].map((s) => [s, 'diagram'] as const),
+  ['bar graph', 'bar-chart'],
+  ['line graph', 'line-chart'],
+]);
+
+/**
+ * The stored type for the classifier's answer: the answer itself when it is
+ * one of IMAGE_TYPES (case and hyphens aside), else its OFF_LIST_TYPES
+ * mapping, else 'other' -- or 'diagram' when it counted at least
+ * OFF_LIST_DIAGRAM_MIN_LABELS labels. Every mapping is logged.
+ */
+export function mapImageType(answer: string, labelCount?: number): (typeof IMAGE_TYPES)[number] {
+  const key = normalise(answer);
+  const listed = IMAGE_TYPES.find((t) => normalise(t) === key);
+  if (listed) return listed;
+  const mapped =
+    OFF_LIST_TYPES.get(key) ?? ((labelCount ?? 0) >= OFF_LIST_DIAGRAM_MIN_LABELS ? 'diagram' : 'other');
+  logger.warn(`[ImageTypeClassifier] off-list type "${answer}" -> stored as "${mapped}"${labelCount !== undefined ? ` (labelCount ${labelCount})` : ''}`);
+  return mapped;
+}
+
+function mapComplexity(answer: string): (typeof IMAGE_COMPLEXITIES)[number] {
+  const key = normalise(answer);
+  const listed = IMAGE_COMPLEXITIES.find((c) => c === key);
+  if (listed) return listed;
+  logger.warn(`[ImageTypeClassifier] off-list complexity "${answer}" -> stored as "simple"`);
+  return 'simple';
+}
 
 export interface ImageClassification {
   type: string;
@@ -65,12 +122,16 @@ export async function classifyImageType(base64: string, mimeType: string): Promi
       ImageClassificationResult,
       { model: 'flash', maxOutputTokens: 2048, responseSchema: IMAGE_CLASSIFICATION_SCHEMA }
     );
+    const labelCount = data.labelCount === undefined ? undefined : Math.floor(data.labelCount);
     return {
-      ...data,
-      labelCount: data.labelCount === undefined ? undefined : Math.floor(data.labelCount),
+      type: mapImageType(data.type, labelCount),
+      complexity: mapComplexity(data.complexity),
+      labelCount,
       usage: usage ? { promptTokens: usage.promptTokens, completionTokens: usage.completionTokens } : undefined,
     };
-  } catch {
+  } catch (err) {
+    // Drafting then treats the figure as a plain image; say so.
+    logger.warn(`[ImageTypeClassifier] classification failed, so no type is stored: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
 }
