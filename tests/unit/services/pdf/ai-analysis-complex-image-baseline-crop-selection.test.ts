@@ -211,9 +211,9 @@ describe('dispatchIssue: one Figure over several image placements', () => {
   const DRAFT = { altText: 'A red square beside a blue circle', confidence: 0.8, rationale: 'r' };
   const DECORATIVE = { isDecorative: true, altText: '', confidence: 0.9, rationale: 'A plain border.' };
 
-  async function draft(answer: Record<string, unknown> = DRAFT): Promise<any> {
+  async function draft(answer: Record<string, unknown> = DRAFT, ownText = ''): Promise<any> {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([]);
-    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ text: '', hasText: false } as never);
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ text: ownText, hasText: ownText.length > 0 } as never);
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE_BASE64);
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
     vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
@@ -245,6 +245,16 @@ describe('dispatchIssue: one Figure over several image placements', () => {
     expect(res).toMatchObject({
       suggestionType: 'alt-text-decorative', applyMode: 'guidance-only', requiresManualReview: true, guidance: PARTIAL_FIGURE_DECORATIVE_GUIDANCE,
     });
+  });
+
+  it('flags the alt drawn from the figure\'s own text when the decorative verdict came from one placement', async () => {
+    vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null);
+    vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null);
+
+    const res = await draft(DECORATIVE, 'Alpha Beta');
+
+    expect(res).toMatchObject({ suggestionType: 'alt-text-grounded-text-only-literal', value: 'Alpha Beta', applyMode: 'apply-to-pdf', requiresManualReview: true });
+    expect(res.guidance).toContain(PARTIAL_FIGURE_GUIDANCE);
   });
 
   it('still applies a decorative verdict made from the combined crop (guard)', async () => {

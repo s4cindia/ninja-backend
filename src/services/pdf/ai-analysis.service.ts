@@ -4720,7 +4720,10 @@ class AiAnalysisService {
       if (visionSuggestion?.suggestionType === 'alt-text-decorative' && issue.element && parsed.parsedPdf) {
         const own = pdfStructureWriterService.figureOwnText(parsed.parsedPdf.pdfLibDoc, issue.element);
         if (own.text.length > 0) {
-          return groundedTextAlt(own.text, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+          const grounded = await groundedTextAlt(own.text, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+          // The decorative verdict came from one placement only: the other
+          // placements were never seen, so this alt goes on the review list too.
+          return partialFigure ? flagPartialFigure(grounded) : grounded;
         }
         if (own.hasText) {
           // Text that can't be decoded: the retag would refuse it anyway, so
