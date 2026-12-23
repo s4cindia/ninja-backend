@@ -73,6 +73,10 @@ export function longDescriptionMissing(
   if (!alt || context.longDescriptions.has(alt)) return false;
   const figureIds = ids.filter((id): id is string => id !== undefined);
   if (figureIds.some((id) => context.longDescriptionNeeded.has(id))) return false;
+  // A long description drafted for this figure means it was judged to need
+  // one (wantsLongDescription also covers labelled figures outside
+  // DIAGRAM_OR_CHART_TYPES), so it stays open until accepted, whatever its type.
+  if (longDescriptionDraftedFor(context, figureIds)) return true;
   const storedType = figureIds.map((id) => context.typeByImageId.get(id)).find((t) => t !== undefined && t !== UNCLASSIFIED_TYPE);
   if (storedType !== undefined) return DIAGRAM_OR_CHART_TYPES.has(storedType);
   return figureKind !== undefined && LONG_DESCRIPTION_FIGURE_KINDS.has(figureKind);

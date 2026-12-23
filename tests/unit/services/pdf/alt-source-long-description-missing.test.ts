@@ -21,6 +21,11 @@ const db = vi.hoisted(() => {
   const table = (name: string) => ({
     findMany: async ({ where }: Row = {}) => tables[name].filter((r) => matches(r, where)),
     findUnique: async ({ where }: Row) => tables[name].find((r) => matches(r, where)) ?? null,
+    updateMany: async ({ where, data }: Row) => {
+      const hit = tables[name].filter((r) => matches(r, where));
+      for (const r of hit) Object.assign(r, data);
+      return { count: hit.length };
+    },
     upsert: async ({ where, create, update }: Row) => {
       const found = tables[name].find((r) => matches(r, where));
       if (found) Object.assign(found, update);
@@ -42,6 +47,7 @@ vi.mock('../../../../src/lib/prisma', () => ({ default: db.client }));
 import * as aiModule from '../../../../src/services/pdf/ai-analysis.service';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
+import * as classifier from '../../../../src/services/pdf/image-type-classifier';
 import { loadFigureAltContext } from '../../../../src/services/pdf/figure-image-classification-store';
 import { pdfAltTextValidator } from '../../../../src/services/pdf/validators/pdf-alttext.validator';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
@@ -164,6 +170,24 @@ describe('a source alt the verdict accepts on a diagram with no long description
     ai.mockResolvedValueOnce(verdict('chart') as never);
     const after = await audit();
     expect(after.map((i) => i.code)).toEqual([NEEDED]);
+  });
+
+  it('stays open after drafting for a labelled figure the classifier stores outside diagrams and charts', async () => {
+    const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    ai.mockResolvedValueOnce(verdict('diagram') as never);
+    const [issue] = await audit();
+    expect(issue?.code).toBe(MISSING);
+
+    // The real classification write: an illustration with several labels still wants a long description.
+    vi.spyOn(classifier, 'classifyImageType').mockResolvedValue({ type: 'illustration', complexity: 'simple', labelCount: 4 });
+    const long = 'A red triangle labelled alpha, a blue square labelled beta, a green circle labelled gamma and a star labelled delta.';
+    ai.mockResolvedValueOnce({ data: { longDescription: long, confidence: 0.8, rationale: 'r' }, usage: USAGE, attempts: 1 } as never);
+    await analyse(issue);
+    expect(db.tables.figureImageClassification[0]).toMatchObject({ type: 'illustration', draftLongDescription: long });
+
+    // Not accepted yet: still open, although the stored type is not a diagram or chart.
+    ai.mockResolvedValueOnce(verdict('diagram') as never);
+    expect((await audit()).map((i) => i.code)).toEqual([MISSING]);
   });
 
   it('is not raised for a photo (guard)', async () => {
