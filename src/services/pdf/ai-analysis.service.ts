@@ -2699,6 +2699,11 @@ export const PARTIAL_FIGURE_GUIDANCE =
   'This figure spans several image placements and their combined crop could not be made, so it was drafted from one placement only -- ' +
   'the alt text may cover only part of the figure. Check it against the whole figure.';
 
+/** The guidance for a decorative verdict judged from one placement of a multi-placement figure. */
+export const PARTIAL_FIGURE_DECORATIVE_GUIDANCE =
+  'This figure spans several image placements and their combined crop could not be made, so it was judged decorative from one placement only -- ' +
+  'it is not marked decorative. Check the whole figure: mark it decorative only if every placement is, otherwise write alt text for it.';
+
 /**
  * A result drafted from one placement of a multi-placement figure (its
  * combined crop failed): applied as usual, but put on the manual-review
@@ -4726,6 +4731,17 @@ class AiAnalysisService {
             guidance: 'The image looks decorative, but this figure also has text drawn with it that could not be read automatically -- write alt text covering that text rather than marking the figure decorative.',
           };
         }
+      }
+      // Judged from one placement only: the other placements may carry
+      // content, so the Figure is never retagged as an Artifact on that
+      // verdict -- it waits for a person to check the whole figure.
+      if (partialFigure && visionSuggestion?.suggestionType === 'alt-text-decorative') {
+        return {
+          ...visionSuggestion,
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+          guidance: PARTIAL_FIGURE_DECORATIVE_GUIDANCE,
+        };
       }
       return visionSuggestion;
     }

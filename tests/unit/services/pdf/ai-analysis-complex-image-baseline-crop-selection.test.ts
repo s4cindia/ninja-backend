@@ -22,7 +22,7 @@ vi.mock('../../../../src/services/pdf/pdf-content-stream-io', () => ({
   decodePageContent: vi.fn(),
 }));
 
-import { aiAnalysisService, PARTIAL_FIGURE_GUIDANCE } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, PARTIAL_FIGURE_GUIDANCE, PARTIAL_FIGURE_DECORATIVE_GUIDANCE } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
@@ -208,12 +208,16 @@ describe('dispatchIssue: one Figure over several image placements', () => {
   const RIGHT = buildImage({ id: 'img_p1_1_Im1', index: 1, position: { x: 210, y: 500, width: 80, height: 60 }, figureGroupKey: 7 } as Partial<ImageInfo>);
   const GROUP = new Map([['1:7', [LEFT, RIGHT]]]);
 
-  async function draft(): Promise<any> {
+  const DRAFT = { altText: 'A red square beside a blue circle', confidence: 0.8, rationale: 'r' };
+  const DECORATIVE = { isDecorative: true, altText: '', confidence: 0.9, rationale: 'A plain border.' };
+
+  async function draft(answer: Record<string, unknown> = DRAFT): Promise<any> {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([]);
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ text: '', hasText: false } as never);
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE_BASE64);
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
     vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
-      data: { altText: 'A red square beside a blue circle', confidence: 0.8, rationale: 'r' },
+      data: answer,
       usage: { promptTokens: 10, completionTokens: 20 },
     } as never);
     return svc.dispatchIssue(
@@ -230,6 +234,23 @@ describe('dispatchIssue: one Figure over several image placements', () => {
 
     expect(res).toMatchObject({ suggestionType: 'alt-text', value: 'A red square beside a blue circle', applyMode: 'apply-to-pdf', requiresManualReview: true });
     expect(res.guidance).toContain(PARTIAL_FIGURE_GUIDANCE);
+  });
+
+  it('never marks the figure decorative on a verdict from one placement: guidance-only, for a person to check', async () => {
+    vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null);
+    vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null);
+
+    const res = await draft(DECORATIVE);
+
+    expect(res).toMatchObject({
+      suggestionType: 'alt-text-decorative', applyMode: 'guidance-only', requiresManualReview: true, guidance: PARTIAL_FIGURE_DECORATIVE_GUIDANCE,
+    });
+  });
+
+  it('still applies a decorative verdict made from the combined crop (guard)', async () => {
+    const res = await draft(DECORATIVE);
+
+    expect(res).toMatchObject({ suggestionType: 'alt-text-decorative', applyMode: 'apply-to-pdf' });
   });
 
   it('does not flag a draft made from the combined crop (guard)', async () => {
