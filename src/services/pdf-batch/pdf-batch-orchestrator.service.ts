@@ -429,10 +429,36 @@ class PdfBatchOrchestratorService {
           ...(batch.autoColorContrastMode != null && { autoColorContrastMode: batch.autoColorContrastMode }),
         },
       });
+      const autoStartedAtBeforeCall = run.autoStartedAt;
 
       // Never throws -- always resolves having written a terminal
-      // autoStatus, per PR #666/#669's guarantees.
+      // autoStatus, per PR #666/#669's guarantees. That guarantee only
+      // holds once the lock is acquired, though: startAutoLoop's pre-lock
+      // early returns (ineligible config, or the remediation-cycle lock
+      // already held by someone else -- since PR #1131, that can now be a
+      // legacy quick-fix/auto-fix request, not just another Auto Mode
+      // phase) write nothing at all when called without a `resume` object,
+      // which this call site never supplies.
       await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver(run.id));
+
+      const finalRun = await prisma.pdfAutoRemediationRun.findUnique({ where: { id: run.id } });
+
+      // resetForNewRun (see auto-remediation-loop.service.ts) is the only
+      // place autoStartedAt changes, and it's only ever called after the
+      // lock is held -- so an unchanged autoStartedAt is the one
+      // unambiguous signal that the loop never actually ran this time,
+      // whatever the reason. Without this check, a lock_busy/ineligible
+      // start fell through to the REMEDIATED write below with 0 issues
+      // fixed and no download link -- the same class of misleading
+      // "Remediated" badge as the 2026-10-17 incident just below, via a
+      // different gap that incident's own check doesn't cover.
+      const startedAtUnchanged =
+        (autoStartedAtBeforeCall?.getTime() ?? null) === (finalRun?.autoStartedAt?.getTime() ?? null);
+      if (startedAtUnchanged) {
+        throw new Error(
+          'Remediation did not start: the remediation-cycle lock was held by another operation (Auto Mode or a legacy quick-fix/auto-fix) for this job. This item will be marked failed, not completed, and can be retried once that operation finishes.'
+        );
+      }
 
       // Real incident (2026-10-17): startAutoLoop can stop immediately with
       // zero rounds completed, zero cost, and (until the companion fix in
@@ -440,14 +466,14 @@ class PdfBatchOrchestratorService {
       // getRoundState() returned null moments after the same record was
       // found via getConfig() just before it; root cause still unconfirmed
       // (confirmed NOT a lock-contention race -- that path logs its own
-      // warning and we saw none). Before this check, that silently fell
-      // through to the REMEDIATED write below regardless of outcome,
-      // surfacing a misleading "Remediated" badge in the UI with 0 issues
-      // fixed and no download link, no retry affordance -- exactly what the
-      // audit phase's own FAILED path already handles correctly. Throwing
-      // here reuses that same existing, correct error-handling path
-      // (processItem's catch, below) instead of duplicating it.
-      const finalRun = await prisma.pdfAutoRemediationRun.findUnique({ where: { id: run.id } });
+      // warning and we saw none, and in any case the check above now
+      // catches a lock-contention race on its own). Before this check, that
+      // silently fell through to the REMEDIATED write below regardless of
+      // outcome, surfacing a misleading "Remediated" badge in the UI with 0
+      // issues fixed and no download link, no retry affordance -- exactly
+      // what the audit phase's own FAILED path already handles correctly.
+      // Throwing here reuses that same existing, correct error-handling
+      // path (processItem's catch, below) instead of duplicating it.
       // A worker shutdown stopped the run at a safe point ('interrupted', see
       // auto-remediation-loop.service.ts): it did not finish, so this item
       // must not be marked REMEDIATED.
