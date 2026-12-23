@@ -418,7 +418,10 @@ describe('PdfReauditService', () => {
         // an alt-text issue still exists, never a freshly-drafted AI
         // suggestion -- see pdf-audit.service.ts's altTextDetectOnly doc
         // comment for the real incident (T6, 2026-12-06).
-        true
+        true,
+        // contextJobId: the job's own stored state (heading plan, figure
+        // context) is read under the real job id, not the report's.
+        mockJobId
       );
     });
 

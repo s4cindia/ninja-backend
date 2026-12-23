@@ -2033,8 +2033,17 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
     // see that parameter's doc comment for the incident. Defaults false so
     // every existing caller (none of which pass this) keeps today's
     // behavior; only pdf-reaudit.service.ts's call passes true.
-    altTextDetectOnly: boolean = false
+    altTextDetectOnly: boolean = false,
+    // The job whose stored state the audit reads: its heading plan and its
+    // figure classifications, long-description drafts and flags. Defaults
+    // to jobId. Re-audit runs as `${jobId}-reaudit` (its report's own id)
+    // and passes the real jobId here: nothing is ever stored under the
+    // suffixed id, so reading under it saw an empty context, and the
+    // findings that context keeps open (a long description still needed,
+    // or drafted and not yet accepted) were reported resolved.
+    contextJobId?: string
   ): Promise<AuditReport> {
+    const stateJobId = contextJobId ?? jobId;
     let parsed: PdfParseResult | null = null;
     let externalValidatorTempDir: string | null = null;
 
@@ -2099,9 +2108,9 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
         // PdfHeadingPlanPlausibilityValidator -- see that validator's own
         // header comment. peekHeadingPlan already catches internally and
         // never rejects, so no .catch() needed here.
-        const headingPlan = await peekHeadingPlan(jobId);
+        const headingPlan = await peekHeadingPlan(stateJobId);
         // Database reads only, never throws (empty on any failure).
-        const figureAltContext = await loadFigureAltContext(jobId);
+        const figureAltContext = await loadFigureAltContext(stateJobId);
         const validation = await this.validate(parseResult, scanLevel, customValidators, wrappedOnValidatorComplete, wrappedOnAltTextImageProgress, wrappedOnContrastPageProgress, altTextDetectOnly, headingPlan, figureAltContext);
         logger.info(`[PdfAudit] Validation complete`);
 
