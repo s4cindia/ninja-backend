@@ -198,6 +198,23 @@ describe('(3) a figure with text drawn over its image', () => {
     expect(sent).not.toBe(WHOLE_PAGE); // a crop of the page render
   });
 
+  it('judges the whole existing alt from the crop, quote marks and all', async () => {
+    vi.mocked(extractStructureTagsForPage).mockReturnValue([{ elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never]);
+    vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
+    vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
+    vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE);
+    const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
+      data: { keepExisting: true, confidence: 0.9, rationale: 'r' }, usage: USAGE, attempts: 1,
+    } as never);
+    const quoted = 'The label "Alpha" above a red square.';
+    const issue = { ...qualityIssue(['does not accurately describe image content']), context: `Current alt text: "${quoted}"` };
+
+    await dispatch(issue, [image({ altText: quoted })]);
+
+    expect(ai.mock.calls[0][2]).toContain(`The current alt text for this image is: "${quoted}"`);
+  });
+
   it('uses the raw image when nothing is drawn over it (guard)', async () => {
     const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
       data: { keepExisting: true, confidence: 0.9, rationale: 'r' }, usage: USAGE, attempts: 1,

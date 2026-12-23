@@ -4765,9 +4765,12 @@ class AiAnalysisService {
           !!issue.boundingBox &&
           !!parsed.parsedPdf &&
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
-      const imgWithBase64 =
+      const rendered =
         img?.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, improveIssue, parsed, pageRenderCache);
-      if (!imgWithBase64) return null;
+      if (!rendered) return null;
+      // A page render carries no alt text; keep the image's own, which the
+      // prompt judges (the issue-context fallback stops at a quote mark).
+      const imgWithBase64 = rendered.altText === undefined && img?.altText !== undefined ? { ...rendered, altText: img.altText } : rendered;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const targetLanguage = languageInstruction(effectiveLanguage) ? effectiveLanguage : undefined;
       return this.generateWithLanguageEnforcement(
@@ -6910,7 +6913,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
       return {
         suggestionType: 'alt-text-long-description',
         value: existingAlt,
-        guidance: `This figure was judged (${classification.type}) not to need a long description; its alt text is kept as it is.`,
+        // Reached only when the audit took the figure for a diagram or chart
+        // (stored type or verdict), so this is always a reclassification.
+        guidance: `Reclassified (as ${classification.type}) as not needing a long description -- check this figure. Its alt text is kept as it is.`,
         confidence: 1,
         rationale: 'The classifier found nothing a short alt cannot carry',
         model: 'gemini-flash',

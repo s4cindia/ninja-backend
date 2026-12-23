@@ -204,6 +204,7 @@ describe('a source alt the verdict accepts on a diagram with no long description
     // A row, so this issue can be marked reviewed; nothing drafted, /Alt kept.
     expect(res).toMatchObject({ suggestionType: 'alt-text-long-description', applyMode: 'guidance-only', value: SOURCE_ALT });
     expect(res.extendedAlt).toBeUndefined();
+    expect(res.guidance).toBe('Reclassified (as photo) as not needing a long description -- check this figure. Its alt text is kept as it is.');
     expect(db.tables.figureImageClassification[0]).toMatchObject({ type: 'photo' });
 
     ai.mockResolvedValueOnce(verdict('diagram') as never);
