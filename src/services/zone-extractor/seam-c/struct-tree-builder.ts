@@ -555,6 +555,7 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
     pageZones.forEach((z, index) => {
       if (z.zoneType !== 'header' && z.zoneType !== 'footer') return;
       const lines: HeaderFooterLine[] = [];
+      const numbers: Array<{ y: number; token: string }> = [];
       let cid = false;
       let remapped = false;
       for (const line of zoneTextLines(content, bands, index)) {
@@ -594,6 +595,15 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
           }
         } else if (kind === 'page-number') {
           folioCandidates.push({ line: entry, key: folioKey(z.zoneType, line.bytes.trim(), pageNumber) });
+          numbers.push({ y: line.y, token: line.bytes.trim() });
+        }
+      }
+      // A title and its folio drawn as separate text objects on one baseline are separate lines: the title
+      // takes the number beside it as its folio evidence.
+      for (const entry of lines) {
+        if (entry.kind !== 'text' && entry.kind !== 'running-head') continue;
+        for (const n of numbers) {
+          if (Math.abs(n.y - entry.y) <= 2) folioCandidates.push({ line: entry, key: folioKey(z.zoneType, n.token, pageNumber) });
         }
       }
       if (cid) cidZones.add(z);

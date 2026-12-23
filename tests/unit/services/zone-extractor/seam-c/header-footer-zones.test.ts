@@ -110,6 +110,23 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
     expect([...headerFooterZoneVerdicts(doc, zones).values()].map((v) => v.outcome)).toEqual(['artifact', 'artifact', 'artifact']);
   });
 
+  it('gives a title its folio when the two are separate text objects on one baseline', async () => {
+    const titles = ['Alpha Part', 'Beta Part', 'Gamma Part'];
+    const src = await PDFDocument.create();
+    const font = src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica' }));
+    titles.forEach((t, i) => {
+      const page = src.addPage([400, 600]);
+      page.node.setFontDictionary(PDFName.of('F1'), font);
+      page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream(`BT /F1 10 Tf 50 570 Td (${t}) Tj ET BT /F1 10 Tf 105 570 Td (${i + 11}) Tj ET BT /F1 10 Tf 50 300 Td (Body text) Tj ET`)));
+    });
+    const doc = await PDFDocument.load(await src.save());
+    const zones: OrderableZone[] = [1, 2, 3].flatMap((p) => [
+      { pageNumber: p, zoneType: 'header' as const, bbox: { x: 49, y: 19, w: 120, h: 14 } },
+      { pageNumber: p, zoneType: 'paragraph' as const, bbox: { x: 49, y: 289, w: 120, h: 14 } },
+    ]);
+    expect([...headerFooterZoneVerdicts(doc, zones).values()].map((v) => v.outcome)).toEqual(['artifact', 'artifact', 'artifact']);
+  });
+
   it('does not take a header line ending in a number as a folio when the number does not run with the page index', async () => {
     const lines = ['Alpha notes 4', 'Beta notes 9', 'Gamma notes 2'];
     const { doc, zones } = await book(lines.map((t) => [{ zoneType: 'header' as const, lines: [{ text: t, x: 50, y: 570 }] }, body]));
