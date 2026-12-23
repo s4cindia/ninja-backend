@@ -198,20 +198,20 @@ describe('autoTagIfNeeded', () => {
   it('strip-and-retags an isEmptyShell document even without forceAutoTag -- the regression this fix is for', async () => {
     const emptyShellBytes = await buildTaggedPdfBytes(['Div', 'Part']);
     vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
-    vi.mocked(seamCTagService.tagPdf)
-      .mockRejectedValueOnce(new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot'))
-      .mockResolvedValueOnce({
-        taggedPdfBuffer: taggedBuffer,
-        reportBuffer: null,
-        wordBuffer: null,
-        elementCounts: { Figure: 3 },
-        parsedFlags: {},
-      } as any);
+    vi.mocked(seamCTagService.tagPdf).mockResolvedValueOnce({
+      taggedPdfBuffer: taggedBuffer,
+      reportBuffer: null,
+      wordBuffer: null,
+      elementCounts: { Figure: 3 },
+      parsedFlags: {},
+    } as any);
     vi.mocked(prepareDocumentForRetag).mockReturnValue({ success: true, pagesStripped: 1, totalPages: 1, bailedOnPage: null });
 
     const result = await autoTagIfNeeded(emptyShellBytes, 'job-1', 'doc.pdf');
 
-    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(2); // primary attempt, then the strip-and-retag retry
+    // Stripped first, then tagged once, with zone detection keyed by the original bytes.
+    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(seamCTagService.tagPdf).mock.calls[0][4]).toEqual({ cacheKeyBuffer: emptyShellBytes });
     expect(result.auditBuffer).toBe(taggedBuffer);
     expect(result.autoTagMeta).toMatchObject({ autoTagStatus: 'complete', taggerSource: 'seam-c', retagOutcome: 'success' });
   });
@@ -224,20 +224,20 @@ describe('autoTagIfNeeded', () => {
   it('strip-and-retags an isHeadingShell document even without forceAutoTag', async () => {
     const headingShellBytes = await buildTaggedPdfBytes(['Figure', 'P']); // real content, zero headings
     vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
-    vi.mocked(seamCTagService.tagPdf)
-      .mockRejectedValueOnce(new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot'))
-      .mockResolvedValueOnce({
-        taggedPdfBuffer: taggedBuffer,
-        reportBuffer: null,
-        wordBuffer: null,
-        elementCounts: { H1: 2 },
-        parsedFlags: {},
-      } as any);
+    vi.mocked(seamCTagService.tagPdf).mockResolvedValueOnce({
+      taggedPdfBuffer: taggedBuffer,
+      reportBuffer: null,
+      wordBuffer: null,
+      elementCounts: { H1: 2 },
+      parsedFlags: {},
+    } as any);
     vi.mocked(prepareDocumentForRetag).mockReturnValue({ success: true, pagesStripped: 1, totalPages: 1, bailedOnPage: null });
 
     const result = await autoTagIfNeeded(headingShellBytes, 'job-1', 'doc.pdf');
 
-    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(2);
+    // Stripped first, then tagged once, with zone detection keyed by the original bytes.
+    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(seamCTagService.tagPdf).mock.calls[0][4]).toEqual({ cacheKeyBuffer: headingShellBytes });
     expect(result.auditBuffer).toBe(taggedBuffer);
     expect(result.autoTagMeta).toMatchObject({ autoTagStatus: 'complete', taggerSource: 'seam-c', retagOutcome: 'success' });
   });

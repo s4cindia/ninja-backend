@@ -27,6 +27,7 @@ vi.mock('../../../../src/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { logger } from '../../../../src/lib/logger';
 import {
   ensureYoloServiceUp,
   scaleYoloServiceDown,
@@ -100,6 +101,49 @@ describe('ensureYoloServiceUp', () => {
     const up = updateCalls();
     expect(up).toHaveLength(1);
     expect(up[0][0].input.desiredCount).toBe(1);
+  });
+});
+
+describe('ensureYoloServiceUp retry on YOLO_SCALE_TIMEOUT', () => {
+  const READY_MS = 10 * 60 * 1000;
+
+  it('waits a second time when the first wait times out, rechecks the desired count, warns about the retry, and resolves once healthy', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    let desired = 0;
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'UpdateService') { desired = cmd.input.desiredCount; return Promise.resolve({}); }
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: desired }] });
+      // Healthy only once the first wait (READY_MS) is over.
+      if (cmd.__type === 'ListTasks') return Promise.resolve({ taskArns: Date.now() - start > READY_MS + POLL_MS ? ['t1'] : [] });
+      if (cmd.__type === 'DescribeTasks') return Promise.resolve({ tasks: [{ lastStatus: 'RUNNING', healthStatus: 'HEALTHY' }] });
+      return Promise.resolve({});
+    });
+
+    const p = ensureYoloServiceUp();
+    await vi.advanceTimersByTimeAsync(READY_MS + 3 * POLL_MS);
+    await p;
+
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(expect.stringContaining('retrying once'));
+    const describes = sendMock.mock.calls.filter((c) => c[0].__type === 'DescribeServices');
+    expect(describes.length).toBe(2); // before the first wait, and again before the retry
+    expect(updateCalls()).toHaveLength(1); // still at 1 on the recheck, so not scaled again
+  });
+
+  it('throws YOLO_SCALE_TIMEOUT after the retry also times out', async () => {
+    vi.useFakeTimers();
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: 1 }] });
+      if (cmd.__type === 'ListTasks') return Promise.resolve({ taskArns: [] });
+      return Promise.resolve({});
+    });
+
+    const p = ensureYoloServiceUp();
+    const caught = p.catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(2 * READY_MS + 3 * POLL_MS);
+    const err = await caught;
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/^YOLO_SCALE_TIMEOUT: .*after one retry/);
   });
 });
 

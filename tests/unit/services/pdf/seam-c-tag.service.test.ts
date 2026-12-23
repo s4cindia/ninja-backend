@@ -229,6 +229,34 @@ describe('SeamCTagService.tagPdf -- zone-detection cache', () => {
     expect(res.zoneDetectionCache).toEqual({ outcome: 'miss', cacheKeyPrefix: 'stored-key' });
   });
 
+  it('keys the cache by cacheKeyBuffer when given: a stripped copy reuses the original\'s cached detection, with no detector call', async () => {
+    const buf = await makeUntaggedPdf();
+    const original = Buffer.concat([buf, Buffer.from('\n% original bytes differ\n')]);
+    const deps = mockDeps({
+      cacheLookup: vi.fn(async (_t: string, key: Buffer) => (key === original
+        ? { hit: true, cacheKeyPrefix: 'orig-key', zones: DETECT_RESPONSE.zones }
+        : { hit: false, cacheKeyPrefix: 'stripped-key' })),
+    });
+
+    const res = await svc.tagPdf(buf, 'job7b', 'tenant-1', deps, { cacheKeyBuffer: original });
+
+    expect(deps.cacheLookup).toHaveBeenCalledWith('tenant-1', original);
+    expect(res.zoneDetectionCache).toEqual({ outcome: 'hit', cacheKeyPrefix: 'orig-key' });
+    expect(deps.ensureUp).not.toHaveBeenCalled();
+    expect(deps.detect).not.toHaveBeenCalled();
+  });
+
+  it('stores a fresh detection under cacheKeyBuffer when given', async () => {
+    const buf = await makeUntaggedPdf();
+    const original = Buffer.concat([buf, Buffer.from('\n% original bytes differ\n')]);
+    const deps = mockDeps({ detect: vi.fn(async () => ({ ...DETECT_RESPONSE, modelInfo: { weightsSha256: 'w' } })) });
+
+    await svc.tagPdf(buf, 'job7c', 'tenant-1', deps, { cacheKeyBuffer: original });
+
+    expect(deps.detect).toHaveBeenCalledOnce();
+    expect(deps.cacheStore).toHaveBeenCalledWith('tenant-1', original, DETECT_RESPONSE.zones, 'w');
+  });
+
   it('degrades gracefully (detects normally) and reports "lookup_failed" when the cache lookup itself throws', async () => {
     const buf = await makeUntaggedPdf();
     const deps = mockDeps({ cacheLookup: vi.fn(async () => { throw new Error('SSM unreachable'); }) });

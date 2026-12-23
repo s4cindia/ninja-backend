@@ -77,17 +77,34 @@ async function waitForHealthyTask(): Promise<void> {
     await setDesiredCount(1);
   }
 
+  if (await pollUntilHealthy()) return;
+  // One retry: a cold start that runs past READY_TIMEOUT_MS gets a second wait. The desired count is
+  // checked again first, in case the service was scaled back to 0 meanwhile.
+  const desired = await getDesiredCount();
+  logger.warn(
+    `[YoloScaler] zone-detector not healthy within ${READY_TIMEOUT_MS / 1000}s (desiredCount ${desired}) -- retrying once`,
+  );
+  if (desired < 1) {
+    logger.info('[YoloScaler] scaling zone-detector service to 1 again (retry)');
+    await setDesiredCount(1);
+  }
+  if (await pollUntilHealthy()) return;
+  throw new Error(
+    `YOLO_SCALE_TIMEOUT: zone-detector not healthy within ${READY_TIMEOUT_MS / 1000}s (after one retry)`,
+  );
+}
+
+/** Polls for a healthy task for up to READY_TIMEOUT_MS; true once one is found. */
+async function pollUntilHealthy(): Promise<boolean> {
   const start = Date.now();
   while (Date.now() - start < READY_TIMEOUT_MS) {
     await new Promise((r) => setTimeout(r, POLL_MS));
     if (await hasHealthyTask()) {
       logger.info(`[YoloScaler] zone-detector healthy in ${Date.now() - start}ms`);
-      return;
+      return true;
     }
   }
-  throw new Error(
-    `YOLO_SCALE_TIMEOUT: zone-detector not healthy within ${READY_TIMEOUT_MS / 1000}s`,
-  );
+  return false;
 }
 
 // Active-request lease. Incremented once a caller has a confirmed-healthy task

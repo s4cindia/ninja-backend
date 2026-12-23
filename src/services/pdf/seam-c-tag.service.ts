@@ -96,7 +96,14 @@ const defaultDeps: SeamCDeps = {
 };
 
 export class SeamCTagService {
-  async tagPdf(pdfBuffer: Buffer, jobId: string, tenantId?: string, deps: SeamCDeps = defaultDeps): Promise<SeamCTagResult> {
+  /**
+   * `options.cacheKeyBuffer`: the bytes the zone-detection cache is keyed by, when they differ from the
+   * bytes being tagged. The strip-and-retag passes the original file here: stripping removes only
+   * marked-content operators, so every page renders (and detects) exactly as before, and the
+   * original's cached detection is reused instead of a fresh one for the stripped copy.
+   */
+  async tagPdf(pdfBuffer: Buffer, jobId: string, tenantId?: string, deps: SeamCDeps = defaultDeps, options: { cacheKeyBuffer?: Buffer } = {}): Promise<SeamCTagResult> {
+    const cacheKeyBuffer = options.cacheKeyBuffer ?? pdfBuffer;
     // 1 — detect zones, via the zone-detection cache on a hit or the
     // on-demand YOLO service on a miss. Caching is strictly opt-in on
     // tenantId being provided (never a global/shared cache -- see
@@ -110,7 +117,7 @@ export class SeamCTagService {
       : { outcome: 'skipped_no_tenant' };
     if (tenantId) {
       try {
-        const cached = await deps.cacheLookup(tenantId, pdfBuffer);
+        const cached = await deps.cacheLookup(tenantId, cacheKeyBuffer);
         if (cached.hit) {
           rawZones = cached.zones ?? null;
           cacheOutcome = { outcome: 'hit', cacheKeyPrefix: cached.cacheKeyPrefix };
@@ -152,7 +159,7 @@ export class SeamCTagService {
         // reaches the DB. Only overwrite cacheOutcome with the store's own
         // result when the lookup itself didn't fail.
         try {
-          const stored = await deps.cacheStore(tenantId, pdfBuffer, rawZones, response.modelInfo?.weightsSha256);
+          const stored = await deps.cacheStore(tenantId, cacheKeyBuffer, rawZones, response.modelInfo?.weightsSha256);
           if (!lookupFailed) {
             if (stored.outcome === 'failed') {
               cacheOutcome = { outcome: 'store_failed', error: stored.error };

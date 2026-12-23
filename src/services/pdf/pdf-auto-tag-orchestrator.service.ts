@@ -34,6 +34,12 @@ import { logger } from '../../lib/logger';
 // well under the 20-minute threshold to tolerate a missed tick or two.
 const AUTOTAG_HEARTBEAT_INTERVAL_MS = 3 * 60 * 1000;
 
+/** Longest tagging error kept on the job (autoTagError / seamCError); the full text stays in the worker log. */
+const MAX_STORED_ERROR_CHARS = 1000;
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const truncateError = (message: string): string =>
+  message.length > MAX_STORED_ERROR_CHARS ? `${message.slice(0, MAX_STORED_ERROR_CHARS)}…` : message;
+
 async function runWithJobHeartbeat<T>(dbJobId: string, fn: () => Promise<T>): Promise<T> {
   const interval = setInterval(() => {
     prisma.job.update({ where: { id: dbJobId }, data: { updatedAt: new Date() } }).catch((err) => {
@@ -183,7 +189,10 @@ export async function autoTagIfNeeded(
     // the primary attempt and the strip-and-retag path below (see
     // alreadyTagged handling) so a successful retag is indistinguishable
     // from a normal first-time tag, bookkeeping-wise.
-    const tagAndPersist = async (bufferToTag: Buffer): Promise<void> => {
+    // Seam C's own error when Adobe then tagged the document instead -- kept on the job (seamCError).
+    let seamCError: string | null = null;
+    // cacheKeyBuffer: the bytes Seam C's zone-detection cache is keyed by (the original file, on a retag).
+    const tagAndPersist = async (bufferToTag: Buffer, cacheKeyBuffer?: Buffer): Promise<void> => {
       let autoTagResult: {
         taggedPdfBuffer: Buffer;
         reportBuffer: Buffer | null;
@@ -197,12 +206,15 @@ export async function autoTagIfNeeded(
       autoTagResult = await runWithJobHeartbeat(dbJobId, async () => {
         if (aiConfig.seamC.enabled) {
           try {
-            const result = await seamCTagService.tagPdf(bufferToTag, dbJobId, ejStart?.tenantId);
+            const result = cacheKeyBuffer
+              ? await seamCTagService.tagPdf(bufferToTag, dbJobId, ejStart?.tenantId, undefined, { cacheKeyBuffer })
+              : await seamCTagService.tagPdf(bufferToTag, dbJobId, ejStart?.tenantId);
             taggerSource = 'seam-c';
             return result;
           } catch (seamErr) {
             if (!aiConfig.adobe.enabled) throw seamErr;
-            logger.warn(`[PdfAutoTagOrchestrator] Seam C tagging failed, falling back to Adobe: ${seamErr instanceof Error ? seamErr.message : String(seamErr)}`);
+            seamCError = truncateError(errorText(seamErr));
+            logger.warn(`[PdfAutoTagOrchestrator] Seam C tagging failed, falling back to Adobe: ${errorText(seamErr)}`);
             return adobeAutoTagService.tagPdf(bufferToTag, { generateReport: true, exportWord: true });
           }
         }
@@ -258,96 +270,101 @@ export async function autoTagIfNeeded(
         // to job.output so the retag pass's own count/pages are observable
         // without AWS log access.
         ...(autoTagResult.textOnlyFiguresRetagged ? { textOnlyFiguresRetagged: autoTagResult.textOnlyFiguresRetagged } : {}),
+        ...(taggerSource === 'adobe' && seamCError ? { seamCError } : {}),
       };
       logger.info(`[PdfAutoTagOrchestrator] ${taggerSource} tagging complete for job ${dbJobId}`);
     };
 
-    try {
-      await tagAndPersist(fileBuffer);
-    } catch (tagErr) {
-      const errMessage = tagErr instanceof Error ? tagErr.message : String(tagErr);
-      // Seam C's own struct-tree-builder refuses to run on a document that
-      // already has a real /StructTreeRoot (see struct-tree-builder.ts) —
-      // re-tagging it would produce duplicate/conflicting MCIDs. That's not
-      // a failure: it's the same "don't clobber genuinely good existing
-      // structure" outcome as the isTagged pre-check above, just discovered
-      // one step later because forceAutoTag (Comparison Study trials) makes
-      // the caller attempt tagging instead of pre-emptively skipping it.
-      const alreadyTagged = errMessage.startsWith('SEAM_C_ALREADY_TAGGED');
+    /** Records a tagging pass that left the document untagged by Ninja: job.input progress and autoTagMeta. */
+    const recordNotTagged = async (alreadyTagged: boolean, meta: Record<string, unknown>, errMessage: string): Promise<void> => {
+      const ejFail = await prisma.job.findUnique({ where: { id: dbJobId }, select: { input: true } });
+      const eiFail = ejFail?.input && typeof ejFail.input === 'object' && !Array.isArray(ejFail.input)
+        ? ejFail.input as Record<string, unknown> : {};
+      const prevFail = eiFail.autoTagProgress as Record<string, unknown> ?? {};
+      const error = alreadyTagged ? meta.autoTagError : errMessage;
+      await prisma.job.update({
+        where: { id: dbJobId },
+        data: { input: { ...eiFail, autoTagProgress: { ...prevFail, completedAt: new Date().toISOString(), status: alreadyTagged ? 'skipped' : 'failed', ...(error ? { error } : {}) } } as Prisma.InputJsonObject },
+      });
+      autoTagMeta = alreadyTagged
+        ? { autoTagStatus: 'skipped', autoTagSkipReason: 'already-tagged', ...meta }
+        : { autoTagStatus: 'failed', autoTagError: errMessage };
+    };
 
-      let completenessMeta: Record<string, unknown> = {};
-      let retagSucceeded = false;
-
-      if (alreadyTagged) {
-        // Reuse the upfront check (ran when isTagged was true) when we have
-        // it -- avoids a redundant pdf-lib parse. Only recompute when this
-        // path was reached some other way (shouldn't normally happen given
-        // shouldAutoTag's own logic above, but kept as a safe fallback).
-        completenessMeta = upfrontCompleteness
-          ? { structureTreeCompleteness: upfrontCompleteness }
-          : await logStructureCompleteness(fileBuffer, dbJobId);
-        const completeness = completenessMeta.structureTreeCompleteness as
-          { isEmptyShell: boolean; isHeadingShell: boolean } | undefined;
-
-        // Real incident (X1.pdf, 2026-10-21): no longer
-        // gated behind forceAutoTag -- reachable on every upload now, not
-        // just Comparison Study trials. Safe unconditionally because
-        // prepareDocumentForRetag's own all-or-nothing bail plus this
-        // try/catch's fallback mean a failed attempt here can never leave
-        // the document worse off than just using the existing (empty-shell/
-        // heading-shell) structure -- only better or unchanged. forceAutoTag
-        // keeps its own separate, narrower role above (force a retag even
-        // over GENUINELY good structure, for trials only).
-        //
-        // isHeadingShell alongside isEmptyShell: a tree can clear the
-        // isEmptyShell bar on a couple of Figure/P tags while carrying zero
-        // heading tags — semanticElements lumps every content type
-        // together, so it doesn't see that gap on its own. Without this,
-        // fixHeadingHierarchy silently has nothing to rename on a document
-        // whose heading-skip issues detection still reports every round.
-        if (completeness?.isEmptyShell || completeness?.isHeadingShell) {
-          const reason = completeness?.isEmptyShell ? 'an empty shell' : 'missing heading tags';
-          logger.info(`[PdfAutoTagOrchestrator] Existing structure is ${reason} — attempting strip-and-retag for job ${dbJobId}`);
-          try {
-            const doc = await PDFDocument.load(fileBuffer);
-            const prepResult = prepareDocumentForRetag(doc);
-            if (prepResult.success) {
-              const strippedBuffer = Buffer.from(await doc.save());
-              await tagAndPersist(strippedBuffer);
-              autoTagMeta = { ...autoTagMeta, retagOutcome: 'success', ...completenessMeta };
-              logger.info(`[PdfAutoTagOrchestrator] Strip-and-retag succeeded for job ${dbJobId} (${prepResult.pagesStripped}/${prepResult.totalPages} pages stripped)`);
-              retagSucceeded = true;
-            } else {
-              logger.warn(`[PdfAutoTagOrchestrator] Strip-and-retag aborted for job ${dbJobId} — page ${prepResult.bailedOnPage ?? 'n/a'} could not be safely stripped; using existing structure as-is`);
-              completenessMeta = { ...completenessMeta, retagOutcome: 'failed-strip-bailed' };
-            }
-          } catch (retagErr) {
-            logger.warn(`[PdfAutoTagOrchestrator] Strip-and-retag failed for job ${dbJobId} (falling back to existing structure): ${retagErr instanceof Error ? retagErr.message : String(retagErr)}`);
-            completenessMeta = { ...completenessMeta, retagOutcome: 'failed-retag-error' };
-          }
+    /**
+     * Strips the existing marked content and tags the stripped copy. Zone detection is keyed by the
+     * ORIGINAL bytes (cacheKeyBuffer): stripping removes only MCID marked-content operators and the
+     * catalog's /StructTreeRoot and /MarkInfo, so every page renders exactly as before, and a cached
+     * detection of the original is reused instead of waiting on the detector for the stripped copy.
+     * Safe unconditionally: prepareDocumentForRetag is all-or-nothing, and any failure leaves the
+     * existing structure in place. A failure's reason is kept in autoTagError (with retagOutcome).
+     */
+    const stripAndRetag = async (completenessMeta: Record<string, unknown>, reason: string): Promise<{ succeeded: boolean; meta: Record<string, unknown> }> => {
+      logger.info(`[PdfAutoTagOrchestrator] Existing structure is ${reason} — attempting strip-and-retag for job ${dbJobId}`);
+      try {
+        const doc = await PDFDocument.load(fileBuffer);
+        const prepResult = prepareDocumentForRetag(doc);
+        if (!prepResult.success) {
+          logger.warn(`[PdfAutoTagOrchestrator] Strip-and-retag aborted for job ${dbJobId} — page ${prepResult.bailedOnPage ?? 'n/a'} could not be safely stripped; using existing structure as-is`);
+          const autoTagError = prepResult.bailedOnPage !== null
+            ? `strip-and-retag aborted: page ${prepResult.bailedOnPage} could not be safely stripped`
+            : 'strip-and-retag aborted: no marked content to strip';
+          return { succeeded: false, meta: { ...completenessMeta, retagOutcome: 'failed-strip-bailed', autoTagError } };
         }
-
-        if (!retagSucceeded) {
-          logger.info(`[PdfAutoTagOrchestrator] Document already has real structure — proceeding with audit of existing tagging for job ${dbJobId}`);
-        }
-      } else {
-        logger.warn(`[PdfAutoTagOrchestrator] Adobe AutoTag failed (continuing with untagged): ${errMessage}`);
+        const strippedBuffer = Buffer.from(await doc.save());
+        await tagAndPersist(strippedBuffer, fileBuffer);
+        autoTagMeta = { ...autoTagMeta, retagOutcome: 'success', ...completenessMeta };
+        logger.info(`[PdfAutoTagOrchestrator] Strip-and-retag succeeded for job ${dbJobId} (${prepResult.pagesStripped}/${prepResult.totalPages} pages stripped)`);
+        return { succeeded: true, meta: completenessMeta };
+      } catch (retagErr) {
+        const message = errorText(retagErr);
+        logger.warn(`[PdfAutoTagOrchestrator] Strip-and-retag failed for job ${dbJobId} (falling back to existing structure): ${message}`);
+        return { succeeded: false, meta: { ...completenessMeta, retagOutcome: 'failed-retag-error', autoTagError: truncateError(message) } };
       }
+    };
 
-      if (!retagSucceeded) {
-        // Record outcome in job.input
-        const ejFail = await prisma.job.findUnique({ where: { id: dbJobId }, select: { input: true } });
-        const eiFail = ejFail?.input && typeof ejFail.input === 'object' && !Array.isArray(ejFail.input)
-          ? ejFail.input as Record<string, unknown> : {};
-        const prevFail = eiFail.autoTagProgress as Record<string, unknown> ?? {};
-        await prisma.job.update({
-          where: { id: dbJobId },
-          data: { input: { ...eiFail, autoTagProgress: { ...prevFail, completedAt: new Date().toISOString(), status: alreadyTagged ? 'skipped' : 'failed' } } as Prisma.InputJsonObject },
-        });
-
-        autoTagMeta = alreadyTagged
-          ? { autoTagStatus: 'skipped', autoTagSkipReason: 'already-tagged', ...completenessMeta }
-          : { autoTagStatus: 'failed', autoTagError: errMessage };
+    if (isTagged && needsRetagUpfront) {
+      // Strip first: tagging the claimed-tagged original would only be refused (SEAM_C_ALREADY_TAGGED).
+      const reason = upfrontCompleteness?.isEmptyShell ? 'an empty shell' : 'missing heading tags';
+      const retag = await stripAndRetag({ structureTreeCompleteness: upfrontCompleteness }, reason);
+      if (!retag.succeeded) {
+        logger.info(`[PdfAutoTagOrchestrator] Document already has real structure — proceeding with audit of existing tagging for job ${dbJobId}`);
+        await recordNotTagged(true, retag.meta, '');
+      }
+    } else {
+      try {
+        await tagAndPersist(fileBuffer);
+      } catch (tagErr) {
+        const errMessage = errorText(tagErr);
+        // Seam C's own struct-tree-builder refuses to run on a document that
+        // already has a real /StructTreeRoot (see struct-tree-builder.ts) —
+        // re-tagging it would produce duplicate/conflicting MCIDs. That's not
+        // a failure: it's the same "don't clobber genuinely good existing
+        // structure" outcome as the isTagged pre-check above, just discovered
+        // one step later (forceAutoTag, or a tree without /MarkInfo /Marked).
+        const alreadyTagged = errMessage.startsWith('SEAM_C_ALREADY_TAGGED');
+        let meta: Record<string, unknown> = {};
+        let retagSucceeded = false;
+        if (alreadyTagged) {
+          meta = upfrontCompleteness
+            ? { structureTreeCompleteness: upfrontCompleteness }
+            : await logStructureCompleteness(fileBuffer, dbJobId);
+          const completeness = meta.structureTreeCompleteness as { isEmptyShell: boolean; isHeadingShell: boolean } | undefined;
+          // isHeadingShell alongside isEmptyShell: a tree can clear the
+          // isEmptyShell bar on a couple of Figure/P tags while carrying zero
+          // heading tags, which fixHeadingHierarchy can never fix.
+          if (completeness?.isEmptyShell || completeness?.isHeadingShell) {
+            const retag = await stripAndRetag(meta, completeness.isEmptyShell ? 'an empty shell' : 'missing heading tags');
+            retagSucceeded = retag.succeeded;
+            meta = retag.meta;
+          }
+          if (!retagSucceeded) {
+            logger.info(`[PdfAutoTagOrchestrator] Document already has real structure — proceeding with audit of existing tagging for job ${dbJobId}`);
+          }
+        } else {
+          logger.warn(`[PdfAutoTagOrchestrator] Adobe AutoTag failed (continuing with untagged): ${errMessage}`);
+        }
+        if (!retagSucceeded) await recordNotTagged(alreadyTagged, meta, errMessage);
       }
     }
   } else {
