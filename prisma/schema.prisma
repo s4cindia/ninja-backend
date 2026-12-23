@@ -315,8 +315,9 @@ model Job {
   // last write to land would otherwise silently win regardless of which
   // cycle represented more real progress). Acquired via an atomic
   // updateMany compare-and-swap -- see remediation-cycle-lock.service.ts.
-  // remediationCycleSource records which of the four cycle-starting
-  // entry points currently holds the lock. Paired with the append-only
+  // remediationCycleSource records which cycle-starting entry point
+  // (see RemediationCycleSource in remediation-cycle-lock.service.ts)
+  // currently holds the lock. Paired with the append-only
   // RemediationCycleEvent history log below.
   remediationCycleLockedAt DateTime?
   remediationCycleLockedBy String?

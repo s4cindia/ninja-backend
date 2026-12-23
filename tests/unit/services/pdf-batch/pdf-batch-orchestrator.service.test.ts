@@ -165,8 +165,16 @@ describe('PdfBatchOrchestratorService.processItem', () => {
     mockRunAuditFromBuffer.mockResolvedValue({
       score: 80, issues: [{ id: 'i1' }, { id: 'i2' }], metadata: { pageCount: 50 },
     });
-    mockAutoRemediationRunUpsert.mockResolvedValue({ id: 'run-1', jobId: 'job-1' });
-    mockAutoRemediationRunFindUnique.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStopReason: 'converged', autoRoundsCompleted: 3 });
+    // autoStartedAt: null on the pre-call snapshot, a real timestamp on the
+    // post-call read -- the default represents a run that actually started
+    // (see runRemediationPhase's own "started at all" guard). Tests for a
+    // run that never started (lock busy) override the post-call read back
+    // to the same null.
+    mockAutoRemediationRunUpsert.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStartedAt: null });
+    mockAutoRemediationRunFindUnique.mockResolvedValue({
+      id: 'run-1', jobId: 'job-1', autoStopReason: 'converged', autoRoundsCompleted: 3,
+      autoStartedAt: new Date('2026-01-01T00:00:00.000Z'),
+    });
     mockStartAutoLoop.mockResolvedValue(undefined);
     mockJobFindUnique.mockResolvedValue({ id: 'job-1', output: { remediatedFileUrl: 'job-storage/job-1/remediated/book.pdf' } });
     mockListForJob.mockResolvedValue([
@@ -536,7 +544,13 @@ describe('PdfBatchOrchestratorService.processItem', () => {
   });
 
   it('marks the item FAILED (not REMEDIATED) when the auto-mode loop stops immediately with zero rounds completed -- real incident, 2026-10-17: startAutoLoop never throws, so this used to silently fall through to a misleading "Remediated" badge with 0 fixes and no download link', async () => {
-    mockAutoRemediationRunFindUnique.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStopReason: 'error', autoRoundsCompleted: 0 });
+    // autoStartedAt differs from the null pre-call snapshot -- this run did
+    // start (the 2026-10-17 incident this test covers is confirmed NOT a
+    // lock-contention race; see the real comment this test's title quotes).
+    mockAutoRemediationRunFindUnique.mockResolvedValue({
+      id: 'run-1', jobId: 'job-1', autoStopReason: 'error', autoRoundsCompleted: 0,
+      autoStartedAt: new Date('2026-01-01T00:00:00.000Z'),
+    });
 
     await pdfBatchOrchestratorService.processItem('batch-1', 'item-1');
 
@@ -557,8 +571,41 @@ describe('PdfBatchOrchestratorService.processItem', () => {
     expect(mockReleaseLease).toHaveBeenCalledTimes(2);
   });
 
+  it('marks the item FAILED (not REMEDIATED) when startAutoLoop never actually starts the loop -- e.g. the remediation-cycle lock was busy, now that a legacy quick-fix/auto-fix (PR #1131) can hold it too, not just another Auto Mode phase', async () => {
+    // autoStartedAt unchanged from the null pre-call snapshot: startAutoLoop
+    // returned having written nothing at all, because resetForNewRun (the
+    // only place that field changes) is only reached after the lock is
+    // acquired, and this call site never passes the `resume` object that
+    // would otherwise let startAutoLoop's lock_busy/not_eligible branches
+    // record anything.
+    mockAutoRemediationRunFindUnique.mockResolvedValue({
+      id: 'run-1', jobId: 'job-1', autoStatus: null, autoStopReason: null, autoRoundsCompleted: 0,
+      autoStartedAt: null,
+    });
+
+    await pdfBatchOrchestratorService.processItem('batch-1', 'item-1');
+
+    expect(mockPdfBatchItemUpdate).toHaveBeenCalledWith({
+      where: { id: 'item-1' },
+      data: expect.objectContaining({
+        status: 'FAILED',
+        error: expect.stringContaining('did not start'),
+      }),
+    });
+    expect(mockPdfBatchItemUpdate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'REMEDIATED' }) })
+    );
+    // The held remediation lease still gets released even though this
+    // throws instead of returning normally.
+    expect(mockReleaseLease).toHaveBeenCalledWith('lease-1');
+    expect(mockReleaseLease).toHaveBeenCalledTimes(2);
+  });
+
   it('[drain] marks the item FAILED (not REMEDIATED) when a worker shutdown interrupted the run, even after completed rounds', async () => {
-    mockAutoRemediationRunFindUnique.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStatus: 'interrupted', autoStopReason: null, autoRoundsCompleted: 2 });
+    mockAutoRemediationRunFindUnique.mockResolvedValue({
+      id: 'run-1', jobId: 'job-1', autoStatus: 'interrupted', autoStopReason: null, autoRoundsCompleted: 2,
+      autoStartedAt: new Date('2026-01-01T00:00:00.000Z'),
+    });
     mockCancelInterruptedRun.mockResolvedValue(true);
 
     await pdfBatchOrchestratorService.processItem('batch-1', 'item-1');
@@ -575,7 +622,10 @@ describe('PdfBatchOrchestratorService.processItem', () => {
   });
 
   it('still marks the item REMEDIATED when the loop stops on an error after completing at least one round (partial progress preserved, not discarded)', async () => {
-    mockAutoRemediationRunFindUnique.mockResolvedValue({ id: 'run-1', jobId: 'job-1', autoStopReason: 'error', autoRoundsCompleted: 2 });
+    mockAutoRemediationRunFindUnique.mockResolvedValue({
+      id: 'run-1', jobId: 'job-1', autoStopReason: 'error', autoRoundsCompleted: 2,
+      autoStartedAt: new Date('2026-01-01T00:00:00.000Z'),
+    });
 
     await pdfBatchOrchestratorService.processItem('batch-1', 'item-1');
 
