@@ -3125,14 +3125,19 @@ function lengthOnlyImprovement(
   };
 }
 
+// No refine requiring improvedAltText: a "replace" answer with no text must
+// reach the code (NO_REPLACEMENT_GIVEN_GUIDANCE), not fail validation and
+// leave the finding with no row at all.
 const AltTextImprovementResult = z.object({
   keepExisting: z.boolean().optional(),
   improvedAltText: z.string().trim().max(125).optional(),
   confidence: z.number().min(0).max(1),
   rationale: z.string(),
-}).refine((data) => data.keepExisting === true || !!data.improvedAltText, {
-  message: 'improvedAltText is required unless keepExisting is true',
 });
+
+/** An improvement answer that neither kept the existing alt nor gave a replacement. */
+const NO_REPLACEMENT_GIVEN_GUIDANCE =
+  'The AI judged this alt text inadequate but gave no replacement -- review it manually.';
 
 // Same MAX_TOKENS-truncation trap as the schemas above -- the remaining 7
 // lower-priority functions identified via grep after fixing TABLE_HEADERS_SCHEMA/
@@ -7011,15 +7016,18 @@ markdown code fences. Your response must start with "{" and contain nothing else
         GroupAltTextImprovementResult,
         { model: 'flash', maxOutputTokens: 2048, responseSchema: ALT_TEXT_IMPROVEMENT_SCHEMA }
       );
-      const keep = data.keepExisting === true || !data.improvedAltText;
+      // Only an explicit keep keeps; "replace" with no text is a failed suggestion.
+      const keep = data.keepExisting === true;
       return {
         suggestionType: 'alt-text-improvement',
         guidance: keep
           ? `The existing alt text ("${existingAlt}") was judged to describe the whole ${panels.length}-panel figure already, so no replacement is offered. ` +
             'Review the finding, and mark it reviewed if the alt text is right.'
-          : `Suggested alt text for the whole ${panels.length}-panel figure: "${data.improvedAltText}". ` +
-            'It is not applied automatically: change the alt text on every panel together.',
-        confidence: data.confidence,
+          : data.improvedAltText
+            ? `Suggested alt text for the whole ${panels.length}-panel figure: "${data.improvedAltText}". ` +
+              'It is not applied automatically: change the alt text on every panel together.'
+            : NO_REPLACEMENT_GIVEN_GUIDANCE,
+        confidence: data.improvedAltText || keep ? data.confidence : 0,
         rationale: data.rationale,
         model: 'gemini-flash',
         applyMode: 'guidance-only',
@@ -7114,9 +7122,24 @@ markdown code fences. Your response must start with "{" and contain nothing else
         completionTokens: (classification?.usage?.completionTokens ?? 0) + (responseUsage?.completionTokens ?? 0),
       };
 
+      // "Replace" with no text: not a keep -- the finding stays open for a person.
+      if (data.keepExisting !== true && !data.improvedAltText) {
+        logger.warn(`[AiAnalysis] analyzeAltTextImprovement: no replacement given for issue ${issue.id} although the alt was not kept`);
+        return {
+          suggestionType: 'alt-text-improvement',
+          guidance: NO_REPLACEMENT_GIVEN_GUIDANCE,
+          confidence: 0,
+          rationale: data.rationale,
+          model: 'gemini-flash',
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+          usage,
+        };
+      }
+
       // The existing alt is right: no replacement. A placeholder is never
       // "right", so a keep answer for one offers nothing to apply either.
-      if (data.keepExisting === true || !data.improvedAltText) {
+      if (data.keepExisting === true) {
         return {
           suggestionType: 'alt-text-improvement',
           guidance: existingIsGenericOrEmpty

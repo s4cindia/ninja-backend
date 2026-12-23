@@ -124,6 +124,18 @@ describe('(1) the improvement step can keep the existing alt', () => {
     expect(res.guidance).toContain('nothing in it was found wrong, so no replacement is offered');
   });
 
+  it('treats a "replace" answer with no text as a failed suggestion, not a keep', async () => {
+    vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
+      data: { keepExisting: false, improvedAltText: '', confidence: 0.9, rationale: 'Wrong shapes.' }, usage: USAGE, attempts: 1,
+    } as never);
+
+    const res = await dispatch(qualityIssue(['does not accurately describe image content']), [image()]);
+
+    expect(res.value).toBeUndefined();
+    expect(res).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true, confidence: 0 });
+    expect(res.guidance).toBe('The AI judged this alt text inadequate but gave no replacement -- review it manually.');
+  });
+
   it('still offers a replacement for an alt found wrong (guard)', async () => {
     vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
       data: { keepExisting: false, improvedAltText: 'Green triangle above a yellow star.', confidence: 0.8, rationale: 'Wrong shapes.' }, usage: USAGE, attempts: 1,
@@ -162,6 +174,18 @@ describe('(2) a multi-panel figure is judged as a group', () => {
     expect(group).toHaveBeenCalledTimes(1);
     expect((group.mock.calls[0][0] as any[]).map((p) => p.imageBase64)).toEqual([RAW_IMAGE, OTHER_PANEL]);
     expect(group.mock.calls[0][1]).toContain('describes the figure as a whole, not any single panel');
+  });
+
+  it('treats a group "replace" answer with no text as a failed suggestion, not a keep', async () => {
+    vi.spyOn(geminiService, 'analyzeImagesWithSchema').mockResolvedValue({
+      data: { keepExisting: false, confidence: 0.8, rationale: 'r' }, usage: USAGE, attempts: 1,
+    } as never);
+
+    const res = await dispatch(qualityIssue(['does not accurately describe image content']), panels());
+
+    expect(res.value).toBeUndefined();
+    expect(res).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true });
+    expect(res.guidance).toBe('The AI judged this alt text inadequate but gave no replacement -- review it manually.');
   });
 
   it('the improvement step sees every panel, and offers no value that would change one panel alone', async () => {
