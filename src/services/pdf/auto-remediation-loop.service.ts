@@ -1014,13 +1014,25 @@ class AutoRemediationLoopService {
       // Explicitly released (not left to passively age past staleness,
       // which by construction has already happened by the time we get
       // here) so the lock is unambiguously free rather than a client
-      // retrying having to reason about relative lock timestamps. A tiny
-      // window exists between the transaction above committing and this
-      // running, but a concurrent acquireLock in that window would still
-      // see the SAME already-stale timestamp and succeed on staleness
-      // alone -- this is a clarity improvement, not a correctness fix.
-      await prisma.job.update({
-        where: { id: jobId },
+      // retrying having to reason about relative lock timestamps.
+      //
+      // Conditioned on remediationCycleLockedAt still equalling
+      // lockedAtForReason -- the exact value read inside the FOR UPDATE
+      // transaction above. A tiny window exists between that transaction
+      // committing and this running; an unconditional clear here was found
+      // (CodeRabbit/Codex) to be a real race, not just a clarity nicety: if
+      // a concurrent acquireLock lands IN that window, it stamps a fresh
+      // non-stale lockedAt for its own new cycle, and an unconditional
+      // write here would wipe that brand-new lock out from under it --
+      // exactly the lost-update this service exists to prevent, just with
+      // the orphan-reconcile path as the culprit instead of a stale
+      // release. Same compare-before-clear shape as releaseLock's own
+      // cycleNumber check, keyed on the timestamp we actually observed
+      // instead (we never acquired this lock ourselves, so we have no
+      // cycleNumber token for it). A 0-row result means someone else
+      // already touched it -- harmless no-op, not an error.
+      await prisma.job.updateMany({
+        where: { id: jobId, remediationCycleLockedAt: lockedAtForReason },
         data: { remediationCycleLockedAt: null, remediationCycleLockedBy: null },
       }).catch((err) => {
         logger.warn(`[AutoRemediationLoop] Failed to explicitly clear the lock after reconciling trial ${trialId} (non-fatal, already stale): ${err instanceof Error ? err.message : String(err)}`);
@@ -1074,12 +1086,11 @@ class AutoRemediationLoopService {
       return result.count > 0;
     });
     if (reconciled) {
-      // See reconcileIfOrphaned's own comment above for why this is a
-      // clarity improvement (unambiguously free now), not a correctness
-      // fix (a concurrent acquireLock would already succeed via the same
-      // already-past staleness check either way).
-      await prisma.job.update({
-        where: { id: jobId },
+      // See reconcileIfOrphaned's own comment above for the race this
+      // guards against and why it's conditioned on the exact lockedAt we
+      // observed rather than an unconditional clear.
+      await prisma.job.updateMany({
+        where: { id: jobId, remediationCycleLockedAt: lockedAtForReason },
         data: { remediationCycleLockedAt: null, remediationCycleLockedBy: null },
       }).catch((err) => {
         logger.warn(`[AutoRemediationLoop] Failed to explicitly clear the lock after reconciling job-run ${runId} (non-fatal, already stale): ${err instanceof Error ? err.message : String(err)}`);
