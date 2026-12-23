@@ -25,8 +25,7 @@ import {
   extractWcagLevel,
   extractSeverity,
 } from '../services/comparison';
-import { remediationCycleLockService, assertNotLocked } from '../services/pdf/remediation-cycle-lock.service';
-import { AppError } from '../utils/app-error';
+import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
 import { remediationCycleHistoryService } from '../services/pdf/remediation-cycle-history.service';
 import { getActiveReviewBlock } from '../services/team-review/review-gate.service';
 import { classifyApplyFailureReason } from '../services/pdf/apply-failure-classification';
@@ -359,137 +358,150 @@ export class PdfRemediationController {
         });
       }
 
-      // This legacy flow's own job.output write (below) races the same
-      // read-modify-write hazard the remediation-cycle lock exists to
-      // prevent on the apply/re-audit/AI-analysis side -- refuse it outright
-      // while any cycle (including Auto Mode's own) holds the lock, rather
-      // than silently losing whichever write lands second.
-      await assertNotLocked(jobId);
-
-      // Get original PDF from storage
-      const jobInput = job.input as { fileName?: string; fileUrl?: string; size?: number };
-      const fileName = jobInput?.fileName || 'document.pdf';
-
-      // Try to get file from storage using jobId (primary method)
-      logger.info(`[PDF Remediation] Loading PDF for job ${jobId}, fileName: ${fileName}`);
-      let pdfBuffer: Buffer | null = null;
-
-      try {
-        // Files are stored by jobId, not URL
-        pdfBuffer = await fileStorageService.getFile(jobId, fileName);
-      } catch (storageError) {
-        logger.error(`[PDF Remediation] Error loading from storage:`, storageError);
-      }
-
-      // Fallback: try fileUrl if getFile returned null or failed
-      if (!pdfBuffer) {
-        const fileUrl = jobInput?.fileUrl;
-        if (fileUrl) {
-          logger.info(`[PDF Remediation] Fallback: Downloading from ${fileUrl}`);
-          try {
-            pdfBuffer = await fileStorageService.downloadFile(fileUrl);
-          } catch (downloadError) {
-            logger.error(`[PDF Remediation] Download failed:`, downloadError);
-          }
-        }
-      }
-
-      // If we still don't have a buffer, return error
-      if (!pdfBuffer) {
-        logger.error(`[PDF Remediation] Could not find file for job ${jobId}`);
-        return res.status(400).json({
+      // Hold the remediation-cycle lock for this whole legacy auto-fix flow
+      // -- it does its own job.output read-modify-write and a storage write,
+      // the same hazards apply-fixes/re-audit/AI-analysis cycles already
+      // guard against via this lock (see runReauditCycle below). A
+      // point-in-time check isn't enough: Auto Mode could acquire, write,
+      // and release the lock entirely inside this handler's PDF-processing
+      // window, and a mere check would never observe that.
+      const lock = await remediationCycleLockService.acquireLock(
+        jobId,
+        req.user!.id,
+        'execute_auto_remediation'
+      );
+      if (!lock.acquired) {
+        return res.status(409).json({
           success: false,
           data: {},
           error: {
-            code: 'MISSING_FILE',
-            message: 'Original PDF file not found in storage',
-            details: null,
+            code: 'REMEDIATION_CYCLE_IN_PROGRESS',
+            message: 'Another remediation cycle is already in progress for this job.',
+            details: { lockedAt: lock.lockedAt, lockedBy: lock.lockedBy, source: lock.source },
           },
         });
       }
+      const cycleNumber = lock.cycleNumber!;
+      const heartbeat = remediationCycleLockService.startHeartbeat(jobId, cycleNumber);
 
-      // Execute auto-remediation
-      const result = await pdfAutoRemediationService.runAutoRemediation(
-        pdfBuffer,
-        jobId,
-        fileName
-      );
+      try {
+        // Get original PDF from storage
+        const jobInput = job.input as { fileName?: string; fileUrl?: string; size?: number };
+        const fileName = jobInput?.fileName || 'document.pdf';
 
-      // Sanitize result by removing Buffer and converting to plain JSON
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const { remediatedPdfBuffer: _buffer, ...sanitizedResult } = result;
+        // Try to get file from storage using jobId (primary method)
+        logger.info(`[PDF Remediation] Loading PDF for job ${jobId}, fileName: ${fileName}`);
+        let pdfBuffer: Buffer | null = null;
 
-      // If successful and we have a remediated PDF, save it to storage
-      if (result.success && result.remediatedPdfBuffer) {
-        const remediatedFileName = fileName.replace('.pdf', '_remediated.pdf');
-        const remediatedFileUrl = await fileStorageService.saveRemediatedFile(
+        try {
+          // Files are stored by jobId, not URL
+          pdfBuffer = await fileStorageService.getFile(jobId, fileName);
+        } catch (storageError) {
+          logger.error(`[PDF Remediation] Error loading from storage:`, storageError);
+        }
+
+        // Fallback: try fileUrl if getFile returned null or failed
+        if (!pdfBuffer) {
+          const fileUrl = jobInput?.fileUrl;
+          if (fileUrl) {
+            logger.info(`[PDF Remediation] Fallback: Downloading from ${fileUrl}`);
+            try {
+              pdfBuffer = await fileStorageService.downloadFile(fileUrl);
+            } catch (downloadError) {
+              logger.error(`[PDF Remediation] Download failed:`, downloadError);
+            }
+          }
+        }
+
+        // If we still don't have a buffer, return error
+        if (!pdfBuffer) {
+          logger.error(`[PDF Remediation] Could not find file for job ${jobId}`);
+          return res.status(400).json({
+            success: false,
+            data: {},
+            error: {
+              code: 'MISSING_FILE',
+              message: 'Original PDF file not found in storage',
+              details: null,
+            },
+          });
+        }
+
+        // Execute auto-remediation
+        const result = await pdfAutoRemediationService.runAutoRemediation(
+          pdfBuffer,
           jobId,
-          remediatedFileName,
-          result.remediatedPdfBuffer
+          fileName
         );
 
-        logger.info(`[PDF Remediation] Saved remediated PDF to ${remediatedFileUrl}`);
+        // Sanitize result by removing Buffer and converting to plain JSON
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        const { remediatedPdfBuffer: _buffer, ...sanitizedResult } = result;
 
-        // Re-check: runAutoRemediation above can take long enough for Auto
-        // Mode to have acquired the lock since the earlier check, and we're
-        // about to do the same job.output read-modify-write that guard
-        // exists to prevent -- narrows the race rather than leaving the
-        // whole method's runtime inside one window.
-        await assertNotLocked(jobId);
+        // If successful and we have a remediated PDF, save it to storage
+        if (result.success && result.remediatedPdfBuffer) {
+          const remediatedFileName = fileName.replace('.pdf', '_remediated.pdf');
+          const remediatedFileUrl = await fileStorageService.saveRemediatedFile(
+            jobId,
+            remediatedFileName,
+            result.remediatedPdfBuffer
+          );
 
-        // Prisma handles JSON serialization automatically for JSONB columns
+          logger.info(`[PDF Remediation] Saved remediated PDF to ${remediatedFileUrl}`);
 
-        // Update job output with remediated file URL
-        // Type assertion needed because Prisma's InputJsonValue is strict,
-        // but the data is valid JSON that Prisma will serialize correctly
-        await prisma.job.update({
-          where: { id: jobId },
-          data: {
-            output: {
-              ...((job.output as Record<string, unknown> | null) ?? {}),
+          // Re-fetch immediately before writing rather than reusing the
+          // pre-work `job` snapshot -- matches runReauditCycle's own
+          // reasoning. The lock held above rules out Auto Mode as a
+          // concurrent writer, but re-reading still protects against any
+          // other writer of this same job.output blob.
+          const latestJob = await prisma.job.findUnique({ where: { id: jobId } });
+          const latestOutput = (latestJob?.output as Record<string, unknown> | null) ?? {};
+
+          // Prisma handles JSON serialization automatically for JSONB columns
+
+          // Update job output with remediated file URL
+          // Type assertion needed because Prisma's InputJsonValue is strict,
+          // but the data is valid JSON that Prisma will serialize correctly
+          await prisma.job.update({
+            where: { id: jobId },
+            data: {
+              output: {
+                ...latestOutput,
+                remediatedFileUrl,
+                remediationResult: sanitizedResult,
+              } as unknown as Prisma.InputJsonObject,
+              updatedAt: new Date(),
+            },
+          });
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              ...sanitizedResult,
               remediatedFileUrl,
-              remediationResult: sanitizedResult,
-            } as unknown as Prisma.InputJsonObject,
-            updatedAt: new Date(),
-          },
-        });
+            },
+            error: {
+              code: null,
+              message: null,
+              details: null,
+            },
+          });
+        }
 
         return res.status(200).json({
-          success: true,
-          data: {
-            ...sanitizedResult,
-            remediatedFileUrl,
-          },
+          success: result.success,
+          data: sanitizedResult,
           error: {
             code: null,
             message: null,
             details: null,
           },
         });
+      } finally {
+        remediationCycleLockService.stopHeartbeat(heartbeat);
+        await remediationCycleLockService.releaseLock(jobId, cycleNumber);
       }
-
-      return res.status(200).json({
-        success: result.success,
-        data: sanitizedResult,
-        error: {
-          code: null,
-          message: null,
-          details: null,
-        },
-      });
     } catch (error) {
-      if (error instanceof AppError) {
-        return res.status(error.statusCode).json({
-          success: false,
-          data: {},
-          error: {
-            code: error.code ?? 'ERROR',
-            message: error.message,
-            details: error.details ?? null,
-          },
-        });
-      }
-
       logger.error('Failed to execute auto-remediation', {
         error: error instanceof Error ? error.message : 'Unknown error',
         jobId: req.params.jobId,
@@ -699,309 +711,323 @@ export class PdfRemediationController {
         });
       }
 
-      // See executeAutoRemediation's own assertNotLocked call for why: this
-      // flow's final job.output write (below) races Auto Mode's own
-      // concurrent job.output writes the same way.
-      await assertNotLocked(jobId);
-
-      // Get current PDF file using same pattern as executeAutoRemediation
-      const jobInput = job.input as { fileName?: string; fileUrl?: string; size?: number };
-      const fileName = jobInput?.fileName || 'document.pdf';
-
-      // Check if a remediated file already exists (from previous quick fixes)
-      const parsed = path.parse(fileName);
-      const remediatedFileName = `${parsed.name}_remediated${parsed.ext || '.pdf'}`;
-
-      logger.info(`[PDF Remediation] Loading PDF for quick-fix, job ${jobId}`);
-      let pdfBuffer: Buffer | null = null;
-      let sourceFile = fileName;
-
-      // Try remediated file first (if exists from previous quick fixes)
-      logger.debug(`[PDF Remediation] Attempting to load remediated file: ${remediatedFileName}`);
-      try {
-        // Use getRemediatedFile which looks in the remediated/ subdirectory
-        pdfBuffer = await fileStorageService.getRemediatedFile(jobId, fileName);
-        logger.debug(`[PDF Remediation] getRemediatedFile result: ${pdfBuffer ? `Buffer(${pdfBuffer.length} bytes)` : 'null'}`);
-
-        if (pdfBuffer) {
-          sourceFile = remediatedFileName;
-          logger.info(`[PDF Remediation] Loaded existing remediated file: ${remediatedFileName}`);
-        } else {
-          logger.debug(`[PDF Remediation] No remediated file found for ${fileName}`);
-        }
-      } catch (remediatedError) {
-        logger.debug(`[PDF Remediation] Error loading remediated file: ${remediatedError}`);
+      // Hold the remediation-cycle lock for this whole quick-fix flow -- it
+      // writes a remediated file to storage and does a job.output
+      // read-modify-write, the same hazards apply-fixes/re-audit/AI-analysis
+      // cycles already guard against via this lock. Acquired before the S3
+      // write and the change-log entry below so a lock conflict never
+      // leaves a half-applied fix (file written, change logged) with the
+      // plan task still PENDING (see Codex's review of this file's earlier,
+      // check-only version).
+      const lock = await remediationCycleLockService.acquireLock(
+        jobId,
+        req.user!.id,
+        'apply_quick_fix'
+      );
+      if (!lock.acquired) {
+        return res.status(409).json({
+          success: false,
+          error: {
+            code: 'REMEDIATION_CYCLE_IN_PROGRESS',
+            message: 'Another remediation cycle is already in progress for this job.',
+            details: { lockedAt: lock.lockedAt, lockedBy: lock.lockedBy, source: lock.source },
+          },
+        });
       }
+      const cycleNumber = lock.cycleNumber!;
+      const heartbeat = remediationCycleLockService.startHeartbeat(jobId, cycleNumber);
 
-      // If no remediated file, try original
-      if (!pdfBuffer) {
-        logger.info(`[PDF Remediation] Loading original file: ${fileName}`);
+      try {
+        // Get current PDF file using same pattern as executeAutoRemediation
+        const jobInput = job.input as { fileName?: string; fileUrl?: string; size?: number };
+        const fileName = jobInput?.fileName || 'document.pdf';
 
+        // Check if a remediated file already exists (from previous quick fixes)
+        const parsed = path.parse(fileName);
+        const remediatedFileName = `${parsed.name}_remediated${parsed.ext || '.pdf'}`;
+
+        logger.info(`[PDF Remediation] Loading PDF for quick-fix, job ${jobId}`);
+        let pdfBuffer: Buffer | null = null;
+        let sourceFile = fileName;
+
+        // Try remediated file first (if exists from previous quick fixes)
+        logger.debug(`[PDF Remediation] Attempting to load remediated file: ${remediatedFileName}`);
         try {
-          pdfBuffer = await fileStorageService.getFile(jobId, fileName);
-        } catch (storageError) {
-          logger.error(`[PDF Remediation] Error loading from storage:`, storageError);
+          // Use getRemediatedFile which looks in the remediated/ subdirectory
+          pdfBuffer = await fileStorageService.getRemediatedFile(jobId, fileName);
+          logger.debug(`[PDF Remediation] getRemediatedFile result: ${pdfBuffer ? `Buffer(${pdfBuffer.length} bytes)` : 'null'}`);
+
+          if (pdfBuffer) {
+            sourceFile = remediatedFileName;
+            logger.info(`[PDF Remediation] Loaded existing remediated file: ${remediatedFileName}`);
+          } else {
+            logger.debug(`[PDF Remediation] No remediated file found for ${fileName}`);
+          }
+        } catch (remediatedError) {
+          logger.debug(`[PDF Remediation] Error loading remediated file: ${remediatedError}`);
         }
 
-        // Fallback: try fileUrl if getFile returned null or failed
+        // If no remediated file, try original
         if (!pdfBuffer) {
-          const fileUrl = jobInput?.fileUrl;
-          if (fileUrl) {
-            logger.info(`[PDF Remediation] Fallback: Downloading from ${fileUrl}`);
-            try {
-              pdfBuffer = await fileStorageService.downloadFile(fileUrl);
-            } catch (downloadError) {
-              logger.error(`[PDF Remediation] Download failed:`, downloadError);
+          logger.info(`[PDF Remediation] Loading original file: ${fileName}`);
+
+          try {
+            pdfBuffer = await fileStorageService.getFile(jobId, fileName);
+          } catch (storageError) {
+            logger.error(`[PDF Remediation] Error loading from storage:`, storageError);
+          }
+
+          // Fallback: try fileUrl if getFile returned null or failed
+          if (!pdfBuffer) {
+            const fileUrl = jobInput?.fileUrl;
+            if (fileUrl) {
+              logger.info(`[PDF Remediation] Fallback: Downloading from ${fileUrl}`);
+              try {
+                pdfBuffer = await fileStorageService.downloadFile(fileUrl);
+              } catch (downloadError) {
+                logger.error(`[PDF Remediation] Download failed:`, downloadError);
+              }
             }
           }
         }
-      }
 
-      // If we still don't have a buffer, return error
-      if (!pdfBuffer) {
-        logger.error(`[PDF Remediation] Could not find file for job ${jobId}`);
-        return res.status(400).json({
-          success: false,
-          error: { message: 'PDF file not found in storage' },
-        });
-      }
-
-      logger.info(`[PDF Remediation] Using file: ${sourceFile}`);
-
-      // Load PDF and apply fix
-      const pdfDoc = await pdfModifierService.loadPDF(pdfBuffer);
-
-      let result;
-      switch (field) {
-        case 'language':
-          result = await pdfModifierService.addLanguage(pdfDoc, value || 'en-US');
-          break;
-        case 'title': {
-          const trimmed = value?.toString().trim();
-          if (!trimmed || trimmed.length === 0) {
-            return res.status(400).json({
-              success: false,
-              error: { message: 'Title value is required and cannot be empty' },
-            });
-          }
-          result = await pdfModifierService.addTitle(pdfDoc, trimmed);
-          break;
-        }
-        case 'metadata':
-          result = await pdfModifierService.addMetadata(pdfDoc);
-          break;
-        case 'creator': {
-          const creatorValue = value || 'Ninja Accessibility Tool';
-          result = await pdfModifierService.addCreator(pdfDoc, creatorValue);
-          break;
-        }
-        default:
+        // If we still don't have a buffer, return error
+        if (!pdfBuffer) {
+          logger.error(`[PDF Remediation] Could not find file for job ${jobId}`);
           return res.status(400).json({
             success: false,
-            error: { message: `Unknown field: ${field}` },
-          });
-      }
-
-      if (!result.success) {
-        return res.status(500).json({
-          success: false,
-          error: { message: result.description },
-        });
-      }
-
-      // Save modified PDF
-      const modifiedBuffer = await pdfModifierService.savePDF(pdfDoc);
-
-      // Save to storage using saveRemediatedFile
-      const remediatedFileUrl = await fileStorageService.saveRemediatedFile(
-        jobId,
-        remediatedFileName,
-        modifiedBuffer
-      );
-
-      // Wrap all checks and updates in a single transaction with row locking
-      // to prevent TOCTOU race conditions in concurrent quick-fix operations
-      await prisma.$transaction(async (tx) => {
-        // Step 1: Lock the plan job row using SELECT FOR UPDATE
-        // This prevents concurrent modifications until transaction commits
-        const planJobId = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id FROM "Job"
-          WHERE type = 'BATCH_VALIDATION'
-            AND input->>'sourceJobId' = ${jobId}
-          ORDER BY "createdAt" DESC
-          LIMIT 1
-          FOR UPDATE
-        `;
-
-        if (!planJobId || planJobId.length === 0) {
-          logger.error(`[PDF Remediation] Plan job not found for ${jobId}`);
-          return res.status(404).json({
-            success: false,
-            error: { message: 'Remediation plan not found' },
+            error: { message: 'PDF file not found in storage' },
           });
         }
 
-        // Step 2: Read the locked plan job
-        const planJob = await tx.job.findUnique({
-          where: { id: planJobId[0].id },
-        });
+        logger.info(`[PDF Remediation] Using file: ${sourceFile}`);
 
-        if (!planJob || !planJob.output) {
-          logger.error(`[PDF Remediation] Plan output not found`);
-          return res.status(404).json({
+        // Load PDF and apply fix
+        const pdfDoc = await pdfModifierService.loadPDF(pdfBuffer);
+
+        let result;
+        switch (field) {
+          case 'language':
+            result = await pdfModifierService.addLanguage(pdfDoc, value || 'en-US');
+            break;
+          case 'title': {
+            const trimmed = value?.toString().trim();
+            if (!trimmed || trimmed.length === 0) {
+              return res.status(400).json({
+                success: false,
+                error: { message: 'Title value is required and cannot be empty' },
+              });
+            }
+            result = await pdfModifierService.addTitle(pdfDoc, trimmed);
+            break;
+          }
+          case 'metadata':
+            result = await pdfModifierService.addMetadata(pdfDoc);
+            break;
+          case 'creator': {
+            const creatorValue = value || 'Ninja Accessibility Tool';
+            result = await pdfModifierService.addCreator(pdfDoc, creatorValue);
+            break;
+          }
+          default:
+            return res.status(400).json({
+              success: false,
+              error: { message: `Unknown field: ${field}` },
+            });
+        }
+
+        if (!result.success) {
+          return res.status(500).json({
             success: false,
-            error: { message: 'Remediation plan data not found' },
+            error: { message: result.description },
           });
         }
 
-        const planData = planJob.output as unknown as {
-          tasks: Array<{
-            id: string;
-            issueId: string;
-            status: string;
-            type: string;
-          }>;
-        };
+        // Save modified PDF
+        const modifiedBuffer = await pdfModifierService.savePDF(pdfDoc);
 
-        // Step 3: Find the requested task
-        const task = planData.tasks.find(t => t.issueId === issueId);
-
-        if (!task) {
-          logger.error(`[PDF Remediation] Task not found for issue ${issueId}`);
-          return res.status(404).json({
-            success: false,
-            error: { message: 'Task not found for this issue' },
-          });
-        }
-
-        // Step 4: Check for concurrent quick-fix operations (inside locked transaction)
-        // This eliminates the TOCTOU vulnerability
-        const inProgressTask = planData.tasks.find(t =>
-          t.status === 'IN_PROGRESS' &&
-          t.type === 'QUICK_FIX' &&
-          t.id !== task.id
+        // Save to storage using saveRemediatedFile
+        const remediatedFileUrl = await fileStorageService.saveRemediatedFile(
+          jobId,
+          remediatedFileName,
+          modifiedBuffer
         );
 
-        if (inProgressTask) {
-          logger.warn(`[PDF Remediation] Concurrent quick-fix detected`, {
-            requestedTask: task.id,
-            inProgressTask: inProgressTask.id,
-          });
-          return res.status(409).json({
-            success: false,
-            error: {
-              code: 'CONCURRENT_FIX',
-              message: 'Another quick fix is in progress. Please wait and try again.',
-              details: { inProgressIssue: inProgressTask.issueId },
-            },
-          });
-        }
+        // Wrap all checks and updates in a single transaction with row locking
+        // to prevent TOCTOU race conditions in concurrent quick-fix operations
+        await prisma.$transaction(async (tx) => {
+          // Step 1: Lock the plan job row using SELECT FOR UPDATE
+          // This prevents concurrent modifications until transaction commits
+          const planJobId = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM "Job"
+            WHERE type = 'BATCH_VALIDATION'
+              AND input->>'sourceJobId' = ${jobId}
+            ORDER BY "createdAt" DESC
+            LIMIT 1
+            FOR UPDATE
+          `;
 
-        // Step 5: Update task status in remediation plan
-        const taskIndex = planData.tasks.findIndex(t => t.id === task.id);
-
-        if (taskIndex !== -1) {
-          planData.tasks[taskIndex].status = 'COMPLETED';
-
-          await tx.job.update({
-            where: { id: planJob.id },
-            data: {
-              output: JSON.parse(JSON.stringify(planData)),
-              updatedAt: new Date(),
-            },
-          });
-
-          // Log change to RemediationChange table
-          try {
-            // Map field to issue code for proper WCAG mapping
-            // Currently supported quick-fix fields: language, title, creator, metadata
-            // See pdf-modifier.service.ts for available modification methods
-            const issueCodeMap: Record<string, string> = {
-              'language': 'PDF-NO-LANGUAGE',
-              'title': 'PDF-NO-TITLE',
-              'creator': 'PDF-NO-CREATOR',
-              'metadata': 'PDF-NO-METADATA',
-            };
-            const issueCode = issueCodeMap[field] || field.toUpperCase();
-
-            await comparisonService.logChange({
-              jobId,
-              taskId: task.id,
-              issueId: task.issueId,
-              ruleId: issueCode,
-              filePath: fileName,
-              changeType: mapFixTypeToChangeType(issueCode),
-              description: result.description,
-              beforeContent: result.before,
-              afterContent: result.after,
-              severity: extractSeverity(issueCode),
-              wcagCriteria: extractWcagCriteria(issueCode),
-              wcagLevel: extractWcagLevel(issueCode),
-              appliedBy: req.user?.email || 'user',
+          if (!planJobId || planJobId.length === 0) {
+            logger.error(`[PDF Remediation] Plan job not found for ${jobId}`);
+            return res.status(404).json({
+              success: false,
+              error: { message: 'Remediation plan not found' },
             });
-            logger.info(`[PDF Remediation] Change logged for quick-fix: ${field} (task ${task.id})`);
-          } catch (logError) {
-            logger.error(
-              `[PDF Remediation] Failed to log change for task ${task.id} (field: ${field}): ${
-                logError instanceof Error ? logError.message : String(logError)
-              }`,
-              {
+          }
+
+          // Step 2: Read the locked plan job
+          const planJob = await tx.job.findUnique({
+            where: { id: planJobId[0].id },
+          });
+
+          if (!planJob || !planJob.output) {
+            logger.error(`[PDF Remediation] Plan output not found`);
+            return res.status(404).json({
+              success: false,
+              error: { message: 'Remediation plan data not found' },
+            });
+          }
+
+          const planData = planJob.output as unknown as {
+            tasks: Array<{
+              id: string;
+              issueId: string;
+              status: string;
+              type: string;
+            }>;
+          };
+
+          // Step 3: Find the requested task
+          const task = planData.tasks.find(t => t.issueId === issueId);
+
+          if (!task) {
+            logger.error(`[PDF Remediation] Task not found for issue ${issueId}`);
+            return res.status(404).json({
+              success: false,
+              error: { message: 'Task not found for this issue' },
+            });
+          }
+
+          // Step 4: Check for concurrent quick-fix operations (inside locked transaction)
+          // This eliminates the TOCTOU vulnerability
+          const inProgressTask = planData.tasks.find(t =>
+            t.status === 'IN_PROGRESS' &&
+            t.type === 'QUICK_FIX' &&
+            t.id !== task.id
+          );
+
+          if (inProgressTask) {
+            logger.warn(`[PDF Remediation] Concurrent quick-fix detected`, {
+              requestedTask: task.id,
+              inProgressTask: inProgressTask.id,
+            });
+            return res.status(409).json({
+              success: false,
+              error: {
+                code: 'CONCURRENT_FIX',
+                message: 'Another quick fix is in progress. Please wait and try again.',
+                details: { inProgressIssue: inProgressTask.issueId },
+              },
+            });
+          }
+
+          // Step 5: Update task status in remediation plan
+          const taskIndex = planData.tasks.findIndex(t => t.id === task.id);
+
+          if (taskIndex !== -1) {
+            planData.tasks[taskIndex].status = 'COMPLETED';
+
+            await tx.job.update({
+              where: { id: planJob.id },
+              data: {
+                output: JSON.parse(JSON.stringify(planData)),
+                updatedAt: new Date(),
+              },
+            });
+
+            // Log change to RemediationChange table
+            try {
+              // Map field to issue code for proper WCAG mapping
+              // Currently supported quick-fix fields: language, title, creator, metadata
+              // See pdf-modifier.service.ts for available modification methods
+              const issueCodeMap: Record<string, string> = {
+                'language': 'PDF-NO-LANGUAGE',
+                'title': 'PDF-NO-TITLE',
+                'creator': 'PDF-NO-CREATOR',
+                'metadata': 'PDF-NO-METADATA',
+              };
+              const issueCode = issueCodeMap[field] || field.toUpperCase();
+
+              await comparisonService.logChange({
                 jobId,
                 taskId: task.id,
                 issueId: task.issueId,
-                field,
-                error: logError instanceof Error ? logError.message : String(logError),
-              }
-            );
-            // Don't fail the transaction if logging fails
+                ruleId: issueCode,
+                filePath: fileName,
+                changeType: mapFixTypeToChangeType(issueCode),
+                description: result.description,
+                beforeContent: result.before,
+                afterContent: result.after,
+                severity: extractSeverity(issueCode),
+                wcagCriteria: extractWcagCriteria(issueCode),
+                wcagLevel: extractWcagLevel(issueCode),
+                appliedBy: req.user?.email || 'user',
+              });
+              logger.info(`[PDF Remediation] Change logged for quick-fix: ${field} (task ${task.id})`);
+            } catch (logError) {
+              logger.error(
+                `[PDF Remediation] Failed to log change for task ${task.id} (field: ${field}): ${
+                  logError instanceof Error ? logError.message : String(logError)
+                }`,
+                {
+                  jobId,
+                  taskId: task.id,
+                  issueId: task.issueId,
+                  field,
+                  error: logError instanceof Error ? logError.message : String(logError),
+                }
+              );
+              // Don't fail the transaction if logging fails
+            }
           }
-        }
 
-        // Re-check: the PDF load/modify/save work above (plus the S3 write)
-        // can take long enough for Auto Mode to have acquired the lock since
-        // the earlier check, and we're about to do the same job.output
-        // read-modify-write that guard exists to prevent -- narrows the race
-        // rather than leaving this transaction's whole runtime inside one
-        // window.
-        await assertNotLocked(jobId);
+          // Re-fetch immediately before writing rather than reusing the
+          // pre-work `job` snapshot -- matches runReauditCycle's own
+          // reasoning. The lock held above rules out Auto Mode as a
+          // concurrent writer, but re-reading still protects against any
+          // other writer of this same job.output blob.
+          const latestJob = await tx.job.findUnique({ where: { id: jobId } });
+          const latestOutput = (latestJob?.output as Record<string, unknown> | null) ?? {};
 
-        // Update parent job output with remediated file URL
-        const currentOutput = (job.output as Record<string, unknown>) || {};
-        await tx.job.update({
-          where: { id: jobId },
-          data: {
-            output: {
-              ...currentOutput,
-              remediatedFileUrl,
+          // Update parent job output with remediated file URL
+          await tx.job.update({
+            where: { id: jobId },
+            data: {
+              output: {
+                ...latestOutput,
+                remediatedFileUrl,
+              },
             },
+          });
+        });
+
+        logger.info(`[PDF Remediation] Quick-fix applied for issue ${issueId}`, { result });
+
+        return res.json({
+          success: true,
+          data: {
+            issueId,
+            field,
+            modification: result,
+            remediatedFileUrl,
+            message: 'Fix applied successfully',
           },
         });
-      });
-
-      logger.info(`[PDF Remediation] Quick-fix applied for issue ${issueId}`, { result });
-
-      return res.json({
-        success: true,
-        data: {
-          issueId,
-          field,
-          modification: result,
-          remediatedFileUrl,
-          message: 'Fix applied successfully',
-        },
-      });
-    } catch (error) {
-      if (error instanceof AppError) {
-        return res.status(error.statusCode).json({
-          success: false,
-          error: {
-            code: error.code ?? 'ERROR',
-            message: error.message,
-            details: error.details ?? null,
-          },
-        });
+      } finally {
+        remediationCycleLockService.stopHeartbeat(heartbeat);
+        await remediationCycleLockService.releaseLock(jobId, cycleNumber);
       }
-
+    } catch (error) {
       logger.error('[PDF Remediation] Quick-fix failed', { error });
       return res.status(500).json({
         success: false,
