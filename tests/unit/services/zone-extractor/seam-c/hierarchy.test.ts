@@ -86,12 +86,12 @@ describe('tagOrderedZones', () => {
   });
 
   it('resolves section-headers to concrete H-levels by height (taller = higher)', () => {
-    const tagged = tagOrderedZones([ord('section-header', 30), ord('section-header', 20), ord('section-header', 12)]);
+    const { tagged } = tagOrderedZones([ord('section-header', 30), ord('section-header', 20), ord('section-header', 12)]);
     expect(tagged.map((t) => t.tag)).toEqual(['H1', 'H2', 'H3']);
   });
 
   it('resolves plain classes via the role map', () => {
-    const tagged = tagOrderedZones([ord('paragraph'), ord('footnote'), ord('formula')]);
+    const { tagged } = tagOrderedZones([ord('paragraph'), ord('footnote'), ord('formula')]);
     expect(tagged.map((t) => t.tag)).toEqual(['P', 'Note', 'Formula']);
   });
 });
