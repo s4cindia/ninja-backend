@@ -54,7 +54,7 @@ import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from 
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
 import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
 import { SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, draftLengthProblems } from './alt-text-length-rules';
-import { recordFigureClassification, recordFigureAltDraft } from './figure-image-classification-store';
+import { recordFigureClassification, recordFigureAltDraft, LONG_DESCRIPTION_NEEDED_CODE } from './figure-image-classification-store';
 import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from './pdf-contrast-writer.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
@@ -240,6 +240,13 @@ interface AiSuggestionResult {
    * visible per job, not just a log line.
    */
   altTextSafetyBlockedAfterRetry?: boolean;
+  /**
+   * The short alt in `value` is applied without the long description this
+   * figure's type called for (NO_LONG_DESCRIPTION_GUIDANCE). Recorded per
+   * figure (longDescriptionNeeded), so the alt-text audit keeps a
+   * guidance-only issue open for it after this row is pruned.
+   */
+  longDescriptionMissing?: boolean;
   /**
    * QC finding (2026-12-13): set only on suggestionType 'alt-text-group'
    * (multi-panel-figure-grouping.ts's own detected groups) -- every OTHER
@@ -490,11 +497,14 @@ const ALT_TEXT_DRAFT_SUGGESTION_TYPES = new Set([
 export async function recordAltTextDrafts(
   jobId: string,
   issue: Pick<AuditIssue, 'element'>,
-  suggestion: Pick<AiSuggestionResult, 'suggestionType' | 'value' | 'extendedAlt' | 'groupElementIds'>
+  suggestion: Pick<AiSuggestionResult, 'suggestionType' | 'value' | 'extendedAlt' | 'groupElementIds' | 'longDescriptionMissing'>
 ): Promise<void> {
   if (!issue.element || !ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(suggestion.suggestionType)) return;
+  // Needed when the short alt goes in without its wanted long description;
+  // no longer needed once one is drafted; otherwise left as it was.
+  const longDescriptionNeeded = suggestion.longDescriptionMissing ? true : suggestion.extendedAlt ? false : undefined;
   for (const draftId of new Set([issue.element, ...(suggestion.groupElementIds ?? [])])) {
-    await recordFigureAltDraft(jobId, draftId, { shortAlt: suggestion.value, longDescription: suggestion.extendedAlt });
+    await recordFigureAltDraft(jobId, draftId, { shortAlt: suggestion.value, longDescription: suggestion.extendedAlt, longDescriptionNeeded });
   }
 }
 const ALT_TEXT_IMPROVE_CODES = new Set(['MATTERHORN-13-004', 'MATTERHORN-13-003', 'ALT-TEXT-QUALITY', 'ALT-TEXT-GENERIC']);
@@ -1468,6 +1478,9 @@ export const AI_DISPATCH_UNCOVERED_CODES = new Set([
   'TABLE-IN-PARAGRAPH-MANUAL',
   'SPAN-ILLEGAL-NESTING-MANUAL',
   'READING-ORDER-FLOAT-INTERRUPTION-MANUAL',
+  // pdf-alttext.validator.ts / pdf-figure-structtree.validator.ts: a long
+  // description still to be written by a person (figure-image-classification-store.ts)
+  LONG_DESCRIPTION_NEEDED_CODE,
 ]);
 
 export function isIssueCodeOutsideAiCoverage(code: string): boolean {
@@ -4020,7 +4033,7 @@ class AiAnalysisService {
           const issueFingerprint = buildIssueFingerprint(issue);
           let existing = await prisma.aiAnalysis.findUnique({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
           });
           // Fallback: issue.id can be stale even for THIS issue. An intervening
           // re-audit (e.g. applyAll's internal reauditAndCompare) regenerates every
@@ -4035,7 +4048,7 @@ class AiAnalysisService {
           if (!existing || existing.issueFingerprint !== issueFingerprint) {
             const byFingerprint = await prisma.aiAnalysis.findFirst({
               where: { jobId, issueFingerprint },
-              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
               // Stale rows can accumulate under successive old ids sharing this
               // fingerprint across repeated re-audits — take the most recently
               // written one, not an arbitrary one.
@@ -4070,10 +4083,15 @@ class AiAnalysisService {
             ? true
             : reviewCompleted ? (existing!.requiresManualReview ?? false) : (suggestion.requiresManualReview ?? false);
           const effectiveGuidance = pendingTableReview ? pendingTableReview.guidance : suggestion.guidance;
+          // The row this upsert updates can belong to a different finding:
+          // issue.id is a per-audit counter, so a later finding can take an
+          // id an earlier finding's row still sits under. Only this
+          // finding's own row (same fingerprint) carries anything forward.
+          const sameFinding = !!existing && existing.issueFingerprint === issueFingerprint;
           // Append-only: a round that didn't reject anything must preserve
-          // whatever history already exists, never clear it. See
+          // whatever history this finding already has, never clear it. See
           // AiSuggestionResult.guardRejectedAlt's own doc comment.
-          const priorRejectedHistory = Array.isArray(existing?.rejectedBaselineHistory)
+          const priorRejectedHistory = sameFinding && Array.isArray(existing?.rejectedBaselineHistory)
             ? (existing!.rejectedBaselineHistory as Array<{ alt: string; groundingText: string; rejectedAt: string }>)
             : [];
           const effectiveRejectedBaselineHistory = suggestion.altTextGuardRejected
@@ -4085,54 +4103,45 @@ class AiAnalysisService {
                   rejectedAt: new Date().toISOString(),
                 },
               ]
-            : (existing?.rejectedBaselineHistory ?? undefined);
+            : sameFinding && existing!.rejectedBaselineHistory != null
+              ? (existing!.rejectedBaselineHistory as Prisma.InputJsonValue)
+              : Prisma.DbNull;
+          // Kept only while the finding and its carried status are unchanged:
+          // otherwise the status starts over, and so does who approved it.
+          const effectiveApprovedBy = sameFinding && findingUnchanged ? (existing!.approvedBy ?? null) : null;
+
+          // Every field is written explicitly, null when absent: in an update,
+          // Prisma leaves a column unchanged when it is passed undefined, so a
+          // suggestion without a value (a manual-review result) would keep
+          // whatever the row held before -- another finding's draft, when the
+          // id was reused.
+          const rowFields = {
+            suggestionType: suggestion.suggestionType,
+            value: effectiveValue ?? null,
+            extendedAlt: effectiveExtendedAlt ?? null,
+            guidance: effectiveGuidance ?? null,
+            confidence: suggestion.confidence,
+            rationale: suggestion.rationale,
+            model: suggestion.model,
+            applyMode: effectiveApplyMode,
+            status,
+            approvedBy: effectiveApprovedBy,
+            requiresManualReview: effectiveRequiresManualReview,
+            issueFingerprint,
+            failedAttempts: carriedFailedAttempts,
+            lastErrorReason: carriedLastErrorReason,
+            appliedAt: carriedAppliedAt,
+            appliedButUnresolved,
+            manualReviewCompletedAt: carriedManualReviewCompletedAt,
+            rejectedBaselineHistory: effectiveRejectedBaselineHistory,
+            ...carriedReviewFields,
+            updatedAt: new Date(),
+          };
 
           await prisma.aiAnalysis.upsert({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            create: {
-              jobId,
-              issueId: issue.id,
-              suggestionType: suggestion.suggestionType,
-              value: effectiveValue,
-              extendedAlt: effectiveExtendedAlt,
-              guidance: effectiveGuidance,
-              confidence: suggestion.confidence,
-              rationale: suggestion.rationale,
-              model: suggestion.model,
-              applyMode: effectiveApplyMode,
-              status,
-              requiresManualReview: effectiveRequiresManualReview,
-              issueFingerprint,
-              failedAttempts: carriedFailedAttempts,
-              lastErrorReason: carriedLastErrorReason,
-              appliedAt: carriedAppliedAt,
-              appliedButUnresolved,
-              manualReviewCompletedAt: carriedManualReviewCompletedAt,
-              rejectedBaselineHistory: effectiveRejectedBaselineHistory,
-              ...carriedReviewFields,
-              updatedAt: new Date(),
-            },
-            update: {
-              suggestionType: suggestion.suggestionType,
-              value: effectiveValue,
-              extendedAlt: effectiveExtendedAlt,
-              guidance: effectiveGuidance,
-              confidence: suggestion.confidence,
-              rationale: suggestion.rationale,
-              model: suggestion.model,
-              applyMode: effectiveApplyMode,
-              status,
-              requiresManualReview: effectiveRequiresManualReview,
-              issueFingerprint,
-              failedAttempts: carriedFailedAttempts,
-              lastErrorReason: carriedLastErrorReason,
-              appliedAt: carriedAppliedAt,
-              appliedButUnresolved,
-              manualReviewCompletedAt: carriedManualReviewCompletedAt,
-              rejectedBaselineHistory: effectiveRejectedBaselineHistory,
-              ...carriedReviewFields,
-              updatedAt: new Date(),
-            },
+            create: { jobId, issueId: issue.id, ...rowFields },
+            update: rowFields,
           });
 
           // Not once a human has completed review: the row then carries
@@ -6287,6 +6296,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
               model: 'gemini-flash',
               applyMode: overLimit?.applyMode ?? 'apply-to-pdf',
               requiresManualReview: true,
+              ...(baseline.longDescription ? {} : { longDescriptionMissing: true }),
               usage: classification.usage,
               ...(baseline.rescuedByRegrounding ? { altTextRegroundingRescued: true } : {}),
               ...(baseline.rescuedByCaptionOverlap ? { altTextCaptionOverlapRescued: true } : {}),
@@ -6534,6 +6544,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         ...result,
         guidance: result.guidance ? `${result.guidance} ${NO_LONG_DESCRIPTION_GUIDANCE}` : NO_LONG_DESCRIPTION_GUIDANCE,
         requiresManualReview: true,
+        longDescriptionMissing: true,
         usage: addUsage(result.usage, retryUsage),
       };
     };
@@ -10214,14 +10225,16 @@ markdown code fences. Your response must start with "{" and contain nothing else
             // Hardcoded '' rather than the stored value -- matches applyAll/applySuggestion.
             modification = await pdfModifierService.setAltText(doc, elementId, '');
           }
-        } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-strip-prefix') {
+        } else if (suggestionType === 'alt-text' || suggestionType === 'alt-text-improvement' || suggestionType === 'alt-text-glyph' || suggestionType === 'alt-text-formula-transcript' || suggestionType === 'alt-text-grounded-text-only' || suggestionType === 'alt-text-grounded-text-only-literal' || suggestionType === 'alt-text-strip-prefix') {
           // allowReplaceExisting only for the two types where a non-empty
           // existing /Alt is expected and safe to overwrite: improvement
           // (analyzeAltTextImprovement already gated this to apply-to-pdf
           // only when the existing text was itself generic/empty -- see its
           // own doc comment) and strip-prefix (surgically trims the SAME
           // existing text, never a wholesale replacement with different
-          // content). alt-text/alt-text-glyph/alt-text-formula-transcript
+          // content). alt-text/alt-text-glyph/alt-text-formula-transcript and
+          // the two text-grounded types (a text-only Figure's own text, used
+          // as-is or AI-drafted from it -- dispatchIssue's groundedTextAlt)
           // only ever fire for a Figure the validator found MISSING alt, so
           // existing should already be empty -- setAltText's own guard is
           // the real backstop either way.

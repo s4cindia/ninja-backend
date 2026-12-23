@@ -865,7 +865,8 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     // altTextMode: a prior round (or a per-job "client supplies their own
     // alt text" override) left an alt-text row at applyMode 'apply-to-pdf';
     // once the effective mode is 'guidance-only', that row must be
-    // downgraded rather than silently surviving to the next apply.
+    // downgraded rather than silently surviving to the next apply. The
+    // text-grounded types are alt text too, applied like the others.
     vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial() as any);
     mockLockAcquired();
     mockJobFound();
@@ -876,7 +877,9 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     expect(prisma.aiAnalysis.updateMany).toHaveBeenCalledWith({
       where: {
         jobId: 'job-1',
-        suggestionType: { in: ['alt-text', 'alt-text-glyph', 'alt-text-formula-transcript', 'alt-text-improvement'] },
+        suggestionType: {
+          in: ['alt-text', 'alt-text-glyph', 'alt-text-formula-transcript', 'alt-text-grounded-text-only', 'alt-text-grounded-text-only-literal', 'alt-text-improvement'],
+        },
         applyMode: 'apply-to-pdf',
         status: { in: ['pending', 'approved'] },
       },

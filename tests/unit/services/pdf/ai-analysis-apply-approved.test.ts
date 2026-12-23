@@ -101,6 +101,31 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     );
   });
 
+  it.each(['alt-text-grounded-text-only', 'alt-text-grounded-text-only-literal'])(
+    'applies the %s draft as the Figure\'s alt text, never replacing existing alt text',
+    async (suggestionType) => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'figure_p4_mc2', suggestionType, value: 'Alpha leads to beta' },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'set' } as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result).toMatchObject({ applied: 1, failed: 0, errors: [] });
+      expect(pdfModifierService.setAltText).toHaveBeenCalledWith(
+        expect.anything(), 'figure_p4_mc2', 'Alpha leads to beta', { allowReplaceExisting: false },
+      );
+      expect(prisma.aiAnalysis.update).toHaveBeenCalledWith({
+        where: { jobId_issueId: { jobId: 'job-1', issueId: 'figure_p4_mc2' } },
+        data: { status: 'applied', appliedAt: expect.any(Date), updatedAt: expect.any(Date) },
+      });
+    },
+  );
+
   it('ends a decorative retag refused for a Figure with its own text as not-applicable, without writing an empty /Alt', async () => {
     const reason = 'Figure has text of its own (MCID 3 on page 7), so it is kept tagged (declining to overwrite automatically)';
     vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([

@@ -42,21 +42,45 @@ export interface TaggedZone {
   mapping: TagMapping;
 }
 
+export interface TagOrderedZonesResult {
+  tagged: TaggedZone[];
+  /** Whether the document was classified as having parts (Part=H1, chapter=H2). */
+  hasParts: boolean;
+  /** Every heading the H6 cap affected -- see inferHeadingLevels. Only possible when hasParts. */
+  cappedHeadings: Array<{ pageNumber: number; from: number; to: number }>;
+}
+
 /**
  * Resolve each ordered zone to its PDF tag, inferring heading levels across the
  * whole document so `section-header` becomes a concrete H1..H6.
+ *
+ * `pageDensity` (page number -> a text-density proxy, e.g. a glyph-box count)
+ * drives inferHeadingLevels's part/sparse-page detection; omit it to always
+ * resolve to "no parts" (see that function's own doc comment).
  */
-export function tagOrderedZones(ordered: OrderedZone<OrderableZone>[]): TaggedZone[] {
+export function tagOrderedZones(
+  ordered: OrderedZone<OrderableZone>[],
+  pageDensity?: ReadonlyMap<number, number>,
+): TagOrderedZonesResult {
   const headers = ordered.filter((o) => o.zone.zoneType === 'section-header').map((o) => o.zone);
-  const levels = inferHeadingLevels(headers);
+  const { levels, hasParts, cappedHeadings } = inferHeadingLevels(
+    headers.map((h) => ({ bbox: h.bbox, pageNumber: h.pageNumber })),
+    pageDensity,
+  );
   const levelByZone = new Map<OrderableZone, number>();
   headers.forEach((h, i) => levelByZone.set(h, levels[i]));
 
-  return ordered.map((o) => {
+  const tagged = ordered.map((o) => {
     const mapping = canonicalToTag(o.zone.zoneType);
     const tag = mapping.isHeading ? headingTag(levelByZone.get(o.zone) ?? 1) : mapping.tag;
     return { zone: o.zone, tag, mapping };
   });
+
+  return {
+    tagged,
+    hasParts,
+    cappedHeadings: cappedHeadings.map(({ pageNumber, from, to }) => ({ pageNumber, from, to })),
+  };
 }
 
 /**
@@ -93,6 +117,9 @@ export function assembleHierarchy(tagged: TaggedZone[]): StructNode[] {
 }
 
 /** Convenience: reading-ordered `OrderedZone[]` → the container forest. */
-export function assembleFromOrdered(ordered: OrderedZone<OrderableZone>[]): StructNode[] {
-  return assembleHierarchy(tagOrderedZones(ordered));
+export function assembleFromOrdered(
+  ordered: OrderedZone<OrderableZone>[],
+  pageDensity?: ReadonlyMap<number, number>,
+): StructNode[] {
+  return assembleHierarchy(tagOrderedZones(ordered, pageDensity).tagged);
 }

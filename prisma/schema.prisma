@@ -3259,6 +3259,11 @@ model FigureImageClassification {
   draftShortAlt        String?
   /// The AI-drafted long description (diagram, chart, multi-panel), kept the same way.
   draftLongDescription String?
+  /// True when the figure's short alt was applied without the long
+  /// description its type called for: the alt-text audit keeps
+  /// ALT-TEXT-LONG-DESCRIPTION-NEEDED open until /Alt holds a stored long
+  /// description, or a reviewer marks the issue reviewed. Null = false.
+  longDescriptionNeeded Boolean?
 
   @@unique([jobId, imageId])
 }
