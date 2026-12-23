@@ -196,6 +196,16 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
     expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['encoding']);
   });
 
+  it('keeps a footer as an Artifact when its font\'s /Differences put a digit glyph on a code outside printable ASCII', async () => {
+    const doc = await footerInEncodedFont([128, 'one'], '\\200');
+    expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['encoding']);
+  });
+
+  it('still reads a footer whose font\'s /Differences add only non-ASCII glyphs (ligatures) outside printable ASCII', async () => {
+    const doc = await footerInEncodedFont([1, 'fi', 'fl'], 'ABC');
+    expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['paragraph']);
+  });
+
   it('still reads a footer whose font\'s /Differences only restate the standard glyphs', async () => {
     const doc = await footerInEncodedFont([65, 'A', 'B', 'C'], 'ABC');
     expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['paragraph']);

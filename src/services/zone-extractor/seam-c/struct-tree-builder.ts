@@ -427,7 +427,13 @@ const ASCII_GLYPH_NAMES: ReadonlyArray<readonly string[]> = (() => {
   return out;
 })();
 
-/** Fonts on a page whose bytes can't be read as text: composite (Type0, two-byte CID) ones, and simple ones whose /Differences give a printable code another glyph. */
+/** Every printable ASCII glyph name (ASCII_GLYPH_NAMES flattened). */
+const ASCII_GLYPH_NAME_SET: ReadonlySet<string> = new Set(ASCII_GLYPH_NAMES.flat());
+
+/**
+ * Fonts on a page whose bytes can't be read as text: composite (Type0, two-byte CID) ones, and simple ones whose
+ * /Differences give a printable code another glyph, or put a printable character's glyph on a code outside 0x20-0x7E.
+ */
 interface UnreadableFonts { composite: Set<string>; remapped: Set<string> }
 
 /**
@@ -453,8 +459,12 @@ function unreadableFontNames(doc: PDFDocument, page: PDFPage): UnreadableFonts |
         const v = look(item);
         if (v instanceof PDFNumber) { code = v.asNumber(); continue; }
         if (!(v instanceof PDFName)) continue;
-        const standard = ASCII_GLYPH_NAMES[code];
-        if (standard && standard.length > 0 && !standard.includes(v.decodeText())) { out.remapped.add(name.decodeText()); break; }
+        const glyph = v.decodeText();
+        const standard = code >= 0x20 && code <= 0x7e ? ASCII_GLYPH_NAMES[code] : undefined;
+        // A printable code drawn as another glyph, or a printable character's glyph on a code outside printable
+        // ASCII (128 drawn as "one"): either way the bytes don't spell what the page shows.
+        const misread = standard ? standard.length > 0 && !standard.includes(glyph) : ASCII_GLYPH_NAME_SET.has(glyph);
+        if (misread) { out.remapped.add(name.decodeText()); break; }
         code++;
       }
     }
