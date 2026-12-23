@@ -4681,7 +4681,19 @@ class AiAnalysisService {
           requiresManualReview: true,
         };
       }
-      const imgWithBase64 = img.base64 ? img : await this.fallbackToPageRender(img, issue, parsed, pageRenderCache);
+      // The same crop as drafting: the whole Figure over several placements,
+      // and the page render when text or drawing sits over the image (the
+      // raster alone would hide the labels a long description needs).
+      const wholeFigureBox = wholeFigureRegion(img, imagesByGroupKey, issue.boundingBox);
+      const draftIssue = wholeFigureBox ? { ...issue, boundingBox: wholeFigureBox } : issue;
+      const preferCrop =
+        !!wholeFigureBox ||
+        (!!img.base64 &&
+          !!issue.boundingBox &&
+          !!parsed.parsedPdf &&
+          figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
+      const imgWithBase64 =
+        img.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, draftIssue, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       return this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
