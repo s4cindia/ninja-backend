@@ -29,8 +29,10 @@ export interface ZoneBand {
   isArtifact?: boolean;
   /** A text zone made from a detector figure box (struct-tree-builder): text in it and in another text zone goes to the other zone, as it did while this was a figure. */
   yieldsToText?: boolean;
-  /** A pagination line split out of a mixed header/footer zone (struct-tree-builder): it wins the text it shares with any other band. */
+  /** A pagination line split out of a mixed header/footer zone (struct-tree-builder): it takes the text the zone it was split from would win, and nothing else. */
   splitPagination?: boolean;
+  /** The paragraph a mixed header/footer zone became (struct-tree-builder): the only band a splitPagination band takes text from. */
+  splitSource?: boolean;
 }
 
 export interface McidAssignment {
@@ -165,6 +167,23 @@ interface TextShow {
   glyphs: number;
   /** font resource name selected by the last Tf (without the slash). */
   font: string;
+  /** the show's bytes in pieces split where a TJ array moves on by TJ_WORD_GAP or more (one piece for other shows). */
+  pieces: string[];
+}
+
+/** A TJ displacement (thousandths of an em, negative = to the right) this wide or wider sets the strings around it apart, like a space. */
+const TJ_WORD_GAP = 200;
+
+/** A show's string operands, split where a TJ array moves on by TJ_WORD_GAP or more. */
+function showPieces(operands: Token[]): string[] {
+  const pieces: string[] = [];
+  let cur = '';
+  for (const o of operands) {
+    if (o.t === 's' || o.t === 'h') cur += stringBytes(o);
+    else if (o.t === 'n' && -Number(o.v) >= TJ_WORD_GAP) { if (cur) pieces.push(cur); cur = ''; }
+  }
+  if (cur) pieces.push(cur);
+  return pieces;
 }
 
 interface TextObject { start: number; end: number; shows: TextShow[]; }
@@ -287,7 +306,7 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
           const scale = Math.hypot(m[2], m[3]);
           const size = Math.abs(fontSize) * scale || scale;
           const glyphs = glyphCount(operands);
-          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName });
+          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName, pieces: showPieces(operands) });
           if (depth === 0) splitAt = nextStart;
         }
         break;
@@ -353,9 +372,13 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   // box, so text in a paragraph the figure box reaches over stays a paragraph.
   // A band that yields to text (a figure box made a paragraph) comes after
   // the other text bands and before figures.
-  // A pagination line split out of a mixed header/footer zone comes first.
-  for (const b of bands) {
-    if (b.splitPagination && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) return b;
+  // A pagination line split out of a mixed header/footer zone takes the text
+  // the zone it was split from would win (or that no zone would), and never
+  // text another zone wins.
+  const split = bands.find((b) => b.splitPagination && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom);
+  if (split) {
+    const other = regionFor(bands.filter((b) => !b.splitPagination), x, y);
+    return other === null || other.splitSource ? split : other;
   }
   let containing: ZoneBand | null = null;
   let yielding: ZoneBand | null = null;
@@ -453,7 +476,7 @@ export interface ZoneTextLine {
   bytes: string; x: number; endX: number; y: number; size: number;
   /** Font resource names (no slash) of the line's shows. */
   fonts: string[];
-  /** Each show's bytes, in order: a line's words and its number may be separate shows with no space byte between. */
+  /** Each show's bytes, in order, a TJ array's split where it moves on by a word gap or more: a line's words and its number may be set apart this way with no space byte between. */
   shows: string[];
 }
 
@@ -476,13 +499,13 @@ export function zoneTextLines(content: string, bands: ZoneBand[], zoneIndex: num
       const em = Math.max(s.size, cur?.size ?? 0);
       if (cur && Math.abs(s.y - cur.y) < 0.3 * em && s.x >= cur.x - em && s.x - cur.endX <= em) {
         cur.bytes += s.raw;
-        cur.shows.push(s.raw);
+        cur.shows.push(...s.pieces);
         cur.endX = Math.max(cur.endX, s.endX);
         cur.size = Math.max(cur.size, s.size);
         if (!cur.fonts.includes(s.font)) cur.fonts.push(s.font);
         return;
       }
-      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size, fonts: [s.font], shows: [s.raw] };
+      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size, fonts: [s.font], shows: [...s.pieces] };
       lines.push(cur);
     });
   }

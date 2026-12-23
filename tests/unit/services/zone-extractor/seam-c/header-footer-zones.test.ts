@@ -144,6 +144,58 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
     expect([...headerFooterZoneVerdicts(doc, zones).values()].map((v) => v.outcome)).toEqual(['artifact', 'artifact', 'artifact']);
   });
 
+  it('does not take a number joined to a word as a folio: a footer note starting "10-year" stays readable', async () => {
+    const note: Entry = { zoneType: 'footer', lines: [{ text: '10-year follow-up of the cohort', x: 60, y: 30 }] };
+    const { doc, zones } = await book([[body, note], [body, pageNumberFooter(11)], [body, pageNumberFooter(12)]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 1, '10-year follow-up of the cohort')).toBe('P');
+    expect(tagOf(doc, 2, '11')).toBe('Artifact');
+  });
+
+  it('reads a credit drawn on the folio\'s baseline at the other end of the line: only the folio stays an Artifact', async () => {
+    const credits = ['Photo: Alpha', 'Map: Beta', 'Drawing: Gamma'];
+    const { doc, zones } = await book(credits.map((c, i) => [body, { zoneType: 'footer' as const, lines: [{ text: c, x: 60, y: 30 }, { text: String(i + 11), x: 300, y: 30 }] }]));
+    buildStructTreeFromZones(doc, zones);
+    credits.forEach((c, i) => {
+      expect(tagOf(doc, i + 1, c)).toBe('P');
+      expect(tagOf(doc, i + 1, String(i + 11))).toBe('Artifact');
+    });
+  });
+
+  it('does not give a header line another band line\'s running-head verdict because the two share a baseline', async () => {
+    // The credit is drawn after the body text, so it is a band line of its own on the running head's baseline.
+    const src = await PDFDocument.create();
+    const font = src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica' }));
+    for (let p = 0; p < 3; p++) {
+      const page = src.addPage([400, 600]);
+      page.node.setFontDictionary(PDFName.of('F1'), font);
+      const credit = p === 0 ? ' BT /F1 10 Tf 250 570 Td (Photo: Delta) Tj ET' : '';
+      page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream(`BT /F1 10 Tf 50 570 Td (Shared Running Head) Tj ET BT /F1 10 Tf 50 300 Td (Body text) Tj ET${credit}`)));
+    }
+    const doc = await PDFDocument.load(await src.save());
+    const head = (p: number): OrderableZone => ({ pageNumber: p, zoneType: 'header', bbox: { x: 49, y: 19, w: 120, h: 14 } });
+    const creditZone: OrderableZone = { pageNumber: 1, zoneType: 'header', bbox: { x: 249, y: 19, w: 80, h: 14 } };
+    const verdicts = headerFooterZoneVerdicts(doc, [head(1), creditZone, head(2), head(3)]);
+    expect(verdicts.get(creditZone)?.outcome).toBe('paragraph');
+    expect([...verdicts.values()].filter((v) => v.outcome === 'artifact')).toHaveLength(3);
+  });
+
+  it('takes no folio evidence from a zone whose bytes can\'t be read: a readable note on another page stays readable', async () => {
+    // Pages 2 and 3: footers in a font whose /Differences remap a printable code, so their bytes ("11", "12") are not read.
+    const src = await PDFDocument.create();
+    const plain = src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica' }));
+    const remapped = src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: src.context.obj({ Type: 'Encoding', Differences: [65, PDFName.of('one')] }) }));
+    ['BT /F1 10 Tf 60 30 Td (10 Note on the method) Tj ET', 'BT /FE 10 Tf 60 30 Td (11) Tj ET', 'BT /FE 10 Tf 60 30 Td (12) Tj ET'].forEach((c) => {
+      const page = src.addPage([400, 600]);
+      page.node.setFontDictionary(PDFName.of('F1'), plain);
+      page.node.setFontDictionary(PDFName.of('FE'), remapped);
+      page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream(c)));
+    });
+    const doc = await PDFDocument.load(await src.save());
+    const zones: OrderableZone[] = [1, 2, 3].map((p) => ({ pageNumber: p, zoneType: 'footer' as const, bbox: { x: 55, y: 555, w: 200, h: 20 } }));
+    expect([...headerFooterZoneVerdicts(doc, zones).values()].map((v) => v.outcome)).toEqual(['paragraph', 'artifact', 'artifact']);
+  });
+
   it('does not take a header line ending in a number as a folio when the number does not run with the page index', async () => {
     const lines = ['Alpha notes 4', 'Beta notes 9', 'Gamma notes 2'];
     const { doc, zones } = await book(lines.map((t) => [{ zoneType: 'header' as const, lines: [{ text: t, x: 50, y: 570 }] }, body]));
@@ -278,10 +330,14 @@ describe('split pagination priority', () => {
   const band = (zoneIndex: number, tag: string, extra: Partial<ZoneBand> = {}): ZoneBand => ({ zoneIndex, tag, yTop: 120, yBottom: 90, xLeft: 80, xRight: 200, ...extra });
   const winner = (bands: ZoneBand[]): number | undefined => tagContentStream(content, bands).assignments[0]?.zoneIndex;
 
-  it('gives the shared text to a pagination zone split out of a mixed zone', () => {
-    const r = tagContentStream(content, [band(0, 'P'), band(1, 'Artifact', { isArtifact: true, splitPagination: true })]);
+  it('gives a pagination zone split out of a mixed zone the text it shares with that zone', () => {
+    const r = tagContentStream(content, [band(0, 'P', { splitSource: true }), band(1, 'Artifact', { isArtifact: true, splitPagination: true })]);
     expect(r.assignments).toHaveLength(0);
     expect(r.content).toContain('/Artifact BMC');
+  });
+
+  it('never gives a split-out pagination zone text another zone wins', () => {
+    expect(winner([band(0, 'P'), band(1, 'Artifact', { isArtifact: true, splitPagination: true }), band(2, 'P', { splitSource: true })])).toBe(0);
   });
 
   it('leaves every other overlap as before: the first text zone wins, an Artifact zone without the flag does not', () => {
