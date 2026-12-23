@@ -4057,7 +4057,7 @@ class AiAnalysisService {
           const issueFingerprint = buildIssueFingerprint(issue);
           let existing = await prisma.aiAnalysis.findUnique({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
           });
           // Fallback: issue.id can be stale even for THIS issue. An intervening
           // re-audit (e.g. applyAll's internal reauditAndCompare) regenerates every
@@ -4072,7 +4072,7 @@ class AiAnalysisService {
           if (!existing || existing.issueFingerprint !== issueFingerprint) {
             const byFingerprint = await prisma.aiAnalysis.findFirst({
               where: { jobId, issueFingerprint },
-              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
               // Stale rows can accumulate under successive old ids sharing this
               // fingerprint across repeated re-audits — take the most recently
               // written one, not an arbitrary one.
@@ -4107,10 +4107,15 @@ class AiAnalysisService {
             ? true
             : reviewCompleted ? (existing!.requiresManualReview ?? false) : (suggestion.requiresManualReview ?? false);
           const effectiveGuidance = pendingTableReview ? pendingTableReview.guidance : suggestion.guidance;
+          // The row this upsert updates can belong to a different finding:
+          // issue.id is a per-audit counter, so a later finding can take an
+          // id an earlier finding's row still sits under. Only this
+          // finding's own row (same fingerprint) carries anything forward.
+          const sameFinding = !!existing && existing.issueFingerprint === issueFingerprint;
           // Append-only: a round that didn't reject anything must preserve
-          // whatever history already exists, never clear it. See
+          // whatever history this finding already has, never clear it. See
           // AiSuggestionResult.guardRejectedAlt's own doc comment.
-          const priorRejectedHistory = Array.isArray(existing?.rejectedBaselineHistory)
+          const priorRejectedHistory = sameFinding && Array.isArray(existing?.rejectedBaselineHistory)
             ? (existing!.rejectedBaselineHistory as Array<{ alt: string; groundingText: string; rejectedAt: string }>)
             : [];
           const effectiveRejectedBaselineHistory = suggestion.altTextGuardRejected
@@ -4122,54 +4127,45 @@ class AiAnalysisService {
                   rejectedAt: new Date().toISOString(),
                 },
               ]
-            : (existing?.rejectedBaselineHistory ?? undefined);
+            : sameFinding && existing!.rejectedBaselineHistory != null
+              ? (existing!.rejectedBaselineHistory as Prisma.InputJsonValue)
+              : Prisma.DbNull;
+          // Kept only while the finding and its carried status are unchanged:
+          // otherwise the status starts over, and so does who approved it.
+          const effectiveApprovedBy = sameFinding && findingUnchanged ? (existing!.approvedBy ?? null) : null;
+
+          // Every field is written explicitly, null when absent: in an update,
+          // Prisma leaves a column unchanged when it is passed undefined, so a
+          // suggestion without a value (a manual-review result) would keep
+          // whatever the row held before -- another finding's draft, when the
+          // id was reused.
+          const rowFields = {
+            suggestionType: suggestion.suggestionType,
+            value: effectiveValue ?? null,
+            extendedAlt: effectiveExtendedAlt ?? null,
+            guidance: effectiveGuidance ?? null,
+            confidence: suggestion.confidence,
+            rationale: suggestion.rationale,
+            model: suggestion.model,
+            applyMode: effectiveApplyMode,
+            status,
+            approvedBy: effectiveApprovedBy,
+            requiresManualReview: effectiveRequiresManualReview,
+            issueFingerprint,
+            failedAttempts: carriedFailedAttempts,
+            lastErrorReason: carriedLastErrorReason,
+            appliedAt: carriedAppliedAt,
+            appliedButUnresolved,
+            manualReviewCompletedAt: carriedManualReviewCompletedAt,
+            rejectedBaselineHistory: effectiveRejectedBaselineHistory,
+            ...carriedReviewFields,
+            updatedAt: new Date(),
+          };
 
           await prisma.aiAnalysis.upsert({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            create: {
-              jobId,
-              issueId: issue.id,
-              suggestionType: suggestion.suggestionType,
-              value: effectiveValue,
-              extendedAlt: effectiveExtendedAlt,
-              guidance: effectiveGuidance,
-              confidence: suggestion.confidence,
-              rationale: suggestion.rationale,
-              model: suggestion.model,
-              applyMode: effectiveApplyMode,
-              status,
-              requiresManualReview: effectiveRequiresManualReview,
-              issueFingerprint,
-              failedAttempts: carriedFailedAttempts,
-              lastErrorReason: carriedLastErrorReason,
-              appliedAt: carriedAppliedAt,
-              appliedButUnresolved,
-              manualReviewCompletedAt: carriedManualReviewCompletedAt,
-              rejectedBaselineHistory: effectiveRejectedBaselineHistory,
-              ...carriedReviewFields,
-              updatedAt: new Date(),
-            },
-            update: {
-              suggestionType: suggestion.suggestionType,
-              value: effectiveValue,
-              extendedAlt: effectiveExtendedAlt,
-              guidance: effectiveGuidance,
-              confidence: suggestion.confidence,
-              rationale: suggestion.rationale,
-              model: suggestion.model,
-              applyMode: effectiveApplyMode,
-              status,
-              requiresManualReview: effectiveRequiresManualReview,
-              issueFingerprint,
-              failedAttempts: carriedFailedAttempts,
-              lastErrorReason: carriedLastErrorReason,
-              appliedAt: carriedAppliedAt,
-              appliedButUnresolved,
-              manualReviewCompletedAt: carriedManualReviewCompletedAt,
-              rejectedBaselineHistory: effectiveRejectedBaselineHistory,
-              ...carriedReviewFields,
-              updatedAt: new Date(),
-            },
+            create: { jobId, issueId: issue.id, ...rowFields },
+            update: rowFields,
           });
 
           // Not once a human has completed review: the row then carries
