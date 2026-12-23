@@ -54,7 +54,13 @@ import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from 
 import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
 import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
 import { SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, draftLengthProblems } from './alt-text-length-rules';
-import { recordFigureClassification, recordFigureAltDraft, LONG_DESCRIPTION_NEEDED_CODE } from './figure-image-classification-store';
+import {
+  recordFigureClassification,
+  recordFigureAltDraft,
+  loadFigureLongDescriptionDraft,
+  LONG_DESCRIPTION_NEEDED_CODE,
+  LONG_DESCRIPTION_MISSING_CODE,
+} from './figure-image-classification-store';
 import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from './pdf-contrast-writer.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
@@ -481,6 +487,8 @@ const ALT_TEXT_MISSING_CODES = new Set(['MATTERHORN-13-001', 'MATTERHORN-13-002'
  */
 const ALT_TEXT_DRAFT_SUGGESTION_TYPES = new Set([
   'alt-text',
+  // The draft-only long description for a figure whose /Alt is kept (LONG_DESCRIPTION_MISSING_CODE).
+  'alt-text-long-description',
   'alt-text-group',
   'alt-text-grounded-text-only',
   'alt-text-grounded-text-only-literal',
@@ -2606,6 +2614,22 @@ const DIAGRAM_ALT_TEXT_SCHEMA: Schema = {
   },
   required: ['isDecorative', 'confidence', 'rationale'],
 };
+// A long description only, for a figure whose existing alt is kept.
+const LONG_DESCRIPTION_ONLY_SCHEMA: Schema = {
+  type: SchemaType.OBJECT,
+  properties: {
+    longDescription: { type: SchemaType.STRING },
+    confidence: { type: SchemaType.NUMBER },
+    rationale: { type: SchemaType.STRING },
+  },
+  required: ['longDescription', 'confidence', 'rationale'],
+};
+const LongDescriptionOnlyResult = z.object({
+  longDescription: z.string().trim(),
+  confidence: z.number().min(0).max(1),
+  rationale: z.string(),
+});
+
 const DiagramChartAltTextResult = z.object({
   isDecorative: z.boolean(),
   altText: z.string().trim().optional(),
@@ -4636,6 +4660,43 @@ class AiAnalysisService {
         }
       }
       return visionSuggestion;
+    }
+
+    if (code === LONG_DESCRIPTION_MISSING_CODE) {
+      const img = issue.element ? imageById.get(issue.element) : undefined;
+      if (!img?.altText?.trim()) return null;
+      // Drafted in an earlier round and not yet accepted: keep the issue
+      // open on that draft, with no new AI call.
+      const storedDraft = await loadFigureLongDescriptionDraft(jobId, img.id);
+      if (storedDraft) {
+        return {
+          suggestionType: 'alt-text-long-description',
+          value: img.altText.trim(),
+          extendedAlt: storedDraft,
+          guidance: 'A drafted long description is waiting in the Figures panel -- review it and apply it there. Its alt text is kept as it is.',
+          confidence: 1,
+          rationale: 'The long description drafted earlier for this figure, not yet accepted into its alt text',
+          model: 'rule-based',
+          applyMode: 'guidance-only',
+          requiresManualReview: true,
+        };
+      }
+      // The same crop as drafting: the whole Figure over several placements,
+      // and the page render when text or drawing sits over the image (the
+      // raster alone would hide the labels a long description needs).
+      const wholeFigureBox = wholeFigureRegion(img, imagesByGroupKey, issue.boundingBox);
+      const draftIssue = wholeFigureBox ? { ...issue, boundingBox: wholeFigureBox } : issue;
+      const preferCrop =
+        !!wholeFigureBox ||
+        (!!img.base64 &&
+          !!issue.boundingBox &&
+          !!parsed.parsedPdf &&
+          figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
+      const imgWithBase64 =
+        img.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, draftIssue, parsed, pageRenderCache);
+      if (!imgWithBase64) return null;
+      const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
+      return this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
     }
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
@@ -6759,6 +6820,79 @@ markdown code fences. Your response must start with "{" and contain nothing else
       logger.warn(`[AiAnalysis] analyzeTextOnlyFigureAltText failed: ${err instanceof Error ? err.message : String(err)}`);
       return null;
     }
+  }
+
+  /**
+   * LONG_DESCRIPTION_MISSING_CODE: a diagram or chart whose existing alt the
+   * audit accepted as its short alt. Drafts only a long description, kept
+   * for the Figures panel (recordAltTextDrafts): guidance-only, so nothing
+   * is written to the PDF, and `value` is the existing alt, so /Alt is never
+   * replaced. Without a usable draft the figure is flagged
+   * (longDescriptionMissing), and LONG_DESCRIPTION_NEEDED_CODE keeps it open.
+   * Returns null when the classifier finds the figure does not need one; its
+   * stored type then keeps the audit from raising the issue again.
+   */
+  private async draftLongDescriptionOnly(
+    issue: AuditIssue,
+    image: ImageInfo,
+    existingAlt: string,
+    jobId: string,
+    doc?: PDFDocument,
+    documentLanguage?: string
+  ): Promise<AiSuggestionResult | null> {
+    const classification = await this.classifyImageType(
+      image.base64!, image.mimeType, issue.element ? { jobId, imageId: issue.element, overwrite: false } : undefined
+    );
+    if (classification && !wantsLongDescription(classification, figureOwnText(doc, issue))) return null;
+
+    const kept = {
+      suggestionType: 'alt-text-long-description',
+      value: existingAlt,
+      model: 'gemini-flash',
+      applyMode: 'guidance-only' as const,
+      requiresManualReview: true,
+    };
+    const prompt =
+      'You are an accessibility expert. This figure already has this short alt text, which is kept as it is: ' +
+      `"${existingAlt}".\n` +
+      `Write only its long description (max ${LONG_DESCRIPTION_MAX_LENGTH} characters), holding the detail the ` +
+      'short alt leaves out, describing its STRUCTURE, not just a list of visible labels: every label and the ' +
+      'values shown, the order of the steps or the flow if one is shown, the axes and what is at each end, the ' +
+      'contents of each quadrant or region, and the rows/columns if it is organized as a grid. Do not repeat the ' +
+      'short alt text.' +
+      languageInstruction(documentLanguage);
+    try {
+      const { data, usage } = await geminiService.analyzeImageWithSchema(
+        image.base64!,
+        image.mimeType,
+        prompt,
+        LongDescriptionOnlyResult,
+        { model: 'flash', maxOutputTokens: 4096, responseSchema: LONG_DESCRIPTION_ONLY_SCHEMA }
+      );
+      const longDescription = data.longDescription;
+      if (longDescription && longDescription.length <= LONG_DESCRIPTION_MAX_LENGTH) {
+        return {
+          ...kept,
+          extendedAlt: longDescription,
+          guidance: 'A long description was drafted for this figure -- review it in the Figures panel. Its alt text is kept as it is.',
+          confidence: data.confidence,
+          rationale: data.rationale,
+          usage: addUsage(classification?.usage, usage),
+        };
+      }
+    } catch (err) {
+      logger.warn(
+        `[AiAnalysis] long-description draft failed for issue ${issue.id}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    return {
+      ...kept,
+      guidance: NO_LONG_DESCRIPTION_GUIDANCE,
+      confidence: 0,
+      rationale: 'No usable long description could be drafted; the existing alt text is kept.',
+      longDescriptionMissing: true,
+      usage: classification?.usage,
+    };
   }
 
   private async analyzeAltTextImprovement(

@@ -45,7 +45,7 @@ import {
 } from '../services/pdf/auto-remediation-loop.service';
 import { getEffectiveAiRemediationConfig } from '../services/pdf/ai-remediation-tenant-config.service';
 import { estimateBudgetForJob } from '../services/pdf/auto-mode-budget-estimate.service';
-import { remediationCycleLockService, STALE_LOCK_MS } from '../services/pdf/remediation-cycle-lock.service';
+import { remediationCycleLockService, lockHeldError } from '../services/pdf/remediation-cycle-lock.service';
 import type { StartAutoModeBody, UpdateJobSettingsBody, UpdateJobEpubSettingsBody } from '../schemas/pdf-auto-mode.schemas';
 import { resolveProduceAccessibleEpub, parseEpubIsbnField, parsePrintIsbnField, effectivePrintIsbn } from '../services/epub-from-pdf/epub-settings';
 import { requestEpubGenerationSafely } from '../services/epub-from-pdf/epub-generation.service';
@@ -84,15 +84,6 @@ async function assertManualStartAllowed(kind: 'trial' | 'jobRun', id: string): P
     `The previous run was interrupted by a server restart moments ago. Try again in ${check.retryAfterSec} s.`,
     'AUTO_MODE_INTERRUPTED_RECENTLY',
     { retryAfterSec: check.retryAfterSec },
-  );
-}
-
-function lockHeldError(lockStatus: { lockedAt?: Date; source?: string }): AppError {
-  const retryAt = lockStatus.lockedAt ? new Date(lockStatus.lockedAt.getTime() + STALE_LOCK_MS) : undefined;
-  const retryHint = retryAt ? ` Try again after ${retryAt.toISOString()} if nothing resolves it sooner.` : '';
-  return AppError.conflict(
-    `Another remediation cycle (source: ${lockStatus.source ?? 'unknown'}) currently holds this job's lock -- the loop cannot start yet.${retryHint}`,
-    'REMEDIATION_CYCLE_LOCK_HELD'
   );
 }
 
