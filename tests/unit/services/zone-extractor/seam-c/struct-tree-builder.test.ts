@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, StandardFonts, PDFName, PDFDict, PDFBool, PDFString, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import { buildStructTreeFromZones, groupUnzonedLines, zoneToDevice, isBodyProse, isProseHeading } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { buildStructTreeFromZones, groupUnzonedLines, zoneToDevice, isBodyProse, isProseHeading, pageDensityFromTextBoxes } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
-import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
+import type { OrderableZone, PageTextBoxes, TextBox } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
 import type { CanonicalZoneType } from '../../../../../src/services/zone-extractor/types';
 
 const H = 600;
@@ -296,6 +296,36 @@ describe('buildStructTreeFromZones (end-to-end)', () => {
     const result = buildStructTreeFromZones(doc, []);
     expect(result).toEqual({ elements: 0, mcids: 0, pages: 0, droppedZoneCounts: {}, unzonedParagraphZones: 0, runningHeadZones: 0, proseFigures: 0, proseHeadings: 0, hasParts: false, headingCappedHeadings: [] });
     expect(doc.catalog.get(PDFName.of('StructTreeRoot'))).toBeFalsy();
+  });
+});
+
+describe('pageDensityFromTextBoxes', () => {
+  const box = (width: number): TextBox => ({ x0: 0, x1: width, y0: 0, y1: 10 });
+
+  it('sums box width, not box count, so a divider page of many short runs reads sparser than a body page of few long ones (regression, Codex PR #1126)', () => {
+    // Codex's own counterexample: textBoxesFromItems makes one box per
+    // pdfjs text run, not per character. A divider page's text can come
+    // back as several short, separately-encoded runs (here: 6 single-
+    // character boxes) while a body page's text comes back as a handful of
+    // long runs (here: 20 wide boxes) holding far more actual content.
+    // Box COUNT alone (6 vs 20) doesn't show that gap -- summed width does.
+    const pageText: PageTextBoxes = new Map([
+      [1, Array.from({ length: 6 }, () => box(6))], // divider page: 6 narrow runs
+      [2, Array.from({ length: 20 }, () => box(500))], // body page: 20 wide runs
+    ]);
+
+    const byCount = new Map([...pageText.entries()].map(([p, boxes]) => [p, boxes.length]));
+    // Box count alone: the divider page's count (6) is well above 20% of
+    // the body page's count (20) -- isSparsePage's threshold -- so the old
+    // computation would NOT have read the divider page as sparse.
+    expect(byCount.get(1)!).toBeGreaterThan(0.2 * byCount.get(2)!);
+
+    const density = pageDensityFromTextBoxes(pageText);
+    expect(density.get(1)).toBe(36);
+    expect(density.get(2)).toBe(10000);
+    // Summed width: the divider page is comfortably below the same 20%
+    // threshold relative to the body page -- correctly read as sparse.
+    expect(density.get(1)!).toBeLessThan(0.2 * density.get(2)!);
   });
 });
 

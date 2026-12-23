@@ -69,6 +69,28 @@ export interface BuildResult {
   headingCappedHeadings: Array<{ pageNumber: number; from: number; to: number }>;
 }
 
+/**
+ * Per-page text density for inferHeadingLevels's part/sparse-page detection
+ * -- the pipeline carries no literal per-page character count, only upright
+ * glyph boxes, so each page's density is the sum of its boxes' own widths.
+ * Box COUNT alone (textBoxesFromItems makes one box per pdfjs text run, not
+ * per character) is a poor proxy once run segmentation varies between
+ * pages: a divider page with a few short, separately-encoded runs can
+ * out-COUNT a body page whose text comes back as a handful of long runs,
+ * even though the divider page has far less actual text -- confirmed on a
+ * real PDF (6 characters in 6 boxes on a divider page vs. 2,080 characters
+ * in 20 boxes on a body page; box count alone ranked the divider page as
+ * the denser of the two). Summing each box's own width tracks the run's
+ * real character content much more closely than treating every run as
+ * worth exactly 1, regardless of length.
+ */
+export function pageDensityFromTextBoxes(pageText: PageTextBoxes): Map<number, number> {
+  return new Map([...pageText.entries()].map(([pageNumber, boxes]) => [
+    pageNumber,
+    boxes.reduce((sum, b) => sum + Math.max(0, b.x1 - b.x0), 0),
+  ]));
+}
+
 type PageLike = { getCropBox(): { x: number; y: number; width: number; height: number } };
 
 /**
@@ -800,12 +822,7 @@ export function buildStructTreeFromZones(
   const unzonedSet = new Set<OrderableZone>(unzoned);
   const allZones = [...zones, ...unzoned];
   const ordered = synthesizeReadingOrder(allZones, undefined, pageText);
-  // Glyph-box count per page is the text-density proxy inferHeadingLevels
-  // needs for its part/sparse-page detection -- the pipeline carries no
-  // literal per-page character count, only these upright glyph boxes.
-  const pageDensity = pageText
-    ? new Map([...pageText.entries()].map(([pageNumber, boxes]) => [pageNumber, boxes.length]))
-    : undefined;
+  const pageDensity = pageText ? pageDensityFromTextBoxes(pageText) : undefined;
   const { tagged, hasParts, cappedHeadings: headingCappedHeadings } = tagOrderedZones(ordered, pageDensity);
   if (headingCappedHeadings.length > 0) {
     logger.warn(
