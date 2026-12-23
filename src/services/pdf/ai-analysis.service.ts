@@ -51,7 +51,7 @@ import {
 } from './heading-style-classifier';
 import { fontToUnicodeService } from './font-tounicode.service';
 import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from './pdf-content-stream-io';
-import { REDUNDANT_ALT_TEXT_PREFIXES } from './validators/pdf-alttext.validator';
+import { REDUNDANT_ALT_TEXT_PREFIXES, ALT_TEXT_LENGTH_PROBLEMS } from './validators/pdf-alttext.validator';
 import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
 import { SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, draftLengthProblems } from './alt-text-length-rules';
 import {
@@ -3077,19 +3077,61 @@ const TableLayoutResult = z.object({
   guidance: z.string().trim().min(1).optional(),
 });
 
+// keepExisting: the model can say the existing alt is already right
+// (#1092): before, improvedAltText was required, so every call produced a
+// replacement, sometimes a confident description of something the figure
+// does not show.
 const ALT_TEXT_IMPROVEMENT_SCHEMA: Schema = {
   type: SchemaType.OBJECT,
   properties: {
+    keepExisting: { type: SchemaType.BOOLEAN },
     improvedAltText: { type: SchemaType.STRING },
     confidence: { type: SchemaType.NUMBER },
     rationale: { type: SchemaType.STRING },
   },
-  required: ['improvedAltText', 'confidence', 'rationale'],
+  required: ['keepExisting', 'confidence', 'rationale'],
 };
-const AltTextImprovementResult = z.object({
-  improvedAltText: z.string().trim().min(1).max(125),
+// The same answer for a multi-panel figure's shared alt, which may run to 250 characters.
+const GroupAltTextImprovementResult = z.object({
+  keepExisting: z.boolean().optional(),
+  improvedAltText: z.string().trim().max(250).optional(),
   confidence: z.number().min(0).max(1),
   rationale: z.string(),
+});
+
+/**
+ * #1092: a finding about length alone (the alt is longer than its limit, and
+ * nothing in it was found wrong) gets no replacement: a rewrite is not the
+ * fix, and could swap a correct description for a wrong one. Null when the
+ * finding is not length-only.
+ */
+function lengthOnlyImprovement(
+  issue: Pick<AuditIssue, 'altTextProblems'>,
+  existingAlt: string,
+  usage: TokenUsage | undefined
+): AiSuggestionResult | null {
+  const problems = issue.altTextProblems ?? [];
+  if (problems.length === 0 || !problems.every((p) => ALT_TEXT_LENGTH_PROBLEMS.has(p))) return null;
+  return {
+    suggestionType: 'alt-text-improvement',
+    guidance:
+      `The existing alt text ("${existingAlt}") is longer than its limit, but nothing in it was found wrong, so no replacement is offered. ` +
+      'Shorten it, or move the detail into a long description in the Figures panel.',
+    confidence: 1,
+    rationale: 'Length-only finding: the existing alt text is kept rather than rewritten',
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    usage,
+  };
+}
+
+const AltTextImprovementResult = z.object({
+  keepExisting: z.boolean().optional(),
+  improvedAltText: z.string().trim().max(125).optional(),
+  confidence: z.number().min(0).max(1),
+  rationale: z.string(),
+}).refine((data) => data.keepExisting === true || !!data.improvedAltText, {
+  message: 'improvedAltText is required unless keepExisting is true',
 });
 
 // Same MAX_TOKENS-truncation trap as the schemas above -- the remaining 7
@@ -4701,12 +4743,30 @@ class AiAnalysisService {
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
       const img = issue.element ? imageById.get(issue.element) : undefined;
-      // Same whole-Figure crop as drafting above, for one Figure over
-      // several image placements.
+      // A multi-panel figure's shared alt describes the group: judge it
+      // against every panel, never one (#1092).
+      const panels = img?.multiPanelGroup && img.figureGroupKey != null
+        ? (imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? []).filter((p) => !!p.base64)
+        : [];
+      if (img && panels.length > 1) {
+        const groupLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
+        return this.analyzeGroupAltTextImprovement(issue, img, panels, groupLanguage);
+      }
+      // Same image as drafting above: the whole-Figure crop for one Figure
+      // over several image placements, and the page-render crop when text
+      // or drawing sits over the image -- the raster alone hides labels the
+      // existing alt may rightly mention, and judged without them a correct
+      // alt reads as wrong (#1092).
       const wholeFigureBox = wholeFigureRegion(img, imagesByGroupKey, issue.boundingBox);
-      const imgWithBase64 = wholeFigureBox
-        ? await this.fallbackToPageRender(img, { ...issue, boundingBox: wholeFigureBox }, parsed, pageRenderCache)
-        : img?.base64 ? img : await this.fallbackToPageRender(img, issue, parsed, pageRenderCache);
+      const improveIssue = wholeFigureBox ? { ...issue, boundingBox: wholeFigureBox } : issue;
+      const preferCrop =
+        !!wholeFigureBox ||
+        (!!img?.base64 &&
+          !!issue.boundingBox &&
+          !!parsed.parsedPdf &&
+          figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
+      const imgWithBase64 =
+        img?.base64 && !preferCrop ? img : await this.fallbackToPageRender(img, improveIssue, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const targetLanguage = languageInstruction(effectiveLanguage) ? effectiveLanguage : undefined;
@@ -6829,8 +6889,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * is written to the PDF, and `value` is the existing alt, so /Alt is never
    * replaced. Without a usable draft the figure is flagged
    * (longDescriptionMissing), and LONG_DESCRIPTION_NEEDED_CODE keeps it open.
-   * Returns null when the classifier finds the figure does not need one; its
-   * stored type then keeps the audit from raising the issue again.
+   * When the classifier finds the figure does not need one, that type
+   * replaces any stored one (a diagram or chart type always needs one, so
+   * the fresh type is neither), which keeps the audit from raising the
+   * issue again, and a guidance-only row lets this issue be marked reviewed.
    */
   private async draftLongDescriptionOnly(
     issue: AuditIssue,
@@ -6843,7 +6905,19 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const classification = await this.classifyImageType(
       image.base64!, image.mimeType, issue.element ? { jobId, imageId: issue.element, overwrite: false } : undefined
     );
-    if (classification && !wantsLongDescription(classification, figureOwnText(doc, issue))) return null;
+    if (classification && !wantsLongDescription(classification, figureOwnText(doc, issue))) {
+      if (issue.element) await recordFigureClassification(jobId, issue.element, classification, { overwrite: true });
+      return {
+        suggestionType: 'alt-text-long-description',
+        value: existingAlt,
+        guidance: `This figure was judged (${classification.type}) not to need a long description; its alt text is kept as it is.`,
+        confidence: 1,
+        rationale: 'The classifier found nothing a short alt cannot carry',
+        model: 'gemini-flash',
+        applyMode: 'guidance-only',
+        usage: classification.usage,
+      };
+    }
 
     const kept = {
       suggestionType: 'alt-text-long-description',
@@ -6893,6 +6967,64 @@ markdown code fences. Your response must start with "{" and contain nothing else
       longDescriptionMissing: true,
       usage: classification?.usage,
     };
+  }
+
+  /**
+   * The improvement step for a multi-panel figure's shared alt: one call
+   * that sees every panel. Its suggestion is guidance only and carries no
+   * `value`: the shared alt must be changed on every panel together, and an
+   * apply writes one panel's Figure, so a value here could leave the panels
+   * disagreeing.
+   */
+  private async analyzeGroupAltTextImprovement(
+    issue: AuditIssue,
+    image: ImageInfo,
+    panels: ImageInfo[],
+    documentLanguage?: string
+  ): Promise<AiSuggestionResult | null> {
+    const existingAlt = image.altText ?? '';
+    const lengthOnly = isGenericOrPlaceholderAlt(existingAlt) ? null : lengthOnlyImprovement(issue, existingAlt, undefined);
+    if (lengthOnly) return lengthOnly;
+
+    const groupCaptionText = panels.find((p) => p.multiPanelGroup?.groupCaptionText)?.multiPanelGroup?.groupCaptionText;
+    const panelDescriptions = panels
+      .map((p, i) => (p.multiPanelGroup?.panelLabel ? `panel ${i + 1} (printed label: "${p.multiPanelGroup.panelLabel}")` : `panel ${i + 1}`))
+      .join('; ');
+    const prompt =
+      `You are an accessibility expert. These ${panels.length} images are the panels of one figure` +
+      `${groupCaptionText ? ` (captioned "${groupCaptionText}")` : ''}, in on-page order: ${panelDescriptions}. ` +
+      `They share one alt text, describing the figure as a whole: "${existingAlt}". ` +
+      'Judge whether it already describes the whole figure accurately (it need not describe every panel in full). ' +
+      'If it does, set "keepExisting" to true and leave "improvedAltText" empty. Only if it is wrong or misses the main ' +
+      'point, set "keepExisting" to false and write improved alt text for the whole figure (max 250 chars) in ' +
+      '"improvedAltText", naming each panel by its printed label where one is given.' +
+      languageInstruction(documentLanguage);
+    try {
+      const { data, usage } = await geminiService.analyzeImagesWithSchema(
+        panels.map((p) => ({ imageBase64: p.base64!, mimeType: p.mimeType })),
+        prompt,
+        GroupAltTextImprovementResult,
+        { model: 'flash', maxOutputTokens: 2048, responseSchema: ALT_TEXT_IMPROVEMENT_SCHEMA }
+      );
+      const keep = data.keepExisting === true || !data.improvedAltText;
+      return {
+        suggestionType: 'alt-text-improvement',
+        guidance: keep
+          ? `The existing alt text ("${existingAlt}") was judged to describe the whole ${panels.length}-panel figure already, so no replacement is offered. ` +
+            'Review the finding, and mark it reviewed if the alt text is right.'
+          : `Suggested alt text for the whole ${panels.length}-panel figure: "${data.improvedAltText}". ` +
+            'It is not applied automatically: change the alt text on every panel together.',
+        confidence: data.confidence,
+        rationale: data.rationale,
+        model: 'gemini-flash',
+        applyMode: 'guidance-only',
+        requiresManualReview: !keep,
+        usage,
+      };
+    } catch (err) {
+      logger.warn(`[AiAnalysis] analyzeGroupAltTextImprovement failed for issue ${issue.id}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
   }
 
   private async analyzeAltTextImprovement(
@@ -6946,9 +7078,21 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const existingIsGenericOrEmpty = isGenericOrPlaceholderAlt(existingAlt);
     const effectiveMode: 'apply-to-pdf' | 'guidance-only' = existingIsGenericOrEmpty ? mode : 'guidance-only';
 
+    // #1092: a finding about length alone (the alt is longer than its limit,
+    // and nothing in it was found wrong) gets no replacement: a rewrite is
+    // not the fix, and could swap a correct description for a wrong one.
+    // The classification above has been stored, so a diagram's alt is held
+    // to the long-description limit from the next audit on.
+    const lengthOnly = existingIsGenericOrEmpty ? null : lengthOnlyImprovement(issue, existingAlt, classification?.usage);
+    if (lengthOnly) return lengthOnly;
+
     const prompt =
       `You are an accessibility expert. The current alt text for this image is: "${existingAlt}". ` +
-      'Evaluate it and write improved alt text (max 125 chars) if needed.' +
+      (existingIsGenericOrEmpty
+        ? 'It is empty or a placeholder: set "keepExisting" to false and write alt text (max 125 chars) in "improvedAltText".'
+        : 'Judge whether it already describes the image accurately. If it does, set "keepExisting" to true and leave ' +
+          '"improvedAltText" empty. Only if it is wrong or misses the main point, set "keepExisting" to false and write ' +
+          'improved alt text (max 125 chars) in "improvedAltText".') +
       languageInstruction(documentLanguage, forceStrongLanguageInstruction);
 
     try {
@@ -6964,6 +7108,24 @@ markdown code fences. Your response must start with "{" and contain nothing else
         promptTokens: (classification?.usage?.promptTokens ?? 0) + (responseUsage?.promptTokens ?? 0),
         completionTokens: (classification?.usage?.completionTokens ?? 0) + (responseUsage?.completionTokens ?? 0),
       };
+
+      // The existing alt is right: no replacement. A placeholder is never
+      // "right", so a keep answer for one offers nothing to apply either.
+      if (data.keepExisting === true || !data.improvedAltText) {
+        return {
+          suggestionType: 'alt-text-improvement',
+          guidance: existingIsGenericOrEmpty
+            ? 'No alt text could be drafted for this image -- write a description of it.'
+            : `The existing alt text ("${existingAlt}") was judged to describe the image already, so no replacement is offered. ` +
+              'Review the finding, and mark it reviewed if the alt text is right.',
+          confidence: data.confidence,
+          rationale: data.rationale,
+          model: 'gemini-flash',
+          applyMode: 'guidance-only',
+          ...(existingIsGenericOrEmpty ? { requiresManualReview: true } : {}),
+          usage,
+        };
+      }
 
       return {
         suggestionType: 'alt-text-improvement',

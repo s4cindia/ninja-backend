@@ -183,6 +183,8 @@ export const MIN_ALT_TEXT_LENGTH = ALT_TEXT_MIN_LENGTH;
 // into the wrong Figure on a page with more than one.
 const TOO_LONG_FOR_SHORT_ALT = `too long (over ${SHORT_ALT_MAX_LENGTH} characters)`;
 const TOO_LONG_FOR_LONG_DESCRIPTION = `too long even for a long description (over ${LONG_DESCRIPTION_MAX_LENGTH} characters)`;
+/** The ALT-TEXT-QUALITY problems that are about length alone: nothing in the alt was found wrong. */
+export const ALT_TEXT_LENGTH_PROBLEMS: ReadonlySet<string> = new Set([TOO_LONG_FOR_SHORT_ALT, TOO_LONG_FOR_LONG_DESCRIPTION]);
 
 const WRITE_TARGET_UNRESOLVED_NOTE =
   'This image\'s owning Figure could only be located by a fallback check -- automated remediation cannot currently target it, so this must be fixed manually in the authoring tool.';
@@ -635,7 +637,17 @@ class PDFAltTextValidator {
     // !writeTargetUnresolved -- an AI-drafted replacement would only be
     // discarded below in favor of WRITE_TARGET_UNRESOLVED_NOTE anyway, so
     // skip the call rather than spend it for nothing.
-    const quality = await this.assessAltTextQuality(image, useAI && !isShared && !image.writeTargetUnresolved, figureAltContext);
+    // A detected multi-panel group is the exception to the !isShared gate:
+    // its shared alt describes the group, and one call that sees every
+    // panel can judge it (#1092: judged one panel at a time, a correct
+    // group alt reads as wrong for that panel).
+    const groupVerdict = isShared && !!image.multiPanelGroup && groupImages.length > 1;
+    const quality = await this.assessAltTextQuality(
+      image,
+      useAI && (!isShared || groupVerdict) && !image.writeTargetUnresolved,
+      figureAltContext,
+      groupVerdict ? groupImages : [image]
+    );
 
     // See WRITE_TARGET_UNRESOLVED_NOTE's own comment: applies to every code
     // below, not just the no-alt-text case above, since all of them write
@@ -681,6 +693,7 @@ class PDFAltTextValidator {
         severity: 'moderate',
         code: 'ALT-TEXT-QUALITY',
         message: `Image on page ${image.pageNumber} has alt text quality issues: ${issueDescription}${sharedNote}`,
+        altTextProblems: [...quality.issues],
         wcagCriteria: ['1.1.1'],
         location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
         suggestion: image.writeTargetUnresolved
@@ -782,7 +795,9 @@ class PDFAltTextValidator {
   private async assessAltTextQuality(
     image: ImageInfo,
     useAI: boolean,
-    figureAltContext: FigureAltContext = EMPTY_FIGURE_ALT_CONTEXT
+    figureAltContext: FigureAltContext = EMPTY_FIGURE_ALT_CONTEXT,
+    /** More than one image: the panels of one multi-panel figure, judged together. */
+    groupImages: ImageInfo[] = [image]
   ): Promise<AltTextQualityAssessment> {
     const altText = image.altText || '';
     const altTextLower = altText.toLowerCase().trim();
@@ -821,7 +836,9 @@ class PDFAltTextValidator {
     // Use AI to verify alt text matches image content
     if (useAI && image.base64 && !hasGenericText) {
       try {
-        const aiAssessment = await this.assessAltTextWithAI(image, this.complexFigureKindFor(image, altText, figureAltContext));
+        const aiAssessment = groupImages.length > 1
+          ? await this.assessGroupAltTextWithAI(groupImages, altText, this.complexFigureKindFor(image, altText, figureAltContext))
+          : await this.assessAltTextWithAI(image, this.complexFigureKindFor(image, altText, figureAltContext));
         matchesContent = aiAssessment.matchesContent;
         figureKind = aiAssessment.figureKind;
 
@@ -1005,6 +1022,52 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * than N independent single-image calls that could never describe how
    * the panels relate to each other.
    */
+  /**
+   * The accuracy verdict for a multi-panel figure's shared alt text: one call
+   * that sees every panel, in on-page order, and judges the alt as a
+   * description of the whole figure. No figureKind: a group's long
+   * description is not raised per panel.
+   */
+  private async assessGroupAltTextWithAI(
+    groupImages: ImageInfo[],
+    altText: string,
+    complexFigure?: ComplexFigureKind
+  ): Promise<{ matchesContent: boolean; suggestedAltText: string; figureKind?: string }> {
+    const withImages = groupImages.filter((img): img is ImageInfo & { base64: string } => !!img.base64);
+    if (withImages.length === 0) throw new Error('Image base64 data required for AI assessment');
+    const groupCaptionText = withImages.find((img) => img.multiPanelGroup?.groupCaptionText)?.multiPanelGroup?.groupCaptionText;
+    const panelDescriptions = withImages
+      .map((img, i) => {
+        const label = img.multiPanelGroup?.panelLabel;
+        return label ? `panel ${i + 1} (printed label: "${label}")` : `panel ${i + 1} (no printed label found)`;
+      })
+      .join('; ');
+
+    const prompt = `These ${withImages.length} images are the individual panels of one figure in a PDF document${groupCaptionText ? ` (captioned "${groupCaptionText}")` : ''}, in their on-page order: ${panelDescriptions}. They share one alt text, which describes the figure as a whole, not any single panel.
+
+Current alt text: "${altText}"
+${complexFigure ? complexFigureVerdictNote(complexFigure) : ''}
+Tasks:
+1. Determine if the alt text accurately describes the figure as a whole (yes/no). Do not answer no only because it does not describe every panel in full.
+2. Generate an improved alt text suggestion for the whole figure (max 250 characters), referring to each panel by its printed label where one is given.
+
+Respond with ONLY the raw JSON object below — no preamble, no explanation, no
+markdown code fences. Your response must start with "{" and contain nothing else:
+{
+  "matchesContent": true or false,
+  "suggestedAltText": "your suggestion here"
+}`;
+
+    const { data } = await geminiService.analyzeImagesWithSchema(
+      withImages.map((img) => ({ imageBase64: img.base64, mimeType: img.mimeType })),
+      prompt,
+      AssessAltTextResult,
+      { model: 'flash', temperature: 0.3, maxOutputTokens: 2048, responseSchema: ASSESS_ALT_TEXT_SCHEMA },
+      { maxRetries: 2 }
+    );
+    return { matchesContent: data.matchesContent, suggestedAltText: data.suggestedAltText.trim().substring(0, 250) };
+  }
+
   private async classifyAndGenerateGroupAltText(groupImages: ImageInfo[]): Promise<{
     altText: string;
     confidence: number;
