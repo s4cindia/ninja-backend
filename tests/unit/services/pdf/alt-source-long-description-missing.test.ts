@@ -190,6 +190,27 @@ describe('a source alt the verdict accepts on a diagram with no long description
     expect((await audit()).map((i) => i.code)).toEqual([MISSING]);
   });
 
+  it('is not raised again once the classifier finds a figure with a stored diagram type does not need one', async () => {
+    // A diagram type stored earlier (the improvement step stores types too), with no draft.
+    db.tables.figureImageClassification = [{ jobId: 'job-1', imageId: IMAGE.id, type: 'diagram', complexity: 'simple' }];
+    const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema');
+    ai.mockResolvedValueOnce(verdict('diagram') as never);
+    const [issue] = await audit();
+    expect(issue?.code).toBe(MISSING);
+
+    vi.spyOn(classifier, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const res = await analyse(issue);
+
+    // A row, so this issue can be marked reviewed; nothing drafted, /Alt kept.
+    expect(res).toMatchObject({ suggestionType: 'alt-text-long-description', applyMode: 'guidance-only', value: SOURCE_ALT });
+    expect(res.extendedAlt).toBeUndefined();
+    expect(res.guidance).toBe('Reclassified (as photo) as not needing a long description -- check this figure. Its alt text is kept as it is.');
+    expect(db.tables.figureImageClassification[0]).toMatchObject({ type: 'photo' });
+
+    ai.mockResolvedValueOnce(verdict('diagram') as never);
+    expect(await audit()).toEqual([]);
+  });
+
   it('is not raised for a photo (guard)', async () => {
     vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValueOnce(verdict('photo') as never);
 

@@ -78,6 +78,12 @@ export interface AuditIssue {
    */
   boundingBox?: { x: number; y: number; width: number; height: number; pageWidth: number; pageHeight: number };
   /**
+   * PDF alt-text quality findings (ALT-TEXT-QUALITY): each problem the
+   * validator found, as its own phrase, so analysis can tell a length-only
+   * finding from a wrong description without reading the message.
+   */
+  altTextProblems?: string[];
+  /**
    * Deterministic pixel-measured contrast data — populated only by PdfContrastValidator
    * for COLOR-CONTRAST issues. Lets downstream consumers (AI analysis) reuse the
    * already-computed measurement instead of re-estimating contrast visually.
