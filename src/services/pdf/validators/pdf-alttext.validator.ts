@@ -18,7 +18,18 @@ import { logger } from '../../../lib/logger';
 import { pdfConfig } from '../../../config/pdf.config';
 import { DIAGRAM_OR_CHART_TYPES } from '../image-type-classifier';
 import { ALT_TEXT_MIN_LENGTH, SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, maxAltLength } from '../alt-text-length-rules';
-import { EMPTY_FIGURE_ALT_CONTEXT, LONG_DESCRIPTION_NEEDED_CODE, LONG_DESCRIPTION_NEEDED_SUGGESTION, longDescriptionStillNeeded, type FigureAltContext } from '../figure-image-classification-store';
+import {
+  EMPTY_FIGURE_ALT_CONTEXT,
+  LONG_DESCRIPTION_MISSING_CODE,
+  LONG_DESCRIPTION_MISSING_SUGGESTION,
+  LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION,
+  LONG_DESCRIPTION_NEEDED_CODE,
+  LONG_DESCRIPTION_NEEDED_SUGGESTION,
+  longDescriptionDraftedFor,
+  longDescriptionMissing,
+  longDescriptionStillNeeded,
+  type FigureAltContext,
+} from '../figure-image-classification-store';
 
 // Gemini-side schema (forces valid JSON matching this shape — no markdown
 // fences, no preamble, no truncated-before-closing-brace responses) plus a
@@ -30,12 +41,15 @@ const ASSESS_ALT_TEXT_SCHEMA: Schema = {
   properties: {
     matchesContent: { type: SchemaType.BOOLEAN },
     suggestedAltText: { type: SchemaType.STRING },
+    figureKind: { type: SchemaType.STRING, format: 'enum', enum: ['diagram', 'chart', 'photo', 'other'] },
   },
   required: ['matchesContent', 'suggestedAltText'],
 };
 const AssessAltTextResult = z.object({
   matchesContent: z.boolean(),
   suggestedAltText: z.string(),
+  // Optional: an answer without it is still a verdict, and is read as "other".
+  figureKind: z.string().optional(),
 });
 
 /** A figure whose alt text is judged as a summary (or as its long description), not as a full description. */
@@ -106,6 +120,8 @@ interface AltTextQualityAssessment {
   isAppropriateLength: boolean;
   matchesContent?: boolean;
   suggestedAltText?: string;
+  /** The AI verdict's kind of figure ("diagram", "chart", "photo", "other"), when it ran. */
+  figureKind?: string;
   issues: string[];
 }
 
@@ -686,6 +702,45 @@ class PDFAltTextValidator {
       }));
     }
 
+    // The verdict accepted this alt as the short alt of a diagram or chart
+    // whose /Alt holds no long description: open until one is accepted into
+    // /Alt (or the issue is marked reviewed). The draft-only step drafts one
+    // for the Figures panel and never replaces /Alt; a stored draft only
+    // changes the message. A multi-panel group's long description is the
+    // group's, not one panel's, so panels are left out.
+    const figureIds = [image.id, image.figureElementId];
+    if (
+      quality.matchesContent === true &&
+      quality.issues.length === 0 &&
+      !image.multiPanelGroup &&
+      longDescriptionMissing(figureAltContext, figureIds, image.altText, quality.figureKind)
+    ) {
+      const drafted = longDescriptionDraftedFor(figureAltContext, figureIds);
+      issues.push(this.createIssue({
+        source: 'pdf-alttext',
+        severity: 'minor',
+        code: LONG_DESCRIPTION_MISSING_CODE,
+        message: drafted
+          ? `The Figure on page ${image.pageNumber} has no long description; a drafted long description is waiting in the Figures panel${sharedNote}`
+          : `The Figure on page ${image.pageNumber} has no long description${sharedNote}`,
+        wcagCriteria: ['1.1.1'],
+        location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
+        suggestion: drafted ? LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION : LONG_DESCRIPTION_MISSING_SUGGESTION,
+        category: 'alt-text',
+        element: image.id,
+        context: `Current alt text: "${image.altText}"${sharedNote}`,
+        pageNumber: image.pageNumber,
+        boundingBox: {
+          x: image.position.x,
+          y: image.position.y,
+          width: image.position.width,
+          height: image.position.height,
+          pageWidth: pageSize.width,
+          pageHeight: pageSize.height,
+        },
+      }));
+    }
+
     // Check for redundant prefix (minor issue)
     if (quality.hasRedundantPrefix && !quality.hasGenericText && quality.issues.length === 0) {
       issues.push(this.createIssue({
@@ -761,12 +816,14 @@ class PDFAltTextValidator {
 
     let matchesContent: boolean | undefined;
     let suggestedAltText: string | undefined;
+    let figureKind: string | undefined;
 
     // Use AI to verify alt text matches image content
     if (useAI && image.base64 && !hasGenericText) {
       try {
         const aiAssessment = await this.assessAltTextWithAI(image, this.complexFigureKindFor(image, altText, figureAltContext));
         matchesContent = aiAssessment.matchesContent;
+        figureKind = aiAssessment.figureKind;
 
         if (!matchesContent || issues.length > 0) {
           suggestedAltText = aiAssessment.suggestedAltText;
@@ -800,6 +857,7 @@ class PDFAltTextValidator {
       isAppropriateLength,
       matchesContent,
       suggestedAltText,
+      figureKind,
       issues,
     };
   }
@@ -813,6 +871,7 @@ class PDFAltTextValidator {
   private async assessAltTextWithAI(image: ImageInfo, complexFigure?: ComplexFigureKind): Promise<{
     matchesContent: boolean;
     suggestedAltText: string;
+    figureKind?: string;
   }> {
     if (!image.base64) {
       throw new Error('Image base64 data required for AI assessment');
@@ -829,12 +888,16 @@ Tasks:
    - Does not start with "image of" or "picture of"
    - Is concise and clear
    - Focuses on what's important for understanding the content
+3. Say what kind of figure it is: "diagram" (a flow, process, cycle, structure,
+   map or labelled illustration), "chart" (a graph, plot or table shown as an
+   image), "photo", or "other"
 
 Respond with ONLY the raw JSON object below — no preamble, no explanation, no
 markdown code fences. Your response must start with "{" and contain nothing else:
 {
   "matchesContent": true or false,
-  "suggestedAltText": "your suggestion here"
+  "suggestedAltText": "your suggestion here",
+  "figureKind": "diagram", "chart", "photo" or "other"
 }`;
 
     try {
@@ -864,7 +927,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         { model: 'flash', temperature: 0.3, maxOutputTokens: 2048, responseSchema: ASSESS_ALT_TEXT_SCHEMA },
         { maxRetries: 2 }
       );
-      return { matchesContent: data.matchesContent, suggestedAltText: data.suggestedAltText };
+      return { matchesContent: data.matchesContent, suggestedAltText: data.suggestedAltText, figureKind: data.figureKind };
     } catch (error) {
       logger.error('[PDFAltTextValidator] Failed to parse AI assessment response:', error);
       throw error;
