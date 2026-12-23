@@ -180,6 +180,15 @@ describe('header/footer zones become Artifacts only when they hold pagination', 
   }
   const footerZone: OrderableZone = { pageNumber: 1, zoneType: 'footer', bbox: { x: 55, y: 555, w: 100, h: 20 } };
 
+  it('keeps a footer as an Artifact when its text uses a font the page\'s resources don\'t name', async () => {
+    const src = await PDFDocument.create();
+    const page = src.addPage([400, 600]);
+    page.node.setFontDictionary(PDFName.of('F1'), src.context.register(src.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica' })));
+    page.node.set(PDFName.of('Contents'), src.context.register(src.context.flateStream('BT /FX 10 Tf 60 30 Td (Credit) Tj ET')));
+    const doc = await PDFDocument.load(await src.save());
+    expect([...headerFooterZoneVerdicts(doc, [footerZone]).values()].map((v) => v.outcome)).toEqual(['cid']);
+  });
+
   it('reads the font a q/Q pair restores: CID text drawn after a nested simple font keeps its zone an Artifact', async () => {
     const src = await PDFDocument.create();
     const page = src.addPage([400, 600]);

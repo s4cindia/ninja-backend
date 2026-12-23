@@ -461,7 +461,7 @@ const ASCII_GLYPH_NAME_SET: ReadonlySet<string> = new Set(ASCII_GLYPH_NAMES.flat
  * Fonts on a page whose bytes can't be read as text: composite (Type0, two-byte CID) ones, and simple ones whose
  * /Differences give a printable code another glyph, or put a printable character's glyph on a code outside 0x20-0x7E.
  */
-interface UnreadableFonts { composite: Set<string>; remapped: Set<string> }
+interface UnreadableFonts { composite: Set<string>; remapped: Set<string>; /** Every font resource name on the page. */ known: Set<string> }
 
 /**
  * The page's fonts (resource names, no slash; inherited resources included)
@@ -469,12 +469,13 @@ interface UnreadableFonts { composite: Set<string>; remapped: Set<string> }
  * be read, so a caller can keep its zones as they were.
  */
 function unreadableFontNames(doc: PDFDocument, page: PDFPage): UnreadableFonts | null {
-  const out: UnreadableFonts = { composite: new Set(), remapped: new Set() };
+  const out: UnreadableFonts = { composite: new Set(), remapped: new Set(), known: new Set() };
   try {
     const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
     const fonts = look(page.node.Resources()?.get(PDFName.of('Font')));
     if (!(fonts instanceof PDFDict)) return out;
     for (const [name, ref] of fonts.entries()) {
+      out.known.add(name.decodeText());
       const font = look(ref);
       if (!(font instanceof PDFDict)) continue;
       if (font.get(PDFName.of('Subtype'))?.toString() === '/Type0') { out.composite.add(name.decodeText()); continue; }
@@ -557,8 +558,9 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
       let cid = false;
       let remapped = false;
       for (const line of zoneTextLines(content, bands, index)) {
-        // Unreadable font resources: treated as CID, so the zone stays an Artifact.
-        if (unreadable === null || line.fonts.some((f) => unreadable.composite.has(f))) cid = true;
+        // Unreadable font resources, or a font the page's resources don't name: treated as CID, so the zone
+        // stays an Artifact.
+        if (unreadable === null || line.fonts.some((f) => unreadable.composite.has(f) || !unreadable.known.has(f))) cid = true;
         if (unreadable && line.fonts.some((f) => unreadable.remapped.has(f))) remapped = true;
         // The band line on this line's baseline: the closest within 2 pt, so a nearby line's verdict is never borrowed.
         const band = verdicts.reduce<(typeof verdicts)[number] | undefined>((best, v) =>
