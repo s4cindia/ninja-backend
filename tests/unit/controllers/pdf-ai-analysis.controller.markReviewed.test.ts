@@ -22,11 +22,16 @@ vi.mock('../../../src/lib/prisma', () => ({
 vi.mock('../../../src/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
+vi.mock('../../../src/services/pdf/remediation-cycle-lock.service', () => ({
+  assertNotLocked: vi.fn().mockResolvedValue(undefined),
+}));
 
 import { Prisma } from '@prisma/client';
 import prisma from '../../../src/lib/prisma';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
 import { buildIssueFingerprint } from '../../../src/services/pdf/ai-analysis.service';
+import { assertNotLocked } from '../../../src/services/pdf/remediation-cycle-lock.service';
+import { AppError } from '../../../src/utils/app-error';
 
 function makeRes(): Response {
   const res: any = {};
@@ -289,6 +294,23 @@ describe('PdfAiAnalysisController.markReviewed', () => {
     expect(prisma.aiAnalysis.findUnique).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
   });
+
+  it('refuses (409) a review write while Auto Mode holds the job lock', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', applyMode: 'guidance-only', requiresManualReview: false,
+      issueFingerprint: defaultIssueFingerprint, reviewedAt: null, reviewedBy: null,
+    } as any);
+    vi.mocked(assertNotLocked).mockRejectedValueOnce(
+      AppError.conflict("Another remediation cycle (source: auto_loop) currently holds this job's lock.", 'REMEDIATION_CYCLE_LOCK_HELD'),
+    );
+    const res = makeRes();
+
+    await pdfAiAnalysisController.markReviewed(makeReq(), res, next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: 'REMEDIATION_CYCLE_LOCK_HELD' }));
+    expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
+    expect(prisma.aiAnalysis.create).not.toHaveBeenCalled();
+  });
 });
 
 describe('PdfAiAnalysisController.unmarkReviewed', () => {
@@ -379,5 +401,21 @@ describe('PdfAiAnalysisController.unmarkReviewed', () => {
 
     expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+  });
+
+  it('refuses (409) a review write while Auto Mode holds the job lock', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue({
+      id: 'row-1', jobId: 'job-1', issueId: 'issue-1', reviewedAt: new Date(), reviewedBy: 'user-1',
+      issueFingerprint: defaultIssueFingerprint,
+    } as any);
+    vi.mocked(assertNotLocked).mockRejectedValueOnce(
+      AppError.conflict("Another remediation cycle (source: auto_loop) currently holds this job's lock.", 'REMEDIATION_CYCLE_LOCK_HELD'),
+    );
+    const res = makeRes();
+
+    await pdfAiAnalysisController.unmarkReviewed(makeReq(), res, next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: 'REMEDIATION_CYCLE_LOCK_HELD' }));
+    expect(prisma.aiAnalysis.updateMany).not.toHaveBeenCalled();
   });
 });

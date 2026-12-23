@@ -23,7 +23,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
 }));
 
 import prisma from '../../../../src/lib/prisma';
-import { remediationCycleLockService } from '../../../../src/services/pdf/remediation-cycle-lock.service';
+import { remediationCycleLockService, assertNotLocked } from '../../../../src/services/pdf/remediation-cycle-lock.service';
 
 const mockPrisma = prisma as unknown as {
   job: {
@@ -210,6 +210,43 @@ describe('remediation-cycle-lock.service', () => {
       mockPrisma.job.updateMany.mockRejectedValue(new Error('db down'));
 
       await expect(remediationCycleLockService.touchLock('job-1', 1)).resolves.toBeUndefined();
+    });
+  });
+
+  describe('assertNotLocked', () => {
+    it('resolves quietly when no cycle holds the lock', async () => {
+      mockPrisma.job.findUnique.mockResolvedValue({
+        remediationCycleLockedAt: null,
+        remediationCycleLockedBy: null,
+        remediationCycleSource: null,
+      });
+
+      await expect(assertNotLocked('job-1')).resolves.toBeUndefined();
+    });
+
+    it('rejects with a 409 naming the holder\'s source while Auto Mode holds the lock', async () => {
+      const lockedAt = new Date();
+      mockPrisma.job.findUnique.mockResolvedValue({
+        remediationCycleLockedAt: lockedAt,
+        remediationCycleLockedBy: 'auto-mode',
+        remediationCycleSource: 'auto_loop',
+      });
+
+      await expect(assertNotLocked('job-1')).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'REMEDIATION_CYCLE_LOCK_HELD',
+        message: expect.stringContaining('auto_loop'),
+      });
+    });
+
+    it('resolves once the lock is stale (eligible for takeover), even though the column is still non-null', async () => {
+      mockPrisma.job.findUnique.mockResolvedValue({
+        remediationCycleLockedAt: new Date(Date.now() - 21 * 60 * 1000),
+        remediationCycleLockedBy: 'crashed-worker',
+        remediationCycleSource: 'auto_loop',
+      });
+
+      await expect(assertNotLocked('job-1')).resolves.toBeUndefined();
     });
   });
 

@@ -34,7 +34,7 @@ import {
 import { resolveElementPageNumber, buildPageByRef, resolveElementRef } from '../services/pdf/structure-tag-inventory.service';
 import { isGenericAltText, buildIssueFingerprint, SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH } from '../services/pdf/ai-analysis.service';
 import { MIN_ALT_TEXT_LENGTH } from '../services/pdf/validators/pdf-alttext.validator';
-import { remediationCycleLockService } from '../services/pdf/remediation-cycle-lock.service';
+import { remediationCycleLockService, assertNotLocked } from '../services/pdf/remediation-cycle-lock.service';
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { PDFDict, type PDFDocument } from 'pdf-lib';
 
@@ -392,6 +392,8 @@ class PdfFiguresController {
       if (shortTrimmed === longDescription.trim()) {
         throw AppError.badRequest('The short alt must be shorter than the long description, not the same text');
       }
+
+      await assertNotLocked(jobId);
 
       // Append-only, like every edit: records the same /Alt and long text
       // (nothing in the PDF changes) with the new short alt.
