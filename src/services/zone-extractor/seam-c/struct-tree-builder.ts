@@ -425,6 +425,8 @@ const isHeaderFooterStamp = (text: string): boolean => HEADER_FOOTER_STAMP.test(
 const FOLIO_SEPARATOR = /[\s\x1e\x1f]+/;
 /** Pages a header/footer line's leading or trailing number must run in step with the page index on, in one band, to be a folio. */
 const FOLIO_MIN_PAGES = 3;
+/** A title and a number drawn as separate text objects on one baseline are a running head and its folio only this close (in ems). */
+const FOLIO_BESIDE_EMS = 3;
 /** PR 2's running-head rule (artifact-pagination.ts), on the zones' own lines: the same text, digits ignored, on this many other pages. */
 const RUNNING_HEAD_OTHER_PAGES = 2;
 const RUNNING_HEAD_MIN_LETTERS = 2;
@@ -518,8 +520,8 @@ function unreadableFontNames(doc: PDFDocument, page: PDFPage): UnreadableFonts |
  * A zone of pagination lines only, or with no text, stays an Artifact. One
  * with none becomes a paragraph (a photo credit, a footnote set in the
  * footer). One with both becomes a paragraph and each pagination line gets a
- * zone of its own (in the result, with `splitPagination`), which wins its text
- * in content tagging (content-stream.ts regionFor). A zone with text in a
+ * zone of its own (in the result, with `splitPagination`), which takes its text
+ * from the zone it was split from in content tagging (content-stream.ts regionFor). A zone with text in a
  * two-byte (CID) font, or in a simple font whose /Differences give a printable
  * code another glyph, stays an Artifact: its page numbers can't be read from
  * the bytes.
@@ -555,7 +557,12 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
     pageZones.forEach((z, index) => {
       if (z.zoneType !== 'header' && z.zoneType !== 'footer') return;
       const lines: HeaderFooterLine[] = [];
-      const numbers: Array<{ y: number; token: string }> = [];
+      // Each text line's extent, and each page-number line's, for pairing a title with the folio beside it.
+      const extents = new Map<HeaderFooterLine, { x: number; endX: number; size: number }>();
+      const numbers: Array<{ y: number; x: number; endX: number; token: string }> = [];
+      // This zone's evidence for other pages' lines, kept only if the zone's bytes can be read.
+      const zoneFolios: Array<{ line: HeaderFooterLine; key: string }> = [];
+      const zoneRepeats: Array<{ line: HeaderFooterLine; key: string }> = [];
       let cid = false;
       let remapped = false;
       for (const line of zoneTextLines(content, bands, index)) {
@@ -563,9 +570,10 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
         // stays an Artifact.
         if (unreadable === null || line.fonts.some((f) => unreadable.composite.has(f) || !unreadable.known.has(f))) cid = true;
         if (unreadable && line.fonts.some((f) => unreadable.remapped.has(f))) remapped = true;
-        // The band line on this line's baseline: the closest within 2 pt, so a nearby line's verdict is never borrowed.
+        // The band line with this line's text on its baseline (within 2 pt): another line's verdict is never borrowed.
+        const text = normalizeRunningText(line.bytes);
         const band = verdicts.reduce<(typeof verdicts)[number] | undefined>((best, v) =>
-          (Math.abs(v.y - line.y) <= 2 && (!best || Math.abs(v.y - line.y) < Math.abs(best.y - line.y)) ? v : best), undefined);
+          (v.text === text && Math.abs(v.y - line.y) <= 2 && (!best || Math.abs(v.y - line.y) < Math.abs(best.y - line.y)) ? v : best), undefined);
         const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
           : band?.kind === 'running-head' ? 'running-head'
           : isHeaderFooterStamp(line.bytes.trim()) ? 'stamp' : 'text';
@@ -579,42 +587,44 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
         // Running heads PR 2's band lines already found count as evidence too (a hex-string copy of the
         // same head is invisible to them); only lines still classed as text are relabelled below.
         if (kind === 'text' || kind === 'running-head') {
-          const text = normalizeRunningText(line.bytes);
-          if ((text.match(/[a-z]/g)?.length ?? 0) >= RUNNING_HEAD_MIN_LETTERS) repeated.push({ line: entry, key: `${z.zoneType}:${text}` });
+          if ((text.match(/[a-z]/g)?.length ?? 0) >= RUNNING_HEAD_MIN_LETTERS) zoneRepeats.push({ line: entry, key: `${z.zoneType}:${text}` });
         }
         // Running heads count toward a folio's run too, so a chapter title used on fewer pages still joins it.
         if (kind === 'text' || kind === 'running-head') {
-          // The number at either end, set apart by a separator byte or by being a show of its own (a title
-          // and its folio positioned apart, with no space byte between them).
+          extents.set(entry, { x: line.x, endX: line.endX, size: line.size });
+          // The number at either end, set apart by a separator byte or by being a show (or a TJ piece) of
+          // its own: a title and its folio positioned apart, with no space byte between them. A number
+          // joined to a word ("10-year") is never one.
           const tokens = line.bytes.trim().split(FOLIO_SEPARATOR);
           const ends = tokens.length >= 2 ? [tokens[0], tokens[tokens.length - 1]] : [];
           const shows = line.shows.map((s) => s.trim()).filter((s) => s.length > 0);
           if (shows.length >= 2) ends.push(shows[0], shows[shows.length - 1]);
-          // An arabic number at either end however it is set apart (kerning inside one TJ array leaves no byte
-          // between title and folio); the in-step test below still decides.
-          const trimmed = line.bytes.trim();
-          const lead = /^(\d{1,4})\D/.exec(trimmed)?.[1];
-          const trail = /\D(\d{1,4})$/.exec(trimmed)?.[1];
-          if (lead) ends.push(lead);
-          if (trail) ends.push(trail);
           for (const token of new Set(ends)) {
-            if (PAGE_NUMBER_TEXT.test(token)) folioCandidates.push({ line: entry, key: folioKey(z.zoneType, token.trim(), pageNumber) });
+            if (PAGE_NUMBER_TEXT.test(token)) zoneFolios.push({ line: entry, key: folioKey(z.zoneType, token.trim(), pageNumber) });
           }
         } else if (kind === 'page-number') {
-          folioCandidates.push({ line: entry, key: folioKey(z.zoneType, line.bytes.trim(), pageNumber) });
-          numbers.push({ y: line.y, token: line.bytes.trim() });
+          zoneFolios.push({ line: entry, key: folioKey(z.zoneType, line.bytes.trim(), pageNumber) });
+          numbers.push({ y: line.y, x: line.x, endX: line.endX, token: line.bytes.trim() });
         }
       }
       // A title and its folio drawn as separate text objects on one baseline are separate lines: the title
-      // takes the number beside it as its folio evidence.
+      // takes the number as its folio evidence when the number sits right beside it (FOLIO_BESIDE_EMS), as a
+      // folio set off by spaces would. A credit at the other end of the line is not its folio's.
       for (const entry of lines) {
-        if (entry.kind !== 'text' && entry.kind !== 'running-head') continue;
+        const e = extents.get(entry);
+        if (!e || (entry.kind !== 'text' && entry.kind !== 'running-head')) continue;
         for (const n of numbers) {
-          if (Math.abs(n.y - entry.y) <= 2) folioCandidates.push({ line: entry, key: folioKey(z.zoneType, n.token, pageNumber) });
+          const gap = Math.max(n.x - e.endX, e.x - n.endX);
+          if (Math.abs(n.y - entry.y) <= 2 && gap <= FOLIO_BESIDE_EMS * e.size) zoneFolios.push({ line: entry, key: folioKey(z.zoneType, n.token, pageNumber) });
         }
       }
       if (cid) cidZones.add(z);
       else if (remapped) remappedZones.add(z);
+      else {
+        // A zone kept an Artifact because its bytes can't be read gives no evidence about other pages' lines.
+        folioCandidates.push(...zoneFolios);
+        repeated.push(...zoneRepeats);
+      }
       out.set(z, { outcome: 'artifact', lines });
     });
   }
@@ -1064,7 +1074,9 @@ export function buildStructTreeFromZones(
     const region = runningHeads.get(z) ?? pageNumbers.get(z);
     if (region) return { ...z, zoneType: region };
     const outcome = headerFooter.get(z)?.outcome;
-    return outcome === 'paragraph' || outcome === 'mixed' ? { ...z, zoneType: 'paragraph' as const } : z;
+    // splitSource: the only zone its split-out pagination lines take text from in content tagging (regionFor).
+    if (outcome === 'mixed') return { ...z, zoneType: 'paragraph' as const, splitSource: true };
+    return outcome === 'paragraph' ? { ...z, zoneType: 'paragraph' as const } : z;
   }), ...figurePageNumbers, ...splitPaginationZones];
   // A figure box over body prose that crosses a column gutter is a paragraph, so it splits too.
   const bodySize = documentBodySize(doc);
@@ -1141,6 +1153,7 @@ export function buildStructTreeFromZones(
         isArtifact: m.isArtifact,
         yieldsToText: (z as { yieldsToText?: boolean }).yieldsToText === true,
         splitPagination: (z as { splitPagination?: boolean }).splitPagination === true,
+        splitSource: (z as { splitSource?: boolean }).splitSource === true,
       };
     });
 

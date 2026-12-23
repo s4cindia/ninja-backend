@@ -93,6 +93,8 @@ export interface BandLineVerdict {
   kind: 'page-number' | 'running-head' | 'text';
   /** extractArtifactTextRuns' `start` of each show on the line. */
   starts: number[];
+  /** The line's text, normalized as the running-head rule compares it (whitespace collapsed, lower case, digits as #). */
+  text: string;
 }
 
 /**
@@ -114,6 +116,6 @@ export function bandLineVerdicts(doc: PDFDocument, pageNumber: number, content: 
         if (others.length >= RUNNING_HEAD_OTHER_PAGES) kind = 'running-head';
       }
     }
-    return { region: line.region, y: line.y, kind, starts: line.starts };
+    return { region: line.region, y: line.y, kind, starts: line.starts, text: normalize(line.text) };
   });
 }
