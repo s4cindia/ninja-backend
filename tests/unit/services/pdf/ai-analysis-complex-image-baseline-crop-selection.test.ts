@@ -22,7 +22,7 @@ vi.mock('../../../../src/services/pdf/pdf-content-stream-io', () => ({
   decodePageContent: vi.fn(),
 }));
 
-import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, PARTIAL_FIGURE_GUIDANCE } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
@@ -37,6 +37,7 @@ import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehens
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const svc = aiAnalysisService as any;
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
 const CONFIG: AiRemediationConfig = {
   tableFixMode: 'apply-to-pdf',
   altTextMode: 'apply-to-pdf',
@@ -196,5 +197,46 @@ describe('dispatchIssue -> draftComplexImageBaseline: crop vs. raw image selecti
     // (call 0) runs once before the real drafting attempt (call 1).
     expect(visionSpy).toHaveBeenCalledTimes(2);
     expect(visionSpy.mock.calls[1][0]).toBe(RAW_IMAGE_BASE64);
+  });
+});
+
+describe('dispatchIssue: one Figure over several image placements', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // Two placements of one Figure (not a multi-panel group), side by side.
+  const LEFT = buildImage({ figureGroupKey: 7 } as Partial<ImageInfo>);
+  const RIGHT = buildImage({ id: 'img_p1_1_Im1', index: 1, position: { x: 210, y: 500, width: 80, height: 60 }, figureGroupKey: 7 } as Partial<ImageInfo>);
+  const GROUP = new Map([['1:7', [LEFT, RIGHT]]]);
+
+  async function draft(): Promise<any> {
+    vi.mocked(extractStructureTagsForPage).mockReturnValue([]);
+    vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE_BASE64);
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
+      data: { altText: 'A red square beside a blue circle', confidence: 0.8, rationale: 'r' },
+      usage: { promptTokens: 10, completionTokens: 20 },
+    } as never);
+    return svc.dispatchIssue(
+      buildIssue(), buildParsed(), CONFIG, new Map([[LEFT.id, LEFT]]), new Map(), new Map(), new Map(),
+      'job-1', 'tenant-1', 'doc.pdf', async () => undefined, GROUP
+    );
+  }
+
+  it('applies a draft made from one placement, but flags it for manual review, when the combined crop fails', async () => {
+    vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null);
+    vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null);
+
+    const res = await draft();
+
+    expect(res).toMatchObject({ suggestionType: 'alt-text', value: 'A red square beside a blue circle', applyMode: 'apply-to-pdf', requiresManualReview: true });
+    expect(res.guidance).toContain(PARTIAL_FIGURE_GUIDANCE);
+  });
+
+  it('does not flag a draft made from the combined crop (guard)', async () => {
+    const res = await draft();
+
+    expect(res).toMatchObject({ suggestionType: 'alt-text', value: 'A red square beside a blue circle', applyMode: 'apply-to-pdf' });
+    expect(res.requiresManualReview).toBeFalsy();
+    expect(res.guidance ?? '').not.toContain(PARTIAL_FIGURE_GUIDANCE);
   });
 });

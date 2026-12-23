@@ -2694,6 +2694,25 @@ export function wholeFigureRegion(
   return { ...issueBox, x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
+/** Appended when a figure over several image placements was drafted from one of them. */
+export const PARTIAL_FIGURE_GUIDANCE =
+  'This figure spans several image placements and their combined crop could not be made, so it was drafted from one placement only -- ' +
+  'the alt text may cover only part of the figure. Check it against the whole figure.';
+
+/**
+ * A result drafted from one placement of a multi-placement figure (its
+ * combined crop failed): applied as usual, but put on the manual-review
+ * list with PARTIAL_FIGURE_GUIDANCE, as a missing long description is.
+ */
+export function flagPartialFigure<T extends AiSuggestionResult | null>(result: T): T {
+  if (!result) return result;
+  return {
+    ...result,
+    requiresManualReview: true,
+    guidance: result.guidance ? `${result.guidance} ${PARTIAL_FIGURE_GUIDANCE}` : PARTIAL_FIGURE_GUIDANCE,
+  };
+}
+
 /** Appended to a figure's drafted short alt when a wanted long description could not be drafted. */
 export const NO_LONG_DESCRIPTION_GUIDANCE =
   'No long description was drafted for this figure, which shows more than a short alt can carry -- write one in the Figures panel.';
@@ -4673,7 +4692,9 @@ class AiAnalysisService {
           figureHasOverlaidContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber!, issue.boundingBox));
       const imgWithBase64 = await this.figureImageFor(img, draftIssue, preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
-      const visionSuggestion = await this.generateWithLanguageEnforcement(
+      // Several placements, yet their own image came back: the combined crop failed.
+      const partialFigure = !!wholeFigureBox && imgWithBase64 === img;
+      const drafted = await this.generateWithLanguageEnforcement(
         targetLanguage,
         (forceStrong) => this.analyzeAltText(
           draftIssue,
@@ -4686,6 +4707,7 @@ class AiAnalysisService {
           forceStrong
         )
       );
+      const visionSuggestion = partialFigure ? flagPartialFigure(drafted) : drafted;
       // A "decorative" verdict judges the image; text drawn inside the same
       // Figure (labels over a picture) is still content. Retagging it as an
       // Artifact, or clearing its /Alt, would hide that text (QC T2
@@ -4741,7 +4763,9 @@ class AiAnalysisService {
       const imgWithBase64 = await this.figureImageFor(img, draftIssue, preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
-      return this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
+      const longDraft = await this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
+      // Several placements, yet their own image came back: the combined crop failed.
+      return wholeFigureBox && imgWithBase64 === img ? flagPartialFigure(longDraft) : longDraft;
     }
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
@@ -4775,10 +4799,12 @@ class AiAnalysisService {
       const imgWithBase64 = rendered.altText === undefined && img?.altText !== undefined ? { ...rendered, altText: img.altText } : rendered;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const targetLanguage = languageInstruction(effectiveLanguage) ? effectiveLanguage : undefined;
-      return this.generateWithLanguageEnforcement(
+      const improvement = await this.generateWithLanguageEnforcement(
         targetLanguage,
         (forceStrong) => this.analyzeAltTextImprovement(issue, imgWithBase64, config.altTextMode, effectiveLanguage, forceStrong, jobId)
       );
+      // Several placements, yet their own image came back: the combined crop failed.
+      return wholeFigureBox && rendered === img ? flagPartialFigure(improvement) : improvement;
     }
 
     if (ALT_TEXT_REDUNDANT_PREFIX_CODES.has(code)) {

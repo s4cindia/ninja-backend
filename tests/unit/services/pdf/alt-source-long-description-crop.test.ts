@@ -20,7 +20,7 @@ vi.mock('../../../../src/services/pdf/pdf-content-stream-io', () => ({
   decodePageContent: vi.fn(),
 }));
 
-import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, PARTIAL_FIGURE_GUIDANCE } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { extractStructureTagsForPage, resolveElementRef } from '../../../../src/services/pdf/structure-tag-inventory.service';
@@ -121,5 +121,32 @@ describe('the draft-only long description: which image it sees', () => {
 
     expect(classified).toBe(RAW_IMAGE);
     expect(drafted).toBe(RAW_IMAGE);
+  });
+});
+
+describe('the draft-only long description for one Figure over several placements', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('flags a draft made from one placement for manual review when the combined crop fails', async () => {
+    const left = { ...IMAGE, figureGroupKey: 7 } as ImageInfo;
+    const right = { ...IMAGE, id: 'img_p1_1_Im1', index: 1, position: { x: 210, y: 500, width: 80, height: 60 }, figureGroupKey: 7 } as ImageInfo;
+    vi.mocked(extractStructureTagsForPage).mockReturnValue([]);
+    vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE);
+    vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null);
+    vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null);
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'simple' });
+    const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
+      data: { longDescription: 'Square, circle, triangle and star in a loop.', confidence: 0.8, rationale: 'r' }, usage: { promptTokens: 1, completionTokens: 1 },
+    } as never);
+
+    const res = await svc.dispatchIssue(
+      ISSUE, { isTagged: true, pages: [{ tables: [] }], parsedPdf: { pdfLibDoc: doc } }, { altTextMode: 'apply-to-pdf' },
+      new Map([[left.id, left]]), new Map(), new Map(), new Map(), 'job-1', 'tenant-1', 'doc.pdf', async () => undefined,
+      new Map([['1:7', [left, right]]]),
+    );
+
+    expect(ai.mock.calls[0][0]).toBe(RAW_IMAGE);
+    expect(res).toMatchObject({ suggestionType: 'alt-text-long-description', requiresManualReview: true });
+    expect(res.guidance).toContain(PARTIAL_FIGURE_GUIDANCE);
   });
 });
