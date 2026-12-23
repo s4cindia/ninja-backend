@@ -240,7 +240,11 @@ class PdfReauditService {
               // pdf-audit.service.ts's altTextDetectOnly doc comment for
               // the real incident (T6, 2026-12-06, 53 redundant Gemini
               // calls in one re-audit pass).
-              true
+              true,
+              // The report is the re-audit's own (`${jobId}-reaudit`), but the
+              // stored state it reads -- heading plan, figure classifications
+              // and long descriptions -- belongs to the job itself.
+              jobId
             );
             break;
           } catch (auditError) {
