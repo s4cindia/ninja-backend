@@ -449,7 +449,13 @@ export function zoneTexts(content: string, bands: ZoneBand[]): Map<number, ZoneT
 }
 
 /** One line of a zone's text: device-space left x, rough right x, baseline y, font size, and its shows' bytes. */
-export interface ZoneTextLine { bytes: string; x: number; endX: number; y: number; size: number; /** Font resource names (no slash) of the line's shows. */ fonts: string[] }
+export interface ZoneTextLine {
+  bytes: string; x: number; endX: number; y: number; size: number;
+  /** Font resource names (no slash) of the line's shows. */
+  fonts: string[];
+  /** Each show's bytes, in order: a line's words and its number may be separate shows with no space byte between. */
+  shows: string[];
+}
 
 /**
  * The lines of one zone's text on this page, built from the shows tagging
@@ -470,12 +476,13 @@ export function zoneTextLines(content: string, bands: ZoneBand[], zoneIndex: num
       const em = Math.max(s.size, cur?.size ?? 0);
       if (cur && Math.abs(s.y - cur.y) < 0.3 * em && s.x >= cur.x - em && s.x - cur.endX <= em) {
         cur.bytes += s.raw;
+        cur.shows.push(s.raw);
         cur.endX = Math.max(cur.endX, s.endX);
         cur.size = Math.max(cur.size, s.size);
         if (!cur.fonts.includes(s.font)) cur.fonts.push(s.font);
         return;
       }
-      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size, fonts: [s.font] };
+      cur = { bytes: s.raw, x: s.x, endX: s.endX, y: s.y, size: s.size, fonts: [s.font], shows: [s.raw] };
       lines.push(cur);
     });
   }

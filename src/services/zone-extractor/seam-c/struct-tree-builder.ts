@@ -583,11 +583,14 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
         }
         // Running heads count toward a folio's run too, so a chapter title used on fewer pages still joins it.
         if (kind === 'text' || kind === 'running-head') {
+          // The number at either end, set apart by a separator byte or by being a show of its own (a title
+          // and its folio positioned apart, with no space byte between them).
           const tokens = line.bytes.trim().split(FOLIO_SEPARATOR);
-          if (tokens.length >= 2) {
-            for (const token of new Set([tokens[0], tokens[tokens.length - 1]])) {
-              if (PAGE_NUMBER_TEXT.test(token)) folioCandidates.push({ line: entry, key: folioKey(z.zoneType, token, pageNumber) });
-            }
+          const ends = tokens.length >= 2 ? [tokens[0], tokens[tokens.length - 1]] : [];
+          const shows = line.shows.map((s) => s.trim()).filter((s) => s.length > 0);
+          if (shows.length >= 2) ends.push(shows[0], shows[shows.length - 1]);
+          for (const token of new Set(ends)) {
+            if (PAGE_NUMBER_TEXT.test(token)) folioCandidates.push({ line: entry, key: folioKey(z.zoneType, token.trim(), pageNumber) });
           }
         } else if (kind === 'page-number') {
           folioCandidates.push({ line: entry, key: folioKey(z.zoneType, line.bytes.trim(), pageNumber) });
