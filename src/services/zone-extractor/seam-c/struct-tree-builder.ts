@@ -590,6 +590,13 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
           const ends = tokens.length >= 2 ? [tokens[0], tokens[tokens.length - 1]] : [];
           const shows = line.shows.map((s) => s.trim()).filter((s) => s.length > 0);
           if (shows.length >= 2) ends.push(shows[0], shows[shows.length - 1]);
+          // An arabic number at either end however it is set apart (kerning inside one TJ array leaves no byte
+          // between title and folio); the in-step test below still decides.
+          const trimmed = line.bytes.trim();
+          const lead = /^(\d{1,4})\D/.exec(trimmed)?.[1];
+          const trail = /\D(\d{1,4})$/.exec(trimmed)?.[1];
+          if (lead) ends.push(lead);
+          if (trail) ends.push(trail);
           for (const token of new Set(ends)) {
             if (PAGE_NUMBER_TEXT.test(token)) folioCandidates.push({ line: entry, key: folioKey(z.zoneType, token.trim(), pageNumber) });
           }
