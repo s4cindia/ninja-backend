@@ -73,6 +73,14 @@ function linkMissingAnnotationIssue(id: string, x: number, y: number): AuditIssu
   });
 }
 
+function hyphenatedLineBreakIssue(id: string, pageNumber: number): AuditIssue {
+  return baseIssue({
+    id,
+    code: 'HYPHENATED-LINE-BREAK',
+    pageNumber,
+  });
+}
+
 describe('buildSuggestionCacheKey: per-issue keys for codes that can have several independent instances per page', () => {
   it('MATTERHORN-28-004: two undescribed links on the same page get distinct cache keys', () => {
     const a = buildSuggestionCacheKey(linkMissingContentsIssue('link-1'));
@@ -86,6 +94,14 @@ describe('buildSuggestionCacheKey: per-issue keys for codes that can have severa
     const a = buildSuggestionCacheKey(tocLinkMissingIssue('toc-1', 100, 200));
     const b = buildSuggestionCacheKey(tocLinkMissingIssue('toc-2', 100, 260));
     expect(a).not.toBe(b);
+  });
+
+  it('HYPHENATED-LINE-BREAK: two hyphenated-word pairs on the same page get distinct cache keys (Q1 rerun, 2026-12-24: page 744 had 10, page 763 had 11)', () => {
+    const a = buildSuggestionCacheKey(hyphenatedLineBreakIssue('hyphen-1', 744));
+    const b = buildSuggestionCacheKey(hyphenatedLineBreakIssue('hyphen-2', 744));
+    expect(a).not.toBe(b);
+    expect(a).toBe('HYPHENATED-LINE-BREAK:hyphen-1');
+    expect(b).toBe('HYPHENATED-LINE-BREAK:hyphen-2');
   });
 
   it('LINK-NOT-DESCRIPTIVE, FORM-FIELD-NO-LABEL, LINK-MISSING-ANNOTATION: already per-issue (unchanged by this fix), still distinct per page', () => {
