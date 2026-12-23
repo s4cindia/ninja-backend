@@ -27,6 +27,7 @@ vi.mock('../../../src/services/pdf/remediation-cycle-lock.service', () => ({
     acquireLock: vi.fn().mockResolvedValue({ acquired: true, cycleNumber: 1 }),
     releaseLock: vi.fn().mockResolvedValue(undefined),
   },
+  assertNotLocked: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../../src/services/storage/file-storage.service', () => ({
   fileStorageService: {
@@ -61,10 +62,11 @@ vi.mock('../../../src/services/pdf/validators/pdf-alttext.validator', () => ({
 }));
 
 import prisma from '../../../src/lib/prisma';
-import { remediationCycleLockService } from '../../../src/services/pdf/remediation-cycle-lock.service';
+import { remediationCycleLockService, assertNotLocked } from '../../../src/services/pdf/remediation-cycle-lock.service';
 import { fileStorageService } from '../../../src/services/storage/file-storage.service';
 import { listFiguresInDoc, writeFigureAlt } from '../../../src/services/pdf/figure-review.service';
 import { pdfFiguresController } from '../../../src/controllers/pdf-figures.controller';
+import { AppError } from '../../../src/utils/app-error';
 
 function makeRes(): Response {
   const res: any = {};
@@ -442,5 +444,20 @@ describe('PdfFiguresController.updateFigureShortAlt (database only)', () => {
     vi.mocked(listFiguresInDoc).mockReturnValue([]);
     await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt: SHORT } }), makeRes(), next);
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }));
+  });
+
+  it('refuses (409) a short-alt write while Auto Mode holds the job lock', async () => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([figureWithAlt(LONG)] as any);
+    vi.mocked(prisma.figureAltEdit.findMany).mockResolvedValue([
+      { elementRef: '10-0', editedById: 'user-2', editedAt: new Date(), newAlt: LONG, longDescription: LONG, shortAlt: null },
+    ] as any);
+    vi.mocked(assertNotLocked).mockRejectedValueOnce(
+      AppError.conflict("Another remediation cycle (source: auto_loop) currently holds this job's lock.", 'REMEDIATION_CYCLE_LOCK_HELD'),
+    );
+
+    await pdfFiguresController.updateFigureShortAlt(makeReq({ body: { shortAlt: SHORT } }), makeRes(), next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: 'REMEDIATION_CYCLE_LOCK_HELD' }));
+    expect(prisma.figureAltEdit.create).not.toHaveBeenCalled();
   });
 });
