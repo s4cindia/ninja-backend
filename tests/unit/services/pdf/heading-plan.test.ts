@@ -764,6 +764,58 @@ describe('heading-plan plausibility checks', () => {
       expect(checkDepthOverflow(plan, [{ page: 6, key: 'c', level: 2 }]).fires).toBe(false);
       expect(checkDepthOverflow(plan, [{ page: 6, key: 'c', level: 3 }]).fires).toBe(true);
     });
+
+    it('prefers an exact same-page key match over a shorter bookmark that only prefix-matches', () => {
+      // "heading1" (8 chars, exactly MIN_PREFIX_MATCH_CHARS) is a valid
+      // keysMatch prefix of "heading10" -- picking it over the real exact
+      // match would compare the heading against the WRONG bookmark's
+      // implied level and raise a false contradiction.
+      const plan = fakePlan({
+        outlineEntries: [
+          { page: 5, depth: 0, key: 'heading1', y: null },
+          { page: 5, depth: 1, key: 'heading10', y: null },
+        ],
+      });
+      const result = checkDepthOverflow(plan, [{ page: 5, key: 'heading10', level: 2 }]);
+      expect(result.fires).toBe(false);
+    });
+
+    it('applies keyVariants to the bookmark side too, not only the heading side', () => {
+      // Bookmark "Chapter 1 Rivers" (label fused into the key) vs. the
+      // printed heading "Rivers" (bare) -- matching needs keyVariants on
+      // the BOOKMARK's key (to strip "chapter1"), the same convention
+      // matchOutlineEntry (heading-plan-writer.ts) already applies to both
+      // sides. Heading tagged far deeper than this bookmark implies, to
+      // prove the match (and thus the contradiction) is actually found.
+      const plan = fakePlan({
+        outlineEntries: [{ page: 5, depth: 1, key: headingKey('Chapter 1 Rivers'), y: null }],
+      });
+      const result = checkDepthOverflow(plan, [{ page: 5, key: headingKey('Rivers'), level: 5 }]);
+      expect(result.fires).toBe(true);
+      expect(result.contradictingPage).toBe(5);
+    });
+
+    it('does not fire when a later same-page bookmark at the same title agrees, even though an earlier one at a different depth does not', () => {
+      // Same normalized title bookmarked at two depths on one page (e.g. a
+      // chapter and its lone, identically-named section) -- a heading that
+      // matches the SECOND entry is not a contradiction just because the
+      // FIRST one found disagrees.
+      const plan = fakePlan({
+        outlineEntries: [
+          { page: 5, depth: 0, key: 'overview', y: null },
+          { page: 5, depth: 1, key: 'overview', y: null },
+        ],
+      });
+      expect(checkDepthOverflow(plan, [{ page: 5, key: 'overview', level: 2 }]).fires).toBe(false);
+      // ...but still fires when NEITHER equally-matching entry agrees.
+      expect(checkDepthOverflow(plan, [{ page: 5, key: 'overview', level: 99 }]).fires).toBe(true);
+    });
+
+    it('never matches a heading with no real title key, even against an outline entry with an equally empty one', () => {
+      const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: '', y: null }] });
+      const result = checkDepthOverflow(plan, [{ page: 1, key: '', level: 99 }]);
+      expect(result.fires).toBe(false);
+    });
   });
 
   describe('checkHeadingVolume', () => {

@@ -962,7 +962,9 @@ export interface DepthOverflowCheck {
   fires: boolean;
   maxLevelUsed: number;
   /** -1 when there's no outline at all to compare against -- the check
-   *  never fires in that case (maxOutlineDepth stays -1 too). */
+   *  never fires in that case (maxOutlineDepth stays -1 too). Diagnostic
+   *  only: this document-wide ceiling does not gate `fires` -- see the
+   *  function doc comment for why. */
   maxAllowedLevel: number;
   maxOutlineDepth: number;
   /** The page of the outline entry a real heading contradicted, set only
@@ -984,10 +986,37 @@ export interface DepthOverflowCheck {
  * at a level other than that bookmark's own depth implies -- e.g. an
  * outline entry nested one level under the chapter tier whose own page
  * carries a heading tagged at the chapter level itself, or vice versa.
- * Matching is by (page, title key), the same convention `openerMatchQuality`
- * uses to pair a heading with its own opener entry. Skipped entirely when
- * there's no outline at all -- nothing to compare against, so this check
- * has nothing to say.
+ * Skipped entirely when there's no outline at all -- nothing to compare
+ * against, so this check has nothing to say.
+ *
+ * Matching, per heading: gather every same-page outline entry; prefer an
+ * exact key match over a variant match (two same-page bookmarks can share
+ * a normalizable prefix -- "Heading 1" vs "Heading 10" both clear
+ * MIN_PREFIX_MATCH_CHARS -- and only the exact one is really this
+ * heading's own entry); apply keyVariants to BOTH the entry's key and the
+ * heading's key (a bookmark and its heading can disagree on whether a
+ * leading chapter/section label is part of the title at all -- "Chapter 3
+ * Rivers" vs plain "Rivers" -- the same mismatch `matchOutlineEntry` in
+ * heading-plan-writer.ts already strips for both sides). More than one
+ * entry can equally match (same title at different depths, e.g. a chapter
+ * and its identically-named lone section): fire only when NONE of the
+ * equally-matching entries imply the heading's actual level, never just
+ * because the first one found doesn't.
+ *
+ * Known limitation, not fixed here (deferred -- see PR description): this
+ * match needs the heading's REAL title and page. `getHeadingsOnly` only
+ * resolves real text when a heading's `/K` is a literal PDFString; for the
+ * far more common MCID/MCR-referenced heading it reports a synthetic
+ * placeholder ("Heading N"), which this function also can't tell apart
+ * from a title that genuinely happens to read that way, and its
+ * `pageNumber` inherits from the nearest ancestor with its own `/Pg` when
+ * the heading node has none, which need not be the page its real content
+ * renders on. Fixing either needs real-text/real-page resolution inside
+ * `structureAnalyzerService` itself, shared by several other checks --
+ * too wide a blast radius for this function to take on unilaterally.
+ * Until then, a heading with a placeholder or wrong-page title simply
+ * won't match anything here, so it is never flagged by this path (the
+ * aggregate-volume check does not depend on title/page and is unaffected).
  */
 export function checkDepthOverflow(plan: HeadingPlan, taggedHeadings: SourceHeadingEntry[]): DepthOverflowCheck {
   const depths = (plan.outlineEntries ?? []).map((e) => e.depth);
@@ -1000,17 +1029,36 @@ export function checkDepthOverflow(plan: HeadingPlan, taggedHeadings: SourceHead
     return { fires: false, maxLevelUsed, maxAllowedLevel: -1, maxOutlineDepth: -1 };
   }
   const maxAllowedLevel = plan.chapterLevel + maxOutlineDepth;
-  const outlineEntries = plan.outlineEntries ?? [];
+
+  // Indexed once, not filtered per heading: outlines can have tens of
+  // thousands of bookmarks, and this runs once per real tagged heading.
+  const entriesByPage = new Map<number, OutlineTreeEntry[]>();
+  for (const e of plan.outlineEntries ?? []) {
+    if (!entriesByPage.has(e.page)) entriesByPage.set(e.page, []);
+    entriesByPage.get(e.page)!.push(e);
+  }
+
   for (const h of taggedHeadings) {
-    const onSamePage = outlineEntries.filter((e) => e.page === h.page);
-    if (onSamePage.length === 0) continue;
-    const variants = keyVariants(h.key);
-    const matched = onSamePage.find((e) => e.key === h.key || variants.some((v) => keysMatch(e.key, v)));
-    if (!matched) continue;
-    const relativeDepth = matched.depth - (plan.chapterTierDepth ?? 0);
-    if (relativeDepth < 0) continue;
-    const impliedLevel = plan.chapterLevel + relativeDepth;
-    if (h.level !== impliedLevel) {
+    if (!h.key) continue; // No real title to match against anything.
+    const onSamePage = entriesByPage.get(h.page);
+    if (!onSamePage || onSamePage.length === 0) continue;
+    const headingVariants = keyVariants(h.key);
+    const exact = onSamePage.filter((e) => e.key === h.key);
+    const variant =
+      exact.length > 0
+        ? []
+        : onSamePage.filter((e) => keyVariants(e.key).some((ev) => headingVariants.some((hv) => keysMatch(ev, hv))));
+    const matches = exact.length > 0 ? exact : variant;
+    if (matches.length === 0) continue;
+    const impliedLevels = matches
+      .map((e) => e.depth - (plan.chapterTierDepth ?? 0))
+      // Entries above the chosen chapter tier have no level of their own in
+      // this scheme (chapterLevel is the tier's floor) -- not modeled, so
+      // not evidence either way for this heading.
+      .filter((relativeDepth) => relativeDepth >= 0)
+      .map((relativeDepth) => plan.chapterLevel + relativeDepth);
+    if (impliedLevels.length === 0) continue;
+    if (!impliedLevels.includes(h.level)) {
       return { fires: true, maxLevelUsed, maxAllowedLevel, maxOutlineDepth, contradictingPage: h.page };
     }
   }

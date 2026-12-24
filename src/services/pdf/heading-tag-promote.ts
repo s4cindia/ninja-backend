@@ -477,6 +477,11 @@ export async function reapplyHeadingPlanAndPromotions(
         // means nothing trustworthy to evaluate, so plausibility stays null
         // (not evaluated) rather than being computed from the heuristic.
         const { headings } = await structureAnalyzerService.getHeadingsOnly(freshParsed);
+        // h.text/h.pageNumber feed checkDepthOverflow's per-item bookmark
+        // match -- see that function's own "Known limitation" doc comment
+        // (heading-plan.ts) for why a placeholder title or an inherited
+        // page number here just means this heading matches nothing, not a
+        // false match.
         const taggedHeadings: SourceHeadingEntry[] = [];
         for (const h of headings) {
           if (!h.isFromTags) continue;
