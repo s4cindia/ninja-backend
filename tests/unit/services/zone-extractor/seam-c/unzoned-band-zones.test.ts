@@ -150,6 +150,17 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     expect(tagOf(doc, 1, '7')).toBe('Artifact');
   });
 
+  it('keeps body text just above the band edge read: a split-out page number\'s box stops at its band', async () => {
+    const { doc, zones } = await book([[body,
+      { zoneType: null, lines: [{ text: 'Edge body line', x: 60, y: 61 }] },
+      { zoneType: null, lines: [{ text: '7', x: 60, y: 58 }, { text: 'Photo: Credit Line E', x: 60, y: 46 }] },
+    ]]);
+    const result = buildStructTreeFromZones(doc, zones);
+    expect(result.headerFooterZones?.mixed).toBe(1);
+    expect(tagOf(doc, 1, 'Edge body line')).toBe('P');
+    expect(tagOf(doc, 1, '7')).toBe('Artifact');
+  });
+
   it('reads a header note, the body and a footer credit in that order', async () => {
     const { doc, zones } = await book([[
       { zoneType: null, lines: [{ text: 'Note: Header Line', x: 60, y: 560 }] }, body,

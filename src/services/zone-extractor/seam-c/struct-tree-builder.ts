@@ -136,6 +136,12 @@ export const UNZONED_MARGIN_BAND = 0.10;
 
 /** Whether a zone was made over page-band text no detected zone took (bandZonesForUnzonedText). */
 const isUnzonedOnly = (z: OrderableZone): boolean => (z as { unzonedOnly?: boolean }).unzonedOnly === true;
+/** Two zone boxes' overlap (top-left origin); the first box if they don't overlap. */
+function intersectBox(a: OrderableZone['bbox'], b: OrderableZone['bbox']): OrderableZone['bbox'] {
+  const x0 = Math.max(a.x, b.x), y0 = Math.max(a.y, b.y);
+  const x1 = Math.min(a.x + a.w, b.x + b.w), y1 = Math.min(a.y + a.h, b.y + b.h);
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : a;
+}
 
 /**
  * Groups unzoned body lines (content order) into paragraphs. A line continues
@@ -657,11 +663,13 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
         const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
           : band?.kind === 'running-head' ? 'running-head'
           : isHeaderFooterStamp(line.bytes.trim()) || LAYOUT_FILE_SLUG.test(line.bytes) ? 'stamp' : 'text';
+        const lineBox = deviceToZone(page, line.x - 1, line.endX + 1, line.y + 0.3 * line.size, line.y - 0.3 * line.size);
         const entry: HeaderFooterLine = {
           y: line.y, kind,
           // The line's baseline only (0.3 em either side): a split-out zone wins the text it shares with other
           // zones, so its box must not reach a neighbouring line.
-          zone: { pageNumber, zoneType: z.zoneType, bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + 0.3 * line.size, line.y - 0.3 * line.size) },
+          // A band zone's line stops at the band zone's own edges, short of body text just beyond them.
+          zone: { pageNumber, zoneType: z.zoneType, bbox: isUnzonedOnly(z) ? intersectBox(lineBox, z.bbox) : lineBox },
         };
         lines.push(entry);
         // Running heads PR 2's band lines already found count as evidence too (a hex-string copy of the
