@@ -64,9 +64,9 @@ function tokenizeContent(content: string): readonly Token[] {
       const tk = part[i];
       const abs: Token = { ...tk, start: tk.start + base, end: tk.end + base };
       out.push(abs);
-      // The inline-image dictionary's bare keywords (true/false/null) are operands, not operators.
+      // The inline-image dictionary's only bare keywords are true/false/null.
       if (abs.t === 'op' && abs.v === 'ID'
-        && out.slice(0, -1).reverse().find((t) => t.t === 'op')?.v === 'BI') {
+        && out.slice(0, -1).reverse().find((t) => t.t === 'op' && t.v !== 'true' && t.v !== 'false' && t.v !== 'null')?.v === 'BI') {
         // Data starts after the single white-space byte that ends ID.
         const dataStart = abs.end + 1;
         const ei = /\sEI(?=\s|$)/.exec(content.slice(dataStart));
