@@ -351,23 +351,28 @@ describe('groupUnzonedLines', () => {
 });
 
 describe('buildStructTreeFromZones: body text the detector left in no zone', () => {
+  // Three pages, so the running head recurs: band text in no zone is judged like a header/footer zone's
+  // (bandZonesForUnzonedText), and a running head is one by recurring on other pages.
   async function pageWithOneTextObject(crop?: [number, number, number, number]): Promise<PDFDocument> {
     const doc = await PDFDocument.create();
-    const page = doc.addPage([450, H]);
-    if (crop) page.setCropBox(...crop);
     const font = await doc.embedFont(StandardFonts.Helvetica);
-    page.drawText('Section title', { x: 50, y: 520, size: 16, font });
+    for (let i = 0; i < 3; i++) {
+      const page = doc.addPage([450, H]);
+      if (crop) page.setCropBox(...crop);
+      page.drawText('Section title', { x: 50, y: 520, size: 16, font });
+    }
     const untagged = await PDFDocument.load(await doc.save());
-    // Append one text object holding a running head, a page number and two body lines.
-    const p = untagged.getPage(0);
-    const fontKey = (p.node.Resources()!.lookup(PDFName.of('Font'), PDFDict).keys()[0]).toString();
-    const extra = untagged.context.flateStream(
-      `BT ${fontKey} 10 Tf 1 0 0 1 50 585 Tm (Running head) Tj 0 -95 Td (Body one) Tj 0 -12 Td (Body two) Tj 150 -470 Td (7) Tj ET`,
-    );
-    const ref = untagged.context.register(extra);
-    const contents = p.node.lookup(PDFName.of('Contents'));
-    if (contents instanceof PDFArray) contents.push(ref);
-    else p.node.set(PDFName.of('Contents'), untagged.context.obj([p.node.get(PDFName.of('Contents')) as PDFRef, ref]));
+    // Append to each page one text object holding a running head, a page number and two body lines.
+    untagged.getPages().forEach((p, i) => {
+      const fontKey = (p.node.Resources()!.lookup(PDFName.of('Font'), PDFDict).keys()[0]).toString();
+      const extra = untagged.context.flateStream(
+        `BT ${fontKey} 10 Tf 1 0 0 1 50 585 Tm (Running head) Tj 0 -95 Td (Body one) Tj 0 -12 Td (Body two) Tj 150 -470 Td (${7 + i}) Tj ET`,
+      );
+      const ref = untagged.context.register(extra);
+      const contents = p.node.lookup(PDFName.of('Contents'));
+      if (contents instanceof PDFArray) contents.push(ref);
+      else p.node.set(PDFName.of('Contents'), untagged.context.obj([p.node.get(PDFName.of('Contents')) as PDFRef, ref]));
+    });
     return untagged;
   }
 
@@ -379,19 +384,21 @@ describe('buildStructTreeFromZones: body text the detector left in no zone', () 
 
   it('tags body lines as one paragraph and leaves the running head and page number as Artifacts', async () => {
     const doc = await pageWithOneTextObject();
-    // Only the title has a zone (top-left y = 600 - 536).
-    const result = buildStructTreeFromZones(doc, [{ pageNumber: 1, bbox: { x: 40, y: 64, w: 300, h: 24 }, zoneType: 'section-header' }]);
-    expect(result.unzonedParagraphZones).toBe(1);
+    // Only the titles have zones (top-left y = 600 - 536).
+    const result = buildStructTreeFromZones(doc, [1, 2, 3].map((p) => ({ pageNumber: p, bbox: { x: 40, y: 64, w: 300, h: 24 }, zoneType: 'section-header' as const })));
+    expect(result.unzonedParagraphZones).toBe(3);
+    // Per page, the running head and the page number: one band zone each, both kept as Artifacts.
+    expect(result.unzonedBandZones).toBe(6);
     const content = tagsInContent(doc);
     expect(content).toMatch(/\/Artifact BMC BT .*\(Running head\) Tj\s+EMC\s+\/P <<\/MCID \d+>> BDC 0 -95 Td \(Body one\) Tj 0 -12 Td \(Body two\) Tj\s+EMC\s+\/Artifact BMC 150 -470 Td \(7\) Tj ET\s+EMC/);
 
     const { tree } = await serializeStructTreeAsync((await doc.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
-    expect((tree[0].children || []).map((c) => c.tag)).toEqual(['H1', 'P']);
+    expect((tree[0].children || []).map((c) => c.tag).slice(0, 2)).toEqual(['H1', 'P']);
   });
 
   it('judges the header/footer bands by the CropBox, not the MediaBox', async () => {
-    // Visible page y 100..500: the line at y=490 is in its top band (an Artifact),
-    // though it is mid-page by the MediaBox (600 tall).
+    // Visible page y 100..500: the line at y=490 is in its top band (judged as a header line,
+    // not made a body paragraph), though it is mid-page by the MediaBox (600 tall).
     const doc = await PDFDocument.create();
     const page = doc.addPage([450, H]);
     page.setCropBox(0, 100, 450, 400);
@@ -402,6 +409,7 @@ describe('buildStructTreeFromZones: body text the detector left in no zone', () 
     // Only the body line has a zone: device band 290..310, i.e. 190 pt below the CropBox top (500).
     const result = buildStructTreeFromZones(loaded, [{ pageNumber: 1, bbox: { x: 40, y: 190, w: 300, h: 20 }, zoneType: 'paragraph' }]);
     expect(result.unzonedParagraphZones).toBe(0);
+    expect(result.unzonedBandZones).toBe(1);
   });
 });
 

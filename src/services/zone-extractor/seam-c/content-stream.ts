@@ -33,6 +33,8 @@ export interface ZoneBand {
   splitPagination?: boolean;
   /** The paragraph a mixed header/footer zone became (struct-tree-builder): the only band a splitPagination band takes text from. */
   splitSource?: boolean;
+  /** A zone made over page-band text that no detected zone took (struct-tree-builder bandZonesForUnzonedText): it takes only text every other band leaves, so no detected zone's text, a figure box's included, moves to it. */
+  unzonedOnly?: boolean;
 }
 
 export interface McidAssignment {
@@ -379,6 +381,13 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   if (split) {
     const other = regionFor(bands.filter((b) => !b.splitPagination), x, y);
     return other === null || other.splitSource ? split : other;
+  }
+  // A zone over band text no detected zone took wins only text that every
+  // other band leaves (inside its box; it is never the nearest zone).
+  if (bands.some((b) => b.unzonedOnly)) {
+    const other = regionFor(bands.filter((b) => !b.unzonedOnly), x, y);
+    if (other) return other;
+    return bands.find((b) => b.unzonedOnly && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) ?? null;
   }
   let containing: ZoneBand | null = null;
   let yielding: ZoneBand | null = null;
