@@ -33,6 +33,11 @@ export interface ZoneBand {
   splitPagination?: boolean;
   /** The paragraph a mixed header/footer zone became (struct-tree-builder): the only band a splitPagination band takes text from. */
   splitSource?: boolean;
+  /** A zone made over page-band text that no detected zone took (struct-tree-builder bandZonesForUnzonedText): it takes only text every other band leaves, so no detected zone's text, a figure box's included, moves to it. */
+  unzonedOnly?: boolean;
+  /** A paragraph zone made after the header/footer verdicts, over body text in no zone: it takes a split-out
+   *  page number's text only by containing it (the verdicts never saw it). */
+  discovered?: boolean;
 }
 
 export interface McidAssignment {
@@ -382,11 +387,26 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   // the other text bands and before figures.
   // A pagination line split out of a mixed header/footer zone takes the text
   // the zone it was split from would win (or that no zone would), and never
-  // text another zone wins.
+  // text another zone wins. A paragraph made after the verdicts over text in no zone wins it only by containing
+  // it: as only the nearest zone, it would read a page number the verdicts kept an Artifact.
   const split = bands.find((b) => b.splitPagination && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom);
   if (split) {
     const other = regionFor(bands.filter((b) => !b.splitPagination), x, y);
-    return other === null || other.splitSource ? split : other;
+    const contains = other !== null && x >= other.xLeft && x <= other.xRight && y <= other.yTop && y >= other.yBottom;
+    return other === null || other.splitSource || (other.discovered && !contains) ? split : other;
+  }
+  // A zone over band text no detected zone took wins only text that every
+  // other band leaves (inside its box; it is never the nearest zone).
+  if (bands.some((b) => b.unzonedOnly)) {
+    const other = regionFor(bands.filter((b) => !b.unzonedOnly), x, y);
+    // A split-out pagination line wins here only as the nearest zone (text inside it went to it above), and
+    // is never that: a credit set just above a page number, or body text just above the band, is not hidden with
+    // it. The text is then its band zone's, or else goes where it would with no split-out line (a figure label
+    // stays the figure's).
+    if (other && !other.splitPagination) return other;
+    const box = bands.find((b) => b.unzonedOnly && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom);
+    if (box || !other) return box ?? null;
+    return regionFor(bands.filter((b) => !b.unzonedOnly && !b.splitPagination), x, y);
   }
   let containing: ZoneBand | null = null;
   let yielding: ZoneBand | null = null;

@@ -41,6 +41,9 @@ export interface BuildResult {
   /** Paragraph zones made for body text the detector left in no zone
    *  (paragraphZonesForUnzonedText); not part of droppedZoneCounts. */
   unzonedParagraphZones: number;
+  /** Header/footer zones made for page-band text the detector left in no zone
+   *  (bandZonesForUnzonedText), judged like the detector's own; also counted in headerFooterZones. */
+  unzonedBandZones?: number;
   /** Section-header zones in a page band whose text recurs as a running head, tagged as Artifacts. */
   runningHeadZones: number;
   /** Text zones in a page band holding only a page number, tagged as Artifacts. */
@@ -126,9 +129,19 @@ function deviceToZone(page: PageLike, left: number, right: number, top: number, 
 }
 
 /** Top/bottom fraction of the visible page (CropBox) where text in no zone
- *  stays an Artifact: running heads and page numbers. Same band as the QC
- *  corpus's measure.py MARGIN_BAND. */
+ *  is judged as a header or footer (bandZonesForUnzonedText) rather than read
+ *  as body text: running heads and page numbers stay Artifacts. Same band as
+ *  the QC corpus's measure.py MARGIN_BAND. */
 export const UNZONED_MARGIN_BAND = 0.10;
+
+/** Whether a zone was made over page-band text no detected zone took (bandZonesForUnzonedText). */
+const isUnzonedOnly = (z: OrderableZone): boolean => (z as { unzonedOnly?: boolean }).unzonedOnly === true;
+/** Two zone boxes' overlap (top-left origin); the first box if they don't overlap. */
+function intersectBox(a: OrderableZone['bbox'], b: OrderableZone['bbox']): OrderableZone['bbox'] {
+  const x0 = Math.max(a.x, b.x), y0 = Math.max(a.y, b.y);
+  const x1 = Math.min(a.x + a.w, b.x + b.w), y1 = Math.min(a.y + a.h, b.y + b.h);
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : a;
+}
 
 /**
  * Groups unzoned body lines (content order) into paragraphs. A line continues
@@ -179,44 +192,107 @@ export function groupUnzonedLines(lines: UnzonedTextLine[], gutters: ReadonlyArr
 }
 
 /**
- * Paragraph zones for body text the detector left in no zone. Without them,
- * tagContentStream marks that text /Artifact, hiding it from assistive
- * technology (QC corpus: 3,317 body text runs on 129 of 159 pages of one
- * title). Text in no zone inside the header/footer bands (UNZONED_MARGIN_BAND
- * of the CropBox, or outside the CropBox) is left alone and stays an
- * Artifact. The zones go through reading order and hierarchy like detected ones.
+ * Each page's text in no zone, as lines grouped like paragraphs
+ * (groupUnzonedLines), with the region `where` gives each line; lines it gives
+ * none are left out.
  */
-export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[], pageText?: PageTextBoxes): OrderableZone[] {
+function unzonedLineGroups<R extends string>(
+  doc: PDFDocument, zones: OrderableZone[], pageText: PageTextBoxes | undefined,
+  where: (rel: number) => R | null,
+): Array<{ page: PDFPage; pageNumber: number; region: R; lines: UnzonedTextLine[] }> {
   const byPage = new Map<number, OrderableZone[]>();
   zones.forEach((z) => {
     const arr = byPage.get(z.pageNumber); if (arr) arr.push(z); else byPage.set(z.pageNumber, [z]);
   });
-  const out: OrderableZone[] = [];
+  const out: Array<{ page: PDFPage; pageNumber: number; region: R; lines: UnzonedTextLine[] }> = [];
   doc.getPages().forEach((page, pageIdx) => {
     const pageNumber = pageIdx + 1;
     const content = pageContent(doc, page.node);
     if (!content) return;
     const bands: ZoneBand[] = (byPage.get(pageNumber) ?? []).map((z, i) => ({
-      zoneIndex: i, tag: 'P', ...zoneToDevice(page, z.bbox),
+      zoneIndex: i, tag: 'P', ...zoneToDevice(page, z.bbox), unzonedOnly: isUnzonedOnly(z),
+      // As in content tagging: a split-out pagination line takes only text inside it, never the nearest.
+      splitPagination: (z as { splitPagination?: boolean }).splitPagination === true,
+      splitSource: (z as { splitSource?: boolean }).splitSource === true,
     }));
     const crop = page.getCropBox();
-    const inBody = (l: UnzonedTextLine): boolean => {
-      if (l.x < crop.x || l.x > crop.x + crop.width) return false;
-      const rel = (l.y - crop.y) / crop.height;
-      return rel >= UNZONED_MARGIN_BAND && rel <= 1 - UNZONED_MARGIN_BAND;
-    };
+    // A line's region by its baseline's height in the CropBox (0 bottom, 1 top); a line outside the CropBox has none.
+    const regionOf = (l: UnzonedTextLine): R | null =>
+      l.x < crop.x || l.x > crop.x + crop.width ? null : where((l.y - crop.y) / crop.height);
     // Column gutters from the page's glyph boxes, in device space (text boxes are measured from the CropBox's left).
     const gutters = findColumnGutters(pageText?.get(pageNumber) ?? []).map((g) => [crop.x + g.x0, crop.x + g.x1] as const);
-    const lines = findUnzonedTextLines(content, bands, gutters).filter(inBody);
-    for (const para of groupUnzonedLines(lines, gutters)) {
-      const left = Math.min(...para.map((l) => l.x)) - 1;
-      const right = Math.max(...para.map((l) => l.endX)) + 1;
-      const top = Math.max(...para.map((l) => l.y + 0.8 * l.size));
-      const bottom = Math.min(...para.map((l) => l.y - 0.25 * l.size));
-      out.push({ pageNumber, zoneType: 'paragraph', bbox: deviceToZone(page, left, right, top, bottom) });
+    const byRegion = new Map<R, UnzonedTextLine[]>();
+    for (const l of findUnzonedTextLines(content, bands, gutters)) {
+      const r = regionOf(l);
+      if (r === null) continue;
+      const arr = byRegion.get(r); if (arr) arr.push(l); else byRegion.set(r, [l]);
+    }
+    for (const [region, lines] of byRegion) {
+      for (const group of groupUnzonedLines(lines, gutters)) out.push({ page, pageNumber, region, lines: group });
     }
   });
   return out;
+}
+
+/**
+ * A zone box (top-left origin) over a group of unzoned lines: their extent, `below` font sizes under the lowest
+ * baseline. With `clipY` (device-space [bottom, top]), never past the CropBox's sides or that range: a show past
+ * the CropBox merged into a visible line stays out, and a band line's box stops at the band's edge, short of body
+ * text just beyond it.
+ */
+function zoneOverLines(page: PDFPage, lines: UnzonedTextLine[], below: number, clipY?: readonly [number, number]): OrderableZone['bbox'] {
+  const crop = page.getCropBox();
+  const [minX, maxX] = clipY ? [crop.x, crop.x + crop.width] : [-Infinity, Infinity];
+  const [minY, maxY] = clipY ?? [-Infinity, Infinity];
+  const left = Math.max(minX, Math.min(...lines.map((l) => l.x)) - 1);
+  const right = Math.min(maxX, Math.max(...lines.map((l) => l.endX)) + 1);
+  const top = Math.min(maxY, Math.max(...lines.map((l) => l.y + 0.8 * l.size)));
+  const bottom = Math.max(minY, Math.min(...lines.map((l) => l.y - below * l.size)));
+  return deviceToZone(page, left, right, top, bottom);
+}
+
+/**
+ * Paragraph zones for body text the detector left in no zone. Without them,
+ * tagContentStream marks that text /Artifact, hiding it from assistive
+ * technology (QC corpus: 3,317 body text runs on 129 of 159 pages of one
+ * title). Text in no zone inside the header/footer bands (UNZONED_MARGIN_BAND
+ * of the CropBox) is bandZonesForUnzonedText's; text outside the CropBox is
+ * left alone and stays an Artifact. The zones go through reading order and
+ * hierarchy like detected ones.
+ */
+export function paragraphZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[], pageText?: PageTextBoxes): OrderableZone[] {
+  const inBody = (rel: number): 'body' | null => (rel >= UNZONED_MARGIN_BAND && rel <= 1 - UNZONED_MARGIN_BAND ? 'body' : null);
+  return unzonedLineGroups(doc, zones, pageText, inBody)
+    .map(({ page, pageNumber, lines }) => ({ pageNumber, zoneType: 'paragraph' as const, bbox: zoneOverLines(page, lines, 0.25) }));
+}
+
+/**
+ * Header and footer zones for text the detector left in no zone inside a page
+ * band (UNZONED_MARGIN_BAND of the CropBox, top or bottom). Before these, such
+ * text stayed an Artifact with no look at what it says, so a credit, a table
+ * note or a URL set low on the page was hidden whenever the detector drew no
+ * box over it. Each group of lines (groupUnzonedLines, one band at a time)
+ * becomes a zone of the band's type, which headerFooterZoneVerdicts then
+ * judges like a detected one: page numbers, running heads, folios and
+ * production slugs stay Artifacts, other text is read, and a group holding
+ * both is split. Text outside the CropBox gets no zone and stays an Artifact,
+ * and a zone whose text the verdicts can't read (a CID or remapped font)
+ * stays one as well.
+ *
+ * Each zone is marked `unzonedOnly`: in content tagging it takes only text
+ * that no detected zone would (regionFor), so no detected zone's text moves.
+ */
+export function bandZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[], pageText?: PageTextBoxes): OrderableZone[] {
+  const inBand = (rel: number): 'header' | 'footer' | null =>
+    rel < 0 || rel > 1 ? null : rel < UNZONED_MARGIN_BAND ? 'footer' : rel > 1 - UNZONED_MARGIN_BAND ? 'header' : null;
+  // 0.35 em below the baseline: a show grouped into the line sits within 0.3 em of its baseline (findUnzonedTextLines).
+  return unzonedLineGroups(doc, zones, pageText, inBand).map(({ page, pageNumber, region, lines }) => {
+    // The band's own height range in the CropBox: the box stops at the band's edge (and at the CropBox).
+    const crop = page.getCropBox();
+    const edge = crop.y + crop.height * (region === 'footer' ? UNZONED_MARGIN_BAND : 1 - UNZONED_MARGIN_BAND);
+    const clipY = region === 'footer' ? [crop.y, edge] as const : [edge, crop.y + crop.height] as const;
+    return { pageNumber, zoneType: region, bbox: zoneOverLines(page, lines, 0.35, clipY), unzonedOnly: true } as OrderableZone;
+  });
 }
 
 /**
@@ -430,6 +506,16 @@ const FOLIO_BESIDE_EMS = 3;
 /** PR 2's running-head rule (artifact-pagination.ts), on the zones' own lines: the same text, digits ignored, on this many other pages. */
 const RUNNING_HEAD_OTHER_PAGES = 2;
 const RUNNING_HEAD_MIN_LETTERS = 2;
+/**
+ * A layout file's slug line (the document's file name, often with a page
+ * number, date or time, that layout software prints in the margin): a
+ * production stamp too. Page-band text the detector leaves in no zone is now
+ * judged (bandZonesForUnzonedText), and on a page with nothing else such a
+ * line recurs nowhere, so no running-head or folio rule would keep it. Only a
+ * line that is the slug: the file name (after any folder path), then nothing
+ * but a page number, date or time. A sentence that mentions such a file is text.
+ */
+const LAYOUT_FILE_SLUG = /^\s*(?:[\w.-]+\/)*[\w.-]+\.(?:indd|indt|qxd|qxp)\b[\s\d:./,-]*(?:[AP]M)?\s*$/i;
 
 /** A detector header/footer zone's verdict: kept an Artifact, made a paragraph, or split; `lines` holds its text lines. */
 export interface HeaderFooterVerdict {
@@ -550,7 +636,7 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
     if (content === null) continue;
     const bands: ZoneBand[] = pageZones.map((z, index) => {
       const m = canonicalToTag(z.zoneType);
-      return { zoneIndex: index, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact };
+      return { zoneIndex: index, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact, unzonedOnly: isUnzonedOnly(z) };
     });
     const verdicts = bandLineVerdicts(doc, pageNumber, content);
     const unreadable = unreadableFontNames(doc, page);
@@ -576,12 +662,14 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
           (v.text === text && Math.abs(v.y - line.y) <= 2 && (!best || Math.abs(v.y - line.y) < Math.abs(best.y - line.y)) ? v : best), undefined);
         const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
           : band?.kind === 'running-head' ? 'running-head'
-          : isHeaderFooterStamp(line.bytes.trim()) ? 'stamp' : 'text';
+          : isHeaderFooterStamp(line.bytes.trim()) || LAYOUT_FILE_SLUG.test(line.bytes) ? 'stamp' : 'text';
+        const lineBox = deviceToZone(page, line.x - 1, line.endX + 1, line.y + 0.3 * line.size, line.y - 0.3 * line.size);
         const entry: HeaderFooterLine = {
           y: line.y, kind,
           // The line's baseline only (0.3 em either side): a split-out zone wins the text it shares with other
           // zones, so its box must not reach a neighbouring line.
-          zone: { pageNumber, zoneType: z.zoneType, bbox: deviceToZone(page, line.x - 1, line.endX + 1, line.y + 0.3 * line.size, line.y - 0.3 * line.size) },
+          // A band zone's line stops at the band zone's own edges, short of body text just beyond them.
+          zone: { pageNumber, zoneType: z.zoneType, bbox: isUnzonedOnly(z) ? intersectBox(lineBox, z.bbox) : lineBox },
         };
         lines.push(entry);
         // Running heads PR 2's band lines already found count as evidence too (a hex-string copy of the
@@ -967,7 +1055,7 @@ export function proseFiguresAcrossGutters(doc: PDFDocument, zones: readonly Orde
     if (crossing.length === 0) continue;
     const bands: ZoneBand[] = pageZones.map((z, i) => {
       const m = canonicalToTag(z.zoneType);
-      return { zoneIndex: i, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact };
+      return { zoneIndex: i, ...zoneToDevice(page, z.bbox), tag: m.tag, isArtifact: !!m.isArtifact, unzonedOnly: isUnzonedOnly(z) };
     });
     const { content: tagged, assignments, zoneText } = tagContentStream(content, bands, 0);
     for (const z of crossing) {
@@ -1062,15 +1150,18 @@ export function buildStructTreeFromZones(
   const pageNumbers = pageNumberZones(doc, detectedZones.filter((z) => !runningHeads.has(z)));
   const detectedSet = new Set(detectedZones);
   const figurePageNumbers = [...pageNumbers].filter(([z]) => !detectedSet.has(z)).map(([z, region]) => ({ ...z, zoneType: region }));
-  // The detector's header/footer zones stay Artifacts only when their text is pagination.
-  const headerFooter = headerFooterZoneVerdicts(doc, detectedZones);
+  // Text in no zone in a page band gets a header/footer zone of its own, judged with the detector's below.
+  const bandZones = bandZonesForUnzonedText(doc, detectedZones, pageText);
+  const judgedZones = [...detectedZones, ...bandZones];
+  // The header/footer zones stay Artifacts only when their text is pagination.
+  const headerFooter = headerFooterZoneVerdicts(doc, judgedZones);
   const headerFooterCounts = { artifact: 0, paragraph: 0, mixed: 0, cidKept: 0, encodingKept: 0 };
   const splitPaginationZones: OrderableZone[] = [];
   for (const v of headerFooter.values()) {
     headerFooterCounts[v.outcome === 'cid' ? 'cidKept' : v.outcome === 'encoding' ? 'encodingKept' : v.outcome]++;
     if (v.outcome === 'mixed') for (const l of v.lines) if (l.kind !== 'text') splitPaginationZones.push({ ...l.zone, splitPagination: true } as OrderableZone);
   }
-  const relabelled = [...detectedZones.map((z) => {
+  const relabelled = [...judgedZones.map((z) => {
     const region = runningHeads.get(z) ?? pageNumbers.get(z);
     if (region) return { ...z, zoneType: region };
     const outcome = headerFooter.get(z)?.outcome;
@@ -1154,6 +1245,8 @@ export function buildStructTreeFromZones(
         yieldsToText: (z as { yieldsToText?: boolean }).yieldsToText === true,
         splitPagination: (z as { splitPagination?: boolean }).splitPagination === true,
         splitSource: (z as { splitSource?: boolean }).splitSource === true,
+        unzonedOnly: isUnzonedOnly(z),
+        discovered: unzonedSet.has(z),
       };
     });
 
@@ -1313,7 +1406,8 @@ export function buildStructTreeFromZones(
         const meta = zoneMeta.get(node.zone)!;
         const hasContent = (zoneMcids.get(meta.index)?.mcids.length ?? 0) > 0;
         if (!hasContent) {
-          if (!unzonedSet.has(node.zone)) droppedZoneCounts[node.zone.zoneType] = (droppedZoneCounts[node.zone.zoneType] ?? 0) + 1;
+          // Zones made here over unzoned text are no detector zone's: not counted as dropped detector zones.
+          if (!unzonedSet.has(node.zone) && !isUnzonedOnly(node.zone)) droppedZoneCounts[node.zone.zoneType] = (droppedZoneCounts[node.zone.zoneType] ?? 0) + 1;
           // No marked content (a text run, image Do, or inline image -- see
           // content-stream.ts) actually falls inside this zone's bbox on the
           // page. Creating a StructElem here would leave an orphan with no
@@ -1433,5 +1527,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, unzonedBandZones: bandZones.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
 }
