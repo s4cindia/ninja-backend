@@ -1273,7 +1273,7 @@ ET
     const seg1 = segmentIssue('seg1', 80, '#ff0000'); // the RED WORD -- being fixed
     const seg2 = segmentIssue('seg2', 120, '#000000');
 
-    const matches = resolveColorContrastTargets(doc, [seg0, seg1, seg2]);
+    const matches = await resolveColorContrastTargets(doc, [seg0, seg1, seg2]);
     expect(matches.get('seg1')).toBeTruthy();
     expect(matches.get('seg1')!.restoreColorOverride).toEqual([0, 0, 0]); // the run's real final color (black), not red
 
@@ -1305,7 +1305,7 @@ ET
     const seg1 = segmentIssue('seg1', 80, '#ff0000');
     const seg2 = segmentIssue('seg2', 120, '#000000');
 
-    const matches = resolveColorContrastTargets(doc, [seg0, seg1, seg2]);
+    const matches = await resolveColorContrastTargets(doc, [seg0, seg1, seg2]);
     // seg2 IS the run's last segment -- its restoreColorOverride still
     // equals the run's final color, which by construction is also its own
     // original color, so this remains correct without any special-casing.
@@ -1313,6 +1313,78 @@ ET
 
     const result = await pdfContrastWriterService.fixColorContrast(doc, seg2, matches);
     expect(result.success).toBe(true);
+  });
+});
+
+// Real incident, 2026-12-24 (Q1 rerun, 805 pages): this function used to be
+// fully synchronous, decoding and tokenizing a full page content stream for
+// every page carrying a contrast issue with zero yield points -- called once,
+// upfront, across every contrast issue on the whole job, it ran long enough
+// to starve the worker's own health-check listener past ECS's retry budget.
+describe('resolveColorContrastTargets yields the event loop periodically', () => {
+  // A macrotask scheduled before the call can only run DURING the call if
+  // something inside yields first -- microtasks (every mocked/real promise
+  // in this chain resolves via microtasks, pdf-lib included) always fully
+  // drain before Node visits the macrotask/check phase where setImmediate
+  // callbacks live. So "did the marker fire by the time the awaited call
+  // returns" is a direct, deterministic proof of an internal yield.
+  it('lets a macrotask scheduled before the call run before it resolves, across pages > the yield threshold', async () => {
+    const src = await PDFDocument.create();
+    const pageCount = 16; // > COLOR_CONTRAST_TARGET_YIELD_EVERY (15)
+    for (let i = 0; i < pageCount; i++) src.addPage([400, 600]);
+    const doc = await PDFDocument.load(await src.save());
+
+    const issues: AuditIssue[] = [];
+    for (let p = 1; p <= pageCount; p++) {
+      writePageContent(doc, p, 'BT\n1 0 0 1 50 150 Tm\n0 0 0 rg\n(Text) Tj\nET');
+      issues.push({
+        id: `issue-${p}`,
+        source: 'contrast-validator',
+        severity: 'serious',
+        code: 'COLOR-CONTRAST',
+        message: 'Text has low contrast',
+        pageNumber: p,
+        boundingBox: { x: 50, y: 600 - 150, width: 40, height: 14, pageWidth: 400, pageHeight: 600 },
+        contrastData: { foreground: '#707176', background: '#707176', ratio: 1, requiredRatio: 4.5, isLargeText: false },
+      });
+    }
+
+    let markerFired = false;
+    setImmediate(() => { markerFired = true; });
+
+    await resolveColorContrastTargets(doc, issues);
+
+    expect(markerFired).toBe(true);
+  });
+
+  it('does not yield at all for a batch smaller than the threshold (no behavior change for the common case)', async () => {
+    const src = await PDFDocument.create();
+    const pageCount = 5;
+    for (let i = 0; i < pageCount; i++) src.addPage([400, 600]);
+    const doc = await PDFDocument.load(await src.save());
+
+    const issues: AuditIssue[] = [];
+    for (let p = 1; p <= pageCount; p++) {
+      writePageContent(doc, p, 'BT\n1 0 0 1 50 150 Tm\n0 0 0 rg\n(Text) Tj\nET');
+      issues.push({
+        id: `issue-${p}`,
+        source: 'contrast-validator',
+        severity: 'serious',
+        code: 'COLOR-CONTRAST',
+        message: 'Text has low contrast',
+        pageNumber: p,
+        boundingBox: { x: 50, y: 600 - 150, width: 40, height: 14, pageWidth: 400, pageHeight: 600 },
+        contrastData: { foreground: '#707176', background: '#707176', ratio: 1, requiredRatio: 4.5, isLargeText: false },
+      });
+    }
+
+    let markerFired = false;
+    setImmediate(() => { markerFired = true; });
+
+    const result = await resolveColorContrastTargets(doc, issues);
+
+    expect(result.size).toBe(pageCount);
+    expect(markerFired).toBe(false);
   });
 });
 

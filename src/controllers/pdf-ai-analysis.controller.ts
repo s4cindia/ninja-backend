@@ -885,7 +885,7 @@ export class PdfAiAnalysisController {
         // single-target locator, which can never resolve a suggestion the
         // ordinal-pairing mechanism was the one that made eligible.
         const contrastIssues = auditIssues.filter(i => CONTRAST_CODES.has(i.code));
-        const preResolvedContrastMatches = contrastIssues.length > 0 ? resolveColorContrastTargets(doc, contrastIssues) : undefined;
+        const preResolvedContrastMatches = contrastIssues.length > 0 ? await resolveColorContrastTargets(doc, contrastIssues) : undefined;
         const result = await pdfContrastWriterService.fixColorContrast(doc, originalIssue, preResolvedContrastMatches);
         modification = { success: result.success, description: result.after, error: result.error };
       } else if (suggestionType === 'alt-text-decorative') {

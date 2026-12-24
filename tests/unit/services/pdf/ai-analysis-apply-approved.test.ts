@@ -1400,7 +1400,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
 
     const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
-    vi.mocked(resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(resolveColorContrastTargets).mockResolvedValue(new Map());
     vi.mocked(pdfContrastWriterService.fixColorContrast).mockResolvedValue({ issueId: 'contrast-1', success: true, before: 'a', after: 'b' });
 
     await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
@@ -1441,7 +1441,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
     const writer = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
     const reason = "Ninja's colour computation says this passes; audit disagrees. Check visually. Text #231f20 on solid fill #d0d2d3 is 12.10:1 by fill colours (required 4.5:1; audit measured #8a8a8a on #d0d0d0)";
-    vi.mocked(writer.resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(writer.resolveColorContrastTargets).mockResolvedValue(new Map());
     vi.mocked(writer.isContrastDetectionFalsePositive).mockImplementation((r) => r?.startsWith("Ninja's colour computation says this passes") ?? false);
     vi.mocked(writer.pdfContrastWriterService.fixColorContrast).mockResolvedValue({
       issueId: 'contrast-1', success: false, declined: true, before: 'a', after: 'unchanged', error: reason,
@@ -1488,7 +1488,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
     const writer = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
     const reason = "Contrast fix reverted, it lowered contrast against the text's real surroundings (1.90:1 after vs 2.40:1 before); the flagged text is unchanged, though 1 sibling run(s) nearby were recoloured: x";
-    vi.mocked(writer.resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(writer.resolveColorContrastTargets).mockResolvedValue(new Map());
     vi.mocked(writer.isContrastDetectionFalsePositive).mockReturnValue(false);
     vi.mocked(writer.isContrastFixRevertedForReview).mockImplementation((r) => r?.includes('Contrast fix reverted, it lowered contrast') ?? false);
     vi.mocked(writer.pdfContrastWriterService.fixColorContrast).mockResolvedValue({
@@ -1537,7 +1537,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
 
     const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
-    vi.mocked(resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(resolveColorContrastTargets).mockResolvedValue(new Map());
     vi.mocked(pdfContrastWriterService.fixColorContrast).mockResolvedValue({ issueId: 'contrast-1', success: true, before: 'a', after: 'b' });
 
     await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
@@ -1575,7 +1575,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
 
     const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
-    vi.mocked(resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(resolveColorContrastTargets).mockResolvedValue(new Map());
     vi.mocked(pdfContrastWriterService.fixColorContrast)
       .mockResolvedValueOnce({ issueId: 'contrast-1', success: true, before: 'a', after: 'b' })
       .mockResolvedValueOnce({ issueId: 'contrast-2', success: true, before: 'c', after: 'd' });
@@ -1626,7 +1626,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     ]);
 
     const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
-    vi.mocked(resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(resolveColorContrastTargets).mockResolvedValue(new Map());
     vi.mocked(pdfContrastWriterService.fixColorContrast).mockResolvedValue({ issueId: 'contrast-1', success: true, before: 'a', after: 'b' });
 
     const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
@@ -1693,7 +1693,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     });
 
     const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
-    vi.mocked(resolveColorContrastTargets).mockReturnValue(new Map());
+    vi.mocked(resolveColorContrastTargets).mockResolvedValue(new Map());
     // Keyed by issueId (not call order) -- contrast-fails' own
     // applyOneSuggestion attempt can legitimately call fixColorContrast
     // more than once (its own catch's recordApplyFailure throwing turns
@@ -1723,6 +1723,49 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
     } finally {
       vi.mocked(prisma.aiAnalysis.update).mockReset();
     }
+  });
+
+  // Real incident, 2026-12-24: this cross-page concurrent branch never got
+  // the sequential pass's own 2026-11-28 yield fix (see timedApply's call
+  // site in the sequential loop above) -- a document with many
+  // color-contrast-fix suggestions spread across many pages could still
+  // block the event loop for its own long, unbroken stretch here. A
+  // macrotask scheduled before the call can only run DURING it if something
+  // inside yields first (every mock below resolves via microtasks, which
+  // always fully drain before Node visits the macrotask/check phase).
+  it('yields the event loop in the concurrent color-contrast-fix branch (distinct pages)', async () => {
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({
+      id: 'job-1',
+      output: {
+        fileName: 'doc.pdf',
+        auditReport: {
+          issues: [
+            { id: 'contrast-1', code: 'COLOR-CONTRAST', pageNumber: 1, contrastData: { foreground: '#ff0000', background: '#ffffff', ratio: 3.7, requiredRatio: 4.5, isLargeText: false } },
+            { id: 'contrast-2', code: 'COLOR-CONTRAST', pageNumber: 2, contrastData: { foreground: '#ff0000', background: '#ffffff', ratio: 3.7, requiredRatio: 4.5, isLargeText: false } },
+          ],
+        },
+      },
+    } as any);
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'contrast-1', suggestionType: 'color-contrast-fix', value: '#cc0000' },
+      { issueId: 'contrast-2', suggestionType: 'color-contrast-fix', value: '#cc0000' },
+    ] as any);
+    vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+    vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+    vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+    vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+    const { pdfContrastWriterService, resolveColorContrastTargets } = await import('../../../../src/services/pdf/pdf-contrast-writer.service');
+    vi.mocked(resolveColorContrastTargets).mockResolvedValue(new Map());
+    vi.mocked(pdfContrastWriterService.fixColorContrast).mockResolvedValue({ issueId: 'contrast-1', success: true, before: 'a', after: 'b' });
+
+    let markerFired = false;
+    setImmediate(() => { markerFired = true; });
+
+    const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 1, 'user-1', 'apply_all');
+
+    expect(result.applied).toBe(2);
+    expect(markerFired).toBe(true);
   });
 
   it('dispatches a tagged-content-artifact-split-fix suggestion (no value, rule-based) to fixTaggedContentInsideArtifact', async () => {

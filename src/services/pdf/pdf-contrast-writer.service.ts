@@ -343,7 +343,20 @@ export function formatFillColorOp(hex: string, originalOpKind: string | null): s
  * can't be decoded or that's rotated (locateTextRunsForPage's axis-aligned
  * assumption).
  */
-export function resolveColorContrastTargets(doc: PDFDocument, issues: AuditIssue[]): Map<string, TextRunMatch | null> {
+// Real incident, 2026-12-24 (Q1 rerun, 805 pages): this loop decodes and
+// fully tokenizes a page's content stream, then runs text-run geometry
+// matching, for every page carrying a contrast issue -- all synchronously,
+// with no yield point. Called once, upfront, across every contrast issue
+// on the whole job (ai-analysis.service.ts), it ran long enough back-to-
+// back to starve the worker's own health-check listener (same event loop,
+// same process) past ECS's retry budget and get the task replaced -- exit
+// code 0, not OOM. Yielding every COLOR_CONTRAST_TARGET_YIELD_EVERY pages
+// bounds how much of that work can run as one unbroken stretch, same
+// setImmediate idiom already used in ai-analysis.service.ts's apply-phase
+// loop (its own 2026-11-28 incident, same root cause, different phase).
+const COLOR_CONTRAST_TARGET_YIELD_EVERY = 15;
+
+export async function resolveColorContrastTargets(doc: PDFDocument, issues: AuditIssue[]): Promise<Map<string, TextRunMatch | null>> {
   const result = new Map<string, TextRunMatch | null>();
   const byPage = new Map<number, AuditIssue[]>();
   for (const issue of issues) {
@@ -353,6 +366,7 @@ export function resolveColorContrastTargets(doc: PDFDocument, issues: AuditIssue
     byPage.set(issue.pageNumber, list);
   }
 
+  let pagesProcessed = 0;
   for (const [pageNumber, pageIssues] of byPage) {
     let rotation = 0;
     try {
@@ -372,6 +386,11 @@ export function resolveColorContrastTargets(doc: PDFDocument, issues: AuditIssue
     }));
     const pageResult = locateTextRunsForPage(content, targets);
     for (const [id, match] of pageResult) result.set(id, match);
+
+    pagesProcessed++;
+    if (pagesProcessed % COLOR_CONTRAST_TARGET_YIELD_EVERY === 0) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
   }
 
   return result;
