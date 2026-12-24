@@ -1022,8 +1022,24 @@ export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'elemen
     CITATION_MISSING_LINK_CODES.has(issue.code) ||
     LINK_MISSING_DESCRIPTION_CODES.has(issue.code) ||
     TOC_LINK_MISSING_CODES.has(issue.code) ||
-    LINK_ANNOT_TAGGING_CODES.has(issue.code)
+    LINK_ANNOT_TAGGING_CODES.has(issue.code) ||
+    HYPHENATED_LINE_BREAK_CODES.has(issue.code)
   ) {
+    // HYPHENATED_LINE_BREAK_CODES: real data confirms a single page can
+    // carry several independent HYPHENATED-LINE-BREAK issues (Q1 rerun,
+    // 2026-12-24: page 744 had 10, page 763 had 11), with no stable
+    // `element` id to key on -- same collision shape as
+    // LINK_MISSING_ANNOTATION_CODES below. Confirmed harmless today: the
+    // suggestion is a static, non-issue-specific guidance string (no word,
+    // no position), and fixHyphenatedLineBreak re-derives its target fresh
+    // from the live PDF at apply time using only pageNumber, never the
+    // suggestion, so the shared key never corrupts PDF text. But it IS a
+    // real gap for selective per-issue review (see fixHyphenatedLineBreak's
+    // own doc comment's "first remaining pair" targeting -- a human
+    // declining one specific pair on a page can't be honored, since
+    // nothing ties a given apply call to a specific pair). Keying per-issue
+    // here costs nothing and silences the canary below for a case that's
+    // safe today, same posture as LINK_ANNOT_TAGGING_CODES.
     // LINK_ANNOT_TAGGING_CODES: one issue per existing Link annotation, so
     // a page with several links carries several -- keyed per issue for the
     // same reason as LINK_MISSING_DESCRIPTION_CODES below.
