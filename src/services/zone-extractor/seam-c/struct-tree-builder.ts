@@ -205,6 +205,9 @@ function unzonedLineGroups<R extends string>(
     if (!content) return;
     const bands: ZoneBand[] = (byPage.get(pageNumber) ?? []).map((z, i) => ({
       zoneIndex: i, tag: 'P', ...zoneToDevice(page, z.bbox), unzonedOnly: isUnzonedOnly(z),
+      // As in content tagging: a split-out pagination line takes only text inside it, never the nearest.
+      splitPagination: (z as { splitPagination?: boolean }).splitPagination === true,
+      splitSource: (z as { splitSource?: boolean }).splitSource === true,
     }));
     const crop = page.getCropBox();
     // A line's region by its baseline's height in the CropBox (0 bottom, 1 top); a line outside the CropBox has none.
@@ -227,15 +230,16 @@ function unzonedLineGroups<R extends string>(
 
 /**
  * A zone box (top-left origin) over a group of unzoned lines: their extent, `below` font sizes under the lowest
- * baseline; with `clipToCrop`, no wider than the CropBox, so a show past its edge merged into a visible line stays out.
+ * baseline; with `clipToCrop`, never past the CropBox, so a show past its edge merged into a visible line stays out.
  */
 function zoneOverLines(page: PDFPage, lines: UnzonedTextLine[], below: number, clipToCrop = false): OrderableZone['bbox'] {
   const crop = page.getCropBox();
   const [minX, maxX] = clipToCrop ? [crop.x, crop.x + crop.width] : [-Infinity, Infinity];
+  const [minY, maxY] = clipToCrop ? [crop.y, crop.y + crop.height] : [-Infinity, Infinity];
   const left = Math.max(minX, Math.min(...lines.map((l) => l.x)) - 1);
   const right = Math.min(maxX, Math.max(...lines.map((l) => l.endX)) + 1);
-  const top = Math.max(...lines.map((l) => l.y + 0.8 * l.size));
-  const bottom = Math.min(...lines.map((l) => l.y - below * l.size));
+  const top = Math.min(maxY, Math.max(...lines.map((l) => l.y + 0.8 * l.size)));
+  const bottom = Math.max(minY, Math.min(...lines.map((l) => l.y - below * l.size)));
   return deviceToZone(page, left, right, top, bottom);
 }
 

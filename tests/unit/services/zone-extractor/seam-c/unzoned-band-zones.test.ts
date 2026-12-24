@@ -137,6 +137,19 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     expect(tagOf(doc, 1, '7')).toBe('Artifact');
   });
 
+  it('keeps body text just above a mixed footer group read: the split-out number is never its nearest zone', async () => {
+    // Body band starts at y 60: the body line at y 70 has no zone; the footer group (credit, number) is mixed.
+    const { doc, zones } = await book([[body,
+      { zoneType: null, lines: [{ text: 'Unzoned body line', x: 60, y: 70 }] },
+      { zoneType: null, lines: [{ text: '7', x: 60, y: 58 }, { text: 'Photo: Credit Line D', x: 60, y: 46 }] },
+    ]]);
+    const result = buildStructTreeFromZones(doc, zones);
+    expect(result.headerFooterZones?.mixed).toBe(1);
+    expect(tagOf(doc, 1, 'Unzoned body line')).toBe('P');
+    expect(tagOf(doc, 1, 'Photo: Credit Line D')).toBe('P');
+    expect(tagOf(doc, 1, '7')).toBe('Artifact');
+  });
+
   it('reads a header note, the body and a footer credit in that order', async () => {
     const { doc, zones } = await book([[
       { zoneType: null, lines: [{ text: 'Note: Header Line', x: 60, y: 560 }] }, body,
@@ -179,6 +192,14 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     buildStructTreeFromZones(doc, [{ pageNumber: 1, zoneType: 'paragraph', bbox: { x: 49, y: 289, w: 120, h: 14 } }]);
     expect(tagOf(doc, 1, 'Inside credit')).toBe('P');
     expect(tagOf(doc, 1, 'Clipped slug')).toBe('Artifact');
+  });
+
+  it('keeps a show just past the CropBox bottom an Artifact when it merges into a band line inside it', async () => {
+    // CropBox y 100..500: the first show's baseline is inside it, the next show's, 2 pt lower, is not.
+    const doc = await rawPage('BT /F1 10 Tf 50 300 Td (Body text) Tj ET BT /F1 10 Tf 60 101 Td (Inside credit) Tj 0 -2 Td (Below edge) Tj ET', [0, 100, 400, 400]);
+    buildStructTreeFromZones(doc, [{ pageNumber: 1, zoneType: 'paragraph', bbox: { x: 49, y: 189, w: 120, h: 14 } }]);
+    expect(tagOf(doc, 1, 'Inside credit')).toBe('P');
+    expect(tagOf(doc, 1, 'Below edge')).toBe('Artifact');
   });
 
   it('changes nothing for text a detected zone holds: a figure box reaching into the band keeps its label', async () => {
