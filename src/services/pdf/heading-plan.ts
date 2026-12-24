@@ -965,33 +965,56 @@ export interface DepthOverflowCheck {
    *  never fires in that case (maxOutlineDepth stays -1 too). */
   maxAllowedLevel: number;
   maxOutlineDepth: number;
+  /** The page of the outline entry a real heading contradicted, set only
+   *  when fires is true. */
+  contradictingPage?: number;
 }
 
 /**
- * Fires when the plan's actual output uses a heading level deeper than the
- * document's own outline evidence can justify -- zero slack: a level is
- * only ever allowed when at least one real outline entry is nested that
- * deep (chapterLevel + that entry's own depth RELATIVE TO the chapter tier,
- * same convention rankStyleLevels's own outline-depth calibration uses --
- * see its chapterTierDepth parameter's doc comment). Anything deeper was
- * invented by the style-only fallback (rankStyleLevels, when a zone has no
- * outline entry of its own to calibrate from), not read from the
- * publisher's own structure. Skipped entirely when there's no outline at
- * all -- nothing to compare against, so this check has nothing to say.
+ * Fires when a real tagged heading contradicts what the document's own
+ * outline says about that SAME bookmarked item -- not merely because the
+ * heading structure nests deeper than the outline bothers to bookmark.
+ * A bookmark tree that stops at H2 while the body genuinely nests H3s
+ * underneath (QC Q2: a two-tier outline, chapter + one sub-level, over
+ * real chapter/section/subsection content) is normal -- most outlines
+ * bookmark chapters plus one sub-level, not every subsection, and flagging
+ * that penalizes every well-formed title whose table of contents is
+ * coarser than its body. What DOES contradict the outline is a heading
+ * that matches a specific bookmarked item (same page, same title key) but
+ * at a level other than that bookmark's own depth implies -- e.g. an
+ * outline entry nested one level under the chapter tier whose own page
+ * carries a heading tagged at the chapter level itself, or vice versa.
+ * Matching is by (page, title key), the same convention `openerMatchQuality`
+ * uses to pair a heading with its own opener entry. Skipped entirely when
+ * there's no outline at all -- nothing to compare against, so this check
+ * has nothing to say.
  */
-export function checkDepthOverflow(plan: HeadingPlan, levelCounts: Map<number, number>): DepthOverflowCheck {
+export function checkDepthOverflow(plan: HeadingPlan, taggedHeadings: SourceHeadingEntry[]): DepthOverflowCheck {
   const depths = (plan.outlineEntries ?? []).map((e) => e.depth);
   // A loop, not Math.max(...depths): a large outline (tens of thousands of
   // bookmarks) can exceed the engine's call-argument-count limit via spread.
   const rawMaxDepth = depths.reduce((max, d) => Math.max(max, d), -1);
   const maxOutlineDepth = depths.length > 0 ? rawMaxDepth - (plan.chapterTierDepth ?? 0) : -1;
-  const usedLevels = [...levelCounts.entries()].filter(([, count]) => count > 0).map(([level]) => level);
-  const maxLevelUsed = usedLevels.length > 0 ? Math.max(...usedLevels) : 0;
+  const maxLevelUsed = taggedHeadings.reduce((max, h) => Math.max(max, h.level), 0);
   if (maxOutlineDepth < 0) {
     return { fires: false, maxLevelUsed, maxAllowedLevel: -1, maxOutlineDepth: -1 };
   }
   const maxAllowedLevel = plan.chapterLevel + maxOutlineDepth;
-  return { fires: maxLevelUsed > maxAllowedLevel, maxLevelUsed, maxAllowedLevel, maxOutlineDepth };
+  const outlineEntries = plan.outlineEntries ?? [];
+  for (const h of taggedHeadings) {
+    const onSamePage = outlineEntries.filter((e) => e.page === h.page);
+    if (onSamePage.length === 0) continue;
+    const variants = keyVariants(h.key);
+    const matched = onSamePage.find((e) => e.key === h.key || variants.some((v) => keysMatch(e.key, v)));
+    if (!matched) continue;
+    const relativeDepth = matched.depth - (plan.chapterTierDepth ?? 0);
+    if (relativeDepth < 0) continue;
+    const impliedLevel = plan.chapterLevel + relativeDepth;
+    if (h.level !== impliedLevel) {
+      return { fires: true, maxLevelUsed, maxAllowedLevel, maxOutlineDepth, contradictingPage: h.page };
+    }
+  }
+  return { fires: false, maxLevelUsed, maxAllowedLevel, maxOutlineDepth };
 }
 
 export interface HeadingVolumeCheck {
@@ -1038,16 +1061,15 @@ export interface HeadingPlanPlausibilityResult {
 }
 
 /** Runs both plausibility checks against the plan's actual applied output:
- *  `levelCounts` is the real per-level heading tally after applying the
- *  plan (and heading-tag promotion), not anything derived from the plan
- *  alone. `openerCount` is plan.openers.length. */
+ *  `taggedHeadings` is every real tagged (page, title key, level) heading
+ *  after applying the plan (and heading-tag promotion), not anything
+ *  derived from the plan alone. `openerCount` is plan.openers.length. */
 export function evaluateHeadingPlanPlausibility(
   plan: HeadingPlan,
-  levelCounts: Map<number, number>,
+  taggedHeadings: SourceHeadingEntry[],
   openerCount: number,
 ): HeadingPlanPlausibilityResult {
-  const totalHeadings = [...levelCounts.values()].reduce((a, b) => a + b, 0);
-  const depthOverflow = checkDepthOverflow(plan, levelCounts);
-  const headingVolume = checkHeadingVolume(openerCount, totalHeadings);
+  const depthOverflow = checkDepthOverflow(plan, taggedHeadings);
+  const headingVolume = checkHeadingVolume(openerCount, taggedHeadings.length);
   return { depthOverflow, headingVolume, anyFired: depthOverflow.fires || headingVolume.fires };
 }

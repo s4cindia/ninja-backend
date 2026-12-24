@@ -20,6 +20,7 @@ import {
   type TaggedHeading,
   type OutlineTreeEntry,
   type HeadingPlan,
+  type SourceHeadingEntry,
 } from '../../../../src/services/pdf/heading-plan';
 
 const RIVERS = ['Sources', 'Springs', 'Streams', 'Meanders', 'Floodplains', 'Deltas', 'Estuaries', 'Wetlands', 'Dams', 'Restoration'];
@@ -658,8 +659,14 @@ describe("buildHeadingPlan: (b) the publisher's outline -- chapter-tier depth se
 
     // A document that actually tagged 300 headings across these 3 openers
     // -- the fallback result itself doesn't carry that, but the plausibility
-    // check applied against it at audit/reapply time still catches it.
-    const result = evaluateHeadingPlanPlausibility(plan, new Map([[2, 300]]), plan.openers.length);
+    // check applied against it at audit/reapply time still catches it. Pages
+    // kept clear of every outline entry above so only headingVolume fires.
+    const headings: SourceHeadingEntry[] = Array.from({ length: 300 }, (_, i) => ({
+      page: 1000 + i,
+      key: `heading${i}`,
+      level: 2,
+    }));
+    const result = evaluateHeadingPlanPlausibility(plan, headings, plan.openers.length);
     expect(result.headingVolume.fires).toBe(true);
     expect(result.anyFired).toBe(true);
   });
@@ -684,41 +691,58 @@ describe('heading-plan plausibility checks', () => {
   describe('checkDepthOverflow', () => {
     it('never fires when the document has no outline at all', () => {
       const plan = fakePlan({ outlineEntries: undefined });
-      const result = checkDepthOverflow(plan, new Map([[4, 500]]));
+      const headings: SourceHeadingEntry[] = [{ page: 1, key: 'x', level: 4 }];
+      const result = checkDepthOverflow(plan, headings);
       expect(result.fires).toBe(false);
       expect(result.maxOutlineDepth).toBe(-1);
     });
 
-    it('does not fire when every used level is within the outline\'s own deepest evidence', () => {
+    it('does not fire merely because real headings nest deeper than the outline bothers to bookmark (two-level outline, three heading levels)', () => {
+      // A two-tier outline (depths 0, 1: chapter + one sub-level) over
+      // content that genuinely nests a real third heading level (H3)
+      // underneath, with no outline entry of its own -- the normal shape of
+      // a book whose table of contents is coarser than its body (QC Q2).
       const plan = fakePlan({
         outlineEntries: [
-          { page: 1, depth: 0, key: 'a', y: null },
-          { page: 5, depth: 1, key: 'b', y: null },
+          { page: 1, depth: 0, key: 'chapterone', y: null },
+          { page: 5, depth: 1, key: 'sectionone', y: null },
         ],
       });
-      // chapterLevel(1) + maxOutlineDepth(1) = 2: H1 and H2 are both justified.
-      const result = checkDepthOverflow(plan, new Map([[1, 10], [2, 40]]));
+      const headings: SourceHeadingEntry[] = [
+        { page: 1, key: 'chapterone', level: 1 }, // matches its outline entry's implied level (1).
+        { page: 5, key: 'sectionone', level: 2 }, // matches its outline entry's implied level (2).
+        { page: 6, key: 'subsectionone', level: 3 }, // no outline entry at all -- not a contradiction.
+        { page: 7, key: 'subsectiontwo', level: 3 },
+      ];
+      const result = checkDepthOverflow(plan, headings);
       expect(result.fires).toBe(false);
-      expect(result.maxAllowedLevel).toBe(2);
-    });
-
-    it('fires when a level deeper than any outline evidence was actually used', () => {
-      const plan = fakePlan({
-        outlineEntries: [
-          { page: 1, depth: 0, key: 'a', y: null },
-          { page: 5, depth: 1, key: 'b', y: null },
-        ],
-      });
-      const result = checkDepthOverflow(plan, new Map([[1, 10], [2, 40], [3, 1252]]));
-      expect(result.fires).toBe(true);
       expect(result.maxLevelUsed).toBe(3);
       expect(result.maxAllowedLevel).toBe(2);
     });
 
-    it('does not fire exactly at the boundary (zero slack means allowed, not forbidden, at the ceiling)', () => {
-      const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: 'a', y: null }] });
-      const result = checkDepthOverflow(plan, new Map([[1, 10]]));
-      expect(result.fires).toBe(false);
+    it('fires when a heading contradicts the level its own matched outline entry implies', () => {
+      const plan = fakePlan({
+        outlineEntries: [
+          { page: 1, depth: 0, key: 'chapterone', y: null },
+          { page: 5, depth: 1, key: 'sectionone', y: null },
+        ],
+      });
+      const headings: SourceHeadingEntry[] = [
+        { page: 1, key: 'chapterone', level: 1 },
+        // Same page and title as the depth-1 outline entry (implied level
+        // chapterLevel(1) + 1 = 2), but tagged a level deeper -- a genuine
+        // conflict with what THIS bookmark says, not just extra nesting.
+        { page: 5, key: 'sectionone', level: 3 },
+      ];
+      const result = checkDepthOverflow(plan, headings);
+      expect(result.fires).toBe(true);
+      expect(result.contradictingPage).toBe(5);
+    });
+
+    it('does not fire when no tagged heading matches any outline entry (nothing to compare)', () => {
+      const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: 'chapterone', y: null }] });
+      const headings: SourceHeadingEntry[] = [{ page: 9, key: 'unrelated', level: 5 }];
+      expect(checkDepthOverflow(plan, headings).fires).toBe(false);
     });
 
     it('reads the outline\'s own depth relative to the chosen chapter tier, not the raw top of the tree', () => {
@@ -733,9 +757,12 @@ describe('heading-plan plausibility checks', () => {
           { page: 6, depth: 2, key: 'c', y: null },
         ],
       });
-      expect(checkDepthOverflow(plan, new Map([[1, 10], [2, 40]])).fires).toBe(false);
-      expect(checkDepthOverflow(plan, new Map([[1, 10], [2, 40], [3, 500]])).maxAllowedLevel).toBe(2);
-      expect(checkDepthOverflow(plan, new Map([[1, 10], [2, 40], [3, 500]])).fires).toBe(true);
+      // depth 2 entry's relative depth is 2 - chapterTierDepth(1) = 1, so its
+      // implied level is chapterLevel(1) + 1 = 2 -- matching that exactly
+      // does not fire, contradicting it does.
+      expect(checkDepthOverflow(plan, [{ page: 6, key: 'c', level: 2 }]).maxAllowedLevel).toBe(2);
+      expect(checkDepthOverflow(plan, [{ page: 6, key: 'c', level: 2 }]).fires).toBe(false);
+      expect(checkDepthOverflow(plan, [{ page: 6, key: 'c', level: 3 }]).fires).toBe(true);
     });
   });
 
@@ -766,16 +793,21 @@ describe('heading-plan plausibility checks', () => {
   describe('evaluateHeadingPlanPlausibility', () => {
     it('fires overall when either individual check fires', () => {
       const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: 'a', y: null }] });
-      const levelCounts = new Map([[1, 10], [2, 2000]]); // depth overflow: level 2 > chapterLevel(1)+maxDepth(0)=1.
-      const result = evaluateHeadingPlanPlausibility(plan, levelCounts, 50);
+      // depth overflow: the page-1 heading contradicts its own matched
+      // outline entry (implied level chapterLevel(1)+0=1, tagged 2).
+      const headings: SourceHeadingEntry[] = [{ page: 1, key: 'a', level: 2 }];
+      const result = evaluateHeadingPlanPlausibility(plan, headings, 50);
       expect(result.depthOverflow.fires).toBe(true);
       expect(result.anyFired).toBe(true);
     });
 
     it('does not fire when neither check does', () => {
       const plan = fakePlan({ outlineEntries: [{ page: 1, depth: 0, key: 'a', y: null }, { page: 5, depth: 1, key: 'b', y: null }] });
-      const levelCounts = new Map([[1, 17], [2, 87]]);
-      const result = evaluateHeadingPlanPlausibility(plan, levelCounts, 17);
+      const headings: SourceHeadingEntry[] = [
+        { page: 1, key: 'a', level: 1 },
+        { page: 5, key: 'b', level: 2 },
+      ];
+      const result = evaluateHeadingPlanPlausibility(plan, headings, 17);
       expect(result.anyFired).toBe(false);
     });
   });

@@ -47,7 +47,13 @@ import {
 import { decodePageContent } from './pdf-content-stream-io';
 import { pageFontTraits } from './pdf-font-traits';
 import { applyHeadingPlan, rebuildOutlineFromHeadings, fontForMcid } from './heading-plan-writer';
-import { evaluateHeadingPlanPlausibility, type HeadingPlan, type HeadingPlanPlausibilityResult } from './heading-plan';
+import {
+  evaluateHeadingPlanPlausibility,
+  headingKey,
+  type HeadingPlan,
+  type HeadingPlanPlausibilityResult,
+  type SourceHeadingEntry,
+} from './heading-plan';
 import { pdfStructureWriterService } from './pdf-structure-writer.service';
 import { structureAnalyzerService } from './structure-analyzer.service';
 import type { AuditIssue } from '../audit/base-audit.service';
@@ -471,13 +477,13 @@ export async function reapplyHeadingPlanAndPromotions(
         // means nothing trustworthy to evaluate, so plausibility stays null
         // (not evaluated) rather than being computed from the heuristic.
         const { headings } = await structureAnalyzerService.getHeadingsOnly(freshParsed);
-        const levelCounts = new Map<number, number>();
+        const taggedHeadings: SourceHeadingEntry[] = [];
         for (const h of headings) {
           if (!h.isFromTags) continue;
-          levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+          taggedHeadings.push({ page: h.pageNumber, key: headingKey(h.text), level: h.level });
         }
-        if (levelCounts.size > 0) {
-          plausibility = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
+        if (taggedHeadings.length > 0) {
+          plausibility = evaluateHeadingPlanPlausibility(plan, taggedHeadings, plan.openers.length);
         }
       }
     } finally {
