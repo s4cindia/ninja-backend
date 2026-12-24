@@ -173,3 +173,22 @@ describe('writePageContent guard: two documents in one process', () => {
     expect(() => writePageContent(b, 1, UNCLOSED.replace('Alpha', 'Gamma'))).not.toThrow();
   });
 });
+
+describe('markedContentBalance: PDF white space around EI', () => {
+  it('a NUL before and after EI ends the image', () => {
+    const content = '/Figure <</MCID 1>> BDC\nBI /W 1 /H 1 /BPC 8 /CS /G ID (\x00EI\x00EMC\n';
+    expect(markedContentBalance(content)).toEqual({ opens: 1, closes: 1, unclosed: 0, strayCloses: 0 });
+  });
+
+  it('the review\'s example: NUL before EI, then a line feed', () => {
+    const content = '/Figure <</MCID 1>> BDC\nBI /W 1 /H 1 /BPC 8 /CS /G ID (\x00EI\nEMC\n';
+    expect(imbalanceOf(markedContentBalance(content))).toBe(0);
+  });
+
+  it('guard: a non-PDF space (U+00A0) before EI does not end the image', () => {
+    // Latin-1 0xA0 is white space to JavaScript's \s but not to PDF, so the
+    // image runs on to the real terminator and the EMC in between is data.
+    const content = '/Figure <</MCID 1>> BDC\nBI /W 1 /H 1 /BPC 8 /CS /G ID \xa0EI EMC EI\nEMC\n';
+    expect(markedContentBalance(content)).toEqual({ opens: 1, closes: 1, unclosed: 0, strayCloses: 0 });
+  });
+});

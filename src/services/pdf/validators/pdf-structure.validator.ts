@@ -14,7 +14,7 @@ import { AuditIssue, IssueSeverity } from '../../audit/base-audit.service';
 import { structureAnalyzerService, DocumentStructure } from '../structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../pdf-parser.service';
 import { isFilenameLikeTitle } from '../pdf-modifier.service';
-import { decodePageContent } from '../pdf-content-stream-io';
+import { decodePageContent, pageContentDecodeIncomplete } from '../pdf-content-stream-io';
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { markedContentBalance, imbalanceOf, MARKED_CONTENT_UNBALANCED_CODE } from '../marked-content-balance';
 import { paginationShowStarts } from '../artifact-pagination';
@@ -1390,9 +1390,12 @@ class PDFStructureValidator {
       // BMC/BDC never closed hides the rest of the page inside it, which
       // the Artifact-nesting check (findTaggedContentInsideArtifact) cannot
       // see, since nothing is nested inside the sequence, only left in it.
-      // Its own pass: it skips inline-image data before tokenizing.
+      // Its own pass: it skips inline-image data before tokenizing. Not on a
+      // page with a /Contents segment that could not be decoded: the missing
+      // segment may hold the EMCs (or BMCs) that balance it, as the write
+      // guard in writePageContent already assumes.
       const balance = markedContentBalance(content);
-      if (imbalanceOf(balance) > 0) {
+      if (imbalanceOf(balance) > 0 && !pageContentDecodeIncomplete(doc, pageNumber)) {
         const parts: string[] = [];
         if (balance.unclosed > 0) parts.push(`${balance.unclosed} marked-content sequence(s) (BMC/BDC) never closed by EMC`);
         if (balance.strayCloses > 0) parts.push(`${balance.strayCloses} EMC operator(s) with no sequence open`);

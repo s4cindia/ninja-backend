@@ -1163,6 +1163,35 @@ describe('PDFStructureValidator', () => {
         expect(await unbalancedIssues(content)).toHaveLength(0);
       });
 
+      it('does not flag a page whose closing EMC sits in a /Contents segment that cannot be decoded', async () => {
+        const doc = await PDFDocument.create();
+        const page = doc.addPage([612, 792]);
+        const readable = doc.context.register(doc.context.flateStream(Buffer.from('/Artifact BMC\nBT /F1 9 Tf 300 40 Td (7) Tj ET\n', 'latin1')));
+        // An unsupported filter: decodePageContent skips this segment.
+        const unreadable = doc.context.register(doc.context.stream(Buffer.from('EMC\n', 'latin1'), { Filter: 'JBIG2Decode' }));
+        page.node.set(PDFName.of('Contents'), doc.context.obj([readable, unreadable]));
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc: doc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructureFor(true));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        expect(result.issues.filter((i) => i.code === 'MARKED-CONTENT-UNBALANCED')).toHaveLength(0);
+      });
+
+      it('guard: the same page with both segments readable is flagged when the EMC is missing', async () => {
+        const doc = await PDFDocument.create();
+        const page = doc.addPage([612, 792]);
+        const first = doc.context.register(doc.context.flateStream(Buffer.from('/Artifact BMC\nBT /F1 9 Tf 300 40 Td (7) Tj ET\n', 'latin1')));
+        const second = doc.context.register(doc.context.flateStream(Buffer.from('BT (x) Tj ET\n', 'latin1')));
+        page.node.set(PDFName.of('Contents'), doc.context.obj([first, second]));
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc: doc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructureFor(true));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        expect(result.issues.filter((i) => i.code === 'MARKED-CONTENT-UNBALANCED')).toHaveLength(1);
+      });
+
       it('guard: a balanced page is not flagged', async () => {
         expect(await unbalancedIssues('/Artifact BMC\nBT /F1 9 Tf 300 40 Td (7) Tj ET\nEMC\n' + PARAGRAPHS)).toHaveLength(0);
       });

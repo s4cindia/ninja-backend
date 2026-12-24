@@ -37,6 +37,14 @@ export function imbalanceOf(balance: MarkedContentBalance): number {
   return balance.unclosed + balance.strayCloses;
 }
 
+/**
+ * An inline image's end: a white-space byte, `EI`, then white space or the
+ * end of the stream. PDF white space (PDF32000-1:2008 §7.2.2, Table 1) is NUL,
+ * HT, LF, FF, CR and SP; JavaScript's \s leaves out NUL and takes in
+ * characters PDF does not.
+ */
+const INLINE_IMAGE_END = /[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ]|$)/;
+
 /** The bare keywords an inline-image dictionary may hold, which tokenize() may read as operators. */
 const DICT_KEYWORDS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
 
@@ -47,8 +55,8 @@ const DICT_KEYWORDS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
  * tokenized up to each `ID`, the data is skipped in the source, and
  * tokenizing resumes at its `EI` -- as contrast-content-stream.ts does. EI is
  * a white-space byte, `EI`, then white space or the end of the stream
- * (PDF32000-1:2008 §8.9.7); data holding that exact sequence is ambiguous in
- * every reader.
+ * (PDF32000-1:2008 §8.9.7, see INLINE_IMAGE_END); data holding that exact
+ * sequence is ambiguous in every reader.
  */
 function tokensSkippingInlineImageData(content: string): Array<ReturnType<typeof tokenize>[number]> {
   const out: Array<ReturnType<typeof tokenize>[number]> = [];
@@ -63,7 +71,7 @@ function tokensSkippingInlineImageData(content: string): Array<ReturnType<typeof
       if (tk.v === 'ID' && lastOp === 'BI') {
         // The data starts after the single white-space byte that ends ID.
         const dataStart = base + tk.end + 1;
-        const ei = /\sEI(?=\s|$)/.exec(content.slice(dataStart));
+        const ei = INLINE_IMAGE_END.exec(content.slice(dataStart));
         if (!ei) return out; // unterminated: nothing after ID is content
         const eiStart = dataStart + ei.index + 1;
         out.push({ t: 'op', v: 'EI', start: eiStart, end: eiStart + 2 });
