@@ -230,12 +230,14 @@ function unzonedLineGroups<R extends string>(
 
 /**
  * A zone box (top-left origin) over a group of unzoned lines: their extent, `below` font sizes under the lowest
- * baseline; with `clipToCrop`, never past the CropBox, so a show past its edge merged into a visible line stays out.
+ * baseline. With `clipY` (device-space [bottom, top]), never past the CropBox's sides or that range: a show past
+ * the CropBox merged into a visible line stays out, and a band line's box stops at the band's edge, short of body
+ * text just beyond it.
  */
-function zoneOverLines(page: PDFPage, lines: UnzonedTextLine[], below: number, clipToCrop = false): OrderableZone['bbox'] {
+function zoneOverLines(page: PDFPage, lines: UnzonedTextLine[], below: number, clipY?: readonly [number, number]): OrderableZone['bbox'] {
   const crop = page.getCropBox();
-  const [minX, maxX] = clipToCrop ? [crop.x, crop.x + crop.width] : [-Infinity, Infinity];
-  const [minY, maxY] = clipToCrop ? [crop.y, crop.y + crop.height] : [-Infinity, Infinity];
+  const [minX, maxX] = clipY ? [crop.x, crop.x + crop.width] : [-Infinity, Infinity];
+  const [minY, maxY] = clipY ?? [-Infinity, Infinity];
   const left = Math.max(minX, Math.min(...lines.map((l) => l.x)) - 1);
   const right = Math.min(maxX, Math.max(...lines.map((l) => l.endX)) + 1);
   const top = Math.min(maxY, Math.max(...lines.map((l) => l.y + 0.8 * l.size)));
@@ -278,8 +280,13 @@ export function bandZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[]
   const inBand = (rel: number): 'header' | 'footer' | null =>
     rel < 0 || rel > 1 ? null : rel < UNZONED_MARGIN_BAND ? 'footer' : rel > 1 - UNZONED_MARGIN_BAND ? 'header' : null;
   // 0.35 em below the baseline: a show grouped into the line sits within 0.3 em of its baseline (findUnzonedTextLines).
-  return unzonedLineGroups(doc, zones, pageText, inBand)
-    .map(({ page, pageNumber, region, lines }) => ({ pageNumber, zoneType: region, bbox: zoneOverLines(page, lines, 0.35, true), unzonedOnly: true } as OrderableZone));
+  return unzonedLineGroups(doc, zones, pageText, inBand).map(({ page, pageNumber, region, lines }) => {
+    // The band's own height range in the CropBox: the box stops at the band's edge (and at the CropBox).
+    const crop = page.getCropBox();
+    const edge = crop.y + crop.height * (region === 'footer' ? UNZONED_MARGIN_BAND : 1 - UNZONED_MARGIN_BAND);
+    const clipY = region === 'footer' ? [crop.y, edge] as const : [edge, crop.y + crop.height] as const;
+    return { pageNumber, zoneType: region, bbox: zoneOverLines(page, lines, 0.35, clipY), unzonedOnly: true } as OrderableZone;
+  });
 }
 
 /**
@@ -498,9 +505,11 @@ const RUNNING_HEAD_MIN_LETTERS = 2;
  * number, date or time, that layout software prints in the margin): a
  * production stamp too. Page-band text the detector leaves in no zone is now
  * judged (bandZonesForUnzonedText), and on a page with nothing else such a
- * line recurs nowhere, so no running-head or folio rule would keep it.
+ * line recurs nowhere, so no running-head or folio rule would keep it. Only a
+ * line that is the slug: the file name (after any folder path), then nothing
+ * but a page number, date or time. A sentence that mentions such a file is text.
  */
-const LAYOUT_FILE_SLUG = /(?:^|[\s/])[\w-]+\.(?:indd|indt|qxd|qxp)\b/i;
+const LAYOUT_FILE_SLUG = /^\s*(?:[\w.-]+\/)*[\w.-]+\.(?:indd|indt|qxd|qxp)\b[\s\d:./,-]*(?:[AP]M)?\s*$/i;
 
 /** A detector header/footer zone's verdict: kept an Artifact, made a paragraph, or split; `lines` holds its text lines. */
 export interface HeaderFooterVerdict {

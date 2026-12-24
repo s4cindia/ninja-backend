@@ -165,6 +165,25 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     expect(tagOf(doc, 2, 'Sample.indd   4')).toBe('Artifact');
   });
 
+  it('reads a footer sentence that mentions a layout file: only a line that is the slug is a stamp', async () => {
+    const { doc, zones } = await book([[body, { zoneType: null, lines: [{ text: 'See the Sample.indd file for the layout.', x: 60, y: 30 }] }]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 1, 'See the Sample.indd file for the layout.')).toBe('P');
+  });
+
+  it('keeps a layout slug with a page number, date and time an Artifact', async () => {
+    const { doc, zones } = await book([[body, { zoneType: null, lines: [{ text: 'Sample_ch01.indd   4   12/24/26   3:15 PM', x: 20, y: 9, size: 6 }] }]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 1, 'Sample_ch01.indd   4   12/24/26   3:15 PM')).toBe('Artifact');
+  });
+
+  it('keeps body text just above the footer band read when the band line below it is unreadable (CID)', async () => {
+    // The CID show's box would reach above the band edge (y 60) to its ascent; the body show at y 64 is above the edge.
+    const doc = await rawPage('BT /F1 10 Tf 50 300 Td (Body text) Tj ET BT /FC 10 Tf 60 58 Td <00410042> Tj ET BT /F1 10 Tf 60 64 Td (Near edge) Tj ET');
+    buildStructTreeFromZones(doc, [{ pageNumber: 1, zoneType: 'paragraph', bbox: { x: 49, y: 289, w: 120, h: 14 } }]);
+    expect(tagOf(doc, 1, 'Near edge')).toBe('P');
+  });
+
   it('keeps band text in a two-byte (CID) font an Artifact', async () => {
     const doc = await rawPage('BT /F1 10 Tf 50 300 Td (Body text) Tj ET BT /FC 10 Tf 60 30 Td <00410042> Tj ET');
     const result = buildStructTreeFromZones(doc, [{ pageNumber: 1, zoneType: 'paragraph', bbox: { x: 49, y: 289, w: 120, h: 14 } }]);
@@ -227,6 +246,17 @@ describe('band zones made over unzoned text take only text no other zone would',
 
   it('takes text inside its box that no other zone holds', () => {
     expect(winner([band(0, 'P', { unzonedOnly: true })])).toBe(0);
+  });
+
+  it('a split-out page number keeps its text from a zone that is only the nearest, and yields it to one that contains it', () => {
+    // The show is inside the split-out box; the paragraph is 5 pt below it (nearest only), then over it.
+    const split = band(0, 'Artifact', { splitPagination: true });
+    expect(winner([split, band(1, 'P', { yTop: 85, yBottom: 70 })])).toBe(0);
+    expect(winner([split, band(1, 'P')])).toBe(1);
+  });
+
+  it('a split-out page number is never the nearest zone where band zones exist', () => {
+    expect(winner([band(0, 'Artifact', { splitPagination: true, yTop: 95, yBottom: 80 }), band(1, 'P', { unzonedOnly: true, yTop: 60, yBottom: 40 })])).toBe(undefined);
   });
 
   it('is never the nearest zone: text just outside its box stays in no zone, as before', () => {
