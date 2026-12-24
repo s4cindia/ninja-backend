@@ -18,7 +18,7 @@
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';
 import { structureAnalyzerService } from '../structure-analyzer.service';
-import { evaluateHeadingPlanPlausibility, type HeadingPlan } from '../heading-plan';
+import { evaluateHeadingPlanPlausibility, headingKey, type HeadingPlan, type SourceHeadingEntry } from '../heading-plan';
 import { logger } from '../../../lib/logger';
 
 export interface HeadingPlanPlausibilityValidationResult {
@@ -52,21 +52,21 @@ class PdfHeadingPlanPlausibilityValidator {
     // judge plausibility against; with none, there is nothing trustworthy
     // to evaluate, not evidence of an implausible-but-absent structure.
     const { headings } = await structureAnalyzerService.getHeadingsOnly(parsedPdf);
-    const levelCounts = new Map<number, number>();
+    const taggedHeadings: SourceHeadingEntry[] = [];
     for (const h of headings) {
       if (!h.isFromTags) continue;
-      levelCounts.set(h.level, (levelCounts.get(h.level) ?? 0) + 1);
+      taggedHeadings.push({ page: h.pageNumber, key: headingKey(h.text), level: h.level });
     }
-    if (levelCounts.size === 0) return { issues: [], metadata: { fired: false } };
+    if (taggedHeadings.length === 0) return { issues: [], metadata: { fired: false } };
 
-    const result = evaluateHeadingPlanPlausibility(plan, levelCounts, plan.openers.length);
+    const result = evaluateHeadingPlanPlausibility(plan, taggedHeadings, plan.openers.length);
     if (!result.anyFired) return { issues: [], metadata: { fired: false } };
 
     const reasons: string[] = [];
     if (result.depthOverflow.fires) {
       reasons.push(
-        `heading levels reach H${result.depthOverflow.maxLevelUsed}, deeper than the document's own outline ` +
-          `supports (outline-justified ceiling: H${result.depthOverflow.maxAllowedLevel})`,
+        `a heading on page ${result.depthOverflow.contradictingPage} doesn't match the level the ` +
+          `document's own outline implies for that same bookmarked item`,
       );
     }
     if (result.headingVolume.fires) {
