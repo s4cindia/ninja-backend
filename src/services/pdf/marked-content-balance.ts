@@ -10,8 +10,9 @@
  * unbalanced (pdf-structure.validator.ts, MARKED-CONTENT-UNBALANCED).
  *
  * Operators are read with the shared content-stream tokenizer, so a `BDC`
- * inside a string literal, or bytes inside an inline image, are never
- * counted. Nor is a keyword inside a dictionary (`<< ... >>`): a dictionary
+ * inside a string literal is never counted, and an inline image's data is
+ * skipped before it is tokenized (see tokensSkippingInlineImageData). Nor
+ * is a keyword inside a dictionary (`<< ... >>`) counted: a dictionary
  * holds no operators, and a reader does not act on one there. That is the
  * shape a fix produced by inserting EMC inside a property list
  * (`<< ... /NinjaBackplate true EMC >> BDC`): the EMC closes nothing, so the
@@ -36,15 +37,54 @@ export function imbalanceOf(balance: MarkedContentBalance): number {
   return balance.unclosed + balance.strayCloses;
 }
 
-/** `tokens`, when given, must be tokenize(content): a caller that already has them saves a second pass. */
-export function markedContentBalance(content: string, tokens: ReturnType<typeof tokenize> = tokenize(content)): MarkedContentBalance {
+/** The bare keywords an inline-image dictionary may hold, which tokenize() may read as operators. */
+const DICT_KEYWORDS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
+
+/**
+ * The stream's tokens with every inline image's data left out. The data
+ * (between `ID` and `EI`) is binary: a `(` or `<` in it would make the
+ * tokenizer read the rest of the page as one string, so the stream is
+ * tokenized up to each `ID`, the data is skipped in the source, and
+ * tokenizing resumes at its `EI` -- as contrast-content-stream.ts does. EI is
+ * a white-space byte, `EI`, then white space or the end of the stream
+ * (PDF32000-1:2008 §8.9.7); data holding that exact sequence is ambiguous in
+ * every reader.
+ */
+function tokensSkippingInlineImageData(content: string): Array<ReturnType<typeof tokenize>[number]> {
+  const out: Array<ReturnType<typeof tokenize>[number]> = [];
+  let base = 0;
+  for (;;) {
+    const part = tokenize(content.slice(base));
+    let resumeAt: number | null = null;
+    let lastOp: string | null = null;
+    for (const tk of part) {
+      out.push({ ...tk, start: tk.start + base, end: tk.end + base });
+      if (tk.t !== 'op' || DICT_KEYWORDS.has(tk.v)) continue;
+      if (tk.v === 'ID' && lastOp === 'BI') {
+        // The data starts after the single white-space byte that ends ID.
+        const dataStart = base + tk.end + 1;
+        const ei = /\sEI(?=\s|$)/.exec(content.slice(dataStart));
+        if (!ei) return out; // unterminated: nothing after ID is content
+        const eiStart = dataStart + ei.index + 1;
+        out.push({ t: 'op', v: 'EI', start: eiStart, end: eiStart + 2 });
+        resumeAt = eiStart + 2;
+        break;
+      }
+      lastOp = tk.v;
+    }
+    if (resumeAt === null) return out;
+    base = resumeAt;
+  }
+}
+
+export function markedContentBalance(content: string): MarkedContentBalance {
+  const tokens = tokensSkippingInlineImageData(content);
   let opens = 0;
   let closes = 0;
   let depth = 0;
   let strayCloses = 0;
   let dictDepth = 0;
-  for (let k = 0; k < tokens.length; k++) {
-    const tk = tokens[k];
+  for (const tk of tokens) {
     if (tk.t === '<<') { dictDepth++; continue; }
     if (tk.t === '>>') { if (dictDepth > 0) dictDepth--; continue; }
     if (tk.t !== 'op' || dictDepth > 0) continue;
@@ -55,14 +95,6 @@ export function markedContentBalance(content: string, tokens: ReturnType<typeof 
       closes++;
       if (depth > 0) depth--;
       else strayCloses++;
-    } else if (tk.v === 'BI') {
-      // Inline image: BI <dict> ID <binary> EI. Skip to EI in the source
-      // (as Seam C's walker does), so image bytes are never read as operators.
-      const idm = /\bID\b/.exec(content.slice(tk.end));
-      const from = idm ? tk.end + idm.index + 2 : tk.end;
-      const eim = /\sEI\b/.exec(content.slice(from));
-      const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
-      while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
     }
   }
   return { opens, closes, unclosed: depth, strayCloses };

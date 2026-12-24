@@ -1390,7 +1390,8 @@ class PDFStructureValidator {
       // BMC/BDC never closed hides the rest of the page inside it, which
       // the Artifact-nesting check (findTaggedContentInsideArtifact) cannot
       // see, since nothing is nested inside the sequence, only left in it.
-      const balance = markedContentBalance(content, tokens);
+      // Its own pass: it skips inline-image data before tokenizing.
+      const balance = markedContentBalance(content);
       if (imbalanceOf(balance) > 0) {
         const parts: string[] = [];
         if (balance.unclosed > 0) parts.push(`${balance.unclosed} marked-content sequence(s) (BMC/BDC) never closed by EMC`);

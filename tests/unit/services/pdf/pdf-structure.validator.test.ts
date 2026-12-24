@@ -1157,6 +1157,12 @@ describe('PDFStructureValidator', () => {
         expect(issues[0].message).toContain('1 EMC operator(s) with no sequence open');
       });
 
+      it('does not flag a balanced page whose inline-image data holds ( and <', async () => {
+        const content =
+          '/Figure <</MCID 2>> BDC\nq 2 0 0 1 72 600 cm\nBI /W 2 /H 1 /BPC 8 /CS /G ID (< EI\nQ\nEMC\n' + PARAGRAPHS;
+        expect(await unbalancedIssues(content)).toHaveLength(0);
+      });
+
       it('guard: a balanced page is not flagged', async () => {
         expect(await unbalancedIssues('/Artifact BMC\nBT /F1 9 Tf 300 40 Td (7) Tj ET\nEMC\n' + PARAGRAPHS)).toHaveLength(0);
       });

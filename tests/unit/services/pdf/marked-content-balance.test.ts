@@ -111,3 +111,34 @@ describe('markedContentBalance: a keyword inside a dictionary', () => {
     expect(markedContentBalance(corrupted).unclosed).toBe(1);
   });
 });
+
+describe('markedContentBalance: inline-image data holding ( and <', () => {
+  // Two one-byte-per-pixel images whose data bytes are "(" and "<": read as
+  // tokens, either one would swallow the rest of the page as a string.
+  const IMAGE = 'q 2 0 0 1 72 600 cm\nBI /W 2 /H 1 /BPC 8 /CS /G ID (< EI\nQ\n';
+  const PAGE = `/Figure <</MCID 1>> BDC\n${IMAGE}EMC\n/P <</MCID 2>> BDC\nBT (Alpha) Tj ET\nEMC\n`;
+
+  it('a balanced page is balanced', () => {
+    expect(markedContentBalance(PAGE)).toEqual({ opens: 2, closes: 2, unclosed: 0, strayCloses: 0 });
+  });
+
+  it('the one-byte image from the review is balanced too', () => {
+    const content = '/Figure <</MCID 1>> BDC\nBI /W 1 /H 1 /BPC 8 /CS /G ID ( EI\nEMC\n';
+    expect(imbalanceOf(markedContentBalance(content))).toBe(0);
+  });
+
+  it('an inline-image dictionary with a boolean still finds its ID', () => {
+    const content = '/Figure <</MCID 1>> BDC\nBI /W 1 /H 1 /BPC 1 /IM true ID < EI\nEMC\n';
+    expect(imbalanceOf(markedContentBalance(content))).toBe(0);
+  });
+
+  it('a sequence left open after the image is still found', () => {
+    expect(markedContentBalance(`/Figure <</MCID 1>> BDC\n${IMAGE}`).unclosed).toBe(1);
+  });
+
+  it('a fix that wraps such an image in a Figure is not refused', async () => {
+    const doc = await pageWith(`${IMAGE}/P <</MCID 2>> BDC\nBT (Alpha) Tj ET\nEMC\n`);
+    expect(() => writePageContent(doc, 1, PAGE)).not.toThrow();
+    expect(decodePageContent(doc, 1)).toBe(PAGE);
+  });
+});
