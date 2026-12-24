@@ -150,9 +150,13 @@ export const UNCLASSIFIED_TYPE = 'unclassified';
 export async function recordFigureClassification(
   jobId: string,
   imageId: string,
-  classification: { type: string; complexity: string },
+  classification: { type: string; complexity: string; unrecognisedType?: true },
   options: { overwrite: boolean } = { overwrite: true }
 ): Promise<void> {
+  // An unrecognised answer is not a classification: storing its 'other' would
+  // overrule the audit's verdict (longDescriptionMissing), which decides for
+  // an unclassified figure.
+  if (classification.unrecognisedType) return;
   try {
     if (options.overwrite) {
       await prisma.figureImageClassification.upsert({

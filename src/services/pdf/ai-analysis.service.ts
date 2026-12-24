@@ -6986,7 +6986,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const classification = await this.classifyImageType(
       image.base64!, image.mimeType, issue.element ? { jobId, imageId: issue.element, overwrite: false } : undefined
     );
-    if (classification && !wantsLongDescription(classification, figureOwnText(doc, issue))) {
+    // An unrecognised answer is no reclassification: the audit's verdict
+    // called the figure a diagram or chart, so its long description is drafted.
+    if (classification && !classification.unrecognisedType && !wantsLongDescription(classification, figureOwnText(doc, issue))) {
       if (issue.element) await recordFigureClassification(jobId, issue.element, classification, { overwrite: true });
       return {
         suggestionType: 'alt-text-long-description',
