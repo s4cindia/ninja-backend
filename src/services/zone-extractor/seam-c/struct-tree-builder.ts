@@ -1246,6 +1246,7 @@ export function buildStructTreeFromZones(
         splitPagination: (z as { splitPagination?: boolean }).splitPagination === true,
         splitSource: (z as { splitSource?: boolean }).splitSource === true,
         unzonedOnly: isUnzonedOnly(z),
+        discovered: unzonedSet.has(z),
       };
     });
 

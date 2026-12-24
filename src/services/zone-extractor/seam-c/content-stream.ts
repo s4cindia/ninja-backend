@@ -35,6 +35,9 @@ export interface ZoneBand {
   splitSource?: boolean;
   /** A zone made over page-band text that no detected zone took (struct-tree-builder bandZonesForUnzonedText): it takes only text every other band leaves, so no detected zone's text, a figure box's included, moves to it. */
   unzonedOnly?: boolean;
+  /** A paragraph zone made after the header/footer verdicts, over body text in no zone: it takes a split-out
+   *  page number's text only by containing it (the verdicts never saw it). */
+  discovered?: boolean;
 }
 
 export interface McidAssignment {
@@ -376,12 +379,13 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   // the other text bands and before figures.
   // A pagination line split out of a mixed header/footer zone takes the text
   // the zone it was split from would win (or that no zone would), and never
-  // text another zone wins by containing it (a zone that is only the nearest does not take a page number).
+  // text another zone wins. A paragraph made after the verdicts over text in no zone wins it only by containing
+  // it: as only the nearest zone, it would read a page number the verdicts kept an Artifact.
   const split = bands.find((b) => b.splitPagination && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom);
   if (split) {
     const other = regionFor(bands.filter((b) => !b.splitPagination), x, y);
     const contains = other !== null && x >= other.xLeft && x <= other.xRight && y <= other.yTop && y >= other.yBottom;
-    return other === null || other.splitSource || !contains ? split : other;
+    return other === null || other.splitSource || (other.discovered && !contains) ? split : other;
   }
   // A zone over band text no detected zone took wins only text that every
   // other band leaves (inside its box; it is never the nearest zone).

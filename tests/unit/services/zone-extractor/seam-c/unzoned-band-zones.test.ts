@@ -161,6 +161,21 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     expect(tagOf(doc, 1, '7')).toBe('Artifact');
   });
 
+  it('keeps text a detected paragraph wins as its nearest zone read, though a split-out page number\'s box holds it', async () => {
+    // The detected paragraph's box ends at y 50: 'Extra' (y 39) is within 12 pt of it, inside the number's box
+    // (y 34..40); the number (y 37) is not, so it stays in no zone.
+    const { doc, zones } = await book([[
+      { zoneType: 'paragraph', lines: [{ text: 'Body near footer', x: 200, y: 54 }] },
+      { zoneType: null, lines: [{ text: 'Extra', x: 200, y: 39 }] },
+      { zoneType: null, lines: [{ text: '7', x: 200, y: 37 }, { text: 'Photo: Credit Line F', x: 200, y: 25 }] },
+    ]]);
+    const result = buildStructTreeFromZones(doc, zones);
+    expect(result.headerFooterZones?.mixed).toBe(1);
+    expect(tagOf(doc, 1, 'Extra')).toBe('P');
+    expect(tagOf(doc, 1, '7')).toBe('Artifact');
+    expect(tagOf(doc, 1, 'Photo: Credit Line F')).toBe('P');
+  });
+
   it('reads a header note, the body and a footer credit in that order', async () => {
     const { doc, zones } = await book([[
       { zoneType: null, lines: [{ text: 'Note: Header Line', x: 60, y: 560 }] }, body,
@@ -262,11 +277,15 @@ describe('band zones made over unzoned text take only text no other zone would',
     expect(winner([band(0, 'P', { unzonedOnly: true })])).toBe(0);
   });
 
-  it('a split-out page number keeps its text from a zone that is only the nearest, and yields it to one that contains it', () => {
+  it('a split-out page number keeps its text from a discovered paragraph that is only the nearest, and yields it to one that contains it', () => {
     // The show is inside the split-out box; the paragraph is 5 pt below it (nearest only), then over it.
     const split = band(0, 'Artifact', { splitPagination: true });
-    expect(winner([split, band(1, 'P', { yTop: 85, yBottom: 70 })])).toBe(0);
-    expect(winner([split, band(1, 'P')])).toBe(1);
+    expect(winner([split, band(1, 'P', { discovered: true, yTop: 95, yBottom: 80 })])).toBe(0);
+    expect(winner([split, band(1, 'P', { discovered: true })])).toBe(1);
+  });
+
+  it('a split-out page number yields its text to a detected zone that wins it as the nearest, as before', () => {
+    expect(winner([band(0, 'Artifact', { splitPagination: true }), band(1, 'P', { yTop: 95, yBottom: 80 })])).toBe(1);
   });
 
   it('a split-out page number is never the nearest zone where band zones exist', () => {
