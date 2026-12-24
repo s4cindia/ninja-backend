@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFName } from 'pdf-lib';
 import {
   markedContentBalance,
   imbalanceOf,
@@ -140,5 +140,36 @@ describe('markedContentBalance: inline-image data holding ( and <', () => {
     const doc = await pageWith(`${IMAGE}/P <</MCID 2>> BDC\nBT (Alpha) Tj ET\nEMC\n`);
     expect(() => writePageContent(doc, 1, PAGE)).not.toThrow();
     expect(decodePageContent(doc, 1)).toBe(PAGE);
+  });
+});
+
+describe('writePageContent guard: two documents in one process', () => {
+  // pdf-lib interns PDFRef objects by number, so two documents' streams can
+  // share a ref object. Each document's baseline must be its own.
+  const UNCLOSED = BALANCED.replace('(7) Tj ET\nEMC\n', '(7) Tj ET\n');
+
+  async function twoDocsSharingTheFirstStreamRef(): Promise<{ a: PDFDocument; b: PDFDocument }> {
+    const a = await PDFDocument.create();
+    a.addPage([612, 792]);
+    const b = await PDFDocument.create();
+    b.addPage([612, 792]);
+    return { a, b };
+  }
+
+  it('another document\'s unbalanced stream at the same ref does not let an unbalancing write through', async () => {
+    const { a, b } = await twoDocsSharingTheFirstStreamRef();
+    writePageContent(a, 1, BALANCED);
+    writePageContent(b, 1, UNCLOSED); // b's page was empty: any write goes
+    expect(a.getPage(0).node.get(PDFName.of('Contents'))).toBe(b.getPage(0).node.get(PDFName.of('Contents')));
+    expect(() => writePageContent(a, 1, UNCLOSED)).toThrow(MarkedContentImbalanceError);
+    expect(decodePageContent(a, 1)).toBe(BALANCED);
+  });
+
+  it('another document\'s balanced stream at the same ref does not refuse a no-worse write', async () => {
+    const { a, b } = await twoDocsSharingTheFirstStreamRef();
+    writePageContent(b, 1, UNCLOSED); // b: unbalanced by one
+    writePageContent(a, 1, BALANCED); // a: balanced, same ref
+    expect(a.getPage(0).node.get(PDFName.of('Contents'))).toBe(b.getPage(0).node.get(PDFName.of('Contents')));
+    expect(() => writePageContent(b, 1, UNCLOSED.replace('Alpha', 'Gamma'))).not.toThrow();
   });
 });

@@ -103,8 +103,15 @@ export function pageContentDecodeIncomplete(doc: PDFDocument, pageNumber: number
   return result === null || !result.complete;
 }
 
-/** The marked-content imbalance of each stream writePageContent wrote, so the next write to that page needn't decode it again. */
-const writtenImbalance = new WeakMap<PDFRef, number>();
+/**
+ * The marked-content imbalance of each stream writePageContent wrote, so the
+ * next write to that page needn't decode it again. Keyed by the stream
+ * object, which belongs to one document, not by its PDFRef: pdf-lib interns
+ * refs by object and generation number across every document in the
+ * process, so a ref key would let another job's stream stand in for this
+ * page's.
+ */
+const writtenImbalance = new WeakMap<object, number>();
 
 /**
  * Replace a page's /Contents with a single new stream built from `content`
@@ -123,7 +130,8 @@ export function writePageContent(doc: PDFDocument, pageNumber: number, content: 
   const afterImbalance = imbalanceOf(after);
   if (afterImbalance > 0) {
     const current = page.node.get(PDFName.of('Contents'));
-    const known = current instanceof PDFRef ? writtenImbalance.get(current) : undefined;
+    const currentStream = current instanceof PDFRef ? doc.context.lookup(current) : undefined;
+    const known = currentStream ? writtenImbalance.get(currentStream) : undefined;
     let beforeBalance: MarkedContentBalance | null = null;
     let beforeImbalance = known;
     if (beforeImbalance === undefined) {
@@ -145,7 +153,7 @@ export function writePageContent(doc: PDFDocument, pageNumber: number, content: 
   }
   const newStream = doc.context.flateStream(Buffer.from(content, 'latin1'));
   const newRef = doc.context.register(newStream);
-  writtenImbalance.set(newRef, afterImbalance);
+  writtenImbalance.set(newStream, afterImbalance);
   page.node.set(PDFName.of('Contents'), newRef);
 }
 
