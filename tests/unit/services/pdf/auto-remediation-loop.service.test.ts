@@ -39,7 +39,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
   default: {
     comparisonTrial: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: mockComparisonTrialUpdateMany },
     pdfAutoRemediationRun: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: mockPdfAutoRemediationRunUpdateMany },
-    job: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn() },
+    job: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
     aiAnalysis: { updateMany: vi.fn(), count: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn() },
     $queryRaw: mockQueryRaw,
     $transaction: (fn: (tx: unknown) => Promise<unknown>) =>
@@ -1840,11 +1840,11 @@ describe('autoRemediationLoopService.reconcileIfOrphaned', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     // Default for every test in this block: a successful reconcile now
-    // also explicitly clears the lock (prisma.job.update) and reads the
+    // also explicitly clears the lock (prisma.job.updateMany) and reads the
     // job's own output for the orphan-reconcile reason (prisma.job.findUnique)
     // -- individual tests override either when they care about the
     // specific call/value.
-    vi.mocked(prisma.job.update).mockResolvedValue({} as any);
+    vi.mocked(prisma.job.updateMany).mockResolvedValue({ count: 1 } as any);
     vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
   });
 
@@ -1958,20 +1958,23 @@ describe('autoRemediationLoopService.reconcileIfOrphaned', () => {
   // Real gap, found live investigating T2's own crash (2026-11-28): the
   // orphan_reconciled event carried no diagnostic detail at all, so
   // pinning down WHY a run was orphaned needed direct AWS CloudWatch
-  // access every time. Also explicitly clears the lock on reconcile
-  // (clarity, not a correctness fix -- a concurrent acquireLock would
-  // already succeed via the same already-past staleness check either way).
+  // access every time. Also explicitly clears the lock on reconcile --
+  // conditioned on remediationCycleLockedAt still matching the value read
+  // inside the FOR UPDATE transaction (not unconditional: see the race test
+  // below for why an unconditional clear here was a real bug, not just a
+  // clarity nicety).
   describe('orphan-reconcile reason + explicit lock clear', () => {
-    it('explicitly clears the lock (remediationCycleLockedAt/By -> null) once it actually reconciles', async () => {
+    it('explicitly clears the lock (remediationCycleLockedAt/By -> null), conditioned on the lock still matching what was read, once it actually reconciles', async () => {
       vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoStatus: 'running' }) as any);
       vi.mocked(remediationCycleLockService.getLockStatus).mockResolvedValue({ inProgress: false } as any);
-      mockQueryRaw.mockResolvedValue([{ remediationCycleLockedAt: new Date(Date.now() - 30 * 60 * 1000) }]);
+      const staleLockedAt = new Date(Date.now() - 30 * 60 * 1000);
+      mockQueryRaw.mockResolvedValue([{ remediationCycleLockedAt: staleLockedAt }]);
       mockComparisonTrialUpdateMany.mockResolvedValue({ count: 1 } as any);
 
       await autoRemediationLoopService.reconcileIfOrphaned('trial-1');
 
-      expect(prisma.job.update).toHaveBeenCalledWith({
-        where: { id: 'job-1' },
+      expect(prisma.job.updateMany).toHaveBeenCalledWith({
+        where: { id: 'job-1', remediationCycleLockedAt: staleLockedAt },
         data: { remediationCycleLockedAt: null, remediationCycleLockedBy: null },
       });
     });
@@ -1983,7 +1986,51 @@ describe('autoRemediationLoopService.reconcileIfOrphaned', () => {
 
       await autoRemediationLoopService.reconcileIfOrphaned('trial-1');
 
-      expect(prisma.job.update).not.toHaveBeenCalled();
+      expect(prisma.job.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('sends null in the where clause (IS NULL, not a no-op match) when the lock was never set at all', async () => {
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoStatus: 'running' }) as any);
+      vi.mocked(remediationCycleLockService.getLockStatus).mockResolvedValue({ inProgress: false } as any);
+      mockQueryRaw.mockResolvedValue([{ remediationCycleLockedAt: null }]);
+      mockComparisonTrialUpdateMany.mockResolvedValue({ count: 1 } as any);
+
+      await autoRemediationLoopService.reconcileIfOrphaned('trial-1');
+
+      expect(prisma.job.updateMany).toHaveBeenCalledWith({
+        where: { id: 'job-1', remediationCycleLockedAt: null },
+        data: { remediationCycleLockedAt: null, remediationCycleLockedBy: null },
+      });
+    });
+
+    // Real race this guards against (CodeRabbit/Codex finding on the
+    // unconditional version): the orphan-reconcile transaction commits
+    // (trial marked 'stopped'/'error'), then -- before this explicit clear
+    // runs -- a concurrent acquireLock lands for a brand-new cycle, stamping
+    // a fresh non-stale lockedAt/lockedBy. An unconditional clear would wipe
+    // that new cycle's lock out from under it, letting a third caller
+    // acquire the same job concurrently. The conditioned updateMany instead
+    // matches 0 rows (the lockedAt it's guarding on no longer matches) and
+    // is a silent, non-fatal no-op -- the new cycle's lock survives untouched.
+    it('is a harmless no-op when the lock was reclaimed by a fresh cycle between the transaction and this explicit clear', async () => {
+      vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoStatus: 'running' }) as any);
+      vi.mocked(remediationCycleLockService.getLockStatus).mockResolvedValue({ inProgress: false } as any);
+      mockQueryRaw.mockResolvedValue([{ remediationCycleLockedAt: new Date(Date.now() - 30 * 60 * 1000) }]);
+      mockComparisonTrialUpdateMany.mockResolvedValue({ count: 1 } as any);
+      // 0 rows matched: by the time this runs, a concurrent acquireLock
+      // already reclaimed the job with a fresh lockedAt/counter.
+      vi.mocked(prisma.job.updateMany).mockResolvedValue({ count: 0 } as any);
+
+      const reconciled = await autoRemediationLoopService.reconcileIfOrphaned('trial-1');
+
+      expect(reconciled).toBe(true);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('Failed to explicitly clear the lock'));
+      // The trial itself is still marked stopped/error and the interruption
+      // still gets logged -- both happened inside the transaction, independent
+      // of whether this explicit clear found anything left to touch.
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'orphan_reconciled' })
+      );
     });
 
     it('builds a reason naming the lock staleness and the last memory heartbeat (stage/age/RSS/event-loop lag), persisted as the event\'s errorMessage', async () => {
@@ -2177,7 +2224,7 @@ describe('autoRemediationLoopService.reconcileIfOrphanedJobRun', () => {
     vi.resetAllMocks();
     // See reconcileIfOrphaned's own beforeEach above for why these two
     // defaults are needed now.
-    vi.mocked(prisma.job.update).mockResolvedValue({} as any);
+    vi.mocked(prisma.job.updateMany).mockResolvedValue({ count: 1 } as any);
     vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
   });
 
@@ -2253,6 +2300,43 @@ describe('autoRemediationLoopService.reconcileIfOrphanedJobRun', () => {
     expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
       expect.objectContaining({ jobId: 'job-1', cycleNumber: 3, action: 'orphan_reconciled', source: 'watchdog', status: 'failed' })
     );
+  });
+
+  // Same conditioned-clear guard as reconcileIfOrphaned's own block above --
+  // see that block's comments for the full race this closes.
+  describe('explicit lock clear', () => {
+    it('clears the lock conditioned on remediationCycleLockedAt still matching what was read inside the transaction', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun({ autoStatus: 'running' }) as any);
+      vi.mocked(remediationCycleLockService.getLockStatus).mockResolvedValue({ inProgress: false } as any);
+      const staleLockedAt = new Date(Date.now() - 30 * 60 * 1000);
+      mockQueryRaw.mockResolvedValue([{ remediationCycleLockedAt: staleLockedAt }]);
+      mockPdfAutoRemediationRunUpdateMany.mockResolvedValue({ count: 1 } as any);
+
+      await autoRemediationLoopService.reconcileIfOrphanedJobRun('run-1');
+
+      expect(prisma.job.updateMany).toHaveBeenCalledWith({
+        where: { id: 'job-1', remediationCycleLockedAt: staleLockedAt },
+        data: { remediationCycleLockedAt: null, remediationCycleLockedBy: null },
+      });
+    });
+
+    it('is a harmless no-op when the lock was reclaimed by a fresh cycle between the transaction and this explicit clear', async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun({ autoStatus: 'running' }) as any);
+      vi.mocked(remediationCycleLockService.getLockStatus).mockResolvedValue({ inProgress: false } as any);
+      mockQueryRaw.mockResolvedValue([{ remediationCycleLockedAt: new Date(Date.now() - 30 * 60 * 1000) }]);
+      mockPdfAutoRemediationRunUpdateMany.mockResolvedValue({ count: 1 } as any);
+      // 0 rows matched: a concurrent acquireLock already reclaimed the job
+      // with a fresh lockedAt/counter before this explicit clear ran.
+      vi.mocked(prisma.job.updateMany).mockResolvedValue({ count: 0 } as any);
+
+      const reconciled = await autoRemediationLoopService.reconcileIfOrphanedJobRun('run-1');
+
+      expect(reconciled).toBe(true);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('Failed to explicitly clear the lock'));
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'orphan_reconciled' })
+      );
+    });
   });
 });
 
