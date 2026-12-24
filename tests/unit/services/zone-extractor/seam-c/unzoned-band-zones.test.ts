@@ -175,6 +175,9 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     const { doc, zones } = await book([[body, { zoneType: null, lines: [{ text: 'Sample_ch01.indd   4   12/24/26   3:15 PM', x: 20, y: 9, size: 6 }] }]]);
     buildStructTreeFromZones(doc, zones);
     expect(tagOf(doc, 1, 'Sample_ch01.indd   4   12/24/26   3:15 PM')).toBe('Artifact');
+    const withPath = await book([[body, { zoneType: null, lines: [{ text: 'Job/Sample_ch02.indd   5', x: 20, y: 9, size: 6 }] }]]);
+    buildStructTreeFromZones(withPath.doc, withPath.zones);
+    expect(tagOf(withPath.doc, 1, 'Job/Sample_ch02.indd   5')).toBe('Artifact');
   });
 
   it('keeps body text just above the footer band read when the band line below it is unreadable (CID)', async () => {
@@ -257,6 +260,15 @@ describe('band zones made over unzoned text take only text no other zone would',
 
   it('a split-out page number is never the nearest zone where band zones exist', () => {
     expect(winner([band(0, 'Artifact', { splitPagination: true, yTop: 95, yBottom: 80 }), band(1, 'P', { unzonedOnly: true, yTop: 60, yBottom: 40 })])).toBe(undefined);
+  });
+
+  it('a split-out page number nearer than a detected zone leaves the text to that zone, as before', () => {
+    // The show is 6 pt above the split-out box and 8 pt above a figure box: it stays the figure's.
+    expect(winner([
+      band(0, 'Artifact', { splitPagination: true, yTop: 94, yBottom: 86 }),
+      band(1, 'Figure', { yTop: 92, yBottom: 70 }),
+      band(2, 'P', { unzonedOnly: true, yTop: 60, yBottom: 40 }),
+    ])).toBe(1);
   });
 
   it('is never the nearest zone: text just outside its box stays in no zone, as before', () => {

@@ -388,9 +388,13 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
   if (bands.some((b) => b.unzonedOnly)) {
     const other = regionFor(bands.filter((b) => !b.unzonedOnly), x, y);
     // A split-out pagination line wins here only as the nearest zone (text inside it went to it above), and
-    // is never that: a credit set just above a page number, or body text just above the band, is not hidden with it.
+    // is never that: a credit set just above a page number, or body text just above the band, is not hidden with
+    // it. The text is then its band zone's, or else goes where it would with no split-out line (a figure label
+    // stays the figure's).
     if (other && !other.splitPagination) return other;
-    return bands.find((b) => b.unzonedOnly && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom) ?? null;
+    const box = bands.find((b) => b.unzonedOnly && x >= b.xLeft && x <= b.xRight && y <= b.yTop && y >= b.yBottom);
+    if (box || !other) return box ?? null;
+    return regionFor(bands.filter((b) => !b.unzonedOnly && !b.splitPagination), x, y);
   }
   let containing: ZoneBand | null = null;
   let yielding: ZoneBand | null = null;
