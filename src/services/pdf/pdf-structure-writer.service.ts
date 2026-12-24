@@ -44,6 +44,7 @@ import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
   mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan,
 } from './pdf-content-stream-io';
+import { MarkedContentImbalanceError } from './marked-content-balance';
 import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
@@ -5186,7 +5187,25 @@ export class PdfStructureWriterService {
           anyRetagged = true;
         }
       }
-      if (anyRetagged) writePageContent(doc, pageNumber, content);
+      if (anyRetagged) {
+        // A batch run outside the per-suggestion try: a refused write
+        // (marked-content-balance.ts) fails this Figure alone, before its
+        // structure is touched, and the batch goes on.
+        try {
+          writePageContent(doc, pageNumber, content);
+        } catch (err) {
+          if (!(err instanceof MarkedContentImbalanceError)) throw err;
+          results.push({
+            issueId: `drop-empty-figure-${figureRef.objectNumber}`,
+            elementId: `figure_p${pageNumber}_mc${mcids[0]}`,
+            success: false,
+            before: `Figure with no image/vector/text content across ${mcids.length} MCID(s) on page ${pageNumber}`,
+            after: 'unchanged',
+            error: err.message,
+          });
+          continue;
+        }
+      }
 
       this.removeFromKids(doc, parentRef, figureRef);
       figureDict.delete(PDFName.of('K'));

@@ -1118,6 +1118,85 @@ describe('PDFStructureValidator', () => {
       expect(issue?.pageNumber).toBe(1);
     });
 
+    describe('marked content that does not balance (MARKED-CONTENT-UNBALANCED)', () => {
+      const PARAGRAPHS =
+        '/P <</MCID 0>> BDC\nBT /F1 10 Tf 72 700 Td (Alpha) Tj ET\nEMC\n' +
+        '/P <</MCID 1>> BDC\nBT /F1 10 Tf 72 680 Td (Beta) Tj ET\nEMC\n';
+
+      async function unbalancedIssues(content: string): Promise<AuditIssue[]> {
+        const { mockParsedPdf } = await docWithPageContent(content, true);
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructureFor(true));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        return result.issues.filter((i) => i.code === 'MARKED-CONTENT-UNBALANCED');
+      }
+
+      it('flags a page-number Artifact that never closes, which the nesting check misses', async () => {
+        // The stream the split fix produced before the tokenizer read `true`
+        // as an operand: EMC inserted inside the backplate's property list,
+        // which closes nothing, so the page-number Artifact stays open over
+        // the paragraphs.
+        const content =
+          '/Artifact <</Type /Pagination>> BDC\n' +
+          '/Artifact <</Type /Background /BBox [300 40 312 50] /NinjaBackplate true EMC >> BDC\n' +
+          '0 0 0 rg\n300 40 12 10 re\nf\n1 1 1 rg\nEMC /Artifact BMC \n' +
+          'BT /F1 9 Tf 302 42 Td (7) Tj ET\nEMC\n' + PARAGRAPHS;
+        const issues = await unbalancedIssues(content);
+        expect(issues).toHaveLength(1);
+        expect(issues[0].severity).toBe('critical');
+        expect(issues[0].pageNumber).toBe(1);
+        expect(issues[0].message).toContain('1 marked-content sequence(s) (BMC/BDC) never closed by EMC');
+        const { findTaggedContentInsideArtifact } = await import('../../../../src/services/pdf/pdf-artifact-tagger');
+        expect(findTaggedContentInsideArtifact(content)).toEqual([]);
+      });
+
+      it('flags an EMC with nothing open', async () => {
+        const issues = await unbalancedIssues(`${PARAGRAPHS}EMC\n`);
+        expect(issues).toHaveLength(1);
+        expect(issues[0].message).toContain('1 EMC operator(s) with no sequence open');
+      });
+
+      it('does not flag a balanced page whose inline-image data holds ( and <', async () => {
+        const content =
+          '/Figure <</MCID 2>> BDC\nq 2 0 0 1 72 600 cm\nBI /W 2 /H 1 /BPC 8 /CS /G ID (< EI\nQ\nEMC\n' + PARAGRAPHS;
+        expect(await unbalancedIssues(content)).toHaveLength(0);
+      });
+
+      it('does not flag a page whose closing EMC sits in a /Contents segment that cannot be decoded', async () => {
+        const doc = await PDFDocument.create();
+        const page = doc.addPage([612, 792]);
+        const readable = doc.context.register(doc.context.flateStream(Buffer.from('/Artifact BMC\nBT /F1 9 Tf 300 40 Td (7) Tj ET\n', 'latin1')));
+        // An unsupported filter: decodePageContent skips this segment.
+        const unreadable = doc.context.register(doc.context.stream(Buffer.from('EMC\n', 'latin1'), { Filter: 'JBIG2Decode' }));
+        page.node.set(PDFName.of('Contents'), doc.context.obj([readable, unreadable]));
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc: doc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructureFor(true));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        expect(result.issues.filter((i) => i.code === 'MARKED-CONTENT-UNBALANCED')).toHaveLength(0);
+      });
+
+      it('guard: the same page with both segments readable is flagged when the EMC is missing', async () => {
+        const doc = await PDFDocument.create();
+        const page = doc.addPage([612, 792]);
+        const first = doc.context.register(doc.context.flateStream(Buffer.from('/Artifact BMC\nBT /F1 9 Tf 300 40 Td (7) Tj ET\n', 'latin1')));
+        const second = doc.context.register(doc.context.flateStream(Buffer.from('BT (x) Tj ET\n', 'latin1')));
+        page.node.set(PDFName.of('Contents'), doc.context.obj([first, second]));
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc: doc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructureFor(true));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        expect(result.issues.filter((i) => i.code === 'MARKED-CONTENT-UNBALANCED')).toHaveLength(1);
+      });
+
+      it('guard: a balanced page is not flagged', async () => {
+        expect(await unbalancedIssues('/Artifact BMC\nBT /F1 9 Tf 300 40 Td (7) Tj ET\nEMC\n' + PARAGRAPHS)).toHaveLength(0);
+      });
+    });
+
     it('flags a cm operator with too few operands', async () => {
       const { mockParsedPdf } = await docWithPageContent('1 0 0 1 cm\n', true);
       vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
