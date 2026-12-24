@@ -16,6 +16,7 @@ import { pdfParserService, ParsedPDF } from '../pdf-parser.service';
 import { isFilenameLikeTitle } from '../pdf-modifier.service';
 import { decodePageContent } from '../pdf-content-stream-io';
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
+import { markedContentBalance, imbalanceOf, MARKED_CONTENT_UNBALANCED_CODE } from '../marked-content-balance';
 import { paginationShowStarts } from '../artifact-pagination';
 import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
@@ -1384,6 +1385,29 @@ class PDFStructureValidator {
       // comment below for why a whitespace split false-positives on any
       // ordinary word ending in 'g'/'k'/'cm', or "re", shown via Tj/TJ.
       const tokens = tokenizeContentStream(content);
+
+      // Marked content that does not balance (marked-content-balance.ts): a
+      // BMC/BDC never closed hides the rest of the page inside it, which
+      // the Artifact-nesting check (findTaggedContentInsideArtifact) cannot
+      // see, since nothing is nested inside the sequence, only left in it.
+      const balance = markedContentBalance(content, tokens);
+      if (imbalanceOf(balance) > 0) {
+        const parts: string[] = [];
+        if (balance.unclosed > 0) parts.push(`${balance.unclosed} marked-content sequence(s) (BMC/BDC) never closed by EMC`);
+        if (balance.strayCloses > 0) parts.push(`${balance.strayCloses} EMC operator(s) with no sequence open`);
+        issues.push(this.createIssue({
+          source: 'pdf-structure',
+          severity: 'critical',
+          code: MARKED_CONTENT_UNBALANCED_CODE,
+          message: `Page ${pageNumber}: ${parts.join('; ')} (${balance.opens} opened, ${balance.closes} closed)`,
+          wcagCriteria: ['1.3.1'],
+          location: `Page ${pageNumber}`,
+          suggestion: 'The page\'s marked content does not balance: an unclosed sequence (an Artifact, most often) takes in everything after it on the page, hiding it from assistive technology. Needs manual review and a targeted repair of the content stream.',
+          category: 'structure',
+          pageNumber,
+        }));
+      }
+
       for (let i = 0; i < tokens.length; i++) {
         if (tokens[i].t !== 'op') continue;
         const expected = CONTENT_STREAM_OPERATOR_OPERAND_COUNTS[tokens[i].v];

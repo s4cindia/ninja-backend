@@ -50,7 +50,8 @@ import {
   CLUSTER_SIZE_DECLINE_THRESHOLD,
 } from './heading-style-classifier';
 import { fontToUnicodeService } from './font-tounicode.service';
-import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText } from './pdf-content-stream-io';
+import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText, snapshotPageContents, restorePageContents } from './pdf-content-stream-io';
+import { refusalMark, refusalsSince } from './marked-content-balance';
 import { REDUNDANT_ALT_TEXT_PREFIXES, ALT_TEXT_LENGTH_PROBLEMS } from './validators/pdf-alttext.validator';
 import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
 import { SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, draftLengthProblems } from './alt-text-length-rules';
@@ -1475,6 +1476,7 @@ export const AI_DISPATCH_UNCOVERED_CODES = new Set([
   'MATTERHORN-01-007',
   'STRUCTURE-DANGLING-REFERENCE',
   'CONTENT-STREAM-MALFORMED-OPERATOR',
+  'MARKED-CONTENT-UNBALANCED',
   'PDF-UNTAGGED',
   // pdf-supplemental.validator.ts -- none of its codes have any dispatch branch
   'MATTERHORN-19-003',
@@ -10182,6 +10184,22 @@ markdown code fences. Your response must start with "{" and contain nothing else
         return;
       }
 
+      // Marked-content guard (marked-content-balance.ts): writePageContent
+      // refuses any write that leaves a page less balanced than it was. The
+      // fix may already have written that page earlier in this same call, so
+      // the page's content as it stood before the fix is kept here and put
+      // back if a write was refused. color-contrast-fix runs concurrently
+      // across pages, so for it only its own page is considered.
+      const contentsBeforeFix = snapshotPageContents(doc);
+      const refusalMarkBeforeFix = refusalMark(doc);
+      const refusalPage = suggestionType === 'color-contrast-fix' ? originalIssue.pageNumber ?? -1 : undefined;
+      const rollBackRefusedWrites = (): string | null => {
+        const refusals = refusalsSince(doc, refusalMarkBeforeFix, refusalPage);
+        if (refusals.length === 0) return null;
+        restorePageContents(doc, contentsBeforeFix, refusals.map((r) => r.pageNumber));
+        return refusals.map((r) => r.reason).join('; ');
+      };
+
       try {
         let modification;
         // QC D-24: a table rebuild's typed decline kind and, on success, the
@@ -10728,6 +10746,12 @@ markdown code fences. Your response must start with "{" and contain nothing else
           return;
         }
 
+        // A fix that caught the refused write and carried on is not applied either.
+        const refusedReason = rollBackRefusedWrites();
+        if (refusedReason) {
+          modification = { ...modification, success: false, error: refusedReason };
+        }
+
         if (modification.success) {
           applied++;
           appliedIssues.push({ issueId, suggestionType });
@@ -10824,7 +10848,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
       } catch (err) {
         failed++;
         recordSuggestionOutcome(suggestionType, false);
-        const reason = err instanceof Error ? err.message : String(err);
+        const refusedReason = rollBackRefusedWrites();
+        const reason = refusedReason ?? (err instanceof Error ? err.message : String(err));
         errors.push({ issueId: analysis.issueId, suggestionType, reason });
         // Pass `err` itself (not just its message) -- logger.warn's own
         // existing stack-printing only fires when the second arg is an

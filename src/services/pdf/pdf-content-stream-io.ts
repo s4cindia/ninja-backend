@@ -7,7 +7,15 @@
 // (left as-is there, not touched by this extraction, to minimize surface
 // changed on a live production path).
 
-import { PDFDocument, PDFName, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream, type PDFDict } from 'pdf-lib';
+import { logger } from '../../lib/logger';
+import {
+  markedContentBalance,
+  imbalanceOf,
+  recordImbalanceRefusal,
+  MarkedContentImbalanceError,
+  type MarkedContentBalance,
+} from './marked-content-balance';
 
 interface PageContentDecodeResult {
   content: string;
@@ -95,15 +103,80 @@ export function pageContentDecodeIncomplete(doc: PDFDocument, pageNumber: number
   return result === null || !result.complete;
 }
 
+/** The marked-content imbalance of each stream writePageContent wrote, so the next write to that page needn't decode it again. */
+const writtenImbalance = new WeakMap<PDFRef, number>();
+
 /**
  * Replace a page's /Contents with a single new stream built from `content`
  * (latin1 — the inverse of decodePageContent), re-compressed with FlateDecode.
+ *
+ * Refuses a write that leaves the page's marked content (BMC/BDC … EMC) less
+ * balanced than it already is: nothing is written, the refusal is recorded
+ * against the document (marked-content-balance.ts's refusalsSince), and a
+ * MarkedContentImbalanceError is thrown. A page that was already unbalanced
+ * can still be written as long as the write doesn't make it worse, so a
+ * fix's revert to the page's original content is never refused.
  */
 export function writePageContent(doc: PDFDocument, pageNumber: number, content: string): void {
   const page = doc.getPage(pageNumber - 1);
+  const after = markedContentBalance(content);
+  const afterImbalance = imbalanceOf(after);
+  if (afterImbalance > 0) {
+    const current = page.node.get(PDFName.of('Contents'));
+    const known = current instanceof PDFRef ? writtenImbalance.get(current) : undefined;
+    let beforeBalance: MarkedContentBalance | null = null;
+    let beforeImbalance = known;
+    if (beforeImbalance === undefined) {
+      const existing = decodePageContentDetailed(doc, pageNumber);
+      // No content yet, or content that can't all be read: no evidence of
+      // what the page held, so the write goes ahead.
+      if (existing !== null && existing.complete) {
+        beforeBalance = markedContentBalance(existing.content);
+        beforeImbalance = imbalanceOf(beforeBalance);
+      }
+    }
+    if (beforeImbalance !== undefined && afterImbalance > beforeImbalance) {
+      const before = beforeBalance ?? { opens: 0, closes: 0, unclosed: beforeImbalance, strayCloses: 0 };
+      const err = new MarkedContentImbalanceError(pageNumber, before, after);
+      recordImbalanceRefusal(doc, { pageNumber, reason: err.message });
+      logger.warn(`[ContentStreamIO] ${err.message}`);
+      throw err;
+    }
+  }
   const newStream = doc.context.flateStream(Buffer.from(content, 'latin1'));
   const newRef = doc.context.register(newStream);
+  writtenImbalance.set(newRef, afterImbalance);
   page.node.set(PDFName.of('Contents'), newRef);
+}
+
+/** Each page's /Contents entry, by page number, as it stands now (see restorePageContents). */
+export type PageContentsSnapshot = ReadonlyMap<number, ReturnType<PDFDict['get']>>;
+
+/**
+ * Each page's current /Contents entry. Cheap: no stream is decoded, only the
+ * entries are kept, and writePageContent never mutates a stream in place (it
+ * registers a new one), so an entry kept here still holds the page's content
+ * as it was.
+ */
+export function snapshotPageContents(doc: PDFDocument): PageContentsSnapshot {
+  const out = new Map<number, ReturnType<PDFDict['get']>>();
+  try {
+    doc.getPages().forEach((page, i) => out.set(i + 1, page.node.get(PDFName.of('Contents'))));
+  } catch {
+    // No readable page tree: nothing to restore later, and nothing a write could change.
+  }
+  return out;
+}
+
+/** Put back the snapshot's /Contents entry on each of `pageNumbers`. */
+export function restorePageContents(doc: PDFDocument, snapshot: PageContentsSnapshot, pageNumbers: Iterable<number>): void {
+  for (const pageNumber of new Set(pageNumbers)) {
+    if (!snapshot.has(pageNumber)) continue;
+    const entry = snapshot.get(pageNumber);
+    const node = doc.getPage(pageNumber - 1).node;
+    if (entry === undefined) node.delete(PDFName.of('Contents'));
+    else node.set(PDFName.of('Contents'), entry);
+  }
 }
 
 // Captures a BDC's whole inline property dict, e.g. both the plain
