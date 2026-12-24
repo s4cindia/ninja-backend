@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, StandardFonts, PDFName } from 'pdf-lib';
+import { PDFDocument, StandardFonts, PDFName, PDFRef, PDFArray, PDFDict, PDFNumber } from 'pdf-lib';
 import { buildStructTreeFromZones, bandZonesForUnzonedText } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { tagContentStream, type ZoneBand } from '../../../../../src/services/zone-extractor/seam-c/content-stream';
 import { decodePageContent } from '../../../../../src/services/pdf/pdf-content-stream-io';
@@ -43,6 +43,27 @@ function tagOf(doc: PDFDocument, pageNumber: number, text: string): string | nul
   if (at < 0) return null;
   const open = [...content.slice(0, at).matchAll(/\/(\w+)\s*(?:<<[^>]*>>\s*)?(BDC|BMC)/g)].pop();
   return open ? open[1] : null;
+}
+
+/** A page's P elements' text in struct-tree order (one MCID each, drawn by pdf-lib as one hex show). */
+function readingOrder(doc: PDFDocument, pageNumber: number): string[] {
+  const content = decodePageContent(doc, pageNumber) ?? '';
+  const textOf = (mcid: number): string => {
+    const at = content.search(new RegExp(`/MCID ${mcid}\\s*>>\\s*BDC`));
+    const hex = /<([0-9A-Fa-f]+)>/.exec(content.slice(at))?.[1] ?? '';
+    return hex.replace(/../g, (h) => String.fromCharCode(parseInt(h, 16)));
+  };
+  const out: string[] = [];
+  const walk = (o: unknown): void => {
+    const v = o instanceof PDFRef ? doc.context.lookup(o) : o;
+    if (v instanceof PDFArray) { v.asArray().forEach(walk); return; }
+    if (!(v instanceof PDFDict)) return;
+    const k = v.get(PDFName.of('K'));
+    if (v.get(PDFName.of('S'))?.toString() === '/P' && k instanceof PDFNumber) { out.push(textOf(k.asNumber())); return; }
+    walk(k);
+  };
+  walk(doc.catalog.get(PDFName.of('StructTreeRoot')));
+  return out;
 }
 
 /** A one-page document from raw content, with font F1 (Helvetica) and FC (a two-byte CID font). */
@@ -107,6 +128,24 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     expect(result.headerFooterZones?.mixed).toBe(1);
   });
 
+  it('splits a credit set above the page number: the credit is read, not hidden by the nearest split-out number', async () => {
+    const footer: Entry = { zoneType: null, lines: [{ text: 'Photo: Credit Line C', x: 60, y: 42 }, { text: '7', x: 60, y: 30 }] };
+    const { doc, zones } = await book([[body, footer]]);
+    const result = buildStructTreeFromZones(doc, zones);
+    expect(result.headerFooterZones?.mixed).toBe(1);
+    expect(tagOf(doc, 1, 'Photo: Credit Line C')).toBe('P');
+    expect(tagOf(doc, 1, '7')).toBe('Artifact');
+  });
+
+  it('reads a header note, the body and a footer credit in that order', async () => {
+    const { doc, zones } = await book([[
+      { zoneType: null, lines: [{ text: 'Note: Header Line', x: 60, y: 560 }] }, body,
+      { zoneType: null, lines: [{ text: 'Photo: Footer Line', x: 60, y: 30 }] },
+    ]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(readingOrder(doc, 1)).toEqual(['Note: Header Line', 'Body text of the page.', 'Photo: Footer Line']);
+  });
+
   it('keeps a layout file\'s slug line in the band an Artifact, on a page with nothing else', async () => {
     const { doc, zones } = await book([[body], [{ zoneType: null, lines: [{ text: 'Sample.indd   4', x: 20, y: 9, size: 6 }] }]]);
     buildStructTreeFromZones(doc, zones);
@@ -132,6 +171,14 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     expect(result.unzonedBandZones).toBe(1);
     expect(tagOf(doc, 1, 'Outside line')).toBe('Artifact');
     expect(tagOf(doc, 1, 'Inside credit')).toBe('P');
+  });
+
+  it('keeps a show past the CropBox an Artifact when it shares a line with band text inside it', async () => {
+    // CropBox x 0..300: the second show, on the credit's baseline, starts at x 320.
+    const doc = await rawPage('BT /F1 10 Tf 50 300 Td (Body text) Tj ET BT /F1 10 Tf 60 30 Td (Inside credit) Tj 260 0 Td (Clipped slug) Tj ET', [0, 0, 300, 600]);
+    buildStructTreeFromZones(doc, [{ pageNumber: 1, zoneType: 'paragraph', bbox: { x: 49, y: 289, w: 120, h: 14 } }]);
+    expect(tagOf(doc, 1, 'Inside credit')).toBe('P');
+    expect(tagOf(doc, 1, 'Clipped slug')).toBe('Artifact');
   });
 
   it('changes nothing for text a detected zone holds: a figure box reaching into the band keeps its label', async () => {

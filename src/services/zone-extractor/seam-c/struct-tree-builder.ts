@@ -225,10 +225,15 @@ function unzonedLineGroups<R extends string>(
   return out;
 }
 
-/** A zone box (top-left origin) over a group of unzoned lines: their extent, `below` font sizes under the lowest baseline. */
-function zoneOverLines(page: PDFPage, lines: UnzonedTextLine[], below: number): OrderableZone['bbox'] {
-  const left = Math.min(...lines.map((l) => l.x)) - 1;
-  const right = Math.max(...lines.map((l) => l.endX)) + 1;
+/**
+ * A zone box (top-left origin) over a group of unzoned lines: their extent, `below` font sizes under the lowest
+ * baseline; with `clipToCrop`, no wider than the CropBox, so a show past its edge merged into a visible line stays out.
+ */
+function zoneOverLines(page: PDFPage, lines: UnzonedTextLine[], below: number, clipToCrop = false): OrderableZone['bbox'] {
+  const crop = page.getCropBox();
+  const [minX, maxX] = clipToCrop ? [crop.x, crop.x + crop.width] : [-Infinity, Infinity];
+  const left = Math.max(minX, Math.min(...lines.map((l) => l.x)) - 1);
+  const right = Math.min(maxX, Math.max(...lines.map((l) => l.endX)) + 1);
   const top = Math.max(...lines.map((l) => l.y + 0.8 * l.size));
   const bottom = Math.min(...lines.map((l) => l.y - below * l.size));
   return deviceToZone(page, left, right, top, bottom);
@@ -270,7 +275,7 @@ export function bandZonesForUnzonedText(doc: PDFDocument, zones: OrderableZone[]
     rel < 0 || rel > 1 ? null : rel < UNZONED_MARGIN_BAND ? 'footer' : rel > 1 - UNZONED_MARGIN_BAND ? 'header' : null;
   // 0.35 em below the baseline: a show grouped into the line sits within 0.3 em of its baseline (findUnzonedTextLines).
   return unzonedLineGroups(doc, zones, pageText, inBand)
-    .map(({ page, pageNumber, region, lines }) => ({ pageNumber, zoneType: region, bbox: zoneOverLines(page, lines, 0.35), unzonedOnly: true } as OrderableZone));
+    .map(({ page, pageNumber, region, lines }) => ({ pageNumber, zoneType: region, bbox: zoneOverLines(page, lines, 0.35, true), unzonedOnly: true } as OrderableZone));
 }
 
 /**
