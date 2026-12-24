@@ -780,17 +780,24 @@ describe('heading-plan plausibility checks', () => {
       expect(result.fires).toBe(false);
     });
 
-    it('applies keyVariants to the bookmark side too, not only the heading side', () => {
-      // Bookmark "Chapter 1 Rivers" (label fused into the key) vs. the
-      // printed heading "Rivers" (bare) -- matching needs keyVariants on
-      // the BOOKMARK's key (to strip "chapter1"), the same convention
-      // matchOutlineEntry (heading-plan-writer.ts) already applies to both
-      // sides. Heading tagged far deeper than this bookmark implies, to
-      // prove the match (and thus the contradiction) is actually found.
+    it('applies keyVariants to the bookmark side too, not only the heading side, via a genuine prefix match (not exact-string-equality)', () => {
+      // Bookmark "Chapter 1 Introduction To Rivers" (label fused into the
+      // key) vs. the printed heading "Introduction" (bare, and only a
+      // PREFIX of the bookmark's own stripped variant, not equal to it) --
+      // matching needs keyVariants on the BOOKMARK's key (to strip
+      // "chapter1"), the same convention matchOutlineEntry
+      // (heading-plan-writer.ts) already applies to both sides, and then a
+      // real keysMatch prefix comparison (not the a===b shortcut) since
+      // "introduction" (12 chars, clears MIN_PREFIX_MATCH_CHARS) is a
+      // strict prefix of "introductiontorivers", not equal to it.
       const plan = fakePlan({
-        outlineEntries: [{ page: 5, depth: 1, key: headingKey('Chapter 1 Rivers'), y: null }],
+        outlineEntries: [{ page: 5, depth: 1, key: headingKey('Chapter 1 Introduction To Rivers'), y: null }],
       });
-      const result = checkDepthOverflow(plan, [{ page: 5, key: headingKey('Rivers'), level: 5 }]);
+      const matchedKey = headingKey('Introduction');
+      // Agrees with the matched entry's implied level (chapterLevel(1) + 1 = 2) -- not a contradiction.
+      expect(checkDepthOverflow(plan, [{ page: 5, key: matchedKey, level: 2 }]).fires).toBe(false);
+      // Tagged far deeper than that bookmark implies -- proves the match (and the contradiction) is actually found.
+      const result = checkDepthOverflow(plan, [{ page: 5, key: matchedKey, level: 5 }]);
       expect(result.fires).toBe(true);
       expect(result.contradictingPage).toBe(5);
     });
@@ -809,6 +816,38 @@ describe('heading-plan plausibility checks', () => {
       expect(checkDepthOverflow(plan, [{ page: 5, key: 'overview', level: 2 }]).fires).toBe(false);
       // ...but still fires when NEITHER equally-matching entry agrees.
       expect(checkDepthOverflow(plan, [{ page: 5, key: 'overview', level: 99 }]).fires).toBe(true);
+    });
+
+    it('considers every equally-matching entry in the VARIANT path too, not just the exact-match path', () => {
+      // Two same-page bookmarks, neither an exact match for the heading,
+      // but both reduce to the same stripped variant ("overview") at
+      // different depths -- same "don't fire if any equally-matching entry
+      // agrees" rule the exact-match path already gets, exercised here via
+      // keyVariants instead.
+      const plan = fakePlan({
+        outlineEntries: [
+          { page: 5, depth: 0, key: headingKey('Chapter 1 Overview'), y: null },
+          { page: 5, depth: 1, key: headingKey('Section 1 Overview'), y: null },
+        ],
+      });
+      const headingKeyBare = headingKey('Overview');
+      // Agrees with the depth-1 entry's implied level (chapterLevel(1) + 1 = 2).
+      expect(checkDepthOverflow(plan, [{ page: 5, key: headingKeyBare, level: 2 }]).fires).toBe(false);
+      // Agrees with neither entry's implied level (1 or 2).
+      expect(checkDepthOverflow(plan, [{ page: 5, key: headingKeyBare, level: 99 }]).fires).toBe(true);
+    });
+
+    it('skips a heading entirely, rather than firing, when its only matching entry sits above the chapter tier', () => {
+      // The entry exact-matches the heading's key, but its relative depth
+      // (0 - chapterTierDepth(1) = -1) is filtered out as not modeled --
+      // impliedLevels ends up empty, so this heading is skipped exactly
+      // like an unmatched one, never compared against anything.
+      const plan = fakePlan({
+        chapterTierDepth: 1,
+        outlineEntries: [{ page: 1, depth: 0, key: 'a', y: null }],
+      });
+      const result = checkDepthOverflow(plan, [{ page: 1, key: 'a', level: 99 }]);
+      expect(result.fires).toBe(false);
     });
 
     it('never matches a heading with no real title key, even against an outline entry with an equally empty one', () => {
