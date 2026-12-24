@@ -26,6 +26,7 @@ import { adobeAutoTagService } from '../../../src/services/pdf/adobe-autotag.ser
 import { seamCTagService } from '../../../src/services/pdf/seam-c-tag.service';
 import { fileStorageService } from '../../../src/services/storage/file-storage.service';
 import prisma from '../../../src/lib/prisma';
+import { aiConfig } from '../../../src/config/ai.config';
 
 vi.mock('../../../src/services/queue.service');
 vi.mock('../../../src/services/pdf/pdf-audit.service');
@@ -202,10 +203,11 @@ describe('processPdfAccessibility — auto-tag / strip-and-retag wiring', () => 
 
     const result = await processAccessibilityJob(makeJob());
 
-    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(1); // attempted once, bailed on strip (nothing to strip)
+    expect(seamCTagService.tagPdf).not.toHaveBeenCalled(); // stripped first, which bailed (nothing to strip)
     expect(result.data?.autoTagStatus).toBe('skipped');
     expect(result.data?.autoTagSkipReason).toBe('already-tagged');
     expect(result.data?.retagOutcome).toBe('failed-strip-bailed');
+    expect(result.data?.autoTagError).toBe('strip-and-retag aborted: no marked content to strip');
     expect((result.data?.structureTreeCompleteness as any)?.isEmptyShell).toBe(false);
     expect((result.data?.structureTreeCompleteness as any)?.isHeadingShell).toBe(true);
   });
@@ -262,22 +264,22 @@ describe('processPdfAccessibility — auto-tag / strip-and-retag wiring', () => 
     const originalBuffer = await buildEmptyShellTaggedDoc({ withMarkedContent: true });
     vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
     vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
-    vi.mocked(seamCTagService.tagPdf)
-      .mockRejectedValueOnce(new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot'))
-      .mockResolvedValueOnce({
-        taggedPdfBuffer: Buffer.from('retagged-pdf'),
-        reportBuffer: null,
-        wordBuffer: null,
-        elementCounts: { Figure: 4, P: 12 },
-        parsedFlags: {},
-      } as any);
+    vi.mocked(seamCTagService.tagPdf).mockResolvedValueOnce({
+      taggedPdfBuffer: Buffer.from('retagged-pdf'),
+      reportBuffer: null,
+      wordBuffer: null,
+      elementCounts: { Figure: 4, P: 12 },
+      parsedFlags: {},
+    } as any);
 
     const result = await processAccessibilityJob(makeJob({ forceAutoTag: true }));
 
-    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(2);
-    // The retry must run against a buffer with the old marked content stripped.
-    const retryBuffer = vi.mocked(seamCTagService.tagPdf).mock.calls[1][0] as Buffer;
+    // Stripped first and tagged once: the claimed-tagged original is never sent to Seam C.
+    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(1);
+    const retryBuffer = vi.mocked(seamCTagService.tagPdf).mock.calls[0][0] as Buffer;
     expect(retryBuffer.toString('latin1')).not.toContain('BDC');
+    // Zone detection is keyed by the original bytes, so the original's cached detection is reused.
+    expect(vi.mocked(seamCTagService.tagPdf).mock.calls[0][4]).toEqual({ cacheKeyBuffer: originalBuffer });
 
     expect(result.data?.autoTagStatus).toBe('complete');
     expect(result.data?.taggerSource).toBe('seam-c');
@@ -298,7 +300,7 @@ describe('processPdfAccessibility — auto-tag / strip-and-retag wiring', () => 
 
     const result = await processAccessibilityJob(makeJob({ forceAutoTag: true }));
 
-    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(1); // no marked content found — never retries
+    expect(seamCTagService.tagPdf).not.toHaveBeenCalled(); // no marked content found — never tags
     expect(result.data?.autoTagStatus).toBe('skipped');
     expect(result.data?.autoTagSkipReason).toBe('already-tagged');
     expect(result.data?.retagOutcome).toBe('failed-strip-bailed');
@@ -308,19 +310,89 @@ describe('processPdfAccessibility — auto-tag / strip-and-retag wiring', () => 
     );
   });
 
+  it('still gives Adobe the original when the strip cannot proceed and Adobe is enabled', async () => {
+    const originalBuffer = await buildGenuinelyTaggedDoc(); // heading shell, nothing to strip
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
+    vi.mocked(adobeAutoTagService.tagPdf).mockResolvedValueOnce({
+      taggedPdfBuffer: Buffer.from('adobe-pdf'), reportBuffer: null, wordBuffer: null, elementCounts: {}, parsedFlags: [],
+    } as any);
+    (aiConfig as any).adobe.enabled = true;
+    try {
+      const result = await processAccessibilityJob(makeJob());
+      expect(seamCTagService.tagPdf).not.toHaveBeenCalled();
+      expect(vi.mocked(adobeAutoTagService.tagPdf).mock.calls[0][0]).toBe(originalBuffer);
+      expect(result.data?.autoTagStatus).toBe('complete');
+      expect(result.data?.taggerSource).toBe('adobe');
+    } finally {
+      (aiConfig as any).adobe.enabled = false;
+    }
+  });
+
+  it('records Adobe\'s error too when the strip cannot proceed and Adobe then fails', async () => {
+    const originalBuffer = await buildGenuinelyTaggedDoc();
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
+    vi.mocked(adobeAutoTagService.tagPdf).mockRejectedValueOnce(new Error('Adobe quota exceeded'));
+    (aiConfig as any).adobe.enabled = true;
+    try {
+      const result = await processAccessibilityJob(makeJob());
+      expect(result.data?.autoTagStatus).toBe('skipped');
+      expect(result.data?.retagOutcome).toBe('failed-strip-bailed');
+      expect(result.data?.autoTagError).toBe('strip-and-retag aborted: no marked content to strip; Adobe AutoTag failed: Adobe quota exceeded');
+    } finally {
+      (aiConfig as any).adobe.enabled = false;
+    }
+  });
+
+  it('still strips and retags a shell Seam C refuses when the pre-check did not see it as tagged, keyed by the original bytes', async () => {
+    const originalBuffer = await buildEmptyShellTaggedDoc({ withMarkedContent: true });
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: false } } } as any);
+    vi.mocked(seamCTagService.tagPdf)
+      .mockRejectedValueOnce(new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot'))
+      .mockResolvedValueOnce({ taggedPdfBuffer: Buffer.from('retagged-pdf'), reportBuffer: null, wordBuffer: null, elementCounts: { P: 1 }, parsedFlags: {} } as any);
+
+    const result = await processAccessibilityJob(makeJob());
+
+    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(seamCTagService.tagPdf).mock.calls[1][4]).toEqual({ cacheKeyBuffer: originalBuffer });
+    expect(result.data?.retagOutcome).toBe('success');
+  });
+
+  it('keeps Seam C\'s error as seamCError when Adobe then tags the document', async () => {
+    const originalBuffer = await buildUntaggedDoc();
+    vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
+    vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: false } } } as any);
+    vi.mocked(seamCTagService.tagPdf).mockRejectedValueOnce(new Error('YOLO_SCALE_TIMEOUT: zone-detector not healthy within 600s (after one retry)'));
+    vi.mocked(adobeAutoTagService.tagPdf).mockResolvedValueOnce({
+      taggedPdfBuffer: Buffer.from('adobe-pdf'), reportBuffer: null, wordBuffer: null, elementCounts: {}, parsedFlags: [],
+    } as any);
+    (aiConfig as any).adobe.enabled = true;
+    try {
+      const result = await processAccessibilityJob(makeJob());
+      expect(result.data?.taggerSource).toBe('adobe');
+      expect(result.data?.seamCError).toBe('YOLO_SCALE_TIMEOUT: zone-detector not healthy within 600s (after one retry)');
+    } finally {
+      (aiConfig as any).adobe.enabled = false;
+    }
+  });
+
   it('falls back to the original buffer when strip succeeds but the retag retry itself fails', async () => {
     const originalBuffer = await buildEmptyShellTaggedDoc({ withMarkedContent: true });
     vi.mocked(fileStorageService.getFile).mockResolvedValue(originalBuffer);
     vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
-    vi.mocked(seamCTagService.tagPdf)
-      .mockRejectedValueOnce(new Error('SEAM_C_ALREADY_TAGGED: document already has a /StructTreeRoot'))
-      .mockRejectedValueOnce(new Error('Seam C exploded on the stripped buffer'));
+    vi.mocked(seamCTagService.tagPdf).mockRejectedValueOnce(new Error('YOLO_SCALE_TIMEOUT: zone-detector not healthy within 600s (after one retry)'));
 
     const result = await processAccessibilityJob(makeJob({ forceAutoTag: true }));
 
-    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(2); // primary + retry attempt
+    expect(seamCTagService.tagPdf).toHaveBeenCalledTimes(1); // the stripped copy only
     expect(result.data?.autoTagStatus).toBe('skipped');
     expect(result.data?.retagOutcome).toBe('failed-retag-error');
+    // The retag's error is kept on the job, not only in the worker log.
+    expect(result.data?.autoTagError).toBe('YOLO_SCALE_TIMEOUT: zone-detector not healthy within 600s (after one retry)');
+    const progressWrites = vi.mocked(prisma.job.update).mock.calls.map((c) => (c[0] as any).data?.input?.autoTagProgress).filter(Boolean);
+    expect(progressWrites[progressWrites.length - 1]).toMatchObject({ status: 'skipped', error: 'YOLO_SCALE_TIMEOUT: zone-detector not healthy within 600s (after one retry)' });
 
     // Never ships a stripped-but-not-retagged document — the audit must see
     // the ORIGINAL (un-stripped) buffer, exactly like today's existing behavior.
