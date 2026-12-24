@@ -107,6 +107,12 @@ describe('page-band text in no zone is judged like a header/footer zone', () => 
     expect(result.headerFooterZones?.mixed).toBe(1);
   });
 
+  it('keeps a layout file\'s slug line in the band an Artifact, on a page with nothing else', async () => {
+    const { doc, zones } = await book([[body], [{ zoneType: null, lines: [{ text: 'Sample.indd   4', x: 20, y: 9, size: 6 }] }]]);
+    buildStructTreeFromZones(doc, zones);
+    expect(tagOf(doc, 2, 'Sample.indd   4')).toBe('Artifact');
+  });
+
   it('keeps band text in a two-byte (CID) font an Artifact', async () => {
     const doc = await rawPage('BT /F1 10 Tf 50 300 Td (Body text) Tj ET BT /FC 10 Tf 60 30 Td <00410042> Tj ET');
     const result = buildStructTreeFromZones(doc, [{ pageNumber: 1, zoneType: 'paragraph', bbox: { x: 49, y: 289, w: 120, h: 14 } }]);

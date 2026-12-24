@@ -484,6 +484,14 @@ const FOLIO_BESIDE_EMS = 3;
 /** PR 2's running-head rule (artifact-pagination.ts), on the zones' own lines: the same text, digits ignored, on this many other pages. */
 const RUNNING_HEAD_OTHER_PAGES = 2;
 const RUNNING_HEAD_MIN_LETTERS = 2;
+/**
+ * A layout file's slug line (the document's file name, often with a page
+ * number, date or time, that layout software prints in the margin): a
+ * production stamp too. Page-band text the detector leaves in no zone is now
+ * judged (bandZonesForUnzonedText), and on a page with nothing else such a
+ * line recurs nowhere, so no running-head or folio rule would keep it.
+ */
+const LAYOUT_FILE_SLUG = /(?:^|[\s/])[\w-]+\.(?:indd|indt|qxd|qxp)\b/i;
 
 /** A detector header/footer zone's verdict: kept an Artifact, made a paragraph, or split; `lines` holds its text lines. */
 export interface HeaderFooterVerdict {
@@ -630,7 +638,7 @@ export function headerFooterZoneVerdicts(doc: PDFDocument, zones: readonly Order
           (v.text === text && Math.abs(v.y - line.y) <= 2 && (!best || Math.abs(v.y - line.y) < Math.abs(best.y - line.y)) ? v : best), undefined);
         const kind: HeaderFooterLine['kind'] = PAGE_NUMBER_TEXT.test(line.bytes) ? 'page-number'
           : band?.kind === 'running-head' ? 'running-head'
-          : isHeaderFooterStamp(line.bytes.trim()) ? 'stamp' : 'text';
+          : isHeaderFooterStamp(line.bytes.trim()) || LAYOUT_FILE_SLUG.test(line.bytes) ? 'stamp' : 'text';
         const entry: HeaderFooterLine = {
           y: line.y, kind,
           // The line's baseline only (0.3 em either side): a split-out zone wins the text it shares with other

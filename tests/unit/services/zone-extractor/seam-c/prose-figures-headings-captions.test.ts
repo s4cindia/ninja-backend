@@ -88,8 +88,9 @@ describe('a figure box over prose that crosses a column gutter', () => {
     const result = buildStructTreeFromZones(loaded, zones, undefined, new Map([[1, text]]));
     expect(result.proseFiguresAcrossGutters).toBe(0);
     expect(result.zonesSplitAtGutters).toBe(0);
-    // The six rows stay Figures; the body text under them is the one P.
-    expect((await elementTexts(loaded)).map((e) => e.tag)).toEqual([...Array(6).fill('Figure'), 'P']);
+    // The six rows stay Figures; the body text under them is a P, and its last lines, which run into the
+    // footer band with no zone, a second P (band text in no zone is judged, not hidden).
+    expect((await elementTexts(loaded)).map((e) => e.tag)).toEqual([...Array(6).fill('Figure'), 'P', 'P']);
   });
 
   it('keeps a labelled diagram whole when its only drawing is a diagonal connector nearly as wide as the box', async () => {
