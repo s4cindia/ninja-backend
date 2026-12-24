@@ -62,8 +62,8 @@ export interface TagResult {
 export const sizeBin = (size: number): number => Math.round(size * 2) / 2;
 
 interface Token {
-  /** number | string | hex | name | op | arr | dict | comment */
-  t: 'n' | 's' | 'h' | 'name' | 'op' | '[' | ']' | '<<' | '>>' | 'c';
+  /** number | string | hex | name | op | arr | dict | comment | keyword operand (true, false, null) */
+  t: 'n' | 's' | 'h' | 'name' | 'op' | '[' | ']' | '<<' | '>>' | 'c' | 'k';
   v: string;
   start: number;
   end: number;
@@ -116,11 +116,19 @@ export function tokenize(s: string): Token[] {
       tokens.push({ t: /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v) ? 'n' : 'op', v, start, end: i });
     } else {
       i++; while (i < n && !isDelimOrWs(s[i])) i++;
-      tokens.push({ t: 'op', v: s.slice(start, i), start, end: i });
+      const v = s.slice(start, i);
+      // true, false and null are objects (PDF32000-1:2008 §7.3.2, §7.3.9), not
+      // operators: inside a property list such as
+      // `/Artifact <</NinjaBackplate true>> BDC`, reading one as an operator
+      // ends the operand list there, and the BDC then sees `>>` as its tag.
+      tokens.push({ t: KEYWORD_OBJECTS.has(v) ? 'k' : 'op', v, start, end: i });
     }
   }
   return tokens;
 }
+
+/** The bare keywords that are objects, not operators. */
+const KEYWORD_OBJECTS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
 
 const num = (t: Token | undefined): number => (t && t.t === 'n' ? parseFloat(t.v) : 0);
 

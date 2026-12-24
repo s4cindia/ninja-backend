@@ -54,6 +54,7 @@
  */
 
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
+import { BACKPLATE_MARKER_KEY } from './contrast-backplate-marker';
 
 type Token = ReturnType<typeof tokenize>[number];
 
@@ -351,7 +352,15 @@ export function findTaggedContentInsideArtifact(content: string): ArtifactNestin
       const hasActualText = operands.some((o) => o.t === 'name' && o.v === '/ActualText');
       const hasMcid = operands.some((o) => o.t === 'name' && o.v === '/MCID');
       const isActualTextOnlySpan = tagName === '/Span' && hasActualText && !hasMcid;
-      const isReal = op === 'BDC' && !isArtifact && !isOC && !isActualTextOnlySpan;
+      // A contrast backplate (contrast-backplate-marker.ts) is decoration the
+      // contrast writer drew: an Artifact, or a plain /NinjaBackplate sequence
+      // with no MCID. Neither is tagged content, so one inside an Artifact
+      // (a plate behind a page number) is not a violation, whatever form its
+      // property list takes.
+      const isBackplate =
+        tagName === `/${BACKPLATE_MARKER_KEY}` ||
+        operands.some((o) => o.t === 'name' && o.v === `/${BACKPLATE_MARKER_KEY}`);
+      const isReal = op === 'BDC' && !isArtifact && !isOC && !isActualTextOnlySpan && !isBackplate;
 
       const hasArtifactAncestor = stack.some((s) => s.isArtifact);
       const hasViolationAncestor = stack.some((s) => s.ownsViolation);
