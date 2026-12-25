@@ -56,22 +56,27 @@ export function collapseLetterSpacing(text: string): string {
   return out.join(' ');
 }
 
+/** Shortest letter-digit word that counts as a job or file code ("Q1" is a label). */
+const SLUG_CODE_MIN_CHARS = 4;
+
 /**
  * A production slug, in either shape: Seam-C's figure-zone rule
  * (looksLikeProductionStamp: three or more parts, no spaces) or its
  * header/footer rule (four or more parts, one or two words each). Letter
  * spacing is undone first, and spaces around the slashes are dropped.
- * Inside a Figure the text must also carry a code: one word mixing letters
- * and digits (a job, file or figure code such as "Q1234" or "ch02.04"). A
- * slug-only Figure is retagged as an Artifact, so anything a reader needs
- * stays content: labels joined by slashes ("Yes/No/Maybe/Unsure"), a date
- * ("12/25/2026"), a run of numbers ("10/20/30") or numbered labels
- * ("Step 1/Step 2/Step 3/Step 4"). A web path is never a slug, in either shape.
+ * Inside a Figure the text must also carry a code: one word of at least
+ * SLUG_CODE_MIN_CHARS characters mixing letters and digits (a job, file or
+ * figure code such as "Q1234" or "ch02.04"). A slug-only Figure is retagged
+ * as an Artifact, so anything a reader needs stays content: labels joined by
+ * slashes ("Yes/No/Maybe/Unsure"), a date ("12/25/2026"), a run of numbers
+ * ("10/20/30"), numbered labels ("Step 1/Step 2/Step 3/Step 4") or short
+ * letter-digit labels ("Q1/Q2/Q3/Q4"). A web path is never a slug, in either
+ * shape.
  */
 export function looksLikeProductionSlug(text: string): boolean {
   const t = collapseLetterSpacing(text).replace(/\s*\/\s*/g, '/').trim();
   if (t.length === 0 || WEB_PATH.test(t)) return false;
-  if (!t.split(/[\s/]+/).some((w) => /\p{L}/u.test(w) && /\d/.test(w))) return false;
+  if (!t.split(/[\s/]+/).some((w) => w.length >= SLUG_CODE_MIN_CHARS && /\p{L}/u.test(w) && /\d/.test(w))) return false;
   return looksLikeProductionStamp(t) || isHeaderFooterStamp(t);
 }
 
