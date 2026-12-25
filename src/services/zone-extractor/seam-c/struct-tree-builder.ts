@@ -868,7 +868,8 @@ const CAPTION_LEAD = /^\s*(?:fig(?:ure)?s?|tables?|photo(?:graph)?s?|images?|ill
 /**
  * The pieces (MCIDs) of a Figure zone that are body prose on their own: text
  * with no image or vector content in the piece, passing isBodyProse on the
- * piece's own text (mcidText), and not opening with a caption word
+ * piece's own text (mcidText), set as a paragraph (readsAsParagraph: a
+ * diagram's body-size labels are not), and not opening with a caption word
  * (CAPTION_LEAD). A detector figure box often takes in the text beside an
  * image, or a panel's text beside its icon; those pieces are read as text.
  * Image pieces, short or small-type labels, and captions stay in the Figure.
@@ -881,24 +882,27 @@ export function figureProsePieces(
 ): number[] {
   return mcids.filter((m) => {
     const st = mcidText.get(m);
-    return !hasImageOrVector(m) && isBodyProse(st, bodySize) && !CAPTION_LEAD.test(st?.lead ?? '');
+    return !hasImageOrVector(m) && isBodyProse(st, bodySize) && readsAsParagraph(st, bodySize) && !CAPTION_LEAD.test(st?.lead ?? '');
   });
 }
 
-/** A drawn figure's text reads as a paragraph when its lines are this close (times the body size) or closer. */
+/** A figure's text reads as a paragraph when its lines are this close (times the body size) or closer. */
 const PARAGRAPH_MAX_LEADING = 1.6;
+/** ...and its lines average this many glyphs or more (axis labels and short callouts do not). */
+const PARAGRAPH_MIN_GLYPHS_PER_LINE = 20;
 
 /**
  * Whether a piece's text is set as a paragraph: two or more lines, each next
- * line within PARAGRAPH_MAX_LEADING body sizes. A diagram's labels sit apart
- * (beside the parts they name); a panel's prose runs at its normal leading.
+ * line within PARAGRAPH_MAX_LEADING body sizes, averaging
+ * PARAGRAPH_MIN_GLYPHS_PER_LINE glyphs a line. A diagram's labels sit apart
+ * (beside the parts they name) or are short; prose runs at its normal leading.
  */
 export function readsAsParagraph(stats: ZoneTextStats | undefined, bodySize: number): boolean {
   if (!stats || !(bodySize > 0)) return false;
   const ys = [...stats.baselines].sort((a, b) => b - a);
   const lines: number[] = [];
   for (const y of ys) if (!lines.length || lines[lines.length - 1] - y > bodySize * 0.5) lines.push(y);
-  if (lines.length < 2) return false;
+  if (lines.length < 2 || stats.glyphs / lines.length < PARAGRAPH_MIN_GLYPHS_PER_LINE) return false;
   for (let i = 1; i < lines.length; i++) if (lines[i - 1] - lines[i] > bodySize * PARAGRAPH_MAX_LEADING) return false;
   return true;
 }
@@ -1352,13 +1356,11 @@ export function buildStructTreeFromZones(
           proseFigureZones.add(zoneIndex);
         }
         if (isFigureZone && !proseFigureZones.has(zoneIndex)) {
-          // Piece by piece: body prose the figure box took in is read as text (figureProsePieces).
-          // With no image piece, the zone's drawing is its figure: only text set as a paragraph
-          // (readsAsParagraph) can be prose beside it (a panel's icon); a diagram's labels sit apart.
+          // Piece by piece: body prose the figure box took in, set as a paragraph, is read as text (figureProsePieces).
           const drawnOnly = !hasImageOrVector && drawnFigureZones.has(zoneIndex);
-          const prose = figureProsePieces(mcids, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize)
-            .filter((m) => !drawnOnly || readsAsParagraph(mcidText.get(m), bodySize));
-          // And the zone stays whole when its drawing lies under that text (prose set inside a diagram).
+          const prose = figureProsePieces(mcids, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize);
+          // With no image piece, the zone's drawing is its figure: it stays whole when the drawing lies under that text
+          // (prose set inside a diagram); a drawing beside it (a panel's icon) does not keep it.
           const drawingUnderText = (): boolean => {
             if (!drawnOnly) return false;
             const box = prose.map((m) => mcidText.get(m)?.box).reduce<[number, number, number, number] | undefined>(

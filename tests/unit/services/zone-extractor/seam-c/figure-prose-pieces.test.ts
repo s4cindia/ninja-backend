@@ -13,7 +13,8 @@ import { serializeStructTreeAsync } from '../../../../../src/services/zone-extra
 
 // A 1x1 grey PNG, generated, not taken from any document.
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
-const LINE = 'aaaa bbbb cccc dddd eeee ffff gggg';
+// 54 characters: pdf-lib writes them hex-encoded, which the glyph estimate counts as 27, over the 20 a paragraph line needs.
+const LINE = 'aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk';
 
 /** Lines at (x, top baseline), 12 pt apart. */
 function textLines(page: PDFPage, font: PDFFont, x: number, top: number, lines: string[], size = 10): void {
@@ -119,9 +120,10 @@ describe('Figure zone prose pieces', () => {
 describe('figureProsePieces', () => {
   const stats = (size: number, lines: number, glyphs: number, lead = 'aaaa'): ZoneTextStats =>
     ({ sizes: new Map([[size, lines]]), baselines: Array.from({ length: lines }, (_, k) => 600 - 12 * k), glyphs, lead });
-  it('takes text pieces at body size of two lines or more, never image pieces or captions', () => {
-    const text = new Map<number, ZoneTextStats>([[1, stats(10, 3, 100)], [2, stats(7, 3, 100)], [3, stats(10, 1, 10)], [4, stats(10, 2, 80, 'Table 3 ')], [5, stats(10, 3, 100)]]);
-    expect(figureProsePieces([0, 1, 2, 3, 4, 5], (m) => m === 0 || m === 5, text, 10)).toEqual([1]);
+  it('takes body-size paragraph pieces, never image pieces, labels, short lines or captions', () => {
+    const text = new Map<number, ZoneTextStats>([[1, stats(10, 3, 100)], [2, stats(7, 3, 100)], [3, stats(10, 1, 10)], [4, stats(10, 2, 80, 'Table 3 ')], [5, stats(10, 3, 100)],
+      [6, stats(10, 3, 30)], [7, { sizes: new Map([[10, 3]]), baselines: [600, 560, 520], glyphs: 100, lead: 'aaaa' }]]);
+    expect(figureProsePieces([0, 1, 2, 3, 4, 5, 6, 7], (m) => m === 0 || m === 5, text, 10)).toEqual([1]);
   });
 });
 
