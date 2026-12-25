@@ -43,11 +43,10 @@ import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.valid
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
   mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan,
-  stripNestedMarkedContent,
 } from './pdf-content-stream-io';
 import { looksLikeProductionSlug } from './alt-text-furniture';
 import { MarkedContentImbalanceError } from './marked-content-balance';
-import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
+import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, locateMcidRasterPlacements, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
 import { floatInsertionAnchor, staleFloatReason, type FloatInterruptionBatch } from './reading-order-float-batch';
@@ -5102,10 +5101,12 @@ export class PdfStructureWriterService {
   /**
    * The size on the page, in points, of the largest raster image the Figure
    * an element id names draws in its own marked content: an Image XObject
-   * placed with Do, or an inline image (BI). Content nested in a child
-   * element or an Artifact is not the Figure's own and is skipped. A Form
-   * XObject is not looked into, so a path-drawn frame (often a Form) never
-   * counts. Null when there is none, or the Figure or page can't be read,
+   * placed with Do, or an inline image (BI), each measured on its own
+   * (locateMcidRasterPlacements): a clipping path, a drawing or a Form in
+   * the same marked content never makes a small image look large. Content
+   * nested in a child element or an Artifact is not the Figure's own and is
+   * skipped. A Form XObject is not looked into, so a path-drawn frame (often
+   * a Form) never counts. Null when there is none, or the Figure or page can't be read,
    * or the Figure has content on another page (MCIDs are numbered per page,
    * so this page's MCID of the same number would be another element's).
    */
@@ -5130,25 +5131,12 @@ export class PdfStructureWriterService {
       const subtype = dict?.get(PDFName.of('Subtype'));
       return subtype instanceof PDFName && subtype.decodeText() === 'Image';
     };
-    const rasterMcids = mcids.filter((mcid) => {
-      const span = findMcidContentSpan(content, mcid);
-      if (!span) return false;
-      const body = stripNestedMarkedContent(content.slice(span.start, span.end));
-      if (/(?:^|\s)BI\b/.test(body)) return true;
-      for (const m of body.matchAll(/\/([^\s/<>()[\]{}%]+)\s+Do\b/g)) {
-        if (isImageXObject(m[1])) return true;
-      }
-      return false;
-    });
-    if (rasterMcids.length === 0) return null;
-
-    const boxes = locateMcidBoundingBoxes(content, new Set(rasterMcids), {
-      resolveFormXObject: buildFormXObjectResolver(doc, pageNumber),
-    });
+    const placements = locateMcidRasterPlacements(content, new Set(mcids), isImageXObject);
     let best: { width: number; height: number } | null = null;
-    for (const box of boxes.values()) {
-      const size = { width: box.maxX - box.minX, height: box.maxY - box.minY };
-      if (!best || Math.min(size.width, size.height) > Math.min(best.width, best.height)) best = size;
+    for (const sizes of placements.values()) {
+      for (const size of sizes) {
+        if (!best || Math.min(size.width, size.height) > Math.min(best.width, best.height)) best = size;
+      }
     }
     return best;
   }

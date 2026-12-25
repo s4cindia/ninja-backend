@@ -676,3 +676,138 @@ export function locateByteRangeBoundingBox(
   if (minX > maxX || minY > maxY) return null;
   return { minX, minY, maxX, maxY };
 }
+
+/**
+ * The device-space size of each raster image placed directly in a target
+ * MCID's own span: an XObject `Do` that `isImageXObject` names as an Image,
+ * or an inline image (`BI`), each measured as its own unit square through
+ * the CTM at that point. Unlike locateMcidBoundingBoxes, a clipping path, a
+ * vector drawing or a Form XObject in the same span is never counted, so a
+ * small image beside a large clip rectangle measures as the small image.
+ * Content in a marked-content sequence nested inside the target (an
+ * Artifact or a child element's own MCID) is not the target's own and is
+ * skipped. The walk is token-based, so text such as "(BI)" in a string is
+ * never read as an operator. Same continuous CTM tracking as
+ * locateMcidBoundingBoxes (mirror any CTM/BDC fix into both).
+ */
+export function locateMcidRasterPlacements(
+  content: string,
+  targetMcids: ReadonlySet<number>,
+  isImageXObject: (name: string) => boolean,
+  options?: { tokens?: ContentTokens },
+): Map<number, Array<{ width: number; height: number }>> {
+  const results = new Map<number, Array<{ width: number; height: number }>>();
+  if (targetMcids.size === 0) return results;
+  const tokens = options?.tokens ?? tokenize(content);
+
+  type Ctm = { a: number; b: number; c: number; d: number; e: number; f: number };
+  let ctm: Ctm = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const ctmStack: Ctm[] = [];
+
+  let mcDepth = 0;
+  let activeMcid: number | null = null;
+  let activeDepth = -1;
+
+  let lastClosedDict: { closeTokenIndex: number; mcid: number | null } | null = null;
+  let dictDepth = 0;
+  let dictTokens: Token[] = [];
+
+  const placeUnitSquare = (): void => {
+    if (activeMcid === null || mcDepth !== activeDepth) return;
+    const xs = [0, ctm.a, ctm.c, ctm.a + ctm.c];
+    const ys = [0, ctm.b, ctm.d, ctm.b + ctm.d];
+    const size = { width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+    const list = results.get(activeMcid) ?? [];
+    list.push(size);
+    results.set(activeMcid, list);
+  };
+
+  const operands: Token[] = [];
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+
+    if (dictDepth > 0) {
+      if (tk.t === '<<') dictDepth++;
+      else if (tk.t === '>>') {
+        dictDepth--;
+        if (dictDepth === 0) {
+          let mcid: number | null = null;
+          for (let i = 0; i < dictTokens.length - 1; i++) {
+            if (dictTokens[i].t === 'name' && dictTokens[i].v === '/MCID' && dictTokens[i + 1].t === 'n') {
+              mcid = parseInt(dictTokens[i + 1].v, 10);
+              break;
+            }
+          }
+          lastClosedDict = { closeTokenIndex: k, mcid };
+          dictTokens = [];
+        }
+      } else {
+        dictTokens.push(tk);
+      }
+      continue;
+    }
+
+    if (tk.t === '<<') { dictDepth = 1; dictTokens = []; continue; }
+
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    const op = tk.v;
+
+    switch (op) {
+      case 'q': ctmStack.push({ ...ctm }); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'cm': {
+        const a = num(operands[operands.length - 6]);
+        const b = num(operands[operands.length - 5]);
+        const c = num(operands[operands.length - 4]);
+        const d = num(operands[operands.length - 3]);
+        const e = num(operands[operands.length - 2]);
+        const f = num(operands[operands.length - 1]);
+        ctm = {
+          a: a * ctm.a + b * ctm.c,
+          b: a * ctm.b + b * ctm.d,
+          c: c * ctm.a + d * ctm.c,
+          d: c * ctm.b + d * ctm.d,
+          e: e * ctm.a + f * ctm.c + ctm.e,
+          f: e * ctm.b + f * ctm.d + ctm.f,
+        };
+        break;
+      }
+      case 'BDC': case 'BMC': {
+        let mcid: number | null = null;
+        if (op === 'BDC' && lastClosedDict && lastClosedDict.closeTokenIndex === k - 1) {
+          mcid = lastClosedDict.mcid;
+        }
+        mcDepth++;
+        if (activeMcid === null && mcid !== null && targetMcids.has(mcid)) {
+          activeMcid = mcid;
+          activeDepth = mcDepth;
+        }
+        break;
+      }
+      case 'EMC': {
+        if (activeMcid !== null && mcDepth === activeDepth) { activeMcid = null; activeDepth = -1; }
+        mcDepth = Math.max(0, mcDepth - 1);
+        break;
+      }
+      case 'Do': {
+        const nameTok = operands[operands.length - 1];
+        if (nameTok && nameTok.t === 'name' && isImageXObject(nameTok.v.replace(/^\//, ''))) placeUnitSquare();
+        break;
+      }
+      case 'BI': {
+        placeUnitSquare();
+        const idm = /\bID\b/.exec(content.slice(tk.end));
+        const from = idm ? tk.end + idm.index + 2 : tk.end;
+        const eim = /\sEI\b/.exec(content.slice(from));
+        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+        break;
+      }
+      default: break;
+    }
+    operands.length = 0;
+  }
+
+  return results;
+}
