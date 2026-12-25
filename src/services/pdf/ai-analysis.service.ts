@@ -51,6 +51,7 @@ import {
 } from './heading-style-classifier';
 import { fontToUnicodeService } from './font-tounicode.service';
 import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText, snapshotPageContents, restorePageContents } from './pdf-content-stream-io';
+import { isAltFurniture, looksLikeProductionSlug, transcriptHasMathEvidence } from './alt-text-furniture';
 import { refusalMark, refusalsSince } from './marked-content-balance';
 import { REDUNDANT_ALT_TEXT_PREFIXES, ALT_TEXT_LENGTH_PROBLEMS } from './validators/pdf-alttext.validator';
 import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
@@ -2712,6 +2713,33 @@ export function wholeFigureRegion(
   return { ...issueBox, x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
+/** For a text-only Figure whose only text is a photo credit: not used as its alt. */
+export const CREDIT_ONLY_FIGURE_GUIDANCE =
+  'This Figure holds only a photo credit, no image or drawing -- a credit is not alt text, so none was written. ' +
+  'Tag the credit as text (a paragraph or caption), or write alt text if the Figure stands for something else.';
+
+/** For a decorative verdict on an image whose only text of its own is a photo credit or a production slug. */
+export const DECORATIVE_CREDIT_ONLY_GUIDANCE =
+  'The image was judged decorative, and the only text drawn with it is a photo credit or a production slug, which is not alt text -- ' +
+  'check the image: write alt text for it, or mark it decorative and tag the credit as text.';
+
+/**
+ * The MCIDs of the whole Figure an element id names, for grounding its alt in
+ * all of its text. Falls back to the one MCID the issue names when the Figure
+ * can't be resolved, has content on another page, or doesn't hold that MCID.
+ */
+function figureMcidsFor(doc: PDFDocument, elementId: string | undefined, pageNumber: number, issueMcid: number): number[] {
+  if (!elementId) return [issueMcid];
+  let mcids: number[] | null = null;
+  try {
+    mcids = pdfStructureWriterService.figureLeafMcids(doc, elementId, pageNumber);
+  } catch {
+    mcids = null;
+  }
+  if (!mcids || !mcids.includes(issueMcid)) return [issueMcid];
+  return [...new Set(mcids)];
+}
+
 /** Appended when a figure over several image placements was drafted from one of them. */
 export const PARTIAL_FIGURE_GUIDANCE =
   'This figure spans several image placements and their combined crop could not be made, so it was drafted from one placement only -- ' +
@@ -4629,7 +4657,17 @@ class AiAnalysisService {
           const looksLikeDiagram = shapeSignals ? shapeSignals.yRange > pdfConfig.formulaTranscriptMaxYRangePt : false;
           if (shapeSignals && !looksLikeDiagram) {
             const transcript = pdfStructureWriterService.buildFormulaTranscript(content, mcid);
-            if (transcript !== null) {
+            // A text label set in two type sizes passes the size and shape
+            // gate too, and its transcript marks the smaller words "lowered"
+            // or "smaller-script", which the prompt says are subscripts: the
+            // alt then says "subscript" where the label has none. Only a
+            // transcript with a sign of math is drafted as math; ordinary
+            // words fall through to the paths below.
+            const isMath = transcript !== null && transcriptHasMathEvidence(transcript);
+            if (transcript !== null && !isMath) {
+              logger.info(`[AiAnalysis] ${issue.element}: formula transcript has no math symbol, operator or short script piece -- not drafted as math`);
+            }
+            if (transcript !== null && isMath) {
               const formulaMode = config.altTextMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf';
               const suggestion = await this.generateWithLanguageEnforcement(
                 targetLanguage,
@@ -4654,8 +4692,14 @@ class AiAnalysisService {
         // region with nothing to see. A Figure with no text either (should
         // be rare post-#886 for the initial-tagging path, but this one
         // isn't that path) declines rather than guessing.
-        if (content && !mcidHasImageOrVectorContent(content, mcid)) {
-          const groundingText = extractMcidText(content, mcid).replace(/\s+/g, ' ').trim();
+        // The whole Figure, not only the MCID its issue names: a Figure over
+        // several MCIDs whose first one holds a slug was grounded on the slug
+        // alone. The Figure is text-only when none of its MCIDs has an image
+        // or a drawing.
+        const figureMcids = content ? figureMcidsFor(parsed.parsedPdf.pdfLibDoc, issue.element, issue.pageNumber!, mcid) : [mcid];
+        if (content && figureMcids.every((m) => !mcidHasImageOrVectorContent(content, m))) {
+          const pieces = figureMcids.map((m) => extractMcidText(content, m).replace(/\s+/g, ' ').trim()).filter((t) => t.length > 0);
+          const groundingText = pieces.join(' ');
           // Rule 3 (drop empty Figures, 2026-11-26): no image/vector AND no
           // text at all -- nothing for alt text to describe, and nothing
           // for a screen reader to do anything useful with either. Rather
@@ -4677,7 +4721,36 @@ class AiAnalysisService {
             };
           }
 
-          return groundedTextAlt(groundingText, "This figure has text content but no image or vector drawing under it -- alt text uses the region's own text directly.");
+          // A production slug or a photo credit is never alt text: ground on
+          // the rest of the Figure's text. A Figure that holds nothing but a
+          // slug is layout furniture, retagged as an Artifact (the drop sweep
+          // treats a slug-only Figure as empty, as Seam-C does at tagging
+          // time). One that holds a credit is real text, not an alt, so it
+          // goes to a person.
+          const readerText = pieces.filter((t) => !isAltFurniture(t)).join(' ');
+          if (readerText.length === 0) {
+            if (pieces.every((t) => looksLikeProductionSlug(t))) {
+              return {
+                suggestionType: 'drop-empty-figure-fix',
+                guidance: 'This Figure holds only a production slug (a job or file code the layout software left on the page), no image or drawing -- nothing for alt text to describe. Retags it as /Artifact and removes it from the structure tree.',
+                confidence: 1.0,
+                rationale: "Deterministic fix -- the Figure's only text matches the production-slug rule Seam-C already applies to figure zones at tagging time.",
+                model: 'rule-based',
+                applyMode: 'apply-to-pdf',
+              };
+            }
+            return {
+              suggestionType: 'alt-text',
+              guidance: CREDIT_ONLY_FIGURE_GUIDANCE,
+              confidence: 0,
+              rationale: "The Figure's only text is a photo credit (or a credit and a slug), which is not alt text -- not used",
+              model: 'rule-based',
+              applyMode: 'guidance-only',
+              requiresManualReview: true,
+            };
+          }
+
+          return groundedTextAlt(readerText, "This figure has text content but no image or vector drawing under it -- alt text uses the region's own text directly.");
         }
       }
 
@@ -4752,11 +4825,25 @@ class AiAnalysisService {
       // p230-232), so ground the alt text in it instead.
       if (visionSuggestion?.suggestionType === 'alt-text-decorative' && issue.element && parsed.parsedPdf) {
         const own = pdfStructureWriterService.figureOwnText(parsed.parsedPdf.pdfLibDoc, issue.element);
-        if (own.text.length > 0) {
-          const grounded = await groundedTextAlt(own.text, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
+        // A credit or a slug drawn with the image is not alt text: only the
+        // rest of the Figure's text grounds the alt.
+        const readerText = own.pieces.filter((t) => !isAltFurniture(t)).join(' ');
+        if (readerText.length > 0) {
+          const grounded = await groundedTextAlt(readerText, 'The image itself looks decorative, but this figure has text of its own drawn with it -- alt text uses that text, so it is not hidden.');
           // The decorative verdict came from one placement only: the other
           // placements were never seen, so this alt goes on the review list too.
           return partialFigure ? flagPartialFigure(grounded) : grounded;
+        }
+        if (own.text.length > 0) {
+          // Its only text is a credit or a slug: the retag would refuse the
+          // Figure (it has text), and the credit is no alt, so a person
+          // checks the image.
+          return {
+            ...visionSuggestion,
+            applyMode: 'guidance-only',
+            requiresManualReview: true,
+            guidance: DECORATIVE_CREDIT_ONLY_GUIDANCE,
+          };
         }
         if (own.hasText) {
           // Text that can't be decoded: the retag would refuse it anyway, so
