@@ -54,6 +54,10 @@ export interface ZoneTextStats {
   fonts?: Map<string, number>;
   /** Last non-space byte of the zone's last run, in content order ('' if none). */
   lastChar?: string;
+  /** Device-space box of the shows (start x to rough end x, baseline to baseline + size); per-MCID stats only. */
+  box?: [number, number, number, number];
+  /** The first show's bytes, up to 24 (one char per byte, compared, never read as text); per-MCID stats only. */
+  lead?: string;
 }
 
 export interface TagResult {
@@ -61,6 +65,8 @@ export interface TagResult {
   assignments: McidAssignment[];
   /** Per zone index: the text it received. */
   zoneText: Map<number, ZoneTextStats>;
+  /** Per MCID allocated: the text its marked-content run holds (sizes, baselines, glyphs, box); none for an image-only run. */
+  mcidText: Map<number, ZoneTextStats>;
 }
 
 /** Font size rounded to the 0.5 pt bins size histograms use. */
@@ -718,9 +724,11 @@ export function findUnzonedTextLines(
 export function tagContentStream(content: string, bands: ZoneBand[], startMcid = 0): TagResult {
   const tokens = tokenize(content);
 
-  interface Unit { start: number; end: number; band: ZoneBand | null; whole: boolean; }
+  // `text`: what the unit's own shows hold, so each MCID's run can be judged on its own (mcidText).
+  interface Unit { start: number; end: number; band: ZoneBand | null; whole: boolean; text?: ZoneTextStats; }
   const units: Unit[] = [];
   const zoneText = new Map<number, ZoneTextStats>();
+  const mcidText = new Map<number, ZoneTextStats>();
   for (const w of walkContent(content, tokens)) {
     if (w.kind === 'image') { units.push({ start: w.start, end: w.end, band: figureFor(bands, w.x, w.y, w.box), whole: true }); continue; }
     if (w.kind === 'path' || !w.obj || w.obj.shows.length === 0) { units.push({ start: w.start, end: w.end, band: null, whole: true }); continue; }
@@ -741,6 +749,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
       const trimmed = shows[i].raw.trimEnd();
       if (trimmed) st.lastChar = trimmed[trimmed.length - 1];
       zoneText.set(seg.band.zoneIndex, st);
+      seg.text = mergeText(seg.text, showText(shows[i]));
     };
     count(0);
     for (let i = 1; i < shows.length; i++) {
@@ -764,7 +773,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
   const insertions: Insertion[] = [];
   const assignments: McidAssignment[] = [];
   let mcid = startMcid;
-  let run: { band: ZoneBand; startOffset: number; endOffset: number; whole: boolean } | null = null;
+  let run: { band: ZoneBand; startOffset: number; endOffset: number; whole: boolean; text?: ZoneTextStats } | null = null;
 
   const closeRun = (): void => {
     if (!run) return;
@@ -775,6 +784,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
     } else {
       insertions.push({ offset: run.startOffset, text: `/${run.band.tag} <</MCID ${mcid}>> BDC `, open: true });
       assignments.push({ mcid, zoneIndex: run.band.zoneIndex });
+      if (run.text) mcidText.set(mcid, run.text);
       mcid++;
     }
     insertions.push({ offset: run.endOffset, text: ` EMC `, open: false });
@@ -788,9 +798,10 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
     const band = u.band ?? ARTIFACT;
     if (run && run.whole && u.whole && run.band.zoneIndex === band.zoneIndex && !!run.band.isArtifact === !!band.isArtifact) {
       run.endOffset = u.end;                 // extend current run
+      run.text = mergeText(run.text, u.text);
     } else {
       closeRun();
-      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole };
+      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole, text: u.text };
     }
   }
   closeRun();
@@ -802,5 +813,22 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
   let out = content;
   for (const ins of insertions) out = out.slice(0, ins.offset) + ins.text + out.slice(ins.offset);
 
-  return { content: out, assignments, zoneText };
+  return { content: out, assignments, zoneText, mcidText };
+}
+
+/** One show's text stats (ZoneTextStats with its box). */
+function showText(s: TextShow): ZoneTextStats {
+  return { sizes: new Map([[sizeBin(s.size), 1]]), baselines: [s.y], glyphs: s.glyphs, box: [Math.min(s.x, s.endX), s.y, Math.max(s.x, s.endX), s.y + s.size], lead: s.raw.slice(0, 24) };
+}
+
+/** Two text stats summed (a fresh object; either may be absent). */
+function mergeText(a: ZoneTextStats | undefined, b: ZoneTextStats | undefined): ZoneTextStats | undefined {
+  if (!a) return b && { ...b, sizes: new Map(b.sizes), baselines: [...b.baselines], box: b.box && [...b.box] as [number, number, number, number] };
+  if (!b) return a;
+  for (const [size, n] of b.sizes) a.sizes.set(size, (a.sizes.get(size) ?? 0) + n);
+  a.baselines.push(...b.baselines);
+  a.glyphs += b.glyphs;
+  if (!a.lead?.trim() && b.lead) a.lead = b.lead;
+  if (b.box) a.box = a.box ? [Math.min(a.box[0], b.box[0]), Math.min(a.box[1], b.box[1]), Math.max(a.box[2], b.box[2]), Math.max(a.box[3], b.box[3])] : [...b.box] as [number, number, number, number];
+  return a;
 }
