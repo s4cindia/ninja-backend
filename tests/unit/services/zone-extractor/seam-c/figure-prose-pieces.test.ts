@@ -96,9 +96,20 @@ describe('Figure zone prose pieces', () => {
     expect(els.map((e) => e.tag)).toEqual(['P']);
   });
 
+  it('keeps a drawn figure whole when its body-size labels sit apart, not as a paragraph', async () => {
+    const { els } = await build((page, font) => {
+      page.drawCircle({ x: 100, y: 650, size: 15, borderWidth: 1 });
+      textLines(page, font, 140, 690, [LINE]);
+      textLines(page, font, 140, 660, [LINE]);
+      textLines(page, font, 140, 630, [LINE]);
+    });
+    expect(els.map((e) => e.tag)).toEqual(['Figure']);
+  });
+
   it('keeps a Figure whole when its drawing lies under the text (prose set in a diagram)', async () => {
     const { els } = await build((page, font) => {
-      page.drawCircle({ x: 240, y: 650, size: 30, borderWidth: 1 });
+      // Centre inside the text's estimated box (a hex string's glyph count is estimated low).
+      page.drawCircle({ x: 180, y: 650, size: 30, borderWidth: 1 });
       textLines(page, font, 140, 680, [LINE, LINE, LINE, LINE]);
     });
     expect(els.map((e) => e.tag)).toEqual(['Figure']);

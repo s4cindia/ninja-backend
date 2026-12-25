@@ -885,6 +885,24 @@ export function figureProsePieces(
   });
 }
 
+/** A drawn figure's text reads as a paragraph when its lines are this close (times the body size) or closer. */
+const PARAGRAPH_MAX_LEADING = 1.6;
+
+/**
+ * Whether a piece's text is set as a paragraph: two or more lines, each next
+ * line within PARAGRAPH_MAX_LEADING body sizes. A diagram's labels sit apart
+ * (beside the parts they name); a panel's prose runs at its normal leading.
+ */
+export function readsAsParagraph(stats: ZoneTextStats | undefined, bodySize: number): boolean {
+  if (!stats || !(bodySize > 0)) return false;
+  const ys = [...stats.baselines].sort((a, b) => b - a);
+  const lines: number[] = [];
+  for (const y of ys) if (!lines.length || lines[lines.length - 1] - y > bodySize * 0.5) lines.push(y);
+  if (lines.length < 2) return false;
+  for (let i = 1; i < lines.length; i++) if (lines[i - 1] - lines[i] > bodySize * PARAGRAPH_MAX_LEADING) return false;
+  return true;
+}
+
 // A section-header zone is body prose, not a heading, when its text is set no
 // larger than body type, mostly not bold, and reads like running text: three
 // or more lines, about 12+ words (~60 glyphs), or a sentence ending. A real
@@ -1335,11 +1353,14 @@ export function buildStructTreeFromZones(
         }
         if (isFigureZone && !proseFigureZones.has(zoneIndex)) {
           // Piece by piece: body prose the figure box took in is read as text (figureProsePieces).
-          const prose = figureProsePieces(mcids, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize);
-          // With no image piece, the zone's drawing is its figure: keep it whole when the drawing lies under that text
-          // (prose set inside a diagram); a drawing beside the text (a panel's icon) does not keep the text.
+          // With no image piece, the zone's drawing is its figure: only text set as a paragraph
+          // (readsAsParagraph) can be prose beside it (a panel's icon); a diagram's labels sit apart.
+          const drawnOnly = !hasImageOrVector && drawnFigureZones.has(zoneIndex);
+          const prose = figureProsePieces(mcids, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize)
+            .filter((m) => !drawnOnly || readsAsParagraph(mcidText.get(m), bodySize));
+          // And the zone stays whole when its drawing lies under that text (prose set inside a diagram).
           const drawingUnderText = (): boolean => {
-            if (hasImageOrVector || !drawnFigureZones.has(zoneIndex)) return false;
+            if (!drawnOnly) return false;
             const box = prose.map((m) => mcidText.get(m)?.box).reduce<[number, number, number, number] | undefined>(
               (a, b) => (!b ? a : !a ? b : [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]), undefined);
             if (!box) return true;
