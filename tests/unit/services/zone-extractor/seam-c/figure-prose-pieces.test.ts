@@ -115,6 +115,14 @@ describe('Figure zone prose pieces', () => {
     });
     expect(els.map((e) => e.tag)).toEqual(['Figure']);
   });
+
+  it('keeps a Figure whole when a larger drawing encloses the text (its centre outside the text box)', async () => {
+    const { els } = await build((page, font) => {
+      page.drawCircle({ x: 200, y: 630, size: 110, borderWidth: 1 });
+      textLines(page, font, 140, 690, [LINE, LINE, LINE]);
+    });
+    expect(els.map((e) => e.tag)).toEqual(['Figure']);
+  });
 });
 
 describe('figureProsePieces', () => {
@@ -132,6 +140,11 @@ describe('figureProsePieces', () => {
       [6, stats(10, 3, 30)], [7, { sizes: new Map([[10, 3]]), baselines: [600, 560, 520], glyphs: 100, lead: 'aaaa' }]]);
     expect(figureProsePieces([0, 1, 2, 3, 4, 5, 6, 7], (m) => m === 0 || m === 5, text, 10)).toEqual([1]);
   });
+
+  it('keeps a caption whose word runs straight into its number, and a piece whose bytes do not read as text (WinAnsi bullets and quotes do)', () => {
+    const text = new Map<number, ZoneTextStats>([[1, stats(10, 3, 100, 'Figure2 aaaa')], [2, stats(10, 3, 100, '\x00\x12\x00\x05\x00\x07')], [3, stats(10, 3, 100, 'Mapping aaaa')], [4, stats(10, 3, 100, '\x95 aaaa \x93bbbb\x94')]]);
+    expect(figureProsePieces([1, 2, 3, 4], () => false, text, 10)).toEqual([3, 4]);
+  });
 });
 
 describe('tagContentStream mcidText', () => {
@@ -146,5 +159,11 @@ describe('tagContentStream mcidText', () => {
     expect([...mcidText.get(0)!.sizes]).toEqual([[10, 1]]);
     expect(mcidText.get(0)!.box).toEqual([100, 600, 120, 610]);
     expect([...mcidText.get(1)!.sizes]).toEqual([[7, 1]]);
+  });
+
+  it('builds the leading bytes across shows, so a caption word split between shows is seen whole', () => {
+    const content = 'BT /F1 10 Tf 1 0 0 1 100 600 Tm (F)Tj (igure 2 aaaa)Tj ET\n';
+    const { mcidText } = tagContentStream(content, [{ zoneIndex: 0, tag: 'Figure', yTop: 700, yBottom: 500, xLeft: 0, xRight: 600 }]);
+    expect(mcidText.get(0)?.lead).toBe('Figure 2 aaaa');
   });
 });

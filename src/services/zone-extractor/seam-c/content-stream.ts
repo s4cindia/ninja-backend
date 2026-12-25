@@ -56,7 +56,7 @@ export interface ZoneTextStats {
   lastChar?: string;
   /** Device-space box of the shows (start x to rough end x, baseline to baseline + size); per-MCID stats only. */
   box?: [number, number, number, number];
-  /** The first show's bytes, up to 24 (one char per byte, compared, never read as text); per-MCID stats only. */
+  /** The opening bytes of the shows, in order, up to LEAD_MAX_BYTES (one char per byte, compared, never read as text); per-MCID stats only. */
   lead?: string;
   /** Glyphs per size bin (sizes counts shows); per-MCID stats only. */
   sizeGlyphs?: Map<number, number>;
@@ -803,7 +803,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
       run.text = mergeText(run.text, u.text);
     } else {
       closeRun();
-      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole, text: u.text };
+      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole, text: mergeText(undefined, u.text) };   // a copy: merging must not change the unit's own stats
     }
   }
   closeRun();
@@ -820,8 +820,11 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
 
 /** One show's text stats (ZoneTextStats with its box). */
 function showText(s: TextShow): ZoneTextStats {
-  return { sizes: new Map([[sizeBin(s.size), 1]]), sizeGlyphs: new Map([[sizeBin(s.size), s.glyphs]]), baselines: [s.y], glyphs: s.glyphs, box: [Math.min(s.x, s.endX), s.y, Math.max(s.x, s.endX), s.y + s.size], lead: s.raw.slice(0, 24) };
+  return { sizes: new Map([[sizeBin(s.size), 1]]), sizeGlyphs: new Map([[sizeBin(s.size), s.glyphs]]), baselines: [s.y], glyphs: s.glyphs, box: [Math.min(s.x, s.endX), s.y, Math.max(s.x, s.endX), s.y + s.size], lead: s.raw.slice(0, LEAD_MAX_BYTES) };
 }
+
+/** Opening bytes kept per MCID: enough for a caption's first word however the shows split it. */
+const LEAD_MAX_BYTES = 24;
 
 /** Two text stats summed (a fresh object; either may be absent). */
 function mergeText(a: ZoneTextStats | undefined, b: ZoneTextStats | undefined): ZoneTextStats | undefined {
@@ -831,7 +834,7 @@ function mergeText(a: ZoneTextStats | undefined, b: ZoneTextStats | undefined): 
   if (b.sizeGlyphs) { a.sizeGlyphs ??= new Map(); for (const [size, n] of b.sizeGlyphs) a.sizeGlyphs.set(size, (a.sizeGlyphs.get(size) ?? 0) + n); }
   a.baselines.push(...b.baselines);
   a.glyphs += b.glyphs;
-  if (!a.lead?.trim() && b.lead) a.lead = b.lead;
+  if (b.lead && (a.lead ?? '').length < LEAD_MAX_BYTES) a.lead = ((a.lead ?? '') + b.lead).slice(0, LEAD_MAX_BYTES);
   if (b.box) a.box = a.box ? [Math.min(a.box[0], b.box[0]), Math.min(a.box[1], b.box[1]), Math.max(a.box[2], b.box[2]), Math.max(a.box[3], b.box[3])] : [...b.box] as [number, number, number, number];
   return a;
 }

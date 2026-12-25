@@ -857,15 +857,23 @@ export function isBodyProse(stats: ZoneTextStats | undefined, bodySize: number):
 const byGlyphs = (st: ZoneTextStats | undefined): ZoneTextStats | undefined => (st?.sizeGlyphs ? { ...st, sizes: st.sizeGlyphs } : st);
 
 /** A caption's opening word: a piece that starts with one stays with its figure, whatever its size. */
-const CAPTION_LEAD = /^\s*(?:fig(?:ure)?s?|tables?|photo(?:graph)?s?|images?|illustrations?|plates?|charts?|maps?|exhibits?|diagrams?|sources?|credits?|courtesy)\b/i;
+// The word must end there (no letter follows): a number may follow with no space when the shows split it.
+// Words that also open ordinary sentences keep such a paragraph in its Figure: the safe side.
+const CAPTION_LEAD = /^\s*(?:fig(?:ure)?s?|tables?|photo(?:graph)?s?|images?|illustrations?|plates?|charts?|maps?|exhibits?|diagrams?|sources?|credits?|courtesy)(?![a-z])/i;
+/**
+ * Opening bytes that read as text: a letter, and no control byte (2-byte or
+ * custom codes are full of them, and their caption word can't be checked).
+ * 0x80-0x9f stay allowed: WinAnsi sets quotes, dashes and bullets there.
+ */
+const READABLE_LEAD = /^(?=[^]*[A-Za-z\xc0-\xff])[^\x00-\x08\x0b\x0e-\x1f\x7f]*$/;
 
 /**
  * The pieces (MCIDs) of a Figure zone that are body prose on their own: text
  * with no image or vector content in the piece, passing isBodyProse on the
  * piece's own text (mcidText) with its sizes weighed by glyphs (a heading
  * drawn as two shows is still a few glyphs), set as a paragraph (readsAsParagraph: a
- * diagram's body-size labels are not), and not opening with a caption word
- * (CAPTION_LEAD). A detector figure box often takes in the text beside an
+ * diagram's body-size labels are not), and opening with readable bytes
+ * (READABLE_LEAD) that are not a caption word (CAPTION_LEAD). A detector figure box often takes in the text beside an
  * image, or a panel's text beside its icon; those pieces are read as text.
  * Image pieces, short or small-type labels, and captions stay in the Figure.
  */
@@ -877,7 +885,8 @@ export function figureProsePieces(
 ): number[] {
   return mcids.filter((m) => {
     const st = mcidText.get(m);
-    return !hasImageOrVector(m) && isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize) && !CAPTION_LEAD.test(st?.lead ?? '');
+    const lead = st?.lead ?? '';
+    return !hasImageOrVector(m) && isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize) && READABLE_LEAD.test(lead) && !CAPTION_LEAD.test(lead);
   });
 }
 
@@ -950,6 +959,22 @@ const COLUMN_MIN_LINE_SHARE = 0.5;
 
 /** A drawing lies mostly inside its figure box: at least this share of its own box (a background running past the box is not the figure's). */
 const DRAWING_MIN_INSIDE_SHARE = 0.5;
+
+/**
+ * Whether a drawing (a non-rectilinear path) covers at least
+ * DRAWING_MIN_INSIDE_SHARE of the zone's area: text set inside a larger
+ * drawing, which holdsDrawing (the drawing mostly inside the zone) misses.
+ */
+function drawingCovers(zone: OrderableZone, paths: readonly PaintedPathBox[]): boolean {
+  const b = zone.bbox;
+  const area = Math.max(1, b.w) * Math.max(1, b.h);
+  return paths.some((p) => {
+    if (p.rectilinear) return false;
+    const iw = Math.min(p.x1, b.x + b.w) - Math.max(p.x0, b.x);
+    const ih = Math.min(p.y1, b.y + b.h) - Math.max(p.y0, b.y);
+    return iw > 0 && ih > 0 && (iw * ih) / area >= DRAWING_MIN_INSIDE_SHARE;
+  });
+}
 
 /**
  * Whether a figure zone holds a drawing: a painted path or form (top-left
@@ -1362,7 +1387,8 @@ export function buildStructTreeFromZones(
               (a, b) => (!b ? a : !a ? b : [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]), undefined);
             if (!box) return true;
             pagePaths ??= pagePathsInZoneSpace(doc, page, content);
-            return holdsDrawing({ bbox: deviceToZone(page, box[0], box[2], box[3], box[1]) } as OrderableZone, pagePaths);
+            const textZone = { bbox: deviceToZone(page, box[0], box[2], box[3], box[1]) } as OrderableZone;
+            return holdsDrawing(textZone, pagePaths) || drawingCovers(textZone, pagePaths);
           };
           if (prose.length > 0 && !drawingUnderText()) {
             for (const m of prose) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
