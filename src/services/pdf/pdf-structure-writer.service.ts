@@ -44,6 +44,7 @@ import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
   mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan,
 } from './pdf-content-stream-io';
+import { looksLikeProductionSlug } from './alt-text-furniture';
 import { MarkedContentImbalanceError } from './marked-content-balance';
 import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
@@ -5058,10 +5059,12 @@ export class PdfStructureWriterService {
    * be decoded). `text`: the readable part (extractReadableTextInSpan,
    * fragments space-joined, whitespace collapsed), '' when none decodes.
    * Lets the suggestion step keep a "decorative" verdict, made from the image
-   * alone, from hiding labels drawn over it.
+   * alone, from hiding labels drawn over it. `pieces`: the readable text of
+   * each MCID that has any, in /K order, so a credit or a slug drawn as its
+   * own piece can be told apart from the labels.
    */
-  figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string } {
-    const none = { hasText: false, text: '' };
+  figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string; pieces: string[] } {
+    const none = { hasText: false, text: '', pieces: [] };
     const pageMatch = imageId.match(/^img_p(\d+)_/) ?? imageId.match(/^figure_p(\d+)_/);
     if (!pageMatch) return none;
     const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId);
@@ -5070,10 +5073,25 @@ export class PdfStructureWriterService {
     if (mcids.length === 0) return none;
     const content = decodePageContent(doc, parseInt(pageMatch[1], 10));
     if (content === null) return none;
+    const pieces = mcids.map((m) => this.extractReadableTextInSpan(content, m).replace(/\s+/g, ' ').trim()).filter((t) => t.length > 0);
     return {
       hasText: mcids.some((m) => extractMcidText(content, m).trim().length > 0),
-      text: mcids.map((m) => this.extractReadableTextInSpan(content, m)).join(' ').replace(/\s+/g, ' ').trim(),
+      text: pieces.join(' '),
+      pieces,
     };
+  }
+
+  /**
+   * The MCIDs of the Figure an element id names (figure_p{page}_mc{mcid},
+   * figure_p{page}_{index} or img_p{page}_...), in /K order: the whole Figure,
+   * not only the MCID its issue was raised on. Null when the Figure can't be
+   * resolved.
+   */
+  figureLeafMcids(doc: PDFDocument, elementId: string): number[] | null {
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figureDict) return null;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    return mcids.length > 0 ? mcids : null;
   }
 
   /**
@@ -5107,7 +5125,11 @@ export class PdfStructureWriterService {
    * retags each of its MCIDs to /Artifact and removes the now-empty
    * Figure from its parent's /K array, rather than leaving a Figure with
    * nothing exposed to a screen reader (no image, no vector drawing, no
-   * text -- not even something to usefully describe).
+   * text -- not even something to usefully describe). A Figure whose only
+   * text is a production slug (looksLikeProductionSlug: a job/file-code
+   * line the layout software leaves on the page) counts as empty too, as
+   * Seam-C's own figure-zone rule already treats one at tagging time: the
+   * slug is never reader content.
    *
    * Real bug, 2026-11-26 (QC regression corpus, real title): confirmed
    * dozens of such Figures survive a full Auto Mode run, unchanged by
@@ -5164,9 +5186,11 @@ export class PdfStructureWriterService {
       const content = decodePageContent(doc, pageNumber);
       if (content === null) return; // can't verify -- don't guess it's empty
 
-      const hasContent = mcids.some(
-        (mcid) => mcidHasImageOrVectorContent(content, mcid) || extractMcidText(content, mcid).trim().length > 0
-      );
+      const hasContent = mcids.some((mcid) => {
+        if (mcidHasImageOrVectorContent(content, mcid)) return true;
+        const text = extractMcidText(content, mcid).replace(/\s+/g, ' ').trim();
+        return text.length > 0 && !looksLikeProductionSlug(text);
+      });
       if (!hasContent) {
         toDrop.push({ figureRef: ref, figureDict: node, parentRef: parentRaw, pageNumber, mcids });
       }
@@ -5220,7 +5244,7 @@ export class PdfStructureWriterService {
         issueId: `drop-empty-figure-${figureRef.objectNumber}`,
         elementId: `figure_p${pageNumber}_mc${mcids[0]}`,
         success: true,
-        before: `Figure with no image/vector/text content across ${mcids.length} MCID(s) on page ${pageNumber}`,
+        before: `Figure with no image/vector content and no text beyond a production slug across ${mcids.length} MCID(s) on page ${pageNumber}`,
         after: 'Retagged to /Artifact and removed from the structure tree',
       });
     }

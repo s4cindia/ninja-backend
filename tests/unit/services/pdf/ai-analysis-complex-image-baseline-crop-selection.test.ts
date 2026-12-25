@@ -213,7 +213,7 @@ describe('dispatchIssue: one Figure over several image placements', () => {
 
   async function draft(answer: Record<string, unknown> = DRAFT, ownText = ''): Promise<any> {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([]);
-    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ text: ownText, hasText: ownText.length > 0 } as never);
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ text: ownText, hasText: ownText.length > 0, pieces: ownText ? [ownText] : [] } as never);
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE_BASE64);
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
     vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({

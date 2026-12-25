@@ -213,7 +213,7 @@ describe('dispatchIssue: a decorative verdict on an image Figure with its own te
 
   it('grounds alt text in the labels drawn inside the Figure instead of hiding them', async () => {
     vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
-    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: 'Source Tributary Main channel Delta' });
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: 'Source Tributary Main channel Delta', pieces: ['Source Tributary Main channel Delta'] });
 
     const res = await run(imageIssue());
 
@@ -224,7 +224,7 @@ describe('dispatchIssue: a decorative verdict on an image Figure with its own te
 
   it('keeps the decorative verdict when the Figure has no text of its own', async () => {
     vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
-    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: false, text: '' });
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: false, text: '', pieces: [] });
 
     const res = await run(imageIssue());
 
@@ -234,7 +234,7 @@ describe('dispatchIssue: a decorative verdict on an image Figure with its own te
 
   it('asks for alt text (guidance-only) when the Figure has text that cannot be read automatically', async () => {
     vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorative);
-    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: '' });
+    vi.spyOn(pdfStructureWriterService, 'figureOwnText').mockReturnValue({ hasText: true, text: '', pieces: [] });
 
     const res = await run(imageIssue());
 
