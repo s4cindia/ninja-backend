@@ -5085,13 +5085,44 @@ export class PdfStructureWriterService {
    * The MCIDs of the Figure an element id names (figure_p{page}_mc{mcid},
    * figure_p{page}_{index} or img_p{page}_...), in /K order: the whole Figure,
    * not only the MCID its issue was raised on. Null when the Figure can't be
-   * resolved.
+   * resolved, or when any of its content sits on a page other than
+   * `pageNumber`: MCIDs are numbered per page, so the same number read in
+   * this page's content would be another element's text.
    */
-  figureLeafMcids(doc: PDFDocument, elementId: string): number[] | null {
+  figureLeafMcids(doc: PDFDocument, elementId: string, pageNumber: number): number[] | null {
     const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
     if (!figureDict) return null;
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
+    if (this.hasContentOnOtherPage(doc, figureDict, doc.getPage(pageNumber - 1).ref)) return null;
     const mcids = this.collectLeafMcids(doc, figureDict);
     return mcids.length > 0 ? mcids : null;
+  }
+
+  /**
+   * Whether anything under `el` -- the element itself, a nested element or a
+   * marked-content reference -- names a page (/Pg) other than `pageRef`.
+   * Content without its own /Pg is on its element's page, so only a /Pg that
+   * differs counts. A depth past the limit counts as another page (unknown
+   * is never read as safe).
+   */
+  private hasContentOnOtherPage(doc: PDFDocument, el: PDFDict, pageRef: PDFRef, maxDepth = 8): boolean {
+    if (maxDepth <= 0) return true;
+    const differs = (dict: PDFDict): boolean => {
+      const pg = dict.get(PDFName.of('Pg'));
+      return pg instanceof PDFRef && pg.toString() !== pageRef.toString();
+    };
+    if (differs(el)) return true;
+    const k = el.get(PDFName.of('K'));
+    const items: PDFObject[] = k instanceof PDFArray ? k.asArray() : k ? [k as PDFObject] : [];
+    for (const item of items) {
+      const resolved = item instanceof PDFRef ? doc.context.lookup(item) : item;
+      if (!(resolved instanceof PDFDict)) continue;
+      if (differs(resolved)) return true;
+      if (!(resolved.get(PDFName.of('MCID')) instanceof PDFNumber) && this.hasContentOnOtherPage(doc, resolved, pageRef, maxDepth - 1)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -5179,8 +5210,13 @@ export class PdfStructureWriterService {
       const pageNumber = this.resolveElementPageNumber(doc, node, pageRefToNumber);
       if (pageNumber === null) return; // can't resolve a page to check content against -- decline
 
-      const mcids: number[] = [];
-      this.collectMcidsUnderNode(doc, node.get(PDFName.of('K')), mcids, 0);
+      // Every MCID, whether /K holds it as a number, an MCR reached by
+      // reference, or an MCR written inline: a slug in one MCID must not
+      // hide the content of an inline MCR beside it. Content on another
+      // page can't be read here, so such a Figure is kept.
+      if (pageNumber < 1 || pageNumber > doc.getPageCount()) return;
+      if (this.hasContentOnOtherPage(doc, node, doc.getPage(pageNumber - 1).ref)) return;
+      const mcids = this.collectLeafMcids(doc, node);
       if (mcids.length === 0) return;
 
       const content = decodePageContent(doc, pageNumber);
