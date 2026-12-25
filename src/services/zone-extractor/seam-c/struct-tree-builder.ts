@@ -62,6 +62,8 @@ export interface BuildResult {
   zonesSplitAtGutters?: number;
   /** Figure zones holding body-text prose and no image, tagged P instead. */
   proseFigures: number;
+  /** Figure zones that keep an image or label pieces, whose body-prose pieces (figureProsePieces) were tagged P beside the Figure. */
+  figuresWithProsePieces?: number;
   /** Of those, the ones whose text lies on both sides of a column gutter, made paragraph zones before the gutter split (proseFiguresAcrossGutters). */
   proseFiguresAcrossGutters?: number;
   /** Caption zones with a heading between them and any figure or table on their page, tagged P (captionsAcrossHeadings). */
@@ -851,6 +853,64 @@ export function isBodyProse(stats: ZoneTextStats | undefined, bodySize: number):
   return lines >= PROSE_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS;
 }
 
+/** A piece's stats with sizes counted in glyphs instead of shows (as-is when not recorded). */
+const byGlyphs = (st: ZoneTextStats | undefined): ZoneTextStats | undefined => (st?.sizeGlyphs ? { ...st, sizes: st.sizeGlyphs } : st);
+
+/** A caption's opening word: a piece that starts with one stays with its figure, whatever its size. */
+// The word must end there (no letter follows): a number may follow with no space when the shows split it.
+// Words that also open ordinary sentences keep such a paragraph in its Figure: the safe side.
+const CAPTION_LEAD = /^\s*(?:fig(?:ure)?s?|tables?|photo(?:graph)?s?|images?|illustrations?|plates?|charts?|maps?|exhibits?|diagrams?|sources?|credits?|courtesy)(?![a-z])/i;
+/**
+ * Opening bytes that read as text: a letter, and no control byte (2-byte or
+ * custom codes are full of them, and their caption word can't be checked).
+ * 0x80-0x9f stay allowed: WinAnsi sets quotes, dashes and bullets there.
+ */
+const READABLE_LEAD = /^(?=[^]*[A-Za-z\xc0-\xff])[^\x00-\x08\x0b\x0e-\x1f\x7f]*$/;
+
+/**
+ * The pieces (MCIDs) of a Figure zone that are body prose on their own: text
+ * with no image or vector content in the piece, passing isBodyProse on the
+ * piece's own text (mcidText) with its sizes weighed by glyphs (a heading
+ * drawn as two shows is still a few glyphs), set as a paragraph (readsAsParagraph: a
+ * diagram's body-size labels are not), and opening with readable bytes
+ * (READABLE_LEAD) that are not a caption word (CAPTION_LEAD). A detector figure box often takes in the text beside an
+ * image, or a panel's text beside its icon; those pieces are read as text.
+ * Image pieces, short or small-type labels, and captions stay in the Figure.
+ */
+export function figureProsePieces(
+  mcids: readonly number[],
+  hasImageOrVector: (mcid: number) => boolean,
+  mcidText: ReadonlyMap<number, ZoneTextStats>,
+  bodySize: number,
+): number[] {
+  return mcids.filter((m) => {
+    const st = mcidText.get(m);
+    const lead = st?.lead ?? '';
+    return !hasImageOrVector(m) && isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize) && READABLE_LEAD.test(lead) && !CAPTION_LEAD.test(lead);
+  });
+}
+
+/** A figure's text reads as a paragraph when its lines are this close (times the body size) or closer. */
+const PARAGRAPH_MAX_LEADING = 1.6;
+/** ...and its lines average this many glyphs or more (axis labels and short callouts do not). */
+const PARAGRAPH_MIN_GLYPHS_PER_LINE = 20;
+
+/**
+ * Whether a piece's text is set as a paragraph: two or more lines, each next
+ * line within PARAGRAPH_MAX_LEADING body sizes, averaging
+ * PARAGRAPH_MIN_GLYPHS_PER_LINE glyphs a line. A diagram's labels sit apart
+ * (beside the parts they name) or are short; prose runs at its normal leading.
+ */
+export function readsAsParagraph(stats: ZoneTextStats | undefined, bodySize: number): boolean {
+  if (!stats || !(bodySize > 0)) return false;
+  const ys = [...stats.baselines].sort((a, b) => b - a);
+  const lines: number[] = [];
+  for (const y of ys) if (!lines.length || lines[lines.length - 1] - y > bodySize * 0.5) lines.push(y);
+  if (lines.length < 2 || stats.glyphs / lines.length < PARAGRAPH_MIN_GLYPHS_PER_LINE) return false;
+  for (let i = 1; i < lines.length; i++) if (lines[i - 1] - lines[i] > bodySize * PARAGRAPH_MAX_LEADING) return false;
+  return true;
+}
+
 // A section-header zone is body prose, not a heading, when its text is set no
 // larger than body type, mostly not bold, and reads like running text: three
 // or more lines, about 12+ words (~60 glyphs), or a sentence ending. A real
@@ -899,6 +959,22 @@ const COLUMN_MIN_LINE_SHARE = 0.5;
 
 /** A drawing lies mostly inside its figure box: at least this share of its own box (a background running past the box is not the figure's). */
 const DRAWING_MIN_INSIDE_SHARE = 0.5;
+
+/**
+ * Whether a drawing (a non-rectilinear path) covers at least
+ * DRAWING_MIN_INSIDE_SHARE of the zone's area: text set inside a larger
+ * drawing, which holdsDrawing (the drawing mostly inside the zone) misses.
+ */
+function drawingCovers(zone: OrderableZone, paths: readonly PaintedPathBox[]): boolean {
+  const b = zone.bbox;
+  const area = Math.max(1, b.w) * Math.max(1, b.h);
+  return paths.some((p) => {
+    if (p.rectilinear) return false;
+    const iw = Math.min(p.x1, b.x + b.w) - Math.max(p.x0, b.x);
+    const ih = Math.min(p.y1, b.y + b.h) - Math.max(p.y0, b.y);
+    return iw > 0 && ih > 0 && (iw * ih) / area >= DRAWING_MIN_INSIDE_SHARE;
+  });
+}
 
 /**
  * Whether a figure zone holds a drawing: a painted path or form (top-left
@@ -1199,8 +1275,10 @@ export function buildStructTreeFromZones(
   const proseHeadingZones = new Set<number>();
   // Caption zones with a heading between them and any figure or table on their page, tagged P instead (key = zone index).
   const captionZonesAsP = new Set<number>();
-  // Figure zones that hold a drawing (figureZonesWithDrawings), never tagged P for their text (key = zone index).
+  // Figure zones that hold a drawing (figureZonesWithDrawings), never tagged P for their text as a whole (key = zone index).
   const drawnFigureZones = new Set<number>();
+  // Figure zones that stay Figures but whose body-prose pieces are tagged P beside them (key = zone index → those MCIDs).
+  const prosePiecesByZone = new Map<number, Set<number>>();
   const drawnFigureIds: string[] = [];
   const taggedByPage = new Map<number, TaggedZone[]>();
   for (const t of tagged) {
@@ -1251,7 +1329,8 @@ export function buildStructTreeFromZones(
       // zones-only loop already had for any page with no detected zones.
       continue;
     }
-    const { content: initiallyTagged, assignments, zoneText } = tagContentStream(content, bands, 0);
+    const { content: initiallyTagged, assignments, zoneText, mcidText } = tagContentStream(content, bands, 0);
+    let pagePaths: PaintedPathBox[] | null = null;
     const fontTraits = pageFontTraits(page);
     const pageFigures = pageZones.flatMap((z) => {
       const m = zoneMeta.get(z);
@@ -1295,6 +1374,27 @@ export function buildStructTreeFromZones(
         if (isFigureZone && !hasImageOrVector && !drawnFigureZones.has(zoneIndex) && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
           for (const m of mcids) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
           proseFigureZones.add(zoneIndex);
+        }
+        if (isFigureZone && !proseFigureZones.has(zoneIndex)) {
+          // Piece by piece: body prose the figure box took in, set as a paragraph, is read as text (figureProsePieces).
+          const drawnOnly = !hasImageOrVector && drawnFigureZones.has(zoneIndex);
+          const prose = figureProsePieces(mcids, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize);
+          // With no image piece, the zone's drawing is its figure: it stays whole when the drawing lies under that text
+          // (prose set inside a diagram); a drawing beside it (a panel's icon) does not keep it.
+          const drawingUnderText = (): boolean => {
+            if (!drawnOnly) return false;
+            const box = prose.map((m) => mcidText.get(m)?.box).reduce<[number, number, number, number] | undefined>(
+              (a, b) => (!b ? a : !a ? b : [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]), undefined);
+            if (!box) return true;
+            pagePaths ??= pagePathsInZoneSpace(doc, page, content);
+            const textZone = { bbox: deviceToZone(page, box[0], box[2], box[3], box[1]) } as OrderableZone;
+            return holdsDrawing(textZone, pagePaths) || drawingCovers(textZone, pagePaths);
+          };
+          if (prose.length > 0 && !drawingUnderText()) {
+            for (const m of prose) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
+            if (prose.length === mcids.length) proseFigureZones.add(zoneIndex);
+            else prosePiecesByZone.set(zoneIndex, new Set(prose));
+          }
         }
         const headingTag = zoneIndexToTag.get(zoneIndex) ?? '';
         if (HEADING_TAG.test(headingTag) && isProseHeading(zoneText.get(zoneIndex), bodySize, fontTraits)) {
@@ -1357,19 +1457,21 @@ export function buildStructTreeFromZones(
     return { ref, dict };
   };
 
+  // Attach MCID(s) on one page as an element's /K and register them in the ParentTree.
+  const bindMcids = (leafRef: PDFRef, leafDict: PDFDict, pageIdx: number, mcids: readonly number[]): void => {
+    if (mcids.length === 0) return;
+    leafDict.set(PDFName.of('Pg'), pages[pageIdx].ref);
+    leafDict.set(PDFName.of('K'), mcids.length === 1 ? PDFNumber.of(mcids[0]) : doc.context.obj(mcids.map((m) => PDFNumber.of(m))));
+    const slots = parentTree.get(pageIdx)!;
+    for (const m of mcids) { slots[m] = leafRef; mcidCount++; }
+  };
+
   // Attach a leaf's MCID(s) as /K and register it in the ParentTree.
   const bindLeaf = (leafRef: PDFRef, leafDict: PDFDict, zone: OrderableZone): void => {
     const meta = zoneMeta.get(zone)!;
     const rec = zoneMcids.get(meta.index);
     if (!rec || rec.mcids.length === 0) return;
-    const pageRef = pages[rec.pageIdx].ref;
-    leafDict.set(PDFName.of('Pg'), pageRef);
-    leafDict.set(
-      PDFName.of('K'),
-      rec.mcids.length === 1 ? PDFNumber.of(rec.mcids[0]) : doc.context.obj(rec.mcids.map((m) => PDFNumber.of(m))),
-    );
-    const slots = parentTree.get(rec.pageIdx)!;
-    for (const m of rec.mcids) { slots[m] = leafRef; mcidCount++; }
+    bindMcids(leafRef, leafDict, rec.pageIdx, rec.mcids);
   };
 
   const setKids = (dict: PDFDict, childRefs: PDFRef[]): void => {
@@ -1388,11 +1490,11 @@ export function buildStructTreeFromZones(
     dict.set(PDFName.of('A'), a);
   };
 
-  // Recursively realize a forest node under `parentRef`; returns the created ref (or null for artifacts).
-  const build = (node: StructNode, parentRef: PDFRef): PDFRef | null => {
+  // Recursively realize a forest node under `parentRef`; returns the created refs (none for artifacts).
+  const build = (node: StructNode, parentRef: PDFRef): PDFRef[] => {
     switch (node.kind) {
       case 'artifact':
-        return null; // content already marked /Artifact; not in the /K flow
+        return []; // content already marked /Artifact; not in the /K flow
       case 'block': {
         const meta = zoneMeta.get(node.zone)!;
         const hasContent = (zoneMcids.get(meta.index)?.mcids.length ?? 0) > 0;
@@ -1409,14 +1511,43 @@ export function buildStructTreeFromZones(
           // that overlapped no visual content at all (a real false
           // positive, first surfaced once Seam-C tagging actually ran
           // end-to-end in production). Drop the zone instead.
-          return null;
+          return [];
         }
         const tag = (node.tag === 'Figure' && proseFigureZones.has(meta.index)) || proseHeadingZones.has(meta.index) || captionZonesAsP.has(meta.index) ? 'P' : node.tag;
+        const prosePieces = tag === 'Figure' ? prosePiecesByZone.get(meta.index) : undefined;
+        if (prosePieces) {
+          // The Figure keeps its image and label pieces; each run of body-prose pieces (in content order) is a P beside it.
+          const rec = zoneMcids.get(meta.index)!;
+          const groups: Array<{ prose: boolean; mcids: number[] }> = [];
+          for (const m of rec.mcids) {
+            const prose = prosePieces.has(m);
+            const last = groups[groups.length - 1];
+            if (last && last.prose === prose) last.mcids.push(m); else groups.push({ prose, mcids: [m] });
+          }
+          const figureMcids = groups.filter((g) => !g.prose).flatMap((g) => g.mcids);
+          const refs: PDFRef[] = [];
+          let figureDone = false;
+          for (const g of groups) {
+            if (g.prose) {
+              const p = makeElem('P', parentRef);
+              bindMcids(p.ref, p.dict, rec.pageIdx, g.mcids);
+              refs.push(p.ref);
+            } else if (!figureDone) {
+              figureDone = true;
+              const f = makeElem('Figure', parentRef);
+              bindMcids(f.ref, f.dict, rec.pageIdx, figureMcids);
+              setLayoutBBox(f.dict, node.zone);
+              if (drawnFigureZones.has(meta.index)) drawnFigureIds.push(`${f.ref.objectNumber}-${f.ref.generationNumber}`);
+              refs.push(f.ref);
+            }
+          }
+          return refs;
+        }
         const { ref, dict } = makeElem(tag, parentRef);
         bindLeaf(ref, dict, node.zone);
         if (tag === 'Figure' || tag === 'Formula') setLayoutBBox(dict, node.zone);
         if (tag === 'Figure' && drawnFigureZones.has(meta.index)) drawnFigureIds.push(`${ref.objectNumber}-${ref.generationNumber}`);
-        return ref;
+        return [ref];
       }
       case 'table': {
         // coarse but valid: Table > TR > TD wrapping the region's content
@@ -1427,32 +1558,32 @@ export function buildStructTreeFromZones(
         bindLeaf(td.ref, td.dict, node.zone);
         setKids(tr.dict, [td.ref]);
         setKids(table.dict, [tr.ref]);
-        return table.ref;
+        return [table.ref];
       }
       case 'tocItem': {
         const { ref, dict } = makeElem('TOCI', parentRef);
         bindLeaf(ref, dict, node.zone);
-        return ref;
+        return [ref];
       }
       case 'listItem': {
         const li = makeElem('LI', parentRef);
         const lbody = makeElem('LBody', li.ref);
         bindLeaf(lbody.ref, lbody.dict, node.zone);
         setKids(li.dict, [lbody.ref]);
-        return li.ref;
+        return [li.ref];
       }
       case 'list': case 'toc': {
         const container = makeElem(node.kind === 'list' ? 'L' : 'TOC', parentRef);
         const kids: PDFRef[] = [];
-        for (const child of node.children) { const r = build(child, container.ref); if (r) kids.push(r); }
+        for (const child of node.children) kids.push(...build(child, container.ref));
         setKids(container.dict, kids);
-        return container.ref;
+        return [container.ref];
       }
     }
   };
 
   const docKids: PDFRef[] = [];
-  for (const node of forest) { const r = build(node, docRef); if (r) docKids.push(r); }
+  for (const node of forest) docKids.push(...build(node, docRef));
 
   // ── Link annotations → a Link StructElem with an OBJR + a /Contents alt, wired
   // into the ParentTree. Clears veraPDF 7.18.5-1 (annotation tagged as Link),
@@ -1518,5 +1649,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, unzonedBandZones: bandZones.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, unzonedBandZones: bandZones.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, figuresWithProsePieces: prosePiecesByZone.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
 }
