@@ -50,7 +50,8 @@ import {
   CLUSTER_SIZE_DECLINE_THRESHOLD,
 } from './heading-style-classifier';
 import { fontToUnicodeService } from './font-tounicode.service';
-import { decodePageContent, mcidHasImageOrVectorContent, extractMcidText, snapshotPageContents, restorePageContents } from './pdf-content-stream-io';
+import { decodePageContent, mcidHasImageOrVectorContent, extractMcidReadableText, snapshotPageContents, restorePageContents } from './pdf-content-stream-io';
+import { isPathOnly } from './figure-own-content';
 import { isAltFurniture, looksLikeProductionSlug, transcriptHasMathEvidence } from './alt-text-furniture';
 import { refusalMark, refusalsSince } from './marked-content-balance';
 import { REDUNDANT_ALT_TEXT_PREFIXES, ALT_TEXT_LENGTH_PROBLEMS } from './validators/pdf-alttext.validator';
@@ -2856,10 +2857,57 @@ export function pageContextBlock(context: { heading?: string; nearbyText?: strin
   );
 }
 
+/**
+ * Whether an issue's element is a struct-tree Figure (figure_p...) drawn only
+ * with paths whose box lies over another element's photo or text (a frame
+ * over a photo, a box behind a sidebar): a crop of it shows that other
+ * content. A path-only logo, illustration or drawing standing on its own is
+ * drafted from its crop as before. An image-extraction element (img_p...)
+ * always has a raster, so it is never one. No verdict (the Figure can't be
+ * read) is drafted as before too.
+ */
+function isStructTreeFigurePathOnly(doc: PDFDocument | undefined, elementId: string | undefined): boolean {
+  if (!doc || !elementId || !/^figure_p\d+_/.test(elementId)) return false;
+  try {
+    if (!isPathOnly(pdfStructureWriterService.figureOwnContentKinds(doc, elementId))) return false;
+    return pdfStructureWriterService.figureCoversOtherTaggedContent(doc, elementId) === true;
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: path-only check failed, drafted as before: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
 /** For a text-only Figure whose only text is a photo credit: not used as its alt. */
 export const CREDIT_ONLY_FIGURE_GUIDANCE =
   'This Figure holds only a photo credit, no image or drawing -- a credit is not alt text, so none was written. ' +
   'Tag the credit as text (a paragraph or caption), or write alt text if the Figure stands for something else.';
+
+/**
+ * For a Figure drawn only with paths (no image, no text of its own) whose
+ * box lies over another element's photo or text: no alt is drafted. A crop
+ * of its box shows that other content, so the draft described the photo a
+ * frame surrounds, or the text a box sits behind, never the Figure.
+ */
+export const PATH_ONLY_FIGURE_GUIDANCE =
+  'This Figure is drawn only with lines and shapes, with no image or text of its own, and it lies over a photo or text that belong to other elements. ' +
+  'A crop of its area would show that other content, so no alt text was drafted. ' +
+  'If it is a frame, rule or background, mark it decorative; if it is a drawing that carries meaning, write alt text for it.';
+
+/**
+ * The review item a path-only Figure gets in place of a drafted alt: never
+ * applied, never an automatic decorative retag.
+ */
+export function pathOnlyFigureDecline(suggestionType: 'alt-text' | 'alt-text-improvement'): AiSuggestionResult {
+  return {
+    suggestionType,
+    guidance: PATH_ONLY_FIGURE_GUIDANCE,
+    confidence: 0,
+    rationale: "The Figure draws only paths (no image or text in its own content, including any Form it draws) and its box lies over another element's photo or text -- a crop would show that content, not the Figure",
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+  };
+}
 
 /** For a decorative verdict on an image whose only text of its own is a photo credit or a production slug. */
 export const DECORATIVE_CREDIT_ONLY_GUIDANCE =
@@ -4841,7 +4889,9 @@ class AiAnalysisService {
         // or a drawing.
         const figureMcids = content ? figureMcidsFor(parsed.parsedPdf.pdfLibDoc, issue.element, issue.pageNumber!, mcid) : [mcid];
         if (content && figureMcids.every((m) => !mcidHasImageOrVectorContent(content, m))) {
-          const pieces = figureMcids.map((m) => extractMcidText(content, m).replace(/\s+/g, ' ').trim()).filter((t) => t.length > 0);
+          // Joined the way the text reads: labels set on separate lines stay
+          // separate words, and a word split for kerning stays whole.
+          const pieces = figureMcids.map((m) => extractMcidReadableText(content, m).replace(/\s+/g, ' ').trim()).filter((t) => t.length > 0);
           const groundingText = pieces.join(' ');
           // Rule 3 (drop empty Figures, 2026-11-26): no image/vector AND no
           // text at all -- nothing for alt text to describe, and nothing
@@ -4895,6 +4945,13 @@ class AiAnalysisService {
 
           return groundedTextAlt(readerText, "This figure has text content but no image or vector drawing under it -- alt text uses the region's own text directly.");
         }
+      }
+
+      // Drawn only with paths and lying over another element's photo or text
+      // (a frame, a backdrop): the vision step below would crop its box and
+      // describe that other content. It goes to a person instead.
+      if (isStructTreeFigurePathOnly(parsed.parsedPdf?.pdfLibDoc, issue.element)) {
+        return pathOnlyFigureDecline('alt-text');
       }
 
       // QC brief Theme B1a: a Figure CAN have a real XObject raster
@@ -5064,6 +5121,11 @@ class AiAnalysisService {
     }
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
+      // Same reason as drafting: a crop of a path-only Figure over another
+      // element's photo or text shows that content, not the Figure.
+      if (isStructTreeFigurePathOnly(parsed.parsedPdf?.pdfLibDoc, issue.element)) {
+        return pathOnlyFigureDecline('alt-text-improvement');
+      }
       const img = issue.element ? imageById.get(issue.element) : undefined;
       // A multi-panel figure's shared alt describes the group: judge it
       // against every panel, never one (#1092).

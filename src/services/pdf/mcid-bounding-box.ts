@@ -811,3 +811,247 @@ export function locateMcidRasterPlacements(
 
   return results;
 }
+
+/** One Image XObject placement: its name (no leading slash) and its device-space box. */
+export interface ImageXObjectPlacement extends DeviceBoundingBox {
+  name: string;
+}
+
+/**
+ * Every Image XObject `Do` on a page, in content-stream order, with the box
+ * its unit square covers through the CTM at that point (PDF point space,
+ * bottom-left origin). All four corners are transformed, so an image drawn
+ * mirrored, flipped or rotated gets the box it really covers: taking the
+ * CTM's translation as the lower-left corner put a mirrored photo's box one
+ * image-width to its right, over the page's text column. Token-based, so
+ * "Do" or "cm" inside a string is never read as an operator; an inline
+ * image's data is skipped. Form XObjects and inline images are not listed
+ * (the image extractor reads page-level Image XObjects only). Same CTM
+ * composition as locateMcidBoundingBoxes.
+ */
+export function locateImageXObjectPlacements(
+  content: string,
+  isImageXObject: (name: string) => boolean,
+  options?: { tokens?: ContentTokens },
+): ImageXObjectPlacement[] {
+  const placements: ImageXObjectPlacement[] = [];
+  const tokens = options?.tokens ?? tokenize(content);
+
+  type Ctm = { a: number; b: number; c: number; d: number; e: number; f: number };
+  let ctm: Ctm = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const ctmStack: Ctm[] = [];
+  let dictDepth = 0;
+  const operands: Token[] = [];
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (dictDepth > 0) {
+      if (tk.t === '<<') dictDepth++;
+      else if (tk.t === '>>') dictDepth--;
+      continue;
+    }
+    if (tk.t === '<<') { dictDepth = 1; continue; }
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+
+    switch (tk.v) {
+      case 'q': ctmStack.push({ ...ctm }); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'cm': {
+        if (operands.length < 6) break;
+        const a = num(operands[operands.length - 6]);
+        const b = num(operands[operands.length - 5]);
+        const c = num(operands[operands.length - 4]);
+        const d = num(operands[operands.length - 3]);
+        const e = num(operands[operands.length - 2]);
+        const f = num(operands[operands.length - 1]);
+        ctm = {
+          a: a * ctm.a + b * ctm.c,
+          b: a * ctm.b + b * ctm.d,
+          c: c * ctm.a + d * ctm.c,
+          d: c * ctm.b + d * ctm.d,
+          e: e * ctm.a + f * ctm.c + ctm.e,
+          f: e * ctm.b + f * ctm.d + ctm.f,
+        };
+        break;
+      }
+      case 'Do': {
+        const nameTok = operands[operands.length - 1];
+        if (!nameTok || nameTok.t !== 'name') break;
+        const name = nameTok.v.replace(/^\//, '');
+        if (!isImageXObject(name)) break;
+        const xs = [ctm.e, ctm.a + ctm.e, ctm.c + ctm.e, ctm.a + ctm.c + ctm.e];
+        const ys = [ctm.f, ctm.b + ctm.f, ctm.d + ctm.f, ctm.b + ctm.d + ctm.f];
+        placements.push({ name, minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) });
+        break;
+      }
+      case 'BI': {
+        const idm = /\bID\b/.exec(content.slice(tk.end));
+        const from = idm ? tk.end + idm.index + 2 : tk.end;
+        const eim = /\sEI\b/.exec(content.slice(from));
+        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+        break;
+      }
+      default: break;
+    }
+    operands.length = 0;
+  }
+  return placements;
+}
+
+/** An image placement or a text run on a page, with the marked content around it. */
+export interface TaggedPlacement extends DeviceBoundingBox {
+  kind: 'image' | 'text';
+  /** The innermost MCID around it, or null when it sits in no MCID. */
+  mcid: number | null;
+  /** Whether any marked content around it is an /Artifact. */
+  artifact: boolean;
+}
+
+/**
+ * Every Image XObject placement (its four transformed corners) and every
+ * text run (the device point where it starts: no font metrics are read) on a
+ * page, each with the innermost MCID around it and whether it sits in an
+ * Artifact. For telling whether a Figure's box lies over another element's
+ * photo or text. Token-based; the text line matrix is tracked in full (Td is
+ * scaled by it), TL for T*, ' and ".
+ */
+export function locateTaggedPlacements(
+  content: string,
+  isImageXObject: (name: string) => boolean,
+  options?: { tokens?: ContentTokens },
+): TaggedPlacement[] {
+  const out: TaggedPlacement[] = [];
+  const tokens = options?.tokens ?? tokenize(content);
+
+  type M = { a: number; b: number; c: number; d: number; e: number; f: number };
+  const identity = (): M => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+  let ctm: M = identity();
+  const ctmStack: M[] = [];
+  let tlm: M = identity();
+  let leading = 0;
+  const stack: Array<{ mcid: number | null; artifact: boolean }> = [];
+
+  let lastClosedDict: { closeTokenIndex: number; mcid: number | null } | null = null;
+  let dictDepth = 0;
+  let dictTokens: Token[] = [];
+  let inArray = false;
+  const operands: Token[] = [];
+
+  const context = (): { mcid: number | null; artifact: boolean } => {
+    let mcid: number | null = null;
+    let artifact = false;
+    for (const s of stack) {
+      if (s.mcid !== null) mcid = s.mcid;
+      if (s.artifact) artifact = true;
+    }
+    return { mcid, artifact };
+  };
+  const nextLine = (tx: number, ty: number): void => {
+    tlm = { ...tlm, e: tx * tlm.a + ty * tlm.c + tlm.e, f: tx * tlm.b + ty * tlm.d + tlm.f };
+  };
+  const recordText = (): void => {
+    const x = ctm.a * tlm.e + ctm.c * tlm.f + ctm.e;
+    const y = ctm.b * tlm.e + ctm.d * tlm.f + ctm.f;
+    out.push({ kind: 'text', ...context(), minX: x, minY: y, maxX: x, maxY: y });
+  };
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (dictDepth > 0) {
+      if (tk.t === '<<') dictDepth++;
+      else if (tk.t === '>>') {
+        dictDepth--;
+        if (dictDepth === 0) {
+          let mcid: number | null = null;
+          for (let i = 0; i < dictTokens.length - 1; i++) {
+            if (dictTokens[i].t === 'name' && dictTokens[i].v === '/MCID' && dictTokens[i + 1].t === 'n') {
+              mcid = parseInt(dictTokens[i + 1].v, 10);
+              break;
+            }
+          }
+          lastClosedDict = { closeTokenIndex: k, mcid };
+          dictTokens = [];
+        }
+      } else dictTokens.push(tk);
+      continue;
+    }
+    if (tk.t === '<<') { dictDepth = 1; dictTokens = []; continue; }
+    if (inArray) { if (tk.t === ']') inArray = false; continue; }
+    if (tk.t === '[') { inArray = true; continue; }
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+
+    switch (tk.v) {
+      case 'q': ctmStack.push({ ...ctm }); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      case 'cm': {
+        if (operands.length < 6) break;
+        const a = num(operands[operands.length - 6]);
+        const b = num(operands[operands.length - 5]);
+        const c = num(operands[operands.length - 4]);
+        const d = num(operands[operands.length - 3]);
+        const e = num(operands[operands.length - 2]);
+        const f = num(operands[operands.length - 1]);
+        ctm = {
+          a: a * ctm.a + b * ctm.c,
+          b: a * ctm.b + b * ctm.d,
+          c: c * ctm.a + d * ctm.c,
+          d: c * ctm.b + d * ctm.d,
+          e: e * ctm.a + f * ctm.c + ctm.e,
+          f: e * ctm.b + f * ctm.d + ctm.f,
+        };
+        break;
+      }
+      case 'BDC': case 'BMC': {
+        const dictJustClosed = tk.v === 'BDC' && lastClosedDict !== null && lastClosedDict.closeTokenIndex === k - 1;
+        const mcid = dictJustClosed ? lastClosedDict!.mcid : null;
+        // The tag is the operand before the property list (an inline dict
+        // is not kept as an operand; a named list is).
+        const tagTok = tk.v === 'BDC' && !dictJustClosed ? operands[operands.length - 2] : operands[operands.length - 1];
+        stack.push({ mcid, artifact: !!tagTok && tagTok.t === 'name' && tagTok.v === '/Artifact' });
+        break;
+      }
+      case 'EMC': stack.pop(); break;
+      case 'BT': tlm = identity(); break;
+      case 'Tm':
+        if (operands.length < 6) break;
+        tlm = {
+          a: num(operands[operands.length - 6]), b: num(operands[operands.length - 5]),
+          c: num(operands[operands.length - 4]), d: num(operands[operands.length - 3]),
+          e: num(operands[operands.length - 2]), f: num(operands[operands.length - 1]),
+        };
+        break;
+      case 'TL': leading = num(operands[operands.length - 1]); break;
+      case 'Td': nextLine(num(operands[operands.length - 2]), num(operands[operands.length - 1])); break;
+      case 'TD': {
+        const ty = num(operands[operands.length - 1]);
+        leading = -ty;
+        nextLine(num(operands[operands.length - 2]), ty);
+        break;
+      }
+      case 'T*': nextLine(0, -leading); break;
+      case "'": case '"': nextLine(0, -leading); recordText(); break;
+      case 'Tj': case 'TJ': recordText(); break;
+      case 'Do': {
+        const nameTok = operands[operands.length - 1];
+        if (!nameTok || nameTok.t !== 'name') break;
+        if (!isImageXObject(nameTok.v.replace(/^\//, ''))) break;
+        const xs = [ctm.e, ctm.a + ctm.e, ctm.c + ctm.e, ctm.a + ctm.c + ctm.e];
+        const ys = [ctm.f, ctm.b + ctm.f, ctm.d + ctm.f, ctm.b + ctm.d + ctm.f];
+        out.push({ kind: 'image', ...context(), minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) });
+        break;
+      }
+      case 'BI': {
+        const idm = /\bID\b/.exec(content.slice(tk.end));
+        const from = idm ? tk.end + idm.index + 2 : tk.end;
+        const eim = /\sEI\b/.exec(content.slice(from));
+        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+        break;
+      }
+      default: break;
+    }
+    operands.length = 0;
+  }
+  return out;
+}

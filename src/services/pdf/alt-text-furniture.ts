@@ -99,6 +99,19 @@ const AGENCY_CREDIT = new RegExp(
   'i'
 );
 
+/**
+ * The same agency test with every space removed, for a credit whose spacing
+ * is broken at random inside its words ("i St oc kphot o/Get t y Images",
+ * as text pieces split for kerning come back): undoing letter spacing can't
+ * mend it, because most of its pieces are longer than one letter. The
+ * agency must still be set off by a separator or start the text, and be
+ * followed by a separator or the end.
+ */
+const SQUEEZED_AGENCY_CREDIT = new RegExp(
+  `(?:^|[/|,:\u00a9\u2013\u2014-])${PICTURE_AGENCY_NAMES.replace(/\\s\*/g, '')}(?:\\.com)?(?:[/|,;.)]|$)`,
+  'i'
+);
+
 /** How a credit line starts: "Photo by", "Photo:", "Credit:", "Courtesy of", a copyright sign. */
 const CREDIT_LEAD =
   /^(?:(?:photo(?:graph)?|image|picture)\s+(?:by|credit|courtesy)\b|photo(?:graph)?\s*:|credits?\s*:|courtesy\s+of\b|©|\(c\)\s|copyright\b)/i;
@@ -111,13 +124,16 @@ const COMPACT_CREDIT_LEAD = /^(?:(?:photo(?:graph)?|image|picture)(?:by|credit|c
 
 /**
  * A photo credit line: short, and naming a picture agency the way a credit
- * does, or opening the way a credit does. Letter spacing is undone first.
+ * does, or opening the way a credit does. Letter spacing is undone first;
+ * spacing broken inside words is checked with the spaces removed.
  */
 export function looksLikePhotoCredit(text: string): boolean {
   const t = collapseLetterSpacing(text);
   if (t.length === 0 || t.length > PHOTO_CREDIT_MAX_LENGTH) return false;
   if (AGENCY_CREDIT.test(t) || CREDIT_LEAD.test(t)) return true;
-  return t !== text.trim() && COMPACT_CREDIT_LEAD.test(t);
+  if (t !== text.trim() && COMPACT_CREDIT_LEAD.test(t)) return true;
+  const squeezed = t.replace(/\s+/g, '');
+  return squeezed !== t && SQUEEZED_AGENCY_CREDIT.test(squeezed);
 }
 
 /** A slug or a credit: Figure text that is never alt text. */

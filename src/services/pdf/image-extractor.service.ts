@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { pdfParserService, ParsedPDF } from './pdf-parser.service';
 import { pdfModifierService } from './pdf-modifier.service';
 import { decodePageContent } from './pdf-content-stream-io';
+import { locateImageXObjectPlacements } from './mcid-bounding-box';
 import { findMultiPanelFigureClusters } from './multi-panel-figure-grouping';
 import { figureElementId, firstFigureMcid } from './figure-element-id';
 
@@ -933,49 +934,31 @@ class ImageExtractorService {
    * invoked /Image resources; a Form's own nested images are out of scope
    * here exactly as they were before this change).
    *
-   * Deliberately a lightweight regex walk, not a full PDF content-stream
-   * tokenizer -- matches this codebase's own established convention for
-   * this exact class of task (mcidForXObject's identical BDC/EMC/Do walk).
+   * The walk is token-based (mcid-bounding-box.ts's
+   * locateImageXObjectPlacements), so a "Do" or "cm" inside a string is
+   * never read as an operator. The box comes from all four corners of the
+   * image's unit square through the CTM: an image drawn mirrored, flipped
+   * or rotated covers e+a..e (and so on), not e..e+|a|, and reading the
+   * translation as its lower-left corner put a mirrored photo's crop one
+   * image-width to its right, over the text beside it.
+   *
+   * Occurrence numbering still matches mcidForXObject and
+   * locateXObjectInvocation, which count `/name Do` in the raw text,
+   * except where a string literally contains "/name Do" for an image name
+   * on the page (those walkers count it, this one does not).
    */
   private extractImagePlacementsFromContent(
     content: string,
     viewportHeight: number,
     imageXObjectNames: ReadonlySet<string>
   ): ImagePlacement[] {
-    const placements: ImagePlacement[] = [];
-    const transformStack: number[][] = [];
-    let currentTransform = [1, 0, 0, 1, 0, 0];
-
-    const NUM = '([+-]?(?:\\d+\\.\\d*|\\.\\d+|\\d+))';
-    const re = new RegExp(
-      `\\bq\\b|\\bQ\\b|${NUM}\\s+${NUM}\\s+${NUM}\\s+${NUM}\\s+${NUM}\\s+${NUM}\\s+cm\\b|/([\\w.#+-]+)\\s+Do\\b`,
-      'g'
-    );
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(content)) !== null) {
-      if (m[0] === 'q') {
-        transformStack.push([...currentTransform]);
-      } else if (m[0] === 'Q') {
-        if (transformStack.length > 0) currentTransform = transformStack.pop()!;
-      } else if (m[7] !== undefined) {                       // `/name Do`
-        const xObjectName = m[7];
-        if (!imageXObjectNames.has(xObjectName)) continue;    // Form XObject, or unknown -- not an image placement
-        const [a, b, c, d, e, f] = currentTransform;
-        const scaleX = Math.sqrt(a * a + b * b);
-        const scaleY = Math.sqrt(c * c + d * d);
-        const width = scaleX;
-        const height = scaleY;
-        const x = e;
-        const y = viewportHeight - f - height;
-        placements.push({ xObjectName, x, y, width, height });
-      } else if (m[1] !== undefined) {                        // `a b c d e f cm`
-        currentTransform = this.multiplyTransforms(currentTransform, [
-          Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]),
-        ]);
-      }
-    }
-
-    return placements;
+    return locateImageXObjectPlacements(content, (name) => imageXObjectNames.has(name)).map((p) => ({
+      xObjectName: p.name,
+      x: p.minX,
+      y: viewportHeight - p.maxY,
+      width: p.maxX - p.minX,
+      height: p.maxY - p.minY,
+    }));
   }
 
   /**
@@ -1125,17 +1108,6 @@ class ImageExtractorService {
       }
     }
     return false;
-  }
-
-  private multiplyTransforms(t1: number[], t2: number[]): number[] {
-    return [
-      t1[0] * t2[0] + t1[2] * t2[1],
-      t1[1] * t2[0] + t1[3] * t2[1],
-      t1[0] * t2[2] + t1[2] * t2[3],
-      t1[1] * t2[2] + t1[3] * t2[3],
-      t1[0] * t2[4] + t1[2] * t2[5] + t1[4],
-      t1[1] * t2[4] + t1[3] * t2[5] + t1[5],
-    ];
   }
 
   private async processImage(
