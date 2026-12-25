@@ -758,7 +758,7 @@ function makeSpanSkipper(spans: Array<[number, number]>): (pos: number) => boole
   };
 }
 
-function stripNestedMarkedContent(body: string): string {
+export function stripNestedMarkedContent(body: string): string {
   const spans = nonOperatorSpans(body);
 
   const tagRe = new RegExp(TAG_BDC_BMC_RE.source, TAG_BDC_BMC_RE.flags);

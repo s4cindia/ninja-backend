@@ -43,6 +43,7 @@ import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.valid
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
   mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan,
+  stripNestedMarkedContent,
 } from './pdf-content-stream-io';
 import { looksLikeProductionSlug } from './alt-text-furniture';
 import { MarkedContentImbalanceError } from './marked-content-balance';
@@ -5092,6 +5093,56 @@ export class PdfStructureWriterService {
     if (!figureDict) return null;
     const mcids = this.collectLeafMcids(doc, figureDict);
     return mcids.length > 0 ? mcids : null;
+  }
+
+  /**
+   * The size on the page, in points, of the largest raster image the Figure
+   * an element id names draws in its own marked content: an Image XObject
+   * placed with Do, or an inline image (BI). Content nested in a child
+   * element or an Artifact is not the Figure's own and is skipped. A Form
+   * XObject is not looked into, so a path-drawn frame (often a Form) never
+   * counts. Null when there is none, or the Figure or page can't be read.
+   */
+  figureLargestRaster(doc: PDFDocument, elementId: string): { width: number; height: number } | null {
+    const pageMatch = elementId.match(/^img_p(\d+)_/) ?? elementId.match(/^figure_p(\d+)_/);
+    if (!pageMatch) return null;
+    const pageNumber = parseInt(pageMatch[1], 10);
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figureDict) return null;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    const content = decodePageContent(doc, pageNumber);
+    if (mcids.length === 0 || content === null) return null;
+
+    const resources = doc.getPage(pageNumber - 1).node.Resources();
+    const xObjects = resources?.lookup(PDFName.of('XObject'));
+    const isImageXObject = (name: string): boolean => {
+      if (!(xObjects instanceof PDFDict)) return false;
+      const obj = xObjects.lookup(PDFName.of(name));
+      const dict = obj instanceof PDFDict ? obj : (obj as { dict?: PDFDict } | undefined)?.dict;
+      const subtype = dict?.get(PDFName.of('Subtype'));
+      return subtype instanceof PDFName && subtype.decodeText() === 'Image';
+    };
+    const rasterMcids = mcids.filter((mcid) => {
+      const span = findMcidContentSpan(content, mcid);
+      if (!span) return false;
+      const body = stripNestedMarkedContent(content.slice(span.start, span.end));
+      if (/(?:^|\s)BI\b/.test(body)) return true;
+      for (const m of body.matchAll(/\/([^\s/<>()[\]{}%]+)\s+Do\b/g)) {
+        if (isImageXObject(m[1])) return true;
+      }
+      return false;
+    });
+    if (rasterMcids.length === 0) return null;
+
+    const boxes = locateMcidBoundingBoxes(content, new Set(rasterMcids), {
+      resolveFormXObject: buildFormXObjectResolver(doc, pageNumber),
+    });
+    let best: { width: number; height: number } | null = null;
+    for (const box of boxes.values()) {
+      const size = { width: box.maxX - box.minX, height: box.maxY - box.minY };
+      if (!best || Math.min(size.width, size.height) > Math.min(best.width, best.height)) best = size;
+    }
+    return best;
   }
 
   /**

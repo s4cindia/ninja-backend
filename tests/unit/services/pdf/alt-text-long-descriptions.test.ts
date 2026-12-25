@@ -168,18 +168,22 @@ describe('drafting: a draft over a limit goes to manual review, kept whole', () 
     expect(res.guidance).toContain('limit 125');
   });
 
-  it('a long description over 1000: kept whole; the short alt within its limit is still applied', async () => {
+  // Changed by decision (2026-12-25): a long description over 1000 gets one
+  // shortening retry, then is cut at a sentence end and flagged -- no longer
+  // kept whole (see alt-text-decorative-redraft-context-longdesc.test.ts).
+  it('a long description over 1000: held to the limit and flagged; the short alt within its limit is still applied', async () => {
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'bar-chart', complexity: 'simple' });
     const long = textOf(1100);
     answer({ isDecorative: false, altText: 'Bar chart of four values rising.', longDescription: long, confidence: 0.9, rationale: 'r' });
+    vi.spyOn(geminiService, 'generateWithSchema').mockRejectedValue(new Error('no retry in this test'));
 
     const res = await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1');
 
-    expect(res.extendedAlt).toBe(long);
+    expect(res.extendedAlt.length).toBeLessThanOrEqual(1000);
+    expect(long.startsWith(res.extendedAlt)).toBe(true);
     expect(res.value).toBe('Bar chart of four values rising.');
     expect(res.applyMode).toBe('apply-to-pdf');
     expect(res.requiresManualReview).toBe(true);
-    expect(res.guidance).toContain('limit 1000');
   });
 
   it('a photo alt over 125: kept for manual review instead of being dropped', async () => {
