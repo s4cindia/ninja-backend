@@ -2860,13 +2860,13 @@ export const DECORATIVE_CREDIT_ONLY_GUIDANCE =
 /**
  * The MCIDs of the whole Figure an element id names, for grounding its alt in
  * all of its text. Falls back to the one MCID the issue names when the Figure
- * can't be resolved, or the resolved Figure doesn't hold that MCID.
+ * can't be resolved, has content on another page, or doesn't hold that MCID.
  */
-function figureMcidsFor(doc: PDFDocument, elementId: string | undefined, issueMcid: number): number[] {
+function figureMcidsFor(doc: PDFDocument, elementId: string | undefined, pageNumber: number, issueMcid: number): number[] {
   if (!elementId) return [issueMcid];
   let mcids: number[] | null = null;
   try {
-    mcids = pdfStructureWriterService.figureLeafMcids(doc, elementId);
+    mcids = pdfStructureWriterService.figureLeafMcids(doc, elementId, pageNumber);
   } catch {
     mcids = null;
   }
@@ -4830,7 +4830,7 @@ class AiAnalysisService {
         // several MCIDs whose first one holds a slug was grounded on the slug
         // alone. The Figure is text-only when none of its MCIDs has an image
         // or a drawing.
-        const figureMcids = content ? figureMcidsFor(parsed.parsedPdf.pdfLibDoc, issue.element, mcid) : [mcid];
+        const figureMcids = content ? figureMcidsFor(parsed.parsedPdf.pdfLibDoc, issue.element, issue.pageNumber!, mcid) : [mcid];
         if (content && figureMcids.every((m) => !mcidHasImageOrVectorContent(content, m))) {
           const pieces = figureMcids.map((m) => extractMcidText(content, m).replace(/\s+/g, ' ').trim()).filter((t) => t.length > 0);
           const groundingText = pieces.join(' ');

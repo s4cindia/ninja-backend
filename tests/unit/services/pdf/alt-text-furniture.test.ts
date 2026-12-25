@@ -47,6 +47,13 @@ describe('looksLikeProductionSlug', () => {
     expect(looksLikeProductionSlug('Rivers carry 40 percent of the load to the delta')).toBe(false);
   });
 
+  it('never reads a date, a run of numbers or numbered labels as a slug (a slug carries a letter-digit code)', () => {
+    expect(looksLikeProductionSlug('12/25/2026')).toBe(false);
+    expect(looksLikeProductionSlug('2024/2025/2026')).toBe(false);
+    expect(looksLikeProductionSlug('10/20/30')).toBe(false);
+    expect(looksLikeProductionSlug('Step 1/Step 2/Step 3/Step 4')).toBe(false);
+  });
+
   it('keeps the shared header/footer rule exactly as Seam-C had it (no number needed there)', () => {
     expect(isHeaderFooterStamp('Alpha/Beta/Gamma/Delta')).toBe(true);
     expect(isHeaderFooterStamp('example.com/c/d/e/f')).toBe(false);
@@ -63,6 +70,17 @@ describe('looksLikePhotoCredit', () => {
     expect(looksLikePhotoCredit('Photo by Sam Lee')).toBe(true);
     expect(looksLikePhotoCredit('Courtesy of the River Museum')).toBe(true);
     expect(looksLikePhotoCredit('© 2020 Example Press')).toBe(true);
+  });
+
+  it('matches a letter-spaced credit opening', () => {
+    expect(looksLikePhotoCredit(spaced('Photo by Sam Lee'))).toBe(true);
+    expect(looksLikePhotoCredit(spaced('Courtesy of the River Museum'))).toBe(true);
+  });
+
+  it('an agency named in running words is a label, not a credit', () => {
+    expect(looksLikePhotoCredit('Reuters headquarters in London')).toBe(false);
+    expect(looksLikePhotoCredit('Getty Images')).toBe(true);
+    expect(looksLikePhotoCredit('Sam Lee via Alamy')).toBe(true);
   });
 
   it('never matches labels, or a long passage that happens to name an agency', () => {
@@ -141,12 +159,60 @@ describe('dropEmptyFigures: a slug-only Figure', () => {
   });
 });
 
+describe('dropEmptyFigures: never drops what a reader needs', () => {
+  it('keeps a Figure whose only text is a date', async () => {
+    const content = '/Figure <</MCID 0 >>BDC\nBT\n(12/25/2026)Tj\nET\nEMC\n';
+    const { doc, figureRef, documentRef } = await docWithFigure(content, [0]);
+
+    expect(pdfStructureWriterService.dropEmptyFigures(doc)).toHaveLength(0);
+    expect(inDocumentK(doc, documentRef, figureRef)).toBe(true);
+  });
+
+  it('keeps a Figure whose slug MCID sits beside an inline MCR holding labels', async () => {
+    const content = `/Figure <</MCID 0 >>BDC\nBT\n(${SLUG})Tj\nET\nEMC\n/Figure <</MCID 1 >>BDC\nBT\n(Source Tributary)Tj\nET\nEMC\n`;
+    const { doc, figureRef, documentRef } = await docWithFigure(content, [0]);
+    const page = doc.getPage(0);
+    (doc.context.lookup(figureRef) as PDFDict).set(
+      PDFName.of('K'),
+      doc.context.obj([0, doc.context.obj({ Type: PDFName.of('MCR'), MCID: 1, Pg: page.ref })])
+    );
+
+    expect(pdfStructureWriterService.dropEmptyFigures(doc)).toHaveLength(0);
+    expect(inDocumentK(doc, documentRef, figureRef)).toBe(true);
+  });
+
+  it('keeps a slug Figure with content on another page (unread there)', async () => {
+    const content = `/Figure <</MCID 0 >>BDC\nBT\n(${SLUG})Tj\nET\nEMC\n`;
+    const { doc, figureRef, documentRef } = await docWithFigure(content, [0]);
+    const other = doc.addPage([400, 600]);
+    (doc.context.lookup(figureRef) as PDFDict).set(
+      PDFName.of('K'),
+      doc.context.obj([0, doc.context.obj({ Type: PDFName.of('MCR'), MCID: 0, Pg: other.ref })])
+    );
+
+    expect(pdfStructureWriterService.dropEmptyFigures(doc)).toHaveLength(0);
+    expect(inDocumentK(doc, documentRef, figureRef)).toBe(true);
+  });
+});
+
 describe('figureOwnText / figureLeafMcids', () => {
+  it('figureLeafMcids is null when the Figure has content on another page', async () => {
+    const content = '/Figure <</MCID 0 >>BDC\nBT\n(Source Tributary)Tj\nET\nEMC\n';
+    const { doc, figureRef } = await docWithFigure(content, [0]);
+    const other = doc.addPage([400, 600]);
+    (doc.context.lookup(figureRef) as PDFDict).set(
+      PDFName.of('K'),
+      doc.context.obj([0, doc.context.obj({ Type: PDFName.of('MCR'), MCID: 1, Pg: other.ref })])
+    );
+
+    expect(pdfStructureWriterService.figureLeafMcids(doc, 'figure_p1_mc0', 1)).toBeNull();
+  });
+
   it('returns each MCID\'s text as its own piece, and the whole Figure\'s MCIDs', async () => {
     const content = `/Figure <</MCID 0 >>BDC\nBT\n(${SLUG})Tj\nET\nEMC\n/Figure <</MCID 1 >>BDC\nBT\n(Source Tributary)Tj\nET\nEMC\n`;
     const { doc } = await docWithFigure(content, [0, 1]);
 
-    expect(pdfStructureWriterService.figureLeafMcids(doc, 'figure_p1_mc0')).toEqual([0, 1]);
+    expect(pdfStructureWriterService.figureLeafMcids(doc, 'figure_p1_mc0', 1)).toEqual([0, 1]);
     const own = pdfStructureWriterService.figureOwnText(doc, 'figure_p1_mc0');
     expect(own.pieces).toEqual([SLUG, 'Source Tributary']);
     expect(own.text).toBe(`${SLUG} Source Tributary`);

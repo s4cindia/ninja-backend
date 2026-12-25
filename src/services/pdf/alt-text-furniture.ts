@@ -61,14 +61,17 @@ export function collapseLetterSpacing(text: string): string {
  * (looksLikeProductionStamp: three or more parts, no spaces) or its
  * header/footer rule (four or more parts, one or two words each). Letter
  * spacing is undone first, and spaces around the slashes are dropped.
- * Inside a Figure the text must also carry a digit (a slug always holds a
- * job, file or figure number): labels joined by slashes ("Yes/No/Maybe/
- * Unsure") are content, and a slug-only Figure is retagged as an Artifact.
- * A web path is never a slug, in either shape.
+ * Inside a Figure the text must also carry a code: one word mixing letters
+ * and digits (a job, file or figure code such as "Q1234" or "ch02.04"). A
+ * slug-only Figure is retagged as an Artifact, so anything a reader needs
+ * stays content: labels joined by slashes ("Yes/No/Maybe/Unsure"), a date
+ * ("12/25/2026"), a run of numbers ("10/20/30") or numbered labels
+ * ("Step 1/Step 2/Step 3/Step 4"). A web path is never a slug, in either shape.
  */
 export function looksLikeProductionSlug(text: string): boolean {
   const t = collapseLetterSpacing(text).replace(/\s*\/\s*/g, '/').trim();
-  if (t.length === 0 || !/\d/.test(t) || WEB_PATH.test(t)) return false;
+  if (t.length === 0 || WEB_PATH.test(t)) return false;
+  if (!t.split(/[\s/]+/).some((w) => /\p{L}/u.test(w) && /\d/.test(w))) return false;
   return looksLikeProductionStamp(t) || isHeaderFooterStamp(t);
 }
 
@@ -76,21 +79,40 @@ export function looksLikeProductionSlug(text: string): boolean {
 const PHOTO_CREDIT_MAX_LENGTH = 120;
 
 /** A stock or news picture agency, as credit lines name them. */
-const PICTURE_AGENCY =
-  /\b(?:getty\s*images|shutter\s*stock|istock(?:\s*photo)?|alamy|adobe\s*stock|dreamstime|depositphotos|123rf|corbis|reuters|ap\s*photo|associated\s*press|science\s*photo\s*library|superstock|masterfile|age\s*fotostock)\b/i;
+const PICTURE_AGENCY_NAMES =
+  '(?:getty\\s*images|shutter\\s*stock|istock(?:\\s*photo)?|alamy|adobe\\s*stock|dreamstime|depositphotos|123rf|corbis|reuters|ap\\s*photo|associated\\s*press|science\\s*photo\\s*library|superstock|masterfile|age\\s*fotostock)';
+
+/**
+ * An agency named the way a credit names it: standing alone, or set off by
+ * a credit separator ("/", "|", ",", ":", "\u00a9", a dash, "via") before it and
+ * a separator or the end after it ("Jane Doe/Studio/Shutterstock",
+ * "Getty Images"). An agency in running words ("Reuters headquarters in
+ * London") is a label, not a credit.
+ */
+const AGENCY_CREDIT = new RegExp(
+  `(?:^|[/|,:\u00a9\u2013\u2014-]\\s*|\\bvia\\s+)${PICTURE_AGENCY_NAMES}(?:\\.com)?\\s*(?:[/|,;.)]|$)`,
+  'i'
+);
 
 /** How a credit line starts: "Photo by", "Photo:", "Credit:", "Courtesy of", a copyright sign. */
 const CREDIT_LEAD =
   /^(?:(?:photo(?:graph)?|image|picture)\s+(?:by|credit|courtesy)\b|photo(?:graph)?\s*:|credits?\s*:|courtesy\s+of\b|©|\(c\)\s|copyright\b)/i;
 
 /**
- * A photo credit line: short, and naming a picture agency or opening the way
- * a credit does. Letter spacing is undone first.
+ * The same openings with the spaces gone, as undoing letter spacing leaves
+ * them ("P h o t o b y S a m" collapses to "PhotobySam").
+ */
+const COMPACT_CREDIT_LEAD = /^(?:(?:photo(?:graph)?|image|picture)(?:by|credit|courtesy)|courtesyof)/i;
+
+/**
+ * A photo credit line: short, and naming a picture agency the way a credit
+ * does, or opening the way a credit does. Letter spacing is undone first.
  */
 export function looksLikePhotoCredit(text: string): boolean {
   const t = collapseLetterSpacing(text);
   if (t.length === 0 || t.length > PHOTO_CREDIT_MAX_LENGTH) return false;
-  return PICTURE_AGENCY.test(t) || CREDIT_LEAD.test(t);
+  if (AGENCY_CREDIT.test(t) || CREDIT_LEAD.test(t)) return true;
+  return t !== text.trim() && COMPACT_CREDIT_LEAD.test(t);
 }
 
 /** A slug or a credit: Figure text that is never alt text. */
