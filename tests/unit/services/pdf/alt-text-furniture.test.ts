@@ -54,6 +54,11 @@ describe('looksLikeProductionSlug', () => {
     expect(looksLikeProductionSlug('Step 1/Step 2/Step 3/Step 4')).toBe(false);
   });
 
+  it('short letter-digit labels are content; a code of a letter and four digits is still a slug', () => {
+    expect(looksLikeProductionSlug('Q1/Q2/Q3/Q4')).toBe(false);
+    expect(looksLikeProductionSlug('K4821/Writer/AB CD/final/proof')).toBe(true);
+  });
+
   it('keeps the shared header/footer rule exactly as Seam-C had it (no number needed there)', () => {
     expect(isHeaderFooterStamp('Alpha/Beta/Gamma/Delta')).toBe(true);
     expect(isHeaderFooterStamp('example.com/c/d/e/f')).toBe(false);
@@ -160,6 +165,22 @@ describe('dropEmptyFigures: a slug-only Figure', () => {
 });
 
 describe('dropEmptyFigures: never drops what a reader needs', () => {
+  it('keeps a Figure whose only text is quarter labels', async () => {
+    const content = '/Figure <</MCID 0 >>BDC\nBT\n(Q1/Q2/Q3/Q4)Tj\nET\nEMC\n';
+    const { doc, figureRef, documentRef } = await docWithFigure(content, [0]);
+
+    expect(pdfStructureWriterService.dropEmptyFigures(doc)).toHaveLength(0);
+    expect(inDocumentK(doc, documentRef, figureRef)).toBe(true);
+  });
+
+  it('still drops a Figure whose only text is a slug led by a letter-and-four-digit code', async () => {
+    const content = '/Figure <</MCID 0 >>BDC\nBT\n(K4821/Writer/AB CD/final/proof)Tj\nET\nEMC\n';
+    const { doc, figureRef, documentRef } = await docWithFigure(content, [0]);
+
+    expect(pdfStructureWriterService.dropEmptyFigures(doc)).toHaveLength(1);
+    expect(inDocumentK(doc, documentRef, figureRef)).toBe(false);
+  });
+
   it('keeps a Figure whose only text is a date', async () => {
     const content = '/Figure <</MCID 0 >>BDC\nBT\n(12/25/2026)Tj\nET\nEMC\n';
     const { doc, figureRef, documentRef } = await docWithFigure(content, [0]);
