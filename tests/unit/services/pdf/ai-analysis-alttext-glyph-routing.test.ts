@@ -114,7 +114,10 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
   });
 
   it('tries the transcript-based path for a Figure with multiple readable text-show fragments (a formula), before ever reaching image-vision', async () => {
-    const content = `/Figure <</MCID 0 >>BDC\nBT\n(negative likelihood ratio)Tj\n0 Tc 1 0 Td\n(C)Tj\nET\nEMC\n`;
+    // The "C" is raised (Td y 2.006, the real shape buildFormulaTranscript's
+    // own test uses): the math step needs a sign of math, and a short raised
+    // piece is one. On the baseline it would read as two words of text.
+    const content = `/Figure <</MCID 0 >>BDC\nBT\n(negative likelihood ratio)Tj\n0 Tc 12.949 2.006 Td\n(C)Tj\nET\nEMC\n`;
     const doc = await docWithPageContent(content);
     const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
     const spy = vi.spyOn(geminiService, 'generateWithSchema').mockResolvedValue({
@@ -139,7 +142,7 @@ describe('dispatchIssue: MATTERHORN-13-001 tries alt-text-glyph before the AI-vi
   });
 
   it('falls back to guidance-only for the transcript path when altTextMode is guidance-only', async () => {
-    const content = `/Figure <</MCID 0 >>BDC\nBT\n(negative likelihood ratio)Tj\n0 Tc 1 0 Td\n(C)Tj\nET\nEMC\n`;
+    const content = `/Figure <</MCID 0 >>BDC\nBT\n(negative likelihood ratio)Tj\n0 Tc 12.949 2.006 Td\n(C)Tj\nET\nEMC\n`;
     const doc = await docWithPageContent(content);
     const parsed = { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
     const guidanceOnlyConfig: AiRemediationConfig = { ...CONFIG, altTextMode: 'guidance-only' };

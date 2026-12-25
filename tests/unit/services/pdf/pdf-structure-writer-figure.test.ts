@@ -1070,7 +1070,7 @@ describe('PdfStructureWriterService.retagDecorativeFigureAsArtifact', () => {
         { imageId, pageNumber: 1, position: { x: 50, y: 100, width: 100, height: 80 } },
       ]);
       expect(built[0].success).toBe(true);
-      expect(pdfStructureWriterService.figureOwnText(doc, imageId)).toEqual({ hasText: false, text: '' });
+      expect(pdfStructureWriterService.figureOwnText(doc, imageId)).toEqual({ hasText: false, text: '', pieces: [] });
 
       // Draw two labels inside the Figure's own marked content, after the image.
       const withLabels = decodeContent(doc).replace(
@@ -1080,7 +1080,7 @@ describe('PdfStructureWriterService.retagDecorativeFigureAsArtifact', () => {
       expect(withLabels).not.toBe(decodeContent(doc));
       writePageContent(doc, 1, withLabels);
 
-      expect(pdfStructureWriterService.figureOwnText(doc, imageId)).toEqual({ hasText: true, text: 'Source Delta' });
+      expect(pdfStructureWriterService.figureOwnText(doc, imageId)).toEqual({ hasText: true, text: 'Source Delta', pieces: ['Source Delta'] });
 
       const result = pdfStructureWriterService.retagDecorativeFigureAsArtifact(doc, 'issue-1', imageId);
       expect(result.success).toBe(false);

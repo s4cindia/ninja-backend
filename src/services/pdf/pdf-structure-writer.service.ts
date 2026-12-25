@@ -44,6 +44,7 @@ import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
   mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan,
 } from './pdf-content-stream-io';
+import { looksLikeProductionSlug } from './alt-text-furniture';
 import { MarkedContentImbalanceError } from './marked-content-balance';
 import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, type DeviceBoundingBox } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
@@ -5058,10 +5059,12 @@ export class PdfStructureWriterService {
    * be decoded). `text`: the readable part (extractReadableTextInSpan,
    * fragments space-joined, whitespace collapsed), '' when none decodes.
    * Lets the suggestion step keep a "decorative" verdict, made from the image
-   * alone, from hiding labels drawn over it.
+   * alone, from hiding labels drawn over it. `pieces`: the readable text of
+   * each MCID that has any, in /K order, so a credit or a slug drawn as its
+   * own piece can be told apart from the labels.
    */
-  figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string } {
-    const none = { hasText: false, text: '' };
+  figureOwnText(doc: PDFDocument, imageId: string): { hasText: boolean; text: string; pieces: string[] } {
+    const none = { hasText: false, text: '', pieces: [] };
     const pageMatch = imageId.match(/^img_p(\d+)_/) ?? imageId.match(/^figure_p(\d+)_/);
     if (!pageMatch) return none;
     const figureDict = pdfModifierService.resolveFigureForImage(doc, imageId);
@@ -5070,10 +5073,56 @@ export class PdfStructureWriterService {
     if (mcids.length === 0) return none;
     const content = decodePageContent(doc, parseInt(pageMatch[1], 10));
     if (content === null) return none;
+    const pieces = mcids.map((m) => this.extractReadableTextInSpan(content, m).replace(/\s+/g, ' ').trim()).filter((t) => t.length > 0);
     return {
       hasText: mcids.some((m) => extractMcidText(content, m).trim().length > 0),
-      text: mcids.map((m) => this.extractReadableTextInSpan(content, m)).join(' ').replace(/\s+/g, ' ').trim(),
+      text: pieces.join(' '),
+      pieces,
     };
+  }
+
+  /**
+   * The MCIDs of the Figure an element id names (figure_p{page}_mc{mcid},
+   * figure_p{page}_{index} or img_p{page}_...), in /K order: the whole Figure,
+   * not only the MCID its issue was raised on. Null when the Figure can't be
+   * resolved, or when any of its content sits on a page other than
+   * `pageNumber`: MCIDs are numbered per page, so the same number read in
+   * this page's content would be another element's text.
+   */
+  figureLeafMcids(doc: PDFDocument, elementId: string, pageNumber: number): number[] | null {
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figureDict) return null;
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
+    if (this.hasContentOnOtherPage(doc, figureDict, doc.getPage(pageNumber - 1).ref)) return null;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    return mcids.length > 0 ? mcids : null;
+  }
+
+  /**
+   * Whether anything under `el` -- the element itself, a nested element or a
+   * marked-content reference -- names a page (/Pg) other than `pageRef`.
+   * Content without its own /Pg is on its element's page, so only a /Pg that
+   * differs counts. A depth past the limit counts as another page (unknown
+   * is never read as safe).
+   */
+  private hasContentOnOtherPage(doc: PDFDocument, el: PDFDict, pageRef: PDFRef, maxDepth = 8): boolean {
+    if (maxDepth <= 0) return true;
+    const differs = (dict: PDFDict): boolean => {
+      const pg = dict.get(PDFName.of('Pg'));
+      return pg instanceof PDFRef && pg.toString() !== pageRef.toString();
+    };
+    if (differs(el)) return true;
+    const k = el.get(PDFName.of('K'));
+    const items: PDFObject[] = k instanceof PDFArray ? k.asArray() : k ? [k as PDFObject] : [];
+    for (const item of items) {
+      const resolved = item instanceof PDFRef ? doc.context.lookup(item) : item;
+      if (!(resolved instanceof PDFDict)) continue;
+      if (differs(resolved)) return true;
+      if (!(resolved.get(PDFName.of('MCID')) instanceof PDFNumber) && this.hasContentOnOtherPage(doc, resolved, pageRef, maxDepth - 1)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -5107,7 +5156,11 @@ export class PdfStructureWriterService {
    * retags each of its MCIDs to /Artifact and removes the now-empty
    * Figure from its parent's /K array, rather than leaving a Figure with
    * nothing exposed to a screen reader (no image, no vector drawing, no
-   * text -- not even something to usefully describe).
+   * text -- not even something to usefully describe). A Figure whose only
+   * text is a production slug (looksLikeProductionSlug: a job/file-code
+   * line the layout software leaves on the page) counts as empty too, as
+   * Seam-C's own figure-zone rule already treats one at tagging time: the
+   * slug is never reader content.
    *
    * Real bug, 2026-11-26 (QC regression corpus, real title): confirmed
    * dozens of such Figures survive a full Auto Mode run, unchanged by
@@ -5157,16 +5210,23 @@ export class PdfStructureWriterService {
       const pageNumber = this.resolveElementPageNumber(doc, node, pageRefToNumber);
       if (pageNumber === null) return; // can't resolve a page to check content against -- decline
 
-      const mcids: number[] = [];
-      this.collectMcidsUnderNode(doc, node.get(PDFName.of('K')), mcids, 0);
+      // Every MCID, whether /K holds it as a number, an MCR reached by
+      // reference, or an MCR written inline: a slug in one MCID must not
+      // hide the content of an inline MCR beside it. Content on another
+      // page can't be read here, so such a Figure is kept.
+      if (pageNumber < 1 || pageNumber > doc.getPageCount()) return;
+      if (this.hasContentOnOtherPage(doc, node, doc.getPage(pageNumber - 1).ref)) return;
+      const mcids = this.collectLeafMcids(doc, node);
       if (mcids.length === 0) return;
 
       const content = decodePageContent(doc, pageNumber);
       if (content === null) return; // can't verify -- don't guess it's empty
 
-      const hasContent = mcids.some(
-        (mcid) => mcidHasImageOrVectorContent(content, mcid) || extractMcidText(content, mcid).trim().length > 0
-      );
+      const hasContent = mcids.some((mcid) => {
+        if (mcidHasImageOrVectorContent(content, mcid)) return true;
+        const text = extractMcidText(content, mcid).replace(/\s+/g, ' ').trim();
+        return text.length > 0 && !looksLikeProductionSlug(text);
+      });
       if (!hasContent) {
         toDrop.push({ figureRef: ref, figureDict: node, parentRef: parentRaw, pageNumber, mcids });
       }
@@ -5220,7 +5280,7 @@ export class PdfStructureWriterService {
         issueId: `drop-empty-figure-${figureRef.objectNumber}`,
         elementId: `figure_p${pageNumber}_mc${mcids[0]}`,
         success: true,
-        before: `Figure with no image/vector/text content across ${mcids.length} MCID(s) on page ${pageNumber}`,
+        before: `Figure with no image/vector content and no text beyond a production slug across ${mcids.length} MCID(s) on page ${pageNumber}`,
         after: 'Retagged to /Artifact and removed from the structure tree',
       });
     }

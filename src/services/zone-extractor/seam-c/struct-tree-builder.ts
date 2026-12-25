@@ -11,6 +11,7 @@ import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp,
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 import { logger } from '../../../lib/logger';
 import { bandLineVerdicts } from '../../pdf/artifact-pagination';
+import { isHeaderFooterStamp } from '../../pdf/alt-text-furniture';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
 //
@@ -486,19 +487,9 @@ function pageNumberValue(text: string): number {
 /** A line of a header/footer zone, and what makes it furniture (a page number alone; a band line PR 2's rule finds on other pages; a production slug), or not. */
 export interface HeaderFooterLine { y: number; kind: 'page-number' | 'folio-head' | 'running-head' | 'stamp' | 'text'; zone: OrderableZone }
 
-/**
- * A production slug in a header or footer (a job/author/file-code line the
- * layout software leaves in the margin, often hidden): four or more
- * slash-separated parts, each one or two words of letters, digits, dots,
- * hyphens or underscores. Wider than looksLikeProductionStamp (which allows no
- * spaces or underscores), and used only on header/footer lines, where such a
- * slug would otherwise be read as text. A URL or web path (a part starting
- * with a dot, or a part with a domain-like "letters.letters") is never one: a
- * reference list running into the footer wraps URLs onto lines of their own.
- */
-const HEADER_FOOTER_STAMP = /^[\w.-]+(?: [\w.-]+)?(?:\/[\w.-]+(?: [\w.-]+)?){3,}$/;
-const WEB_PATH = /(?:^|\/)\.|[A-Za-z]{2,}\.[A-Za-z]{2,}/;
-const isHeaderFooterStamp = (text: string): boolean => HEADER_FOOTER_STAMP.test(text) && !WEB_PATH.test(text);
+// A production slug in a header or footer: isHeaderFooterStamp
+// (alt-text-furniture.ts, shared with the alt-text drafter), used here only on
+// header/footer lines, where such a slug would otherwise be read as text.
 /** Separators between a running head's words and its folio: spaces, and the control bytes some layouts set there. */
 const FOLIO_SEPARATOR = /[\s\x1e\x1f]+/;
 /** Pages a header/footer line's leading or trailing number must run in step with the page index on, in one band, to be a folio. */
@@ -604,7 +595,7 @@ function unreadableFontNames(doc: PDFDocument, page: PDFPage): UnreadableFonts |
  *   that number runs in step with the page index (value minus page index the
  *   same) on FOLIO_MIN_PAGES pages in the band: a running head carrying its
  *   folio, whose words change by section;
- * - a production slug (HEADER_FOOTER_STAMP), which is never reader content.
+ * - a production slug (isHeaderFooterStamp), which is never reader content.
  * A zone of pagination lines only, or with no text, stays an Artifact. One
  * with none becomes a paragraph (a photo credit, a footnote set in the
  * footer). One with both becomes a paragraph and each pagination line gets a
