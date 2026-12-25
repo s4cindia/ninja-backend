@@ -862,13 +862,17 @@ export function isBodyProse(stats: ZoneTextStats | undefined, bodySize: number):
   return lines >= PROSE_MIN_LINES || stats.glyphs >= PROSE_MIN_GLYPHS;
 }
 
+/** A piece's stats with sizes counted in glyphs instead of shows (as-is when not recorded). */
+const byGlyphs = (st: ZoneTextStats | undefined): ZoneTextStats | undefined => (st?.sizeGlyphs ? { ...st, sizes: st.sizeGlyphs } : st);
+
 /** A caption's opening word: a piece that starts with one stays with its figure, whatever its size. */
 const CAPTION_LEAD = /^\s*(?:fig(?:ure)?s?|tables?|photo(?:graph)?s?|images?|illustrations?|plates?|charts?|maps?|exhibits?|diagrams?|sources?|credits?|courtesy)\b/i;
 
 /**
  * The pieces (MCIDs) of a Figure zone that are body prose on their own: text
  * with no image or vector content in the piece, passing isBodyProse on the
- * piece's own text (mcidText), set as a paragraph (readsAsParagraph: a
+ * piece's own text (mcidText) with its sizes weighed by glyphs (a heading
+ * drawn as two shows is still a few glyphs), set as a paragraph (readsAsParagraph: a
  * diagram's body-size labels are not), and not opening with a caption word
  * (CAPTION_LEAD). A detector figure box often takes in the text beside an
  * image, or a panel's text beside its icon; those pieces are read as text.
@@ -882,7 +886,7 @@ export function figureProsePieces(
 ): number[] {
   return mcids.filter((m) => {
     const st = mcidText.get(m);
-    return !hasImageOrVector(m) && isBodyProse(st, bodySize) && readsAsParagraph(st, bodySize) && !CAPTION_LEAD.test(st?.lead ?? '');
+    return !hasImageOrVector(m) && isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize) && !CAPTION_LEAD.test(st?.lead ?? '');
   });
 }
 

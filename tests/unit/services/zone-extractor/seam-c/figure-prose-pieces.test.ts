@@ -120,6 +120,13 @@ describe('Figure zone prose pieces', () => {
 describe('figureProsePieces', () => {
   const stats = (size: number, lines: number, glyphs: number, lead = 'aaaa'): ZoneTextStats =>
     ({ sizes: new Map([[size, lines]]), baselines: Array.from({ length: lines }, (_, k) => 600 - 12 * k), glyphs, lead });
+  it('weighs sizes by glyphs: a short heading drawn as two shows does not outvote its body lines', () => {
+    const st: ZoneTextStats = { sizes: new Map([[12, 2], [10, 2]]), sizeGlyphs: new Map([[12, 8], [10, 150]]), baselines: [600, 600, 585, 572], glyphs: 158, lead: 'abcd' };
+    expect(figureProsePieces([1], () => false, new Map([[1, st]]), 10)).toEqual([1]);
+    // Counted by shows (no glyph sizes recorded), the same piece is not mostly body size.
+    expect(figureProsePieces([1], () => false, new Map([[1, { ...st, sizeGlyphs: undefined }]]), 10)).toEqual([]);
+  });
+
   it('takes body-size paragraph pieces, never image pieces, labels, short lines or captions', () => {
     const text = new Map<number, ZoneTextStats>([[1, stats(10, 3, 100)], [2, stats(7, 3, 100)], [3, stats(10, 1, 10)], [4, stats(10, 2, 80, 'Table 3 ')], [5, stats(10, 3, 100)],
       [6, stats(10, 3, 30)], [7, { sizes: new Map([[10, 3]]), baselines: [600, 560, 520], glyphs: 100, lead: 'aaaa' }]]);

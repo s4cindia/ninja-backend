@@ -58,6 +58,8 @@ export interface ZoneTextStats {
   box?: [number, number, number, number];
   /** The first show's bytes, up to 24 (one char per byte, compared, never read as text); per-MCID stats only. */
   lead?: string;
+  /** Glyphs per size bin (sizes counts shows); per-MCID stats only. */
+  sizeGlyphs?: Map<number, number>;
 }
 
 export interface TagResult {
@@ -818,14 +820,15 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
 
 /** One show's text stats (ZoneTextStats with its box). */
 function showText(s: TextShow): ZoneTextStats {
-  return { sizes: new Map([[sizeBin(s.size), 1]]), baselines: [s.y], glyphs: s.glyphs, box: [Math.min(s.x, s.endX), s.y, Math.max(s.x, s.endX), s.y + s.size], lead: s.raw.slice(0, 24) };
+  return { sizes: new Map([[sizeBin(s.size), 1]]), sizeGlyphs: new Map([[sizeBin(s.size), s.glyphs]]), baselines: [s.y], glyphs: s.glyphs, box: [Math.min(s.x, s.endX), s.y, Math.max(s.x, s.endX), s.y + s.size], lead: s.raw.slice(0, 24) };
 }
 
 /** Two text stats summed (a fresh object; either may be absent). */
 function mergeText(a: ZoneTextStats | undefined, b: ZoneTextStats | undefined): ZoneTextStats | undefined {
-  if (!a) return b && { ...b, sizes: new Map(b.sizes), baselines: [...b.baselines], box: b.box && [...b.box] as [number, number, number, number] };
+  if (!a) return b && { ...b, sizes: new Map(b.sizes), sizeGlyphs: b.sizeGlyphs && new Map(b.sizeGlyphs), baselines: [...b.baselines], box: b.box && [...b.box] as [number, number, number, number] };
   if (!b) return a;
   for (const [size, n] of b.sizes) a.sizes.set(size, (a.sizes.get(size) ?? 0) + n);
+  if (b.sizeGlyphs) { a.sizeGlyphs ??= new Map(); for (const [size, n] of b.sizeGlyphs) a.sizeGlyphs.set(size, (a.sizeGlyphs.get(size) ?? 0) + n); }
   a.baselines.push(...b.baselines);
   a.glyphs += b.glyphs;
   if (!a.lead?.trim() && b.lead) a.lead = b.lead;
