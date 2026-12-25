@@ -373,4 +373,15 @@ describe('figureLargestRaster', () => {
     const paths = await docWith('/Figure <</MCID 0 >>BDC\n50 50 200 150 re f\nEMC\n', {});
     expect(pdfStructureWriterService.figureLargestRaster(paths, 'figure_p1_mc0')).toBeNull();
   });
+
+  it('is null for a Figure with content on another page (this page\'s MCID would be another element\'s)', async () => {
+    const doc = await docWith('/Figure <</MCID 0 >>BDC\nq 200 0 0 150 50 50 cm /Im0 Do Q\nEMC\n', { Im0: 'Image' });
+    const other = doc.addPage([600, 800]);
+    const root = doc.catalog.lookup(PDFName.of('StructTreeRoot'), PDFDict);
+    const documentDict = root.lookup(PDFName.of('K'), PDFDict);
+    const figure = (documentDict.lookup(PDFName.of('K')) as any).lookup(0, PDFDict) as PDFDict;
+    figure.set(PDFName.of('K'), doc.context.obj([0, doc.context.obj({ Type: PDFName.of('MCR'), MCID: 1, Pg: other.ref })]));
+
+    expect(pdfStructureWriterService.figureLargestRaster(doc, 'figure_p1_mc0')).toBeNull();
+  });
 });

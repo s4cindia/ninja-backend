@@ -5105,14 +5105,18 @@ export class PdfStructureWriterService {
    * placed with Do, or an inline image (BI). Content nested in a child
    * element or an Artifact is not the Figure's own and is skipped. A Form
    * XObject is not looked into, so a path-drawn frame (often a Form) never
-   * counts. Null when there is none, or the Figure or page can't be read.
+   * counts. Null when there is none, or the Figure or page can't be read,
+   * or the Figure has content on another page (MCIDs are numbered per page,
+   * so this page's MCID of the same number would be another element's).
    */
   figureLargestRaster(doc: PDFDocument, elementId: string): { width: number; height: number } | null {
     const pageMatch = elementId.match(/^img_p(\d+)_/) ?? elementId.match(/^figure_p(\d+)_/);
     if (!pageMatch) return null;
     const pageNumber = parseInt(pageMatch[1], 10);
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
     const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
     if (!figureDict) return null;
+    if (this.hasContentOnOtherPage(doc, figureDict, doc.getPage(pageNumber - 1).ref)) return null;
     const mcids = this.collectLeafMcids(doc, figureDict);
     const content = decodePageContent(doc, pageNumber);
     if (mcids.length === 0 || content === null) return null;
