@@ -18,7 +18,7 @@
  */
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObject, PDFRef } from 'pdf-lib';
 import type { AuditIssue } from '../../audit/base-audit.service';
-import { decodePageContent, mcidSpanFingerprints, writePageContent } from '../pdf-content-stream-io';
+import { decodePageContent, mcidSpanFingerprints, pageContentDecodeIncomplete, writePageContent } from '../pdf-content-stream-io';
 import { setTableAttribute } from '../table-attributes';
 import { parseTableStructElementId, type TableStructFixOutcome } from '../table-struct-check';
 import { planGridSplit, type FontMetrics, type GridCell } from './table-grid-split';
@@ -196,6 +196,9 @@ export function applyTableGrid(doc: PDFDocument, issue: AuditIssue, deps: TableG
   const linkOf = new Map<number, CellLink>();
   for (const l of held.links) for (const m of l.mcids) linkOf.set(m, l);
 
+  // The rebuild replaces the page's whole /Contents with what it read: a
+  // segment that could not be decoded would be dropped from the page.
+  if (pageContentDecodeIncomplete(doc, pageNumber)) return fail(`Page ${pageNumber} has a content stream that could not be fully decoded`);
   const original = decodePageContent(doc, pageNumber);
   if (!original) return fail(`Page ${pageNumber} has no content stream`);
   if (plan.spanFingerprints) {

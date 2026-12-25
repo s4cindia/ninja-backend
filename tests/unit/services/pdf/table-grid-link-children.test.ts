@@ -204,3 +204,28 @@ describe('table grid rebuild: a /Link inside the one cell', () => {
     expect(r.error).toBe('Table cell no longer holds the planned marked content');
   });
 });
+
+describe('table grid rebuild: a page it cannot read in full', () => {
+  it('declines the table, changing nothing, when a /Contents segment cannot be decoded', async () => {
+    const { doc } = await build();
+    const { issue, reloaded } = await noHeadersIssue(doc);
+    expect(issue.tableGridData?.mode).toBe('grid');
+    // After the audit, the page gains a segment the decoder cannot read (an unsupported filter).
+    const page = reloaded.getPage(0);
+    const readable = page.node.get(PDFName.of('Contents')) as PDFRef;
+    const unreadable = reloaded.context.register(reloaded.context.stream(Buffer.from('q Q\n', 'latin1'), { Filter: 'JBIG2Decode' }));
+    const contents = reloaded.context.obj([readable, unreadable]);
+    page.node.set(PDFName.of('Contents'), contents);
+    const kBefore = findStructTables(reloaded)[0].dict.get(PDFName.of('K'))?.toString();
+    const arrBefore = pageArray(reloaded).asArray().map(String);
+
+    const r = pdfStructureWriterService.applyTableGrid(reloaded, issue);
+
+    expect(r.success).toBe(false);
+    expect(r.error).toBe('Page 1 has a content stream that could not be fully decoded');
+    expect(page.node.get(PDFName.of('Contents'))).toBe(contents);
+    expect((contents as PDFArray).asArray().map(String)).toEqual([readable.toString(), unreadable.toString()]);
+    expect(findStructTables(reloaded)[0].dict.get(PDFName.of('K'))?.toString()).toBe(kBefore);
+    expect(pageArray(reloaded).asArray().map(String)).toEqual(arrBefore);
+  });
+});
