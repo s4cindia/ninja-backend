@@ -1045,8 +1045,8 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
   // 'paths' when it paints paths and nothing else, 'none' when it paints nothing (empty or clipping only), else
   // 'mixed' (text, an image, an inline image, a shading or a nested form; or content that can't be read). `paints`: how
   // many path-painting operators a 'paths' form has, so a form's artwork keeps its complexity.
-  const formPaint = (s: PDFStream): { kind: 'paths' | 'none' | 'mixed'; paints: number } => {
-    const mixed = { kind: 'mixed' as const, paints: 0 };
+  const formPaint = (s: PDFStream): { kind: 'paths' | 'none' | 'mixed'; paints: number; curves: boolean } => {
+    const mixed = { kind: 'mixed' as const, paints: 0, curves: false };
     try {
       const res = look(s.dict.get(PDFName.of('Resources')));
       const xo = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
@@ -1062,6 +1062,7 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
         return !(d instanceof PDFDict) || FORM_REPLACEMENT_KEYS.some((k) => d.get(PDFName.of(k)) !== undefined);
       };
       let paints = 0;
+      let curves = false;
       let operands: Array<{ t: string; v: string }> = [];
       let dictDepth = 0;
       for (const tk of tokenize(Buffer.from(bytes).toString('latin1'))) {
@@ -1070,6 +1071,7 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
         if (tk.t !== 'op' || dictDepth > 0) { operands.push(tk); continue; }
         if (FORM_NON_PATH_OPS.has(tk.v)) return mixed;
         if (FORM_PAINT_OPS.has(tk.v)) paints++;
+        if (tk.v === 'c' || tk.v === 'v' || tk.v === 'y') curves = true;
         // A pattern colour paints the pattern's own content (text or an image, maybe), which isn't read here.
         if ((tk.v === 'scn' || tk.v === 'SCN') && operands.some((o) => o.t === 'name')) return mixed;
         if ((tk.v === 'cs' || tk.v === 'CS') && operands.some((o) => o.v === '/Pattern')) return mixed;
@@ -1080,7 +1082,7 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
         }
         operands = [];
       }
-      return { kind: paints > 0 ? 'paths' : 'none', paints };
+      return { kind: paints > 0 ? 'paths' : 'none', paints, curves };
     } catch { return mixed; }
   };
   const cache = new Map<string, ReturnType<FormBoxResolver>>();
@@ -1093,8 +1095,8 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
       const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
       // A form that paints nothing is left unresolved, so it is placed as before (the unit square at the transform):
       // its box alone is no drawing, and must not make one.
-      const paint = bbox ? formPaint(s) : { kind: 'none' as const, paints: 0 };
-      if (bbox && paint.kind !== 'none') out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: paint.kind === 'paths', paints: paint.paints };
+      const paint = bbox ? formPaint(s) : { kind: 'none' as const, paints: 0, curves: false };
+      if (bbox && paint.kind !== 'none') out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: paint.kind === 'paths', paints: paint.paints, curves: paint.curves };
     }
     cache.set(name, out);
     return out;

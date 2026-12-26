@@ -53,6 +53,7 @@
  * not have to trust that inspection at fix time).
  */
 
+import { PDFDict, PDFName, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream, type PDFDocument, type PDFObject } from 'pdf-lib';
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
 import { BACKPLATE_MARKER_KEY } from './contrast-backplate-marker';
 
@@ -468,7 +469,8 @@ export interface OversizedArtifactSpan {
   closeOpStart: number;
   /** Offset right after that matching EMC. */
   closeOpEnd: number;
-  /** Count of text-show/path-paint operators found directly inside this span (depth 1, not inside any further nested tag). */
+  /** Count of text-show/path-paint operators found directly inside this span (depth 1, not inside any further nested tag),
+   *  each form XObject it paints counted by its own text-show/path-paint operators (`formPaints`). */
   opCount: number;
   /** True if any PATH-painting operator (not just text) was found inside -- see findOversizedArtifactSpans's own doc comment for why this gates auto-fix eligibility. */
   hasPathOps: boolean;
@@ -490,6 +492,50 @@ export interface OversizedArtifactSpan {
   hasCurves: boolean;
 }
 
+/** What a form XObject paints itself: its own text-show and path-paint operators, and whether it draws curves. */
+export interface FormOwnPaints { paints: number; paths: boolean; curves: boolean }
+
+/** A page's form XObjects by resource name, with what each paints itself (pageFormPaints). */
+export type FormPaintsResolver = (name: string) => FormOwnPaints | null;
+
+/**
+ * A page's form XObjects counted by their own paints, for findOversizedArtifactSpans: a span that draws its art
+ * through forms (`/Fm0 Do`) is as large as what the forms paint, not one operator per form. A form's own nested forms
+ * aren't followed (each counts as one paint). Unreadable or non-form XObjects resolve to null (one paint, as before).
+ */
+export function pageFormPaints(doc: PDFDocument, pageNumber: number): FormPaintsResolver {
+  const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+  let xobjects: PDFDict | undefined;
+  try {
+    const resources = doc.getPage(pageNumber - 1).node.Resources();
+    const xo = resources ? look(resources.get(PDFName.of('XObject'))) : undefined;
+    xobjects = xo instanceof PDFDict ? xo : undefined;
+  } catch { xobjects = undefined; }
+  const cache = new Map<string, FormOwnPaints | null>();
+  return (name) => {
+    if (cache.has(name)) return cache.get(name) ?? null;
+    let out: FormOwnPaints | null = null;
+    try {
+      const s = look(xobjects?.get(PDFName.of(name)));
+      if (s instanceof PDFStream && s.dict.get(PDFName.of('Subtype'))?.toString() === '/Form') {
+        const anyS = s as unknown as { decode?: () => Uint8Array };
+        const bytes = typeof anyS.decode === 'function' ? anyS.decode() : s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : null;
+        if (bytes) {
+          out = { paints: 0, paths: false, curves: false };
+          for (const tk of tokenize(Buffer.from(bytes).toString('latin1'))) {
+            if (tk.t !== 'op') continue;
+            if (TEXT_SHOW_OPS.has(tk.v) || tk.v === 'Do') out.paints++;
+            else if (PATH_PAINT_OPS.has(tk.v)) { out.paints++; out.paths = true; }
+            else if (CURVE_OPS.has(tk.v)) out.curves = true;
+          }
+        }
+      }
+    } catch { out = null; }
+    cache.set(name, out);
+    return out;
+  };
+}
+
 // Real legitimate decorative spans (page numbers, running heads) confirmed
 // on T4.pdf top out around 2 ops; every confirmed real
 // swallowing case on that same document (23 of 124 pages, scanned via
@@ -498,11 +544,16 @@ export interface OversizedArtifactSpan {
 const DEFAULT_SWALLOWED_CONTENT_OP_THRESHOLD = 15;
 
 /**
- * Finds every TOP-LEVEL `/Artifact BMC … EMC` span (one not already nested
- * inside something else -- a nested one is a different, already-covered
- * shape, see findTaggedContentInsideArtifact above) whose own directly-
- * contained text-show/path-paint operator count exceeds a legitimate
- * header/footer/page-number's real size.
+ * Finds every OUTERMOST `/Artifact BMC … EMC` span -- at any depth, but not
+ * inside another /Artifact or inside any marked-content sequence that
+ * carries an MCID (tagged content holding an Artifact is a different,
+ * already-covered shape, see findTaggedContentInsideArtifact above) --
+ * whose own directly-contained text-show/path-paint operator count
+ * exceeds a legitimate header/footer/page-number's real size. A span
+ * nested in an MCID-less wrapper (an authoring tool's `/PlacedPDF BMC`
+ * block, say) is found too: it is just as invisible to the structure
+ * tree as a top-level one. `formPaints` (pageFormPaints): a form XObject
+ * the span paints counts as its own paints, not as one operator.
  *
  * Distinct from BOTH existing Artifact-related defects in this file:
  * unlike findTaggedContentInsideArtifact (01-004), the content in here
@@ -523,12 +574,17 @@ const DEFAULT_SWALLOWED_CONTENT_OP_THRESHOLD = 15;
  */
 export function findOversizedArtifactSpans(
   content: string,
-  opThreshold = DEFAULT_SWALLOWED_CONTENT_OP_THRESHOLD
+  opThreshold = DEFAULT_SWALLOWED_CONTENT_OP_THRESHOLD,
+  formPaints?: FormPaintsResolver,
 ): OversizedArtifactSpan[] {
   const tokens = tokenize(content);
   const spans: OversizedArtifactSpan[] = [];
 
+  // Open marked-content sequences: whether each carries an MCID. `depth` is the stack's size; `spanDepth` the depth
+  // the current Artifact opened at (its own content is deeper).
+  const open: boolean[] = [];
   let depth = 0;
+  let spanDepth = -1;
   let current: { tagNameStart: number; openOpStart: number; contentStart: number; opCount: number; hasPathOps: boolean; hasCurves: boolean } | null = null;
   const operands: Token[] = [];
 
@@ -539,16 +595,21 @@ export function findOversizedArtifactSpans(
 
     if (op === 'BDC' || op === 'BMC') {
       const tagName = operands.length ? operands[0].v : '';
-      if (depth === 0 && tagName === '/Artifact') {
+      const hasMcid = op === 'BDC' && operands.some((o, i) => o.v === '/MCID' && operands[i + 1]?.t === 'n');
+      if (!current && tagName === '/Artifact' && !open.some(Boolean)) {
         current = { tagNameStart: operands[0].start, openOpStart: tk.start, contentStart: tk.end, opCount: 0, hasPathOps: false, hasCurves: false };
+        spanDepth = depth;
       }
+      open.push(hasMcid);
       depth++;
       operands.length = 0;
       continue;
     }
     if (op === 'EMC') {
+      open.pop();
       depth = Math.max(0, depth - 1);
-      if (depth === 0 && current) {
+      if (current && depth === spanDepth) {
+        spanDepth = -1;
         if (current.opCount > opThreshold) {
           spans.push({
             tagNameStart: current.tagNameStart,
@@ -578,12 +639,22 @@ export function findOversizedArtifactSpans(
       continue;
     }
 
-    if (depth === 1 && current) {
+    // Everything inside the span counts, nested sequences included, except content inside a nested MCID sequence:
+    // that is tagged content (findTaggedContentInsideArtifact's), not the Artifact's own.
+    if (current && depth > spanDepth && !open.slice(spanDepth + 1).some(Boolean)) {
       if (TEXT_SHOW_OPS.has(op) || PATH_PAINT_OPS.has(op)) {
         current.opCount++;
         if (PATH_PAINT_OPS.has(op)) current.hasPathOps = true;
       } else if (CURVE_OPS.has(op)) {
         current.hasCurves = true;
+      } else if (op === 'Do' && formPaints) {
+        const name = operands.length ? operands[operands.length - 1].v.replace(/^\//, '') : '';
+        const form = name ? formPaints(name) : null;
+        if (form) {
+          current.opCount += form.paints;
+          if (form.paths) current.hasPathOps = true;
+          if (form.curves) current.hasCurves = true;
+        }
       }
     }
     operands.length = 0;
@@ -1006,7 +1077,7 @@ export function buildPlacedPdfArtifactEdit(span: PlacedPdfSpan): { offset: numbe
  * at a description themselves (see retagPlacedPdfAsFigure's own doc comment
  * for why that hand-off is deliberate, not a shortcut).
  */
-export function buildComplexArtifactFigureRetagEdit(span: OversizedArtifactSpan, mcid: number): { offset: number; deleteThrough: number; text: string } {
+export function buildComplexArtifactFigureRetagEdit(span: Pick<OversizedArtifactSpan, 'tagNameStart' | 'contentStart'>, mcid: number): { offset: number; deleteThrough: number; text: string } {
   return {
     offset: span.tagNameStart,
     deleteThrough: span.contentStart,
