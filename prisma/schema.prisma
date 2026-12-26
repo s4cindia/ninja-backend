@@ -3487,6 +3487,13 @@ model RemediationCycleEvent {
   /// were declines. Column added by migration 20261222020000 (merged and
   /// confirmed applied on staging ahead of this code).
   declinedIssuesJson        Json?
+  /// Per-kind count of path-only content the path-only classifier called
+  /// decorative and this apply_fixes round marked as Artifacts (rule,
+  /// banner, frame-image, backdrop-text, icon): path-only Figures retagged
+  /// by path-only-figure-artifact-fix and /PlacedPDF blocks the
+  /// placedpdf-retag-fix marked Artifact instead of Figure. Only keys
+  /// with a count; only ever populated on 'apply_fixes'.
+  pathOnlyArtifactsByKind Json?
   /// Capped per-issue applied detail ({ issues: [{ issueId, suggestionType
   /// }], totalApplied, truncated }) for this apply_fixes event -- same
   /// cap/shape convention as declinedIssuesJson above, covering the issues
