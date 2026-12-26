@@ -237,6 +237,8 @@ interface WalkUnit {
   paints?: number;
   /** a shading paint (sh). */
   shading?: boolean;
+  /** a painted path's device-space box including what its stroke paints past its points (half the line width). */
+  painted?: [number, number, number, number];
   /** an image's, a form's or a painted path's device-space box [x0, y0, x1, y1]. */
   box?: [number, number, number, number];
 }
@@ -293,12 +295,13 @@ function glyphCount(operands: Token[]): number {
 function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver): WalkUnit[] {
   let ctm: Mat = IDENTITY;
   // q/Q save and restore the graphics state, which holds the text state's font, size and leading as well as the CTM.
-  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number }> = [];
+  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number; lineWidth: number }> = [];
   let obj: TextObject | null = null;
   let tld = 0;                // text leading (TL)
   let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
   let fontSize = 0;
   let fontName = '';
+  let lineWidth = 1;          // the graphics state's line width (w), in user space
   let depth = 0;              // marked-content depth inside the current text object
   let splitAt: number | null = null;
   let pathStart: number | null = null;
@@ -330,8 +333,9 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
     const op = tk.v;
     const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
-      case 'q': stateStack.push({ ctm, fontSize, fontName, tld }); break;
-      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld } = p); break; }
+      case 'q': stateStack.push({ ctm, fontSize, fontName, tld, lineWidth }); break;
+      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld, lineWidth } = p); break; }
+      case 'w': if (operands.length >= 1) { const lw = num(operands[operands.length - 1]); if (Number.isFinite(lw) && lw >= 0) lineWidth = lw; } break;
       case 'cm': if (operands.length >= 6) ctm = matMul(lastSix(), ctm); break;
       case 'BT':
         obj = { start: tk.start, end: tk.end, shows: [] };
@@ -424,7 +428,11 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
       case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
         if (pathStart !== null) {
           const box = path.box;
-          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined });
+          // What a stroke paints reaches half the line width past its points, in device space (the larger axis scale).
+          const strokes = op === 'S' || op === 's' || op === 'B' || op === 'B*' || op === 'b' || op === 'b*';
+          const half = strokes ? (lineWidth / 2) * Math.max(Math.hypot(ctm[0], ctm[1]), Math.hypot(ctm[2], ctm[3])) : 0;
+          const painted: [number, number, number, number] | undefined = box && half > 0 ? [box[0] - half, box[1] - half, box[2] + half, box[3] + half] : box ?? undefined;
+          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined, painted });
           pathStart = null;
         }
         path.box = null;
@@ -455,6 +463,8 @@ export interface ContentGeometryItem {
   pathsOnly?: boolean;
   /** a paths-only form: how many path-painting operators it has. */
   paths?: number;
+  /** a path: its box including what its stroke paints (half the line width past its points); `box` is its points only. */
+  painted?: [number, number, number, number] | null;
 }
 
 /**
@@ -474,7 +484,7 @@ export function contentGeometry(content: string, formBox?: FormBoxResolver): Con
     } else if (u.shading) {
       out.push({ kind: 'shading', at: u.start, box: null });
     } else {
-      out.push({ kind: u.kind, at: u.start, box: u.box ?? null });
+      out.push({ kind: u.kind, at: u.start, box: u.box ?? null, ...(u.kind === 'path' ? { painted: u.painted ?? u.box ?? null } : {}) });
     }
   }
   return out;

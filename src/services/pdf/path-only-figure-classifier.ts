@@ -142,17 +142,19 @@ function classifyOwn(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean,
   // Text, an image, a form holding more than paths, or a shading (artwork the rule can't measure): not paths only.
   if (ownItems.some((it) => it.kind === 'text' || it.kind === 'image' || it.kind === 'shading' || (it.kind === 'form' && !it.pathsOnly))) return null;
   // A paths-only form counts once per path it paints, so artwork packaged in a form keeps its complexity.
+  // A path is measured by what it paints (a stroke reaches half its line width past its points).
   const paths = ownItems
     .filter((it) => (it.kind === 'path' || it.kind === 'form') && it.box)
-    .flatMap((it) => Array.from({ length: it.kind === 'form' ? Math.max(1, it.paths ?? 1) : 1 }, () => it.box as Box));
+    .flatMap((it) => Array.from({ length: it.kind === 'form' ? Math.max(1, it.paths ?? 1) : 1 }, () => ((it.kind === 'path' ? it.painted : null) ?? it.box) as Box));
   if (paths.length === 0) return null;
   return classifyPathOnlyFigureGeometry({ paths, text: contextText(page, own), imageFigureBoxes: otherFigureImages(page, own), bodySize: page.bodySize });
 }
 
 /**
- * A structure element's own MCIDs and the page refs of any marked-content references (OBJR kids are skipped).
+ * A structure element's own MCIDs and the page refs of any marked-content references; an object reference (OBJR) marks it foreign.
  * `foreign`: a reference names content in another stream (/Stm, a form XObject's own MCIDs), which the page's MCIDs
- * can't stand for, or a descendant element carries replacement text (/ActualText, /Alt or /E), which is content.
+ * can't stand for; a descendant element carries replacement text (/ActualText, /Alt or /E), which is content; or it
+ * holds an object reference (OBJR, an annotation).
  */
 function leafMcids(doc: PDFDocument, el: PDFDict, out: { mcids: number[]; pages: Set<string>; foreign?: boolean }, depth = 0): void {
   if (depth > 16) return;
@@ -162,7 +164,9 @@ function leafMcids(doc: PDFDocument, el: PDFDict, out: { mcids: number[]; pages:
     if (v instanceof PDFArray) { for (const x of v.asArray()) visit(x); return; }
     if (!(v instanceof PDFDict)) return;
     const type = v.get(PDFName.of('Type'));
-    if (type instanceof PDFName && type.decodeText() === 'OBJR') return;
+    // An object reference (an annotation such as a link) is accessible structure the retag would drop with the Figure.
+    if (type instanceof PDFName && type.decodeText() === 'OBJR') { out.foreign = true; return; }
+    if (v.get(PDFName.of('Obj')) !== undefined && v.get(PDFName.of('MCID')) === undefined) { out.foreign = true; return; }
     const mcid = look(doc, v.get(PDFName.of('MCID')));
     if (mcid instanceof PDFNumber) {
       if (v.get(PDFName.of('Stm')) !== undefined) out.foreign = true;

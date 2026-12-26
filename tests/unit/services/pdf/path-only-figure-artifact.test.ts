@@ -219,6 +219,26 @@ describe('content the rule cannot measure keeps the Figure', () => {
     expect(inKids(doc, refs[0])).toBe(true);
   });
 
+  it('a wide stroke is measured by what it paints, not its points', async () => {
+    const { doc, refs } = await buildDoc(ICON_PAGE.replace('50 700 20 20 re f', '100 w 100 500 m 300 500 l S'), ICON_ELS);
+    const v = classifyPathOnlyFigure(doc, refs[1]);
+    expect(v?.kind).not.toBe('rule');
+    expect(v?.clusters[0].box[3] - v!.clusters[0].box[1]).toBe(100);
+    // q/Q restores the width: a thin rule after a wide stroke stays a rule.
+    const thin = await buildDoc(ICON_PAGE.replace('50 700 20 20 re f', 'q 100 w Q 100 500 m 300 500 l S'), ICON_ELS);
+    expect(classifyPathOnlyFigure(thin.doc, thin.refs[1])).toMatchObject({ kind: 'rule' });
+  });
+
+  it('a Figure holding an annotation reference (OBJR) is kept', async () => {
+    const { doc, refs } = await buildDoc(ICON_PAGE.replace('50 700 20 20 re f', '50 600 200 2 re f'), ICON_ELS);
+    const annot = doc.context.register(doc.context.obj({ Type: 'Annot', Subtype: 'Link', Rect: [50, 600, 250, 602] }));
+    const link = doc.context.register(doc.context.obj({ S: 'Link', P: refs[1], K: doc.context.obj({ Type: 'OBJR', Obj: annot, Pg: doc.getPage(0).ref }) }));
+    (doc.context.lookup(refs[1]) as PDFDict).set(PDFName.of('K'), doc.context.obj([PDFNumber.of(1), link]));
+    expect(classifyPathOnlyFigure(doc, refs[1])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
+    expect(inKids(doc, refs[1])).toBe(true);
+  });
+
   it('a Figure whose content reference names another stream (/Stm) is never matched to page MCIDs', async () => {
     const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);
     const form = doc.context.register(doc.context.stream('/Figure <</MCID 1>> BDC 0 0 5 5 re f EMC', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 5, 5] }));

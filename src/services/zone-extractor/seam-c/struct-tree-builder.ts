@@ -1117,7 +1117,7 @@ function pathOnlyZoneVerdict(
   for (const it of items) {
     if (it.mcid === null || !art.has(it.mcid)) continue;
     if (it.replacement) return null; // replacement text on the art is content, never decoration
-    if (it.kind === 'path' && it.box) paths.push(it.box);
+    if (it.kind === 'path' && it.box) paths.push(it.painted ?? it.box); // what it paints, stroke width included
     else if (it.kind === 'form' && it.pathsOnly && it.box) for (let k = 0; k < Math.max(1, it.paths ?? 1); k++) paths.push(it.box);
     else if (it.kind !== 'path') return null; // text, an image, a form holding more than paths, or a shading
   }
