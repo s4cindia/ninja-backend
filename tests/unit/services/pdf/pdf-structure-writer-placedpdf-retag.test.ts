@@ -552,4 +552,20 @@ describe('retagPlacedPdfAsFigure', () => {
     expect(kidsOf(doc, flowParentRef)).toHaveLength(2);
     expect(decodePageContent(doc, 1)!).not.toContain('/Figure');
   });
+  it('retags a decorative-looking placed block with replacement text inside as a Figure, keeping the text', async () => {
+    const body = [0, 1, 2, 3].map((k) => `BT /F1 10 Tf 50 ${400 - k * 14} Td (${'a'.repeat(40)}) Tj ET`).join('\n');
+    const content =
+      '/H1 <</MCID 0 >>BDC\nBT /F1 16 Tf 80 704 Td (Heading) Tj ET\nEMC\n' +
+      '/PlacedPDF BMC\n/Span <</ActualText (Z)>> BDC\n50 700 20 20 re\nf\nEMC\nEMC\n' +
+      `/P <</MCID 1 >>BDC\n${body}\nEMC\n`;
+    const { doc } = await buildDocWithOwners(content, 2);
+
+    const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+    expect(result.success).toBe(true);
+    expect(result.pathOnlyArtifacts).toBeUndefined();
+    const fixed = decodePageContent(doc, 1)!;
+    expect(fixed).toContain('/Figure <</MCID 2>> BDC');
+    expect(fixed).toContain('/ActualText (Z)');
+  });
 });

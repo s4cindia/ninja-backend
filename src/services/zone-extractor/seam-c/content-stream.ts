@@ -477,8 +477,15 @@ export function contentGeometry(content: string, formBox?: FormBoxResolver): Con
  * property list (`/Tag /Name BDC`) takes its MCID from the page's /Properties (`properties`); null when a name isn't
  * there, since that sequence might hold an MCID this reader can't place.
  */
-function markedContentEvents(content: string, properties: ReadonlyMap<string, number | null>): Array<{ at: number; open: boolean; tag: string; mcid: number | null }> | null {
-  const events: Array<{ at: number; open: boolean; tag: string; mcid: number | null }> = [];
+/** Property-list keys that carry replacement text for the content they mark (ISO 32000 14.9). */
+const REPLACEMENT_TEXT_KEYS = new Set(['/ActualText', '/Alt', '/E']);
+
+function markedContentEvents(
+  content: string,
+  properties: ReadonlyMap<string, number | null>,
+  replacementLists: ReadonlySet<string> = new Set(),
+): Array<{ at: number; open: boolean; tag: string; mcid: number | null; replacement: boolean }> | null {
+  const events: Array<{ at: number; open: boolean; tag: string; mcid: number | null; replacement: boolean }> = [];
   const tokens = tokenize(content);
   let operands: Array<{ t: string; v: string }> = [];
   let dictDepth = 0;
@@ -498,17 +505,19 @@ function markedContentEvents(content: string, properties: ReadonlyMap<string, nu
       const names = operands.filter((o) => o.t === 'name');
       const tag = names[0]?.v.replace(/^\//, '') ?? '';
       let mcid: number | null = null;
+      let replacement = tk.v === 'BDC' && operands.some((o) => o.t === 'name' && REPLACEMENT_TEXT_KEYS.has(o.v));
       if (tk.v === 'BDC' && !operands.some((o) => o.t === '<<') && names.length >= 2) {
         const listName = names[1].v.replace(/^\//, '');
         if (!properties.has(listName)) return null;
         mcid = properties.get(listName) ?? null;
+        replacement = replacementLists.has(listName);
       }
       for (let i = 0; i < operands.length - 1; i++) {
         if (operands[i].t === 'name' && operands[i].v === '/MCID' && operands[i + 1].t === 'n') { mcid = Number(operands[i + 1].v); break; }
       }
-      events.push({ at: tk.start, open: true, tag, mcid: Number.isInteger(mcid) ? mcid : null });
+      events.push({ at: tk.start, open: true, tag, mcid: Number.isInteger(mcid) ? mcid : null, replacement });
     } else if (tk.v === 'EMC') {
-      events.push({ at: tk.start, open: false, tag: '', mcid: null });
+      events.push({ at: tk.start, open: false, tag: '', mcid: null, replacement: false });
     }
     operands = [];
   }
@@ -521,28 +530,36 @@ export interface McidGeometryItem extends ContentGeometryItem {
   mcid: number | null;
   /** inside an /Artifact sequence (at any depth). */
   artifact: boolean;
+  /** inside a sequence whose properties carry replacement text (/ActualText, /Alt or /E), at any depth. */
+  replacement: boolean;
 }
 
 /**
  * Read-only: contentGeometry, each item with its innermost MCID and whether an /Artifact sequence encloses it. A
  * named property list (`/Tag /Name BDC`) takes its MCID from `properties` (the page's /Properties, name -> MCID or
- * null); null when the content opens one whose name isn't there.
+ * null); null when the content opens one whose name isn't there. `replacementLists`: the names of those lists that
+ * carry replacement text.
  */
-export function contentGeometryByMcid(content: string, formBox: FormBoxResolver | undefined, properties: ReadonlyMap<string, number | null>): McidGeometryItem[] | null {
-  const events = markedContentEvents(content, properties);
+export function contentGeometryByMcid(
+  content: string,
+  formBox: FormBoxResolver | undefined,
+  properties: ReadonlyMap<string, number | null>,
+  replacementLists?: ReadonlySet<string>,
+): McidGeometryItem[] | null {
+  const events = markedContentEvents(content, properties, replacementLists);
   if (events === null) return null;
   const geometry = contentGeometry(content, formBox).sort((a, b) => a.at - b.at);
-  const stack: Array<{ tag: string; mcid: number | null }> = [];
+  const stack: Array<{ tag: string; mcid: number | null; replacement: boolean }> = [];
   const items: McidGeometryItem[] = [];
   let e = 0;
   for (const g of geometry) {
     for (; e < events.length && events[e].at < g.at; e++) {
-      if (events[e].open) stack.push({ tag: events[e].tag, mcid: events[e].mcid });
+      if (events[e].open) stack.push({ tag: events[e].tag, mcid: events[e].mcid, replacement: events[e].replacement });
       else stack.pop();
     }
     let mcid: number | null = null;
     for (let i = stack.length - 1; i >= 0; i--) if (stack[i].mcid !== null) { mcid = stack[i].mcid; break; }
-    items.push({ ...g, mcid, artifact: stack.some((x) => x.tag === 'Artifact') });
+    items.push({ ...g, mcid, artifact: stack.some((x) => x.tag === 'Artifact'), replacement: stack.some((x) => x.replacement) });
   }
   return items;
 }

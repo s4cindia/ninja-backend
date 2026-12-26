@@ -140,6 +140,31 @@ describe('a Figure or block whose only art is nested /Artifact', () => {
   });
 });
 
+describe('replacement text in marked-content properties is never decoration', () => {
+  const expectKept = async (content: string, setup?: (doc: PDFDocument) => void, kept = '/ActualText') => {
+    const { doc, refs } = await buildDoc(content, ICON_ELS);
+    setup?.(doc);
+    expect(classifyPathOnlyFigure(doc, refs[1])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
+    expect(inKids(doc, refs[1])).toBe(true);
+    expect(decodePageContent(doc, 1)!).toContain(kept);
+  };
+
+  it('on the Figure\'s own opener', async () => {
+    await expectKept(ICON_PAGE.replace('/Figure <</MCID 1>> BDC', '/Figure <</MCID 1 /ActualText (Z)>> BDC'));
+  });
+
+  it('on a span nested inside the Figure', async () => {
+    await expectKept(ICON_PAGE.replace('50 700 20 20 re f', '/Span <</ActualText (Z)>> BDC 50 700 20 20 re f EMC'));
+  });
+
+  it('through a named property list', async () => {
+    await expectKept(ICON_PAGE.replace('/Figure <</MCID 1>> BDC', '/Figure /MC0 BDC'), (doc) => {
+      doc.getPage(0).node.set(PDFName.of('Resources'), doc.context.obj({ Properties: { MC0: { MCID: 1, ActualText: 'Z' } } }));
+    }, '/Figure /MC0 BDC');
+  });
+});
+
 describe('artifactDecorativePathOnlyFigures', () => {
   it('retags a decorative path-only Figure to /Artifact, removes it from the tree and clears its ParentTree slot', async () => {
     const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);
