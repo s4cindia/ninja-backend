@@ -165,6 +165,38 @@ describe('replacement text in marked-content properties is never decoration', ()
   });
 });
 
+describe('content the rule cannot measure keeps the Figure', () => {
+  it('a form packaging many strokes counts each stroke, so it stays a drawing', async () => {
+    const strokes = Array.from({ length: 45 }, (_, k) => `${2 * k} 0 m ${2 * k} 10 l S`).join(' ');
+    const content = ICON_PAGE.replace('50 700 20 20 re f', 'q 1 0 0 1 50 600 cm /Fm0 Do Q');
+    const { doc, refs } = await buildDoc(content, ICON_ELS);
+    const form = doc.context.register(doc.context.stream(strokes, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 88, 10] }));
+    doc.getPage(0).node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Fm0: form } }));
+    const v = classifyPathOnlyFigure(doc, refs[1]);
+    expect(v?.decorative).toBe(false);
+    expect(v?.clusters[0]).toMatchObject({ paths: 45, signals: expect.arrayContaining(['many-paths']) });
+  });
+
+  it('a shading beside a rule is not path-only', async () => {
+    const content = ICON_PAGE.replace('50 700 20 20 re f', 'q 50 500 200 200 re W n /Sh0 sh Q 50 400 200 1 re f');
+    const { doc, refs } = await buildDoc(content, ICON_ELS);
+    expect(classifyPathOnlyFigure(doc, refs[1])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
+  });
+
+  it('a page with a content stream that does not decode is never read or rewritten', async () => {
+    const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);
+    const page = doc.getPage(0).node;
+    const good = page.get(PDFName.of('Contents'));
+    const bad = doc.context.register(doc.context.stream('not deflate data', { Filter: 'FlateDecode' }));
+    page.set(PDFName.of('Contents'), doc.context.obj([good, bad] as PDFRef[]));
+    expect(classifyPathOnlyFigure(doc, refs[1])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
+    expect((page.get(PDFName.of('Contents')) as PDFArray).size()).toBe(2);
+    expect(inKids(doc, refs[1])).toBe(true);
+  });
+});
+
 describe('artifactDecorativePathOnlyFigures', () => {
   it('retags a decorative path-only Figure to /Artifact, removes it from the tree and clears its ParentTree slot', async () => {
     const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);

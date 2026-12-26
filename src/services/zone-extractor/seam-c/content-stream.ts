@@ -233,6 +233,10 @@ interface WalkUnit {
   start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject;
   /** a form XObject paint (placed by its /BBox under its /Matrix): 'paths' when it paints only paths, else 'mixed'. */
   form?: 'paths' | 'mixed';
+  /** a 'paths' form: how many path-painting operators it has. */
+  paints?: number;
+  /** a shading paint (sh). */
+  shading?: boolean;
   /** an image's, a form's or a painted path's device-space box [x0, y0, x1, y1]. */
   box?: [number, number, number, number];
 }
@@ -388,7 +392,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
         const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;
         if (form) {
           const box = formDeviceBox(form, ctm);
-          units.push({ start, end: tk.end, kind: 'image', x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, box, form: form.pathsOnly ? 'paths' : 'mixed' });
+          units.push({ start, end: tk.end, kind: 'image', x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, box, form: form.pathsOnly ? 'paths' : 'mixed', paints: form.paints });
           break;
         }
         const [cx, cy] = unitSquareCenter(ctm);
@@ -397,7 +401,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
       }
       case 'sh': {                                         // shading fill → Artifact
         const start = operands.length ? operands[operands.length - 1].start : tk.start;
-        units.push({ start, end: tk.end, kind: 'path', x: NaN, y: NaN });
+        units.push({ start, end: tk.end, kind: 'path', x: NaN, y: NaN, shading: true });
         break;
       }
       case 'BI': {
@@ -436,7 +440,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
 
 /** One thing a content stream draws, for readers that judge geometry (contentGeometry). */
 export interface ContentGeometryItem {
-  kind: 'text' | 'image' | 'form' | 'path';
+  kind: 'text' | 'image' | 'form' | 'path' | 'shading';
   /** offset where it starts in the content: a text show's first operand, a Do's name, a path's first operator's operands. */
   at: number;
   /** device-space box [x0, y0, x1, y1]; a text show's is [x, baseline, rough end x, baseline + size]. Null for a shading or a
@@ -449,6 +453,8 @@ export interface ContentGeometryItem {
   raw?: string;
   /** form: it paints only paths (no text, image or nested form). */
   pathsOnly?: boolean;
+  /** a paths-only form: how many path-painting operators it has. */
+  paths?: number;
 }
 
 /**
@@ -464,7 +470,9 @@ export function contentGeometry(content: string, formBox?: FormBoxResolver): Con
         out.push({ kind: 'text', at: sh.at, box: [sh.x, sh.y, Math.max(sh.endX, sh.x), sh.y + sh.size], size: sh.size, glyphs: sh.glyphs, raw: sh.raw });
       }
     } else if (u.form) {
-      out.push({ kind: 'form', at: u.start, box: u.box ?? null, pathsOnly: u.form === 'paths' });
+      out.push({ kind: 'form', at: u.start, box: u.box ?? null, pathsOnly: u.form === 'paths', ...(u.paints !== undefined ? { paths: u.paints } : {}) });
+    } else if (u.shading) {
+      out.push({ kind: 'shading', at: u.start, box: null });
     } else {
       out.push({ kind: u.kind, at: u.start, box: u.box ?? null });
     }
@@ -775,7 +783,7 @@ const RECTILINEAR_TOL = 0.5;
 
 /** A form XObject's /BBox and /Matrix, by its resource name (without the slash); null for an image or an unknown name.
  *  `pathsOnly`: the form itself paints only paths (no text, image or nested form), so it is drawing art. */
-export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number]; pathsOnly?: boolean } | null;
+export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number]; pathsOnly?: boolean; paints?: number } | null;
 
 /**
  * The device-space box of every painted path on the page itself (fill,

@@ -20,7 +20,7 @@
  *  - imageFigureBoxes: images in the page's other Figures.
  */
 import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, type PDFDocument, type PDFObject, type PDFPageLeaf } from 'pdf-lib';
-import { decodePageContent } from './pdf-content-stream-io';
+import { decodePageContent, pageContentDecodeIncomplete } from './pdf-content-stream-io';
 import { contentGeometryByMcid, type McidGeometryItem } from '../zone-extractor/seam-c/content-stream';
 import { CAPTION_LEAD, documentBodySize, pageFormBoxes } from '../zone-extractor/seam-c/struct-tree-builder';
 import { parentTreePageArray, structTreeRootOf } from './struct-parent-tree';
@@ -79,6 +79,8 @@ function replacementPropertyLists(doc: PDFDocument, pageNode: PDFPageLeaf): Set<
 /** Read a page for classifying its path-only Figures; null when its content can't be decoded. Never throws. */
 export function readPathOnlyPage(doc: PDFDocument, pageNumber: number): PathOnlyPage | null {
   try {
+    // A page whose content didn't decode completely is never read: a rewrite from its decoded part would drop the rest.
+    if (pageContentDecodeIncomplete(doc, pageNumber)) return null;
     const content = decodePageContent(doc, pageNumber);
     if (content === null) return null;
     const pageNode = doc.getPage(pageNumber - 1).node;
@@ -150,8 +152,12 @@ function ownOrNestedArtifacts(own: PathOnlyPageItem[], inside: PathOnlyPageItem[
 
 /** The rule applied to a set of own items, or null when they aren't paths only. */
 function classifyOwn(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean, ownItems: PathOnlyPageItem[]): PathOnlyFigureVerdict | null {
-  if (ownItems.some((it) => it.kind === 'text' || it.kind === 'image' || (it.kind === 'form' && !it.pathsOnly))) return null;
-  const paths = ownItems.filter((it) => (it.kind === 'path' || it.kind === 'form') && it.box).map((it) => it.box as Box);
+  // Text, an image, a form holding more than paths, or a shading (artwork the rule can't measure): not paths only.
+  if (ownItems.some((it) => it.kind === 'text' || it.kind === 'image' || it.kind === 'shading' || (it.kind === 'form' && !it.pathsOnly))) return null;
+  // A paths-only form counts once per path it paints, so artwork packaged in a form keeps its complexity.
+  const paths = ownItems
+    .filter((it) => (it.kind === 'path' || it.kind === 'form') && it.box)
+    .flatMap((it) => Array.from({ length: it.kind === 'form' ? Math.max(1, it.paths ?? 1) : 1 }, () => it.box as Box));
   if (paths.length === 0) return null;
   return classifyPathOnlyFigureGeometry({ paths, text: contextText(page, own), imageFigureBoxes: otherFigureImages(page, own), bodySize: page.bodySize });
 }

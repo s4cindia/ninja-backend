@@ -1026,23 +1026,25 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
   } catch { xobjects = undefined; }
   // What a form's own content paints, read by tokens (so a comment or a string never hides or fakes an operator):
   // 'paths' when it paints paths and nothing else, 'none' when it paints nothing (empty or clipping only), else
-  // 'mixed' (text, an image, an inline image, a shading or a nested form; or content that can't be read).
-  const formPaint = (s: PDFStream): 'paths' | 'none' | 'mixed' => {
+  // 'mixed' (text, an image, an inline image, a shading or a nested form; or content that can't be read). `paints`: how
+  // many path-painting operators a 'paths' form has, so a form's artwork keeps its complexity.
+  const formPaint = (s: PDFStream): { kind: 'paths' | 'none' | 'mixed'; paints: number } => {
+    const mixed = { kind: 'mixed' as const, paints: 0 };
     try {
       const res = look(s.dict.get(PDFName.of('Resources')));
       const xo = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
-      if (xo instanceof PDFDict && xo.keys().length > 0) return 'mixed';
+      if (xo instanceof PDFDict && xo.keys().length > 0) return mixed;
       const anyS = s as unknown as { decode?: () => Uint8Array };
       const bytes = typeof anyS.decode === 'function' ? anyS.decode() : s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : null;
-      if (!bytes) return 'mixed';
-      let paints = false;
+      if (!bytes) return mixed;
+      let paints = 0;
       for (const tk of tokenize(Buffer.from(bytes).toString('latin1'))) {
         if (tk.t !== 'op') continue;
-        if (FORM_NON_PATH_OPS.has(tk.v)) return 'mixed';
-        if (FORM_PAINT_OPS.has(tk.v)) paints = true;
+        if (FORM_NON_PATH_OPS.has(tk.v)) return mixed;
+        if (FORM_PAINT_OPS.has(tk.v)) paints++;
       }
-      return paints ? 'paths' : 'none';
-    } catch { return 'mixed'; }
+      return { kind: paints > 0 ? 'paths' : 'none', paints };
+    } catch { return mixed; }
   };
   const cache = new Map<string, ReturnType<FormBoxResolver>>();
   return (name) => {
@@ -1054,8 +1056,8 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
       const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
       // A form that paints nothing is left unresolved, so it is placed as before (the unit square at the transform):
       // its box alone is no drawing, and must not make one.
-      const paint = bbox ? formPaint(s) : 'none';
-      if (bbox && paint !== 'none') out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: paint === 'paths' };
+      const paint = bbox ? formPaint(s) : { kind: 'none' as const, paints: 0 };
+      if (bbox && paint.kind !== 'none') out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: paint.kind === 'paths', paints: paint.paints };
     }
     cache.set(name, out);
     return out;
@@ -1079,9 +1081,10 @@ function pathOnlyZoneVerdict(
   const tagOf = (mcid: number): string => zoneIndexToTag.get(zoneOf.get(mcid) ?? -1) ?? '';
   const paths: Box[] = [];
   for (const it of items) {
-    if (it.mcid === null || !art.has(it.mcid) || !it.box) continue;
-    if (it.kind === 'path' || (it.kind === 'form' && it.pathsOnly)) paths.push(it.box);
-    else return null;
+    if (it.mcid === null || !art.has(it.mcid)) continue;
+    if (it.kind === 'path' && it.box) paths.push(it.box);
+    else if (it.kind === 'form' && it.pathsOnly && it.box) for (let k = 0; k < Math.max(1, it.paths ?? 1); k++) paths.push(it.box);
+    else if (it.kind !== 'path') return null; // text, an image, a form holding more than paths, or a shading
   }
   if (paths.length === 0) return null;
   const firstRaw = new Map<number, string>();

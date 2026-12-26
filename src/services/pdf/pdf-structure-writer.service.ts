@@ -5598,6 +5598,8 @@ export class PdfStructureWriterService {
       const issueId = `path-only-figure-artifact-${figureRef.objectNumber}`;
       const elementId = `figure_p${pageNumber}_mc${mcids[0]}`;
       const before = `Path-only Figure (${kind}) across ${mcids.length} MCID(s) on page ${pageNumber}`;
+      // Never rewrite a page from a partial decode: the streams that didn't decode would be dropped.
+      if (pageContentDecodeIncomplete(doc, pageNumber)) continue;
       let content = decodePageContent(doc, pageNumber);
       if (content === null) continue;
       const missing: number[] = [];
