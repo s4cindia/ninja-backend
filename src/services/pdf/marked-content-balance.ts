@@ -43,7 +43,7 @@ export function imbalanceOf(balance: MarkedContentBalance): number {
  * HT, LF, FF, CR and SP; JavaScript's \s leaves out NUL and takes in
  * characters PDF does not.
  */
-const INLINE_IMAGE_END = /[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ]|$)/;
+const INLINE_IMAGE_END = /[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ]|$)/g;
 
 /** The bare keywords an inline-image dictionary may hold, which tokenize() may read as operators. */
 const DICT_KEYWORDS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
@@ -58,7 +58,10 @@ const DICT_KEYWORDS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
  * (PDF32000-1:2008 §8.9.7, see INLINE_IMAGE_END); data holding that exact
  * sequence is ambiguous in every reader.
  */
-function tokensSkippingInlineImageData(content: string): Array<ReturnType<typeof tokenize>[number]> {
+function tokensSkippingInlineImageData(
+  content: string,
+  dataRanges?: Array<[number, number]>,
+): Array<ReturnType<typeof tokenize>[number]> {
   const out: Array<ReturnType<typeof tokenize>[number]> = [];
   let base = 0;
   for (;;) {
@@ -71,9 +74,16 @@ function tokensSkippingInlineImageData(content: string): Array<ReturnType<typeof
       if (tk.v === 'ID' && lastOp === 'BI') {
         // The data starts after the single white-space byte that ends ID.
         const dataStart = base + tk.end + 1;
-        const ei = INLINE_IMAGE_END.exec(content.slice(dataStart));
-        if (!ei) return out; // unterminated: nothing after ID is content
-        const eiStart = dataStart + ei.index + 1;
+        // Searched in place from dataStart (lastIndex), never on a copy of
+        // the rest of the stream, so many inline images stay linear to find.
+        INLINE_IMAGE_END.lastIndex = dataStart;
+        const ei = INLINE_IMAGE_END.exec(content);
+        if (!ei) { // unterminated: nothing after ID is content
+          dataRanges?.push([Math.min(dataStart, content.length), content.length]);
+          return out;
+        }
+        const eiStart = ei.index + 1;
+        dataRanges?.push([dataStart, eiStart]);
         out.push({ t: 'op', v: 'EI', start: eiStart, end: eiStart + 2 });
         resumeAt = eiStart + 2;
         break;
@@ -83,6 +93,28 @@ function tokensSkippingInlineImageData(content: string): Array<ReturnType<typeof
     if (resumeAt === null) return out;
     base = resumeAt;
   }
+}
+
+/**
+ * `content` with every inline image's data (from the white-space byte after
+ * `ID` up to `EI`, found as tokensSkippingInlineImageData finds it, NUL
+ * included as white space) replaced by spaces of the same length. Every
+ * offset stays where it was, and nothing in the binary data (a `(`, `<` or
+ * `%`) can join later operators into a string or comment when the result is
+ * tokenized. An unterminated image's data runs to the end of the stream.
+ */
+export function blankInlineImageData(content: string): string {
+  if (!content.includes('ID')) return content;
+  const ranges: Array<[number, number]> = [];
+  tokensSkippingInlineImageData(content, ranges);
+  if (ranges.length === 0) return content;
+  let out = '';
+  let at = 0;
+  for (const [start, end] of ranges) {
+    out += content.slice(at, start) + ' '.repeat(end - start);
+    at = end;
+  }
+  return out + content.slice(at);
 }
 
 export function markedContentBalance(content: string): MarkedContentBalance {

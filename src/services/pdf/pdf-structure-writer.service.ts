@@ -42,11 +42,14 @@ import { resolveTableRetagTarget, detectTableRetagPlan, type TableRetagTarget } 
 import { MAX_PAGES_BEFORE_FIRST_BOOKMARK } from './validators/pdf-bookmark.validator';
 import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
-  mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan,
+  mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan, joinShownText,
+  pageHasNamedPropertyListBdc,
+  pageContentDecodeIncomplete,
 } from './pdf-content-stream-io';
+import { mcidOwnContentKinds, formDrawsRaster, type OwnContentKinds, type OwnContentLookup, type OwnContentXObject } from './figure-own-content';
 import { looksLikeProductionSlug } from './alt-text-furniture';
 import { MarkedContentImbalanceError } from './marked-content-balance';
-import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, locateMcidRasterPlacements, type DeviceBoundingBox } from './mcid-bounding-box';
+import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, locateMcidRasterPlacements, locateTaggedPlacements, tokenizeSkippingInlineImageData, type DeviceBoundingBox, type FormXObjectInfo } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
 import { floatInsertionAnchor, staleFloatReason, type FloatInterruptionBatch } from './reading-order-float-batch';
@@ -124,6 +127,13 @@ import {
 } from './pdf-link-completeness-writer';
 
 export { NO_DATA_CELLS_ERROR };
+
+/** Share of another element's image a Figure's box must cover to count as lying over it. */
+export const FIGURE_OVER_IMAGE_MIN_SHARE = 0.1;
+/** Text runs of other elements that must start inside a Figure's box for it to count as lying over text. */
+export const FIGURE_OVER_TEXT_MIN_RUNS = 2;
+/** How far inside a Figure's box edge another element's text must start, in points. */
+export const FIGURE_OVER_INSET_PT = 2;
 
 // ─── Public Types ─────────────────────────────────────────────────────────────
 
@@ -3880,8 +3890,8 @@ export class PdfStructureWriterService {
           // at all, even though img.position already carries the exact
           // geometry needed. position is top-left-origin (image-extractor
           // .service.ts's own extractImagePlacementsFromContent computes it
-          // as `viewport.height - f - height`, flipping native bottom-left
-          // PDF space) -- /BBox needs bottom-left-origin PDF points, same
+          // as `viewport.height - maxY` from the image's transformed
+          // corners, flipping native bottom-left PDF space) -- /BBox needs bottom-left-origin PDF points, same
           // pageHeight - y flip pdf-form.validator.ts's own buildBoundingBox
           // already uses for the identical conversion.
           const { x, y, width, height } = ve.img.position;
@@ -5073,7 +5083,18 @@ export class PdfStructureWriterService {
     if (mcids.length === 0) return none;
     const content = decodePageContent(doc, parseInt(pageMatch[1], 10));
     if (content === null) return none;
-    const pieces = mcids.map((m) => this.extractReadableTextInSpan(content, m).replace(/\s+/g, ' ').trim()).filter((t) => t.length > 0);
+    // Joined the way the text reads (joinShownText): a credit or label split
+    // into kerned pieces stays whole, so the furniture check can match it,
+    // and labels on separate lines stay separate words.
+    const tokens = tokenizeSkippingInlineImageData(content);
+    const pieces = mcids
+      .map((m) => {
+        const span = this.findMarkedContentSpanForMcid(content, m);
+        if (!span) return '';
+        return joinShownText(content, (raw, kind) => (kind === 's' ? this.decodePrintableAsciiOnly(raw) : ''), { range: span, tokens });
+      })
+      .map((t) => t.replace(/\s+/g, ' ').trim())
+      .filter((t) => t.length > 0);
     return {
       hasText: mcids.some((m) => extractMcidText(content, m).trim().length > 0),
       text: pieces.join(' '),
@@ -5139,6 +5160,170 @@ export class PdfStructureWriterService {
       }
     }
     return best;
+  }
+
+  /**
+   * What the Figure an element id names draws in its own marked content: a
+   * raster, text, or paths (figure-own-content.ts), looking into any Form it
+   * draws, through the Form's own resources. Null when there is no verdict:
+   * the Figure or page can't be read, it has content on another page, it
+   * references an object (OBJR) rather than only marked content, or the page
+   * opens marked content by named property lists, whose MCIDs this reader
+   * can't place.
+   */
+  figureOwnContentKinds(doc: PDFDocument, elementId: string): OwnContentKinds | null {
+    const pageMatch = elementId.match(/^img_p(\d+)_/) ?? elementId.match(/^figure_p(\d+)_/);
+    if (!pageMatch) return null;
+    const pageNumber = parseInt(pageMatch[1], 10);
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figureDict) return null;
+    const page = doc.getPage(pageNumber - 1);
+    if (this.hasContentOnOtherPage(doc, figureDict, page.ref)) return null;
+    if (this.hasObjectReferenceKid(doc, figureDict)) return null;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    const content = decodePageContent(doc, pageNumber);
+    // A /Contents segment that failed to decode may hold the Figure's text or image.
+    if (mcids.length === 0 || content === null || pageContentDecodeIncomplete(doc, pageNumber)) return null;
+    const resources = page.node.Resources();
+    if (pageHasNamedPropertyListBdc(content) && this.namedPropertyListMayHoldMcid(content, resources)) return null;
+    return mcidOwnContentKinds(content, new Set(mcids), this.ownContentLookup(resources));
+  }
+
+  /**
+   * Whether a named property list (`/Tag /Name BDC`) on the page might carry
+   * an MCID this reader can't see inline: its name doesn't resolve to a dict
+   * in the page's /Properties, or the dict it resolves to has an /MCID. Lists
+   * a layout tool writes (a placed-graphic or optional-content marker) carry
+   * none, so they don't hide whose content is whose.
+   */
+  private namedPropertyListMayHoldMcid(content: string, resources: PDFDict | undefined): boolean {
+    const properties = resources?.lookup(PDFName.of('Properties'));
+    const tokens = tokenizeSkippingInlineImageData(content).filter((tk) => tk.t !== 'c');
+    for (let k = 2; k < tokens.length; k++) {
+      const tk = tokens[k];
+      if (tk.t !== 'op' || tk.v !== 'BDC') continue;
+      const nameTok = tokens[k - 1];
+      if (nameTok.t !== 'name' || tokens[k - 2].t !== 'name') continue;
+      if (!(properties instanceof PDFDict)) return true;
+      const list = properties.lookup(PDFName.of(nameTok.v.replace(/^\//, '')));
+      if (!(list instanceof PDFDict) || list.has(PDFName.of('MCID'))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether the box the Figure an element id names draws (its own marked
+   * content, Forms boxed by their /BBox) lies over another element's content:
+   * an image placed in another MCID covering at least
+   * FIGURE_OVER_IMAGE_MIN_SHARE of that image's own area, or at least
+   * FIGURE_OVER_TEXT_MIN_RUNS text runs of other MCIDs starting inside the
+   * box (inset by FIGURE_OVER_INSET_PT). Content in an Artifact, or in no
+   * MCID, is not another element's. A frame drawn over a photo, or a box
+   * drawn behind a sidebar's text, is such a Figure: a crop of its box shows
+   * the other element. A logo or drawing standing on its own is not. Null
+   * when there's no verdict (the Figure, its page or its box can't be read,
+   * or it has content on another page).
+   */
+  figureCoversOtherTaggedContent(doc: PDFDocument, elementId: string): boolean | null {
+    const pageMatch = elementId.match(/^img_p(\d+)_/) ?? elementId.match(/^figure_p(\d+)_/);
+    if (!pageMatch) return null;
+    const pageNumber = parseInt(pageMatch[1], 10);
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figureDict) return null;
+    const page = doc.getPage(pageNumber - 1);
+    if (this.hasContentOnOtherPage(doc, figureDict, page.ref)) return null;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    const content = decodePageContent(doc, pageNumber);
+    // A /Contents segment that failed to decode may hold the photo or text under the Figure.
+    if (mcids.length === 0 || content === null || pageContentDecodeIncomplete(doc, pageNumber)) return null;
+
+    const own = new Set(mcids);
+    const tokens = tokenizeSkippingInlineImageData(content);
+    const boxes = locateMcidBoundingBoxes(content, own, { resolveFormXObject: buildFormXObjectResolver(doc, pageNumber), tokens });
+    let box: DeviceBoundingBox | null = null;
+    for (const b of boxes.values()) {
+      box = box
+        ? { minX: Math.min(box.minX, b.minX), minY: Math.min(box.minY, b.minY), maxX: Math.max(box.maxX, b.maxX), maxY: Math.max(box.maxY, b.maxY) }
+        : { ...b };
+    }
+    if (!box || !(box.maxX > box.minX) || !(box.maxY > box.minY)) return null;
+
+    const xObjects = page.node.Resources()?.lookup(PDFName.of('XObject'));
+    const isImageXObject = (name: string): boolean => {
+      if (!(xObjects instanceof PDFDict)) return false;
+      const obj = xObjects.lookup(PDFName.of(name));
+      const dict = obj instanceof PDFDict ? obj : (obj as { dict?: PDFDict } | undefined)?.dict;
+      const subtype = dict?.get(PDFName.of('Subtype'));
+      return subtype instanceof PDFName && subtype.decodeText() === 'Image';
+    };
+    const inset = FIGURE_OVER_INSET_PT;
+    let textRuns = 0;
+    // A photo placed through a Form (a placed PDF holding it) is an image under the Figure too.
+    const resolveForm = buildFormXObjectResolver(doc, pageNumber);
+    const lookup = this.ownContentLookup(page.node.Resources());
+    const formImage = (name: string): FormXObjectInfo | null => {
+      const x = lookup(name);
+      return x && x.kind === 'form' && formDrawsRaster(x.content, x.lookup) ? resolveForm(name) : null;
+    };
+    for (const p of locateTaggedPlacements(content, isImageXObject, { tokens, formImage })) {
+      if (p.artifact || p.mcid === null || own.has(p.mcid)) continue;
+      if (p.kind === 'image') {
+        const w = Math.min(box.maxX, p.maxX) - Math.max(box.minX, p.minX);
+        const h = Math.min(box.maxY, p.maxY) - Math.max(box.minY, p.minY);
+        const area = (p.maxX - p.minX) * (p.maxY - p.minY);
+        if (w > 0 && h > 0 && area > 0 && (w * h) / area >= FIGURE_OVER_IMAGE_MIN_SHARE) return true;
+      } else if (
+        p.minX > box.minX + inset && p.minX < box.maxX - inset &&
+        p.minY > box.minY + inset && p.minY < box.maxY - inset
+      ) {
+        textRuns++;
+        if (textRuns >= FIGURE_OVER_TEXT_MIN_RUNS) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether an OBJR (object reference) sits anywhere under `el`, to `maxDepth`; past it, counted as yes. */
+  private hasObjectReferenceKid(doc: PDFDocument, el: PDFDict, maxDepth = 8): boolean {
+    if (maxDepth <= 0) return true;
+    const k = el.get(PDFName.of('K'));
+    const items: PDFObject[] = k instanceof PDFArray ? k.asArray() : k ? [k as PDFObject] : [];
+    for (const item of items) {
+      const resolved = item instanceof PDFRef ? doc.context.lookup(item) : item;
+      if (!(resolved instanceof PDFDict)) continue;
+      const type = resolved.get(PDFName.of('Type'));
+      if (type instanceof PDFName && type.decodeText() === 'OBJR') return true;
+      if (resolved.get(PDFName.of('S')) && this.hasObjectReferenceKid(doc, resolved, maxDepth - 1)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Resolves an XObject name in `resources` for figure-own-content.ts: an
+   * Image, or a Form with its decoded content and a lookup over its own
+   * resources (the enclosing ones when it has none). Null for anything it
+   * can't resolve or decode.
+   */
+  private ownContentLookup(resources: PDFDict | undefined): OwnContentLookup {
+    return (name: string): OwnContentXObject => {
+      try {
+        const xObjects = resources?.lookup(PDFName.of('XObject'));
+        if (!(xObjects instanceof PDFDict)) return null;
+        const obj = xObjects.lookup(PDFName.of(name));
+        if (!(obj instanceof PDFRawStream)) return null;
+        const subtype = obj.dict.get(PDFName.of('Subtype'));
+        if (!(subtype instanceof PDFName)) return null;
+        if (subtype.decodeText() === 'Image') return { kind: 'image' };
+        if (subtype.decodeText() !== 'Form') return null;
+        const formContent = Buffer.from(decodePDFRawStream(obj).decode()).toString('latin1');
+        const formResources = obj.dict.lookup(PDFName.of('Resources'));
+        return { kind: 'form', content: formContent, lookup: this.ownContentLookup(formResources instanceof PDFDict ? formResources : resources) };
+      } catch {
+        return null;
+      }
+    };
   }
 
   /**
