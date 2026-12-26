@@ -6,7 +6,7 @@ import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, spl
 import { tagOrderedZones, assembleHierarchy, type StructNode, type TaggedZone } from './hierarchy';
 import { canonicalToTag } from './canonical-to-tag';
 import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
-import { tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
+import { tokenize, tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 import { logger } from '../../../lib/logger';
@@ -1020,16 +1020,25 @@ function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver
     const x = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
     if (x instanceof PDFDict) xobjects = x;
   } catch { xobjects = undefined; }
-  const pathsOnly = (s: PDFStream): boolean => {
+  // What a form's own content paints, read by tokens (so a comment or a string never hides or fakes an operator):
+  // 'paths' when it paints paths and nothing else, 'none' when it paints nothing (empty or clipping only), else
+  // 'mixed' (text, an image, an inline image, a shading or a nested form; or content that can't be read).
+  const formPaint = (s: PDFStream): 'paths' | 'none' | 'mixed' => {
     try {
       const res = look(s.dict.get(PDFName.of('Resources')));
       const xo = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
-      if (xo instanceof PDFDict && xo.keys().length > 0) return false;
+      if (xo instanceof PDFDict && xo.keys().length > 0) return 'mixed';
       const anyS = s as unknown as { decode?: () => Uint8Array };
       const bytes = typeof anyS.decode === 'function' ? anyS.decode() : s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : null;
-      if (!bytes) return false;
-      return !/(^|[\s\]>)])BT(?=[\s\/\[(<]|$)/.test(Buffer.from(bytes).toString('latin1'));
-    } catch { return false; }
+      if (!bytes) return 'mixed';
+      let paints = false;
+      for (const tk of tokenize(Buffer.from(bytes).toString('latin1'))) {
+        if (tk.t !== 'op') continue;
+        if (FORM_NON_PATH_OPS.has(tk.v)) return 'mixed';
+        if (FORM_PAINT_OPS.has(tk.v)) paints = true;
+      }
+      return paints ? 'paths' : 'none';
+    } catch { return 'mixed'; }
   };
   const cache = new Map<string, ReturnType<FormBoxResolver>>();
   return (name) => {
@@ -1039,12 +1048,20 @@ function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver
     if (s instanceof PDFStream && s.dict.get(PDFName.of('Subtype'))?.toString() === '/Form') {
       const bbox = numbers(s.dict.get(PDFName.of('BBox')), 4);
       const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
-      if (bbox) out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: pathsOnly(s) };
+      // A form that paints nothing is left unresolved, so it is placed as before (the unit square at the transform):
+      // its box alone is no drawing, and must not make one.
+      const paint = bbox ? formPaint(s) : 'none';
+      if (bbox && paint !== 'none') out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: paint === 'paths' };
     }
     cache.set(name, out);
     return out;
   };
 }
+
+/** Operators that put something other than a path on the page: text, images (inline too), shadings, nested XObjects. */
+const FORM_NON_PATH_OPS = new Set(['BT', 'Tj', 'TJ', "'", '"', 'BI', 'ID', 'EI', 'Do', 'sh', 'd0', 'd1']);
+/** Path-painting operators (a clipping-only path ends with n). */
+const FORM_PAINT_OPS = new Set(['f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*']);
 
 /** A page's painted paths and forms (paintedPathBoxes) in zone space (top-left origin, points). */
 function pagePathsInZoneSpace(doc: PDFDocument, page: PDFPage, content: string): PaintedPathBox[] {

@@ -142,6 +142,39 @@ describe('figure zone art', () => {
     expect(tagAround(content, '/Fm0 Do')).toBe('/Figure');
   });
 
+  it('keeps a form holding an inline image a Figure beside prose (an image, not art to release)', async () => {
+    const { els, content } = await build((page, font) => {
+      const form = page.doc.context.stream('q 100 0 0 80 80 590 cm BI /W 1 /H 1 /CS /G /BPC 8 ID a EI Q', { Type: 'XObject', Subtype: 'Form', BBox: [80, 590, 180, 670] });
+      page.node.setXObject(PDFName.of('Fm0'), page.doc.context.register(form));
+      page.pushOperators(drawObject('Fm0'));
+      textLines(page, font, 200, 680, [LINE, LINE, LINE]);
+    });
+    expect(els.map((e) => e.tag)).toContain('Figure');
+    expect(tagAround(content, '/Fm0 Do')).toBe('/Figure');
+  });
+
+  it('reads a form\'s text operator after a comment as text, so the form is never released as art', async () => {
+    const { els, content } = await build((page, font) => {
+      const form = page.doc.context.stream('BT% note\n/F1 10 Tf 90 600 Td (aaaa) Tj ET 85 595 m 170 660 l S', { Type: 'XObject', Subtype: 'Form', BBox: [80, 590, 180, 670] });
+      page.node.setXObject(PDFName.of('Fm0'), page.doc.context.register(form));
+      page.pushOperators(drawObject('Fm0'));
+      textLines(page, font, 200, 680, [LINE, LINE, LINE]);
+    });
+    expect(els.map((e) => e.tag)).toContain('Figure');
+    expect(tagAround(content, '/Fm0 Do')).toBe('/Figure');
+  });
+
+  it('leaves a form that paints nothing an Artifact, its box no drawing', async () => {
+    const { result, content } = await build((page, font) => {
+      const form = page.doc.context.stream('95 615 60 40 re W n', { Type: 'XObject', Subtype: 'Form', BBox: [95, 615, 155, 655] });
+      page.node.setXObject(PDFName.of('Fm0'), page.doc.context.register(form));
+      page.pushOperators(drawObject('Fm0'));
+      textLines(page, font, 300, 640, ['aaaa']);
+    });
+    expect(result.figuresWithDrawings ?? 0).toBe(0);
+    expect(tagAround(content, '/Fm0 Do')).toBe('/Artifact');
+  });
+
   it('keeps a large background form holding an image out of the figure zone, even with its centre inside it', async () => {
     const { content } = await build(async (page, font, doc) => {
       const img = await doc.embedPng(PNG);
