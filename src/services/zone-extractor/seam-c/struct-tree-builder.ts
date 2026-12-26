@@ -1010,6 +1010,23 @@ function holdsDrawing(zone: OrderableZone, paths: readonly PaintedPathBox[]): bo
 
 /** A page's form XObjects' /BBox and /Matrix by resource name, for paintedPathBoxes and tagContentStream; null for an
  *  image or a name it can't read. `pathsOnly` when the form has no XObjects of its own and its content shows no text. */
+/** Marked-content property keys that carry replacement text (ISO 32000 14.9). */
+const FORM_REPLACEMENT_KEYS = ['ActualText', 'Alt', 'E'];
+
+/** The page's named property lists (/Resources /Properties, inherited too) that carry replacement text (/ActualText, /Alt, /E). */
+export function replacementPropertyLists(doc: PDFDocument, pageNode: PDFPageLeaf): Set<string> {
+  const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+  const out = new Set<string>();
+  const resources = pageNode.Resources();
+  const props = resources instanceof PDFDict ? look(resources.get(PDFName.of('Properties'))) : undefined;
+  if (!(props instanceof PDFDict)) return out;
+  for (const [key, raw] of props.entries()) {
+    const d = look(raw);
+    if (d instanceof PDFDict && FORM_REPLACEMENT_KEYS.some((k) => d.get(PDFName.of(k)) !== undefined)) out.add(key.decodeText());
+  }
+  return out;
+}
+
 export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver {
   const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
   const numbers = (o: PDFObject | undefined, n: number): number[] | null => {
@@ -1099,6 +1116,7 @@ function pathOnlyZoneVerdict(
   const paths: Box[] = [];
   for (const it of items) {
     if (it.mcid === null || !art.has(it.mcid)) continue;
+    if (it.replacement) return null; // replacement text on the art is content, never decoration
     if (it.kind === 'path' && it.box) paths.push(it.box);
     else if (it.kind === 'form' && it.pathsOnly && it.box) for (let k = 0; k < Math.max(1, it.paths ?? 1); k++) paths.push(it.box);
     else if (it.kind !== 'path') return null; // text, an image, a form holding more than paths, or a shading
@@ -1125,8 +1143,6 @@ function pathOnlyZoneVerdict(
 const FORM_NON_PATH_OPS = new Set(['BT', 'Tj', 'TJ', "'", '"', 'BI', 'ID', 'EI', 'Do', 'sh', 'd0', 'd1']);
 /** Path-painting operators (a clipping-only path ends with n). */
 const FORM_PAINT_OPS = new Set(['f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*']);
-/** Marked-content property keys that carry replacement text (ISO 32000 14.9). */
-const FORM_REPLACEMENT_KEYS = ['ActualText', 'Alt', 'E'];
 
 /** A page's painted paths and forms (paintedPathBoxes) in zone space (top-left origin, points). */
 function pagePathsInZoneSpace(doc: PDFDocument, page: PDFPage, content: string): PaintedPathBox[] {
@@ -1495,7 +1511,7 @@ export function buildStructTreeFromZones(
         if (isFigureZone && pieces.length === 0 && art.length > 0) {
           // Nothing but path art: the path-only rule decides whether it is a drawing (kept) or decoration (an icon,
           // a frame, a backdrop, a rule or a banner), which goes back to Artifact with no element built for it.
-          if (pageItems === undefined) pageItems = contentGeometryByMcid(initiallyTagged, pageFormBoxes(doc, page.node), pagePropertyMcids(doc, pageNum));
+          if (pageItems === undefined) pageItems = contentGeometryByMcid(initiallyTagged, pageFormBoxes(doc, page.node), pagePropertyMcids(doc, pageNum), replacementPropertyLists(doc, page.node));
           const verdict = pageItems ? pathOnlyZoneVerdict(pageItems, zoneIndex, new Set(art), assignments, zoneIndexToTag, bodySize) : null;
           if (verdict?.decorative) {
             for (const m of art) {

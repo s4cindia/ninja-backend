@@ -19,10 +19,10 @@
  *    heading or a caption (a Caption tag, or opening with a caption word);
  *  - imageFigureBoxes: images in the page's other Figures.
  */
-import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, type PDFDocument, type PDFObject, type PDFPageLeaf } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, type PDFDocument, type PDFObject } from 'pdf-lib';
 import { decodePageContent, pageContentDecodeIncomplete } from './pdf-content-stream-io';
 import { contentGeometryByMcid, type McidGeometryItem } from '../zone-extractor/seam-c/content-stream';
-import { CAPTION_LEAD, documentBodySize, pageFormBoxes } from '../zone-extractor/seam-c/struct-tree-builder';
+import { CAPTION_LEAD, documentBodySize, pageFormBoxes, replacementPropertyLists } from '../zone-extractor/seam-c/struct-tree-builder';
 import { parentTreePageArray, structTreeRootOf } from './struct-parent-tree';
 import { readRoleMap, resolveStructureRole } from './structure-role';
 import { pagePropertyMcids } from './table-content-tagger';
@@ -62,19 +62,6 @@ export interface PathOnlyPage {
 const bodySizes = new WeakMap<PDFDocument, number>();
 
 const look = (doc: PDFDocument, o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
-
-/** The page's named property lists (/Resources /Properties) that carry replacement text (/ActualText, /Alt, /E). */
-function replacementPropertyLists(doc: PDFDocument, pageNode: PDFPageLeaf): Set<string> {
-  const out = new Set<string>();
-  const resources = pageNode.Resources(); // inherited from a parent Pages node too
-  const props = resources instanceof PDFDict ? look(doc, resources.get(PDFName.of('Properties'))) : undefined;
-  if (!(props instanceof PDFDict)) return out;
-  for (const [key, raw] of props.entries()) {
-    const d = look(doc, raw);
-    if (d instanceof PDFDict && ['ActualText', 'Alt', 'E'].some((k) => d.get(PDFName.of(k)) !== undefined)) out.add(key.decodeText());
-  }
-  return out;
-}
 
 /** Read a page for classifying its path-only Figures; null when its content can't be decoded. Never throws. */
 export function readPathOnlyPage(doc: PDFDocument, pageNumber: number): PathOnlyPage | null {
