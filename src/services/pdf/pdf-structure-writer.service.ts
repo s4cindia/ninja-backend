@@ -10393,8 +10393,8 @@ export class PdfStructureWriterService {
           let anc: PDFDict | undefined = el;
           for (let depth = 0; anc && depth < 64; depth++) {
             if (replaces(anc)) return fail('A label element, or one of its ancestors, carries replacement text (/ActualText, /Alt or /E) -- declining rather than changing what it replaces');
-            const up = anc.get(PDFName.of('P'));
-            const next = up instanceof PDFRef ? doc.context.lookup(up) : undefined;
+            const up: PDFObject | undefined = anc.get(PDFName.of('P'));
+            const next: PDFObject | undefined = up instanceof PDFRef ? doc.context.lookup(up) : undefined;
             anc = next instanceof PDFDict && next.get(PDFName.of('Type'))?.toString() !== '/StructTreeRoot' ? next : undefined;
           }
           // Every MCID it owns must be one this fix moves; one with no geometry (an empty sequence, say) would be left
