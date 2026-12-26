@@ -12,8 +12,11 @@
 //     to the enclosing zone's 2-D box (nearest within tolerance), so columns are
 //     separated by X, not just Y.
 //   · Non-text content is marked too, or it fails PDF/UA 7.1-3: images (`Do`) and
-//     inline images (`BI…EI`) → Figure (in a figure zone) or Artifact; painted paths
-//     and shadings → Artifact; clip paths (`W n`) are left unmarked.
+//     inline images (`BI…EI`) → Figure (in a figure zone) or Artifact; a form XObject
+//     is placed by its /BBox under its /Matrix (given a FormBoxResolver), an image by
+//     the unit square; painted paths → the Figure of a figure zone that holds a
+//     drawing (ZoneBand.takesArt) when mostly inside it, else Artifact; shadings →
+//     Artifact; clip paths (`W n`) are left unmarked.
 //   · CTM and text matrices are composed in full, so rotated text and images are placed where drawn.
 
 export interface ZoneBand {
@@ -38,6 +41,9 @@ export interface ZoneBand {
   /** A paragraph zone made after the header/footer verdicts, over body text in no zone: it takes a split-out
    *  page number's text only by containing it (the verdicts never saw it). */
   discovered?: boolean;
+  /** A figure zone that holds a drawing (struct-tree-builder): the painted paths mostly inside it join its Figure,
+   *  in runs of their own (never merged with text), so the drawing's art and its labels are one Figure. */
+  takesArt?: boolean;
 }
 
 export interface McidAssignment {
@@ -69,6 +75,8 @@ export interface TagResult {
   zoneText: Map<number, ZoneTextStats>;
   /** Per MCID allocated: the text its marked-content run holds (sizes, baselines, glyphs, box); none for an image-only run. */
   mcidText: Map<number, ZoneTextStats>;
+  /** MCIDs whose runs hold only painted paths a takesArt figure zone took: the drawing's art, no text or image. */
+  artMcids: Set<number>;
 }
 
 /** Font size rounded to the 0.5 pt bins size histograms use. */
@@ -163,6 +171,16 @@ function unitSquareBox(m: Mat): [number, number, number, number] {
   return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
 }
 
+/** The device-space box a form XObject covers: its /BBox under its /Matrix and the CTM. */
+function formDeviceBox(form: { bbox: [number, number, number, number]; matrix: Mat }, ctm: Mat): [number, number, number, number] {
+  const [llx, lly, urx, ury] = form.bbox;
+  const m = matMul(form.matrix, ctm);
+  const corners = [[llx, lly], [urx, lly], [llx, ury], [urx, ury]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+  const xs = corners.map((c) => c[0]);
+  const ys = corners.map((c) => c[1]);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
 /** Where an image (the unit square under the CTM) is centred. */
 function unitSquareCenter(m: Mat): [number, number] {
   return [0.5 * m[0] + 0.5 * m[2] + m[4], 0.5 * m[1] + 0.5 * m[3] + m[5]];
@@ -211,7 +229,9 @@ interface TextObject { start: number; end: number; shows: TextShow[]; }
 
 interface WalkUnit {
   start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject;
-  /** an image's device-space box [x0, y0, x1, y1]. */
+  /** a form XObject paint (placed by its /BBox under its /Matrix): 'paths' when it paints only paths, else 'mixed'. */
+  form?: 'paths' | 'mixed';
+  /** an image's, a form's or a painted path's device-space box [x0, y0, x1, y1]. */
   box?: [number, number, number, number];
 }
 
@@ -264,7 +284,7 @@ function glyphCount(operands: Token[]): number {
  * places its text where it is drawn, and Td/TD/T* move by the text matrix's
  * own scale (a scaled Tm followed by `0 -1.2 Td` moves 1.2 * scale, not 1.2).
  */
-function walkContent(content: string, tokens: Token[]): WalkUnit[] {
+function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver): WalkUnit[] {
   let ctm: Mat = IDENTITY;
   // q/Q save and restore the graphics state, which holds the text state's font, size and leading as well as the CTM.
   const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number }> = [];
@@ -276,8 +296,24 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
   let depth = 0;              // marked-content depth inside the current text object
   let splitAt: number | null = null;
   let pathStart: number | null = null;
+  // The path under construction's device-space box (its points and control points), so a figure zone can take it.
+  const path: { box: [number, number, number, number] | null } = { box: null };
   const units: WalkUnit[] = [];
   const operands: Token[] = [];
+  const pathPoint = (x: number, y: number): void => {
+    const X = ctm[0] * x + ctm[2] * y + ctm[4];
+    const Y = ctm[1] * x + ctm[3] * y + ctm[5];
+    if (!Number.isFinite(X) || !Number.isFinite(Y)) return;
+    const b = path.box;
+    path.box = b ? [Math.min(b[0], X), Math.min(b[1], Y), Math.max(b[2], X), Math.max(b[3], Y)] : [X, Y, X, Y];
+  };
+  const pathPoints = (op: string): void => {
+    const v = (back: number): number => num(operands[operands.length - back]);
+    if (op === 'm' || op === 'l') pathPoint(v(2), v(1));
+    else if (op === 'c') { pathPoint(v(6), v(5)); pathPoint(v(4), v(3)); pathPoint(v(2), v(1)); }
+    else if (op === 'v' || op === 'y') { pathPoint(v(4), v(3)); pathPoint(v(2), v(1)); }
+    else if (op === 're') { const [x, y, w, h] = [v(4), v(3), v(2), v(1)]; pathPoint(x, y); pathPoint(x + w, y); pathPoint(x, y + h); pathPoint(x + w, y + h); }
+  };
 
   const lineMove = (tx: number, ty: number): void => { tlm = matMul([1, 0, 0, 1, tx, ty], tlm); };
   const lastSix = (): Mat => operands.slice(-6).map((o) => num(o)) as unknown as Mat;
@@ -345,6 +381,14 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
       case 'Do': {
         // XObject paint. Position = the unit square [0,1]² transformed by the CTM.
         const start = operands.length ? operands[operands.length - 1].start : tk.start; // include the /Name
+        // A form is placed by its /BBox under its /Matrix: drawn at the identity CTM, its unit square is the page corner.
+        const nameTok = operands[operands.length - 1];
+        const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;
+        if (form) {
+          const box = formDeviceBox(form, ctm);
+          units.push({ start, end: tk.end, kind: 'image', x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, box, form: form.pathsOnly ? 'paths' : 'mixed' });
+          break;
+        }
         const [cx, cy] = unitSquareCenter(ctm);
         units.push({ start, end: tk.end, kind: 'image', x: cx, y: cy, box: unitSquareBox(ctm) });
         break;
@@ -369,11 +413,17 @@ function walkContent(content: string, tokens: Token[]): WalkUnit[] {
       }
       case 'm': case 're': case 'l': case 'c': case 'v': case 'y': case 'h':
         if (pathStart === null) pathStart = operands.length ? operands[0].start : tk.start;
+        pathPoints(op);
         break;
       case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
-        if (pathStart !== null) { units.push({ start: pathStart, end: tk.end, kind: 'path', x: NaN, y: NaN }); pathStart = null; }
+        if (pathStart !== null) {
+          const box = path.box;
+          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined });
+          pathStart = null;
+        }
+        path.box = null;
         break;
-      case 'n': pathStart = null; break;                   // path used for clipping — not painted content
+      case 'n': pathStart = null; path.box = null; break;   // path used for clipping — not painted content
 
       default: break;
     }
@@ -435,6 +485,26 @@ function regionFor(bands: ZoneBand[], x: number, y: number): ZoneBand | null {
     if (dist < bestDist) { bestDist = dist; best = b; }
   }
   return bestDist <= NEAREST_TOL ? best : null;
+}
+
+/** A painted path joins a takesArt figure zone when this share of its box (extents of at least 1 pt) is inside it. */
+const ART_MIN_INSIDE_SHARE = 0.5;
+
+/** The figure zone a painted path (or a form) belongs to: its box's centre inside the zone, and mostly inside it; else
+ *  null (Artifact). A path joins only a takesArt zone (`anyFigure` false); a form holding an image joins any figure zone.
+ *  Unlike an image, a form never joins a zone that only overlaps it: a page-sized background form overlaps them all. */
+function artFor(bands: ZoneBand[], box?: [number, number, number, number], anyFigure = false): ZoneBand | null {
+  if (!box) return null;
+  const cx = (box[0] + box[2]) / 2;
+  const cy = (box[1] + box[3]) / 2;
+  for (const b of bands) {
+    if ((!anyFigure && !b.takesArt) || b.isArtifact || b.tag !== 'Figure') continue;
+    if (!(cx >= b.xLeft && cx <= b.xRight && cy <= b.yTop && cy >= b.yBottom)) continue;
+    const iw = Math.max(1, Math.min(box[2], b.xRight) - Math.max(box[0], b.xLeft));
+    const ih = Math.max(1, Math.min(box[3], b.yTop) - Math.max(box[1], b.yBottom));
+    if ((iw * ih) / (Math.max(1, box[2] - box[0]) * Math.max(1, box[3] - box[1])) >= ART_MIN_INSIDE_SHARE) return b;
+  }
+  return null;
 }
 
 /** Images bind only to a FIGURE zone they sit inside; otherwise they're Artifacts. */
@@ -571,17 +641,18 @@ export interface PaintedPathBox { x0: number; y0: number; x1: number; y1: number
 /** Device-space points closer than this count as one x or one y (an upright segment). */
 const RECTILINEAR_TOL = 0.5;
 
-/** A form XObject's /BBox and /Matrix, by its resource name (without the slash); null for an image or an unknown name. */
-export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number] } | null;
+/** A form XObject's /BBox and /Matrix, by its resource name (without the slash); null for an image or an unknown name.
+ *  `pathsOnly`: the form itself paints only paths (no text, image or nested form), so it is drawing art. */
+export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number]; pathsOnly?: boolean } | null;
 
 /**
  * The device-space box of every painted path on the page itself (fill,
  * stroke or both; a clipping-only path is skipped), under the CTM of q/Q/cm,
  * and of every form XObject painted (`Do`, its /BBox under its /Matrix and
  * the CTM; given `formBox`), which may hold any drawing and so is never
- * upright. Paths inside forms are not walked. tagContentStream binds no path
- * to a zone, and places a form by the unit square as if it were an image,
- * so this is how a caller sees whether a zone holds a drawing.
+ * upright. Paths inside forms are not walked. tagContentStream binds a path
+ * only to a figure zone marked takesArt, so this is how a caller sees whether
+ * a zone holds a drawing (and so whether to mark it takesArt).
  */
 export function paintedPathBoxes(content: string, formBox?: FormBoxResolver): PaintedPathBox[] {
   const tokens = tokenize(content);
@@ -647,12 +718,8 @@ export function paintedPathBoxes(content: string, formBox?: FormBoxResolver): Pa
         const nameTok = operands[operands.length - 1];
         const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;
         if (!form) break;
-        const [llx, lly, urx, ury] = form.bbox;
-        const m = matMul(form.matrix, ctm);
-        const corners = [[llx, lly], [urx, lly], [llx, ury], [urx, ury]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
-        const xs = corners.map((c) => c[0]);
-        const ys = corners.map((c) => c[1]);
-        out.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), rectilinear: false });
+        const [x0, y0, x1, y1] = formDeviceBox(form, ctm);
+        out.push({ x0, y0, x1, y1, rectilinear: false });
         break;
       }
       case 'BI': {
@@ -716,24 +783,33 @@ export function findUnzonedTextLines(
  * fall in different zones is split into one marked-content run per zone, at
  * points between shows; a run that starts or ends inside a text object stays
  * inside it (properly nested within BT/ET, and never cutting through the
- * source's own marked content). Whole text objects, images and paths in the
- * same zone still merge into one run, as before.
+ * source's own marked content). Whole text objects and images in the same
+ * zone still merge into one run, as before. A painted path a takesArt figure
+ * zone takes (artFor) is that zone's art: art merges only with art, so its
+ * MCIDs (artMcids) never hold text and the caller can judge text pieces alone.
  *
  * @param content decoded content stream text
  * @param bands   device-space zone boxes (bottom-left origin)
  * @param startMcid first MCID to allocate (unique per page)
+ * @param formBox  the page's form XObjects' /BBox and /Matrix, so a form is placed where it draws
  */
-export function tagContentStream(content: string, bands: ZoneBand[], startMcid = 0): TagResult {
+export function tagContentStream(content: string, bands: ZoneBand[], startMcid = 0, formBox?: FormBoxResolver): TagResult {
   const tokens = tokenize(content);
 
   // `text`: what the unit's own shows hold, so each MCID's run can be judged on its own (mcidText).
-  interface Unit { start: number; end: number; band: ZoneBand | null; whole: boolean; text?: ZoneTextStats; }
+  // `art`: a painted path a figure zone took.
+  interface Unit { start: number; end: number; band: ZoneBand | null; whole: boolean; text?: ZoneTextStats; art?: boolean; }
   const units: Unit[] = [];
   const zoneText = new Map<number, ZoneTextStats>();
   const mcidText = new Map<number, ZoneTextStats>();
-  for (const w of walkContent(content, tokens)) {
+  const artMcids = new Set<number>();
+  for (const w of walkContent(content, tokens, formBox)) {
+    // A form that paints only paths is drawing art, like a path; one that holds an image, text or a form is placed like an image.
+    if (w.form === 'paths') { const band = artFor(bands, w.box); units.push({ start: w.start, end: w.end, band, whole: true, art: band !== null }); continue; }
+    if (w.form === 'mixed') { units.push({ start: w.start, end: w.end, band: artFor(bands, w.box, true), whole: true }); continue; }
     if (w.kind === 'image') { units.push({ start: w.start, end: w.end, band: figureFor(bands, w.x, w.y, w.box), whole: true }); continue; }
-    if (w.kind === 'path' || !w.obj || w.obj.shows.length === 0) { units.push({ start: w.start, end: w.end, band: null, whole: true }); continue; }
+    if (w.kind === 'path') { const band = artFor(bands, w.box); units.push({ start: w.start, end: w.end, band, whole: true, art: band !== null }); continue; }
+    if (!w.obj || w.obj.shows.length === 0) { units.push({ start: w.start, end: w.end, band: null, whole: true }); continue; }
 
     const shows = w.obj.shows;
     const zoned = showBands(bands, shows);
@@ -775,7 +851,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
   const insertions: Insertion[] = [];
   const assignments: McidAssignment[] = [];
   let mcid = startMcid;
-  let run: { band: ZoneBand; startOffset: number; endOffset: number; whole: boolean; text?: ZoneTextStats } | null = null;
+  let run: { band: ZoneBand; startOffset: number; endOffset: number; whole: boolean; text?: ZoneTextStats; art?: boolean } | null = null;
 
   const closeRun = (): void => {
     if (!run) return;
@@ -787,6 +863,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
       insertions.push({ offset: run.startOffset, text: `/${run.band.tag} <</MCID ${mcid}>> BDC `, open: true });
       assignments.push({ mcid, zoneIndex: run.band.zoneIndex });
       if (run.text) mcidText.set(mcid, run.text);
+      if (run.art) artMcids.add(mcid);
       mcid++;
     }
     insertions.push({ offset: run.endOffset, text: ` EMC `, open: false });
@@ -798,12 +875,12 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
   const ARTIFACT: ZoneBand = { zoneIndex: -1, tag: 'Artifact', isArtifact: true, yTop: 0, yBottom: 0, xLeft: 0, xRight: 0 };
   for (const u of units) {
     const band = u.band ?? ARTIFACT;
-    if (run && run.whole && u.whole && run.band.zoneIndex === band.zoneIndex && !!run.band.isArtifact === !!band.isArtifact) {
+    if (run && run.whole && u.whole && run.band.zoneIndex === band.zoneIndex && !!run.band.isArtifact === !!band.isArtifact && !!run.art === !!u.art) {
       run.endOffset = u.end;                 // extend current run
       run.text = mergeText(run.text, u.text);
     } else {
       closeRun();
-      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole, text: mergeText(undefined, u.text) };   // a copy: merging must not change the unit's own stats
+      run = { band, startOffset: u.start, endOffset: u.end, whole: u.whole, text: mergeText(undefined, u.text), art: u.art };   // a copy: merging must not change the unit's own stats
     }
   }
   closeRun();
@@ -815,7 +892,7 @@ export function tagContentStream(content: string, bands: ZoneBand[], startMcid =
   let out = content;
   for (const ins of insertions) out = out.slice(0, ins.offset) + ins.text + out.slice(ins.offset);
 
-  return { content: out, assignments, zoneText, mcidText };
+  return { content: out, assignments, zoneText, mcidText, artMcids };
 }
 
 /** One show's text stats (ZoneTextStats with its box). */

@@ -72,11 +72,14 @@ export interface BuildResult {
   proseHeadings: number;
   /** Figure zones that hold a drawing (holdsDrawing), kept Figure by the body-prose retag. */
   figuresWithDrawings?: number;
+  /** Figure zones whose drawing's painted paths joined their Figure (takesArt) and stayed in it. */
+  figuresWithArt?: number;
   /**
    * The struct elements of those that were built as Figures, as element ids
    * (`<object>-<generation>` of the ref, as structure-tag-inventory's
-   * elementId), for the text-only-figure pass to keep as real figures: their
-   * drawings are Artifacts, outside their MCIDs.
+   * elementId), for the text-only-figure pass to keep as real figures: a
+   * drawing's art outside the zone's share (or released as Artifact) is not
+   * in their MCIDs.
    */
   drawnFigureIds?: string[];
   /** Whether the document was classified as having parts (Part=H1, chapter=H2). */
@@ -984,8 +987,8 @@ function drawingCovers(zone: OrderableZone, paths: readonly PaintedPathBox[]): b
  * cell fills, rules -- is layout. A curve, a diagonal or a rotated shape is
  * a drawing, and so is a form XObject, which may hold anything. Diagrams
  * drawn only in upright boxes and lines (a bar chart) are not found.
- * tagContentStream binds no path to a zone, so the figure's MCIDs never show
- * its drawing: a labelled vector diagram is found only here.
+ * A zone found here is marked takesArt, so tagContentStream puts the paths
+ * mostly inside it into its Figure (its art); other zones take no path.
  */
 function holdsDrawing(zone: OrderableZone, paths: readonly PaintedPathBox[]): boolean {
   const b = zone.bbox;
@@ -1001,7 +1004,8 @@ function holdsDrawing(zone: OrderableZone, paths: readonly PaintedPathBox[]): bo
   });
 }
 
-/** A page's form XObjects' /BBox and /Matrix by resource name, for paintedPathBoxes; null for an image or a name it can't read. */
+/** A page's form XObjects' /BBox and /Matrix by resource name, for paintedPathBoxes and tagContentStream; null for an
+ *  image or a name it can't read. `pathsOnly` when the form has no XObjects of its own and its content shows no text. */
 function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver {
   const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
   const numbers = (o: PDFObject | undefined, n: number): number[] | null => {
@@ -1016,13 +1020,29 @@ function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver
     const x = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
     if (x instanceof PDFDict) xobjects = x;
   } catch { xobjects = undefined; }
+  const pathsOnly = (s: PDFStream): boolean => {
+    try {
+      const res = look(s.dict.get(PDFName.of('Resources')));
+      const xo = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
+      if (xo instanceof PDFDict && xo.keys().length > 0) return false;
+      const anyS = s as unknown as { decode?: () => Uint8Array };
+      const bytes = typeof anyS.decode === 'function' ? anyS.decode() : s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : null;
+      if (!bytes) return false;
+      return !/(^|[\s\]>)])BT(?=[\s\/\[(<]|$)/.test(Buffer.from(bytes).toString('latin1'));
+    } catch { return false; }
+  };
+  const cache = new Map<string, ReturnType<FormBoxResolver>>();
   return (name) => {
+    if (cache.has(name)) return cache.get(name) ?? null;
     const s = look(xobjects?.get(PDFName.of(name)));
-    if (!(s instanceof PDFStream) || s.dict.get(PDFName.of('Subtype'))?.toString() !== '/Form') return null;
-    const bbox = numbers(s.dict.get(PDFName.of('BBox')), 4);
-    if (!bbox) return null;
-    const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
-    return { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number] };
+    let out: ReturnType<FormBoxResolver> = null;
+    if (s instanceof PDFStream && s.dict.get(PDFName.of('Subtype'))?.toString() === '/Form') {
+      const bbox = numbers(s.dict.get(PDFName.of('BBox')), 4);
+      const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
+      if (bbox) out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: pathsOnly(s) };
+    }
+    cache.set(name, out);
+    return out;
   };
 }
 
@@ -1277,6 +1297,8 @@ export function buildStructTreeFromZones(
   const captionZonesAsP = new Set<number>();
   // Figure zones that hold a drawing (figureZonesWithDrawings), never tagged P for their text as a whole (key = zone index).
   const drawnFigureZones = new Set<number>();
+  // Figure zones whose drawing's art joined their Figure and stayed there (key = zone index).
+  const artFigureZones = new Set<number>();
   // Figure zones that stay Figures but whose body-prose pieces are tagged P beside them (key = zone index → those MCIDs).
   const prosePiecesByZone = new Map<number, Set<number>>();
   const drawnFigureIds: string[] = [];
@@ -1329,14 +1351,20 @@ export function buildStructTreeFromZones(
       // zones-only loop already had for any page with no detected zones.
       continue;
     }
-    const { content: initiallyTagged, assignments, zoneText, mcidText } = tagContentStream(content, bands, 0);
-    let pagePaths: PaintedPathBox[] | null = null;
-    const fontTraits = pageFontTraits(page);
     const pageFigures = pageZones.flatMap((z) => {
       const m = zoneMeta.get(z);
       return m && m.tag === 'Figure' ? [{ zone: z, index: m.index }] : [];
     });
-    for (const i of figureZonesWithDrawings(doc, page, pageFigures, content)) drawnFigureZones.add(i);
+    // A figure zone that holds a drawing takes the painted paths mostly inside it (its art), so the drawing and its
+    // labels are one Figure; forms are placed by /BBox under /Matrix, not as the unit square at the CTM.
+    const pageDrawn = figureZonesWithDrawings(doc, page, pageFigures, content);
+    for (const i of pageDrawn) drawnFigureZones.add(i);
+    for (const b of bands) if (pageDrawn.has(b.zoneIndex)) b.takesArt = true;
+    const { content: initiallyTagged, assignments, zoneText, mcidText, artMcids } = tagContentStream(content, bands, 0, pageFormBoxes(doc, page.node));
+    let pagePaths: PaintedPathBox[] | null = null;
+    const fontTraits = pageFontTraits(page);
+    // Art MCIDs a figure zone gave back to Artifact (its text all went to P), left out of the zone's element.
+    const artReleased = new Set<number>();
 
     // Real bug, 2026-11-25 (see git log): tagContentStream assigns an MCID
     // to a zone whenever ANY marked content falls inside its bbox -- but
@@ -1364,11 +1392,15 @@ export function buildStructTreeFromZones(
     let tagged2 = initiallyTagged;
     const droppedZoneIndexes = new Set<number>();
     for (const [zoneIndex, mcids] of mcidsByZoneIndex) {
-      const hasImageOrVector = mcids.some((m) => mcidHasImageOrVectorContent(tagged2, m));
-      const combinedText = mcids.map((m) => extractMcidText(tagged2, m)).join(' ').trim();
+      // A drawing's art (the paths a takesArt zone took) is judged apart: the checks below read the other pieces, as
+      // before art joined figures, and a zone holding only art is a drawing with no labels, kept.
+      const art = mcids.filter((m) => artMcids.has(m));
+      const pieces = mcids.filter((m) => !artMcids.has(m));
+      const hasImageOrVector = pieces.some((m) => mcidHasImageOrVectorContent(tagged2, m));
+      const combinedText = pieces.map((m) => extractMcidText(tagged2, m)).join(' ').trim();
       const isFigureZone = zoneIndexToTag.get(zoneIndex) === 'Figure';
       const shouldDemote =
-        (!hasImageOrVector && combinedText.length === 0) ||
+        (!hasImageOrVector && combinedText.length === 0 && art.length === 0) ||
         (isFigureZone && !hasImageOrVector && looksLikeProductionStamp(combinedText));
       if (!shouldDemote) {
         if (isFigureZone && !hasImageOrVector && !drawnFigureZones.has(zoneIndex) && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
@@ -1378,7 +1410,7 @@ export function buildStructTreeFromZones(
         if (isFigureZone && !proseFigureZones.has(zoneIndex)) {
           // Piece by piece: body prose the figure box took in, set as a paragraph, is read as text (figureProsePieces).
           const drawnOnly = !hasImageOrVector && drawnFigureZones.has(zoneIndex);
-          const prose = figureProsePieces(mcids, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize);
+          const prose = figureProsePieces(pieces, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize);
           // With no image piece, the zone's drawing is its figure: it stays whole when the drawing lies under that text
           // (prose set inside a diagram); a drawing beside it (a panel's icon) does not keep it.
           const drawingUnderText = (): boolean => {
@@ -1392,9 +1424,16 @@ export function buildStructTreeFromZones(
           };
           if (prose.length > 0 && !drawingUnderText()) {
             for (const m of prose) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
-            if (prose.length === mcids.length) proseFigureZones.add(zoneIndex);
-            else prosePiecesByZone.set(zoneIndex, new Set(prose));
+            if (prose.length === pieces.length) {
+              // All its text is prose: the art beside it (a panel's icon or frame) goes back to Artifact, as before.
+              for (const m of art) {
+                const retag = retagMcidToArtifact(tagged2, m);
+                if (retag.retagged) { tagged2 = retag.content; artReleased.add(m); }
+              }
+              proseFigureZones.add(zoneIndex);
+            } else prosePiecesByZone.set(zoneIndex, new Set(prose));
           }
+          if (art.some((m) => !artReleased.has(m))) artFigureZones.add(zoneIndex);
         }
         const headingTag = zoneIndexToTag.get(zoneIndex) ?? '';
         if (HEADING_TAG.test(headingTag) && isProseHeading(zoneText.get(zoneIndex), bodySize, fontTraits)) {
@@ -1431,7 +1470,7 @@ export function buildStructTreeFromZones(
     page.node.set(PDFName.of('StructParents'), PDFNumber.of(pageIdx));
 
     for (const a of assignments) {
-      if (droppedZoneIndexes.has(a.zoneIndex)) continue;
+      if (droppedZoneIndexes.has(a.zoneIndex) || artReleased.has(a.mcid)) continue;
       const rec = zoneMcids.get(a.zoneIndex);
       if (rec) rec.mcids.push(a.mcid);
       else zoneMcids.set(a.zoneIndex, { pageIdx, mcids: [a.mcid] });
@@ -1649,5 +1688,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, unzonedBandZones: bandZones.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, figuresWithProsePieces: prosePiecesByZone.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, unzonedBandZones: bandZones.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, figuresWithProsePieces: prosePiecesByZone.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, figuresWithArt: artFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
 }
