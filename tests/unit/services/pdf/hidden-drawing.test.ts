@@ -4,7 +4,7 @@
  * wraps a drawing with its labels (fixHiddenDrawingAsFigure). Synthetic one-page documents only.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { PDFDocument, PDFName, PDFArray, PDFRef, PDFDict, PDFNumber } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFArray, PDFRef, PDFDict, PDFNumber, PDFString } from 'pdf-lib';
 import { findHiddenDrawings, hiddenDrawingKey } from '../../../../src/services/pdf/hidden-drawing';
 import { findOversizedArtifactSpans, nestedSpanContent, pageFormPaints } from '../../../../src/services/pdf/pdf-artifact-tagger';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
@@ -373,6 +373,21 @@ describe('review follow-ups', () => {
     const added = kArr.get(1) as PDFDict;
     expect((added.get(PDFName.of('Pg')) as PDFRef).objectNumber).toBe(page1.objectNumber);
     expect((added.get(PDFName.of('MCID')) as PDFNumber).asNumber()).toBe(2);
+  });
+
+  it('declines a label element carrying replacement text, or owning an MCID it would not move', async () => {
+    for (const shape of ['actualtext', 'unplaced'] as const) {
+      const { doc, refs } = await buildDoc(LABELLED, LABELLED_ELS);
+      const el = doc.context.lookup(refs[1]) as PDFDict;
+      if (shape === 'actualtext') el.set(PDFName.of('ActualText'), PDFString.of('x'));
+      else el.set(PDFName.of('K'), doc.context.obj([PDFNumber.of(1), PDFNumber.of(7)]));
+      const issue = { id: 'x', code: HIDDEN_DRAWING_CODE, pageNumber: 1, element: JSON.stringify(findHiddenDrawings(doc, 1).map(hiddenDrawingKey)) } as AuditIssue;
+      const before = decodePageContent(doc, 1);
+      const r = pdfStructureWriterService.fixHiddenDrawingAsFigure(doc, issue, issue.element ?? null);
+      expect(r.success, shape).toBe(false);
+      expect(decodePageContent(doc, 1)).toBe(before);
+      expect(el.get(PDFName.of('P'))).toBeDefined();
+    }
   });
 
   it('keys the same drawing geometry on two pages apart', () => {

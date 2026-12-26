@@ -10377,6 +10377,20 @@ export class PdfStructureWriterService {
             return pg === undefined ? elOnPage : onPage(pg);
           });
           if (!onlyMcids || !(el.get(PDFName.of('P')) instanceof PDFRef)) return fail('A label element holds more than this page\'s marked content -- declining rather than guessing');
+          // The element is removed: its own replacement text would be lost, so decline it.
+          if (['ActualText', 'Alt', 'E'].some((key) => el.get(PDFName.of(key)) !== undefined)) {
+            return fail('A label element carries replacement text (/ActualText, /Alt or /E) -- declining rather than dropping it');
+          }
+          // Every MCID it owns must be one this fix moves; one with no geometry (an empty sequence, say) would be left
+          // pointing at the removed element.
+          const owned = kids.map((x) => {
+            const v = x instanceof PDFRef ? doc.context.lookup(x) : x;
+            const m = v instanceof PDFDict ? v.get(PDFName.of('MCID')) : v;
+            return m instanceof PDFNumber ? m.asNumber() : NaN;
+          });
+          if (owned.some((m) => !d.host.mcids.includes(m))) {
+            return fail('A label element owns marked content this fix did not place -- declining rather than orphaning it');
+          }
           labelRefs.push(ref);
         }
         // Two drawings sharing a label are one drawing: merge into the plan that already holds it.
