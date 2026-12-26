@@ -208,6 +208,8 @@ interface TextShow {
   font: string;
   /** the show's bytes in pieces split where a TJ array moves on by TJ_WORD_GAP or more (one piece for other shows). */
   pieces: string[];
+  /** offset of the show's first operand (its operator's when it has none). */
+  at: number;
 }
 
 /** A TJ displacement (thousandths of an em, negative = to the right) this wide or wider sets the strings around it apart, like a space. */
@@ -363,7 +365,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
           const scale = Math.hypot(m[2], m[3]);
           const size = Math.abs(fontSize) * scale || scale;
           const glyphs = glyphCount(operands);
-          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName, pieces: showPieces(operands) });
+          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName, pieces: showPieces(operands), at: operands.length ? operands[0].start : tk.start });
           if (depth === 0) splitAt = nextStart;
         }
         break;
@@ -430,6 +432,119 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
     operands.length = 0;
   }
   return units;
+}
+
+/** One thing a content stream draws, for readers that judge geometry (contentGeometry). */
+export interface ContentGeometryItem {
+  kind: 'text' | 'image' | 'form' | 'path';
+  /** offset where it starts in the content: a text show's first operand, a Do's name, a path's first operator's operands. */
+  at: number;
+  /** device-space box [x0, y0, x1, y1]; a text show's is [x, baseline, rough end x, baseline + size]. Null for a shading or a
+   *  path with no points. */
+  box: [number, number, number, number] | null;
+  /** text: device-space font size and rough glyph count. */
+  size?: number;
+  glyphs?: number;
+  /** text: the show's string bytes (one char per byte), compared, never read as text. */
+  raw?: string;
+  /** form: it paints only paths (no text, image or nested form). */
+  pathsOnly?: boolean;
+}
+
+/**
+ * Read-only: every text show, image (XObject or inline), form XObject, painted path and shading on a content stream,
+ * with its offset and device-space geometry, as tagContentStream sees them (a form is placed by its /BBox under its
+ * /Matrix when `formBox` names it; its own content is not walked). A clipping-only path is left out.
+ */
+export function contentGeometry(content: string, formBox?: FormBoxResolver): ContentGeometryItem[] {
+  const out: ContentGeometryItem[] = [];
+  for (const u of walkContent(content, tokenize(content), formBox)) {
+    if (u.kind === 'text') {
+      for (const sh of u.obj?.shows ?? []) {
+        out.push({ kind: 'text', at: sh.at, box: [sh.x, sh.y, Math.max(sh.endX, sh.x), sh.y + sh.size], size: sh.size, glyphs: sh.glyphs, raw: sh.raw });
+      }
+    } else if (u.form) {
+      out.push({ kind: 'form', at: u.start, box: u.box ?? null, pathsOnly: u.form === 'paths' });
+    } else {
+      out.push({ kind: u.kind, at: u.start, box: u.box ?? null });
+    }
+  }
+  return out;
+}
+
+/**
+ * Offsets of the marked-content operators in a content stream, in order, with each opener's tag and MCID. A named
+ * property list (`/Tag /Name BDC`) takes its MCID from the page's /Properties (`properties`); null when a name isn't
+ * there, since that sequence might hold an MCID this reader can't place.
+ */
+function markedContentEvents(content: string, properties: ReadonlyMap<string, number | null>): Array<{ at: number; open: boolean; tag: string; mcid: number | null }> | null {
+  const events: Array<{ at: number; open: boolean; tag: string; mcid: number | null }> = [];
+  const tokens = tokenize(content);
+  let operands: Array<{ t: string; v: string }> = [];
+  let dictDepth = 0;
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t === '<<') { dictDepth++; operands.push(tk); continue; }
+    if (tk.t === '>>') { dictDepth = Math.max(0, dictDepth - 1); operands.push(tk); continue; }
+    if (tk.t !== 'op' || dictDepth > 0) { operands.push(tk); continue; }
+    if (tk.v === 'BI') {
+      // inline image: skip its binary data, as walkContent does
+      const idm = /\bID\b/.exec(content.slice(tk.end));
+      const from = idm ? tk.end + idm.index + 2 : tk.end;
+      const eim = /\sEI\b/.exec(content.slice(from));
+      const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+      while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+    } else if (tk.v === 'BDC' || tk.v === 'BMC') {
+      const names = operands.filter((o) => o.t === 'name');
+      const tag = names[0]?.v.replace(/^\//, '') ?? '';
+      let mcid: number | null = null;
+      if (tk.v === 'BDC' && !operands.some((o) => o.t === '<<') && names.length >= 2) {
+        const listName = names[1].v.replace(/^\//, '');
+        if (!properties.has(listName)) return null;
+        mcid = properties.get(listName) ?? null;
+      }
+      for (let i = 0; i < operands.length - 1; i++) {
+        if (operands[i].t === 'name' && operands[i].v === '/MCID' && operands[i + 1].t === 'n') { mcid = Number(operands[i + 1].v); break; }
+      }
+      events.push({ at: tk.start, open: true, tag, mcid: Number.isInteger(mcid) ? mcid : null });
+    } else if (tk.v === 'EMC') {
+      events.push({ at: tk.start, open: false, tag: '', mcid: null });
+    }
+    operands = [];
+  }
+  return events;
+}
+
+/** A ContentGeometryItem with the marked content it sits in. */
+export interface McidGeometryItem extends ContentGeometryItem {
+  /** innermost MCID around it, or null. */
+  mcid: number | null;
+  /** inside an /Artifact sequence (at any depth). */
+  artifact: boolean;
+}
+
+/**
+ * Read-only: contentGeometry, each item with its innermost MCID and whether an /Artifact sequence encloses it. A
+ * named property list (`/Tag /Name BDC`) takes its MCID from `properties` (the page's /Properties, name -> MCID or
+ * null); null when the content opens one whose name isn't there.
+ */
+export function contentGeometryByMcid(content: string, formBox: FormBoxResolver | undefined, properties: ReadonlyMap<string, number | null>): McidGeometryItem[] | null {
+  const events = markedContentEvents(content, properties);
+  if (events === null) return null;
+  const geometry = contentGeometry(content, formBox).sort((a, b) => a.at - b.at);
+  const stack: Array<{ tag: string; mcid: number | null }> = [];
+  const items: McidGeometryItem[] = [];
+  let e = 0;
+  for (const g of geometry) {
+    for (; e < events.length && events[e].at < g.at; e++) {
+      if (events[e].open) stack.push({ tag: events[e].tag, mcid: events[e].mcid });
+      else stack.pop();
+    }
+    let mcid: number | null = null;
+    for (let i = stack.length - 1; i >= 0; i--) if (stack[i].mcid !== null) { mcid = stack[i].mcid; break; }
+    items.push({ ...g, mcid, artifact: stack.some((x) => x.tag === 'Artifact') });
+  }
+  return items;
 }
 
 const NEAREST_TOL = 12;

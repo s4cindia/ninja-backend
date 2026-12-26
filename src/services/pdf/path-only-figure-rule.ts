@@ -1,0 +1,230 @@
+/**
+ * Path-only Figure rule (pure; path-only-figure-classifier.ts reads a page and
+ * applies it): whether a tagged Figure whose content is only
+ * painted vector paths (no image and no text of its own) is decoration that
+ * belongs in an Artifact, or a real drawing that stays a Figure.
+ *
+ * The Figure's painted paths are split into clusters (path boxes within
+ * CLUSTER_TOUCH_PT of each other join one cluster), and each cluster gets a
+ * kind:
+ *  - rule:          thinner than RULE_MAX_THICKNESS_PT.
+ *  - banner:        a band at most BANNER_MAX_HEIGHT x body size tall, at
+ *                   least BANNER_MIN_ASPECT x as wide as tall, with at most
+ *                   BANNER_MAX_PATHS paths, and any text on it heading-size
+ *                   (body size or larger).
+ *  - frame-image:   holds at least FRAME_IMAGE_INSIDE of an image Figure's box,
+ *                   the image covers at least FRAME_IMAGE_COVER of the
+ *                   cluster, at most FRAME_MAX_PATHS paths, and no labels.
+ *  - backdrop-text: encloses prose (see readsAsProse), with at most
+ *                   BACKDROP_MAX_PATHS paths.
+ *  - icon:          its larger side at most ICON_MAX_SIDE x body size, at most
+ *                   ICON_MAX_PATHS paths, no text on it, and a heading (an H
+ *                   tag, or text at least body size + 1) within
+ *                   ICON_HEADING_GAP x its larger side.
+ *  - drawing:       anything else.
+ *
+ * The Figure becomes an Artifact (decorative) only when every cluster is one
+ * of the decorative kinds and nothing marks it as a real drawing:
+ *  - a cluster with labels on it (short text that is not prose), unless it is
+ *    a banner;
+ *  - a cluster with more than DRAWING_MIN_PATHS paths that is not a frame or a
+ *    backdrop;
+ *  - a caption (a caption lead word or a Caption role) within CAPTION_GAP_PT of
+ *    a cluster, or within FIGURE_CAPTION_GAP x body size of the Figure's box;
+ *  - more than one backdrop-text cluster (several boxed texts read as a
+ *    diagram).
+ *
+ * classifyPathOnlyFigureGeometry is the rule over gathered geometry (device
+ * space, y up). The one entry point for callers is classifyPathOnlyFigure in
+ * path-only-figure-classifier.ts.
+ */
+
+/** A box in device space: [x0, y0, x1, y1], y up. */
+export type Box = [number, number, number, number];
+
+/** A cluster's kind. Every kind but 'drawing' is decorative. */
+export type PathOnlyFigureKind = 'rule' | 'banner' | 'frame-image' | 'backdrop-text' | 'icon' | 'drawing';
+
+/** The decorative kinds, in the order the rule tests them. */
+export const DECORATIVE_PATH_KINDS: readonly PathOnlyFigureKind[] = ['rule', 'banner', 'frame-image', 'backdrop-text', 'icon'];
+
+/** Tagged text on the page outside the Figure (not Artifact). */
+export interface PathOnlyFigureText {
+  box: Box;
+  /** font size in points, device space. */
+  size: number;
+  /** glyph count. */
+  glyphs: number;
+  /** tagged as a heading (H, H1-H6). */
+  heading?: boolean;
+  /** a caption: tagged Caption, or opening with a caption lead word. */
+  caption?: boolean;
+}
+
+export interface PathOnlyFigureInput {
+  /** The Figure's own painted paths (fill, stroke or both; clip-only paths left out), one box each. */
+  paths: Box[];
+  /** Tagged text on the page outside this Figure. */
+  text: PathOnlyFigureText[];
+  /** Boxes of the images in the page's other tagged Figures. */
+  imageFigureBoxes: Box[];
+  /** The document's body text size in points. */
+  bodySize: number;
+}
+
+export type PathOnlyFigureSignal = 'labels' | 'caption' | 'many-paths';
+export type PathOnlyFigureVeto = 'caption' | 'several-backdrops';
+
+export interface PathOnlyFigureCluster {
+  kind: PathOnlyFigureKind;
+  box: Box;
+  paths: number;
+  /** real-drawing signals on this cluster; any one keeps the Figure. */
+  signals: PathOnlyFigureSignal[];
+}
+
+export interface PathOnlyFigureVerdict {
+  /** true: decoration, retag as an Artifact. false: keep the Figure. */
+  decorative: boolean;
+  /** One kind for the whole Figure: its clusters' kind when they all share one, 'drawing' when any is a drawing
+   *  (or a signal or veto keeps it), else the kind covering the largest cluster area. */
+  kind: PathOnlyFigureKind;
+  /** The distinct kinds of its clusters. */
+  kinds: PathOnlyFigureKind[];
+  clusters: PathOnlyFigureCluster[];
+  vetoes: PathOnlyFigureVeto[];
+}
+
+export const CLUSTER_TOUCH_PT = 2;
+export const RULE_MAX_THICKNESS_PT = 4;
+export const BANNER_MAX_HEIGHT = 2.5;
+export const BANNER_MIN_ASPECT = 5;
+export const BANNER_MAX_PATHS = 8;
+export const ICON_MAX_SIDE = 12;
+export const ICON_MAX_PATHS = 30;
+export const ICON_HEADING_GAP = 1.5;
+export const FRAME_IMAGE_INSIDE = 0.5;
+export const FRAME_IMAGE_COVER = 0.25;
+export const FRAME_MAX_PATHS = 20;
+export const BACKDROP_MAX_PATHS = 4;
+export const PROSE_MIN_RUNS = 2;
+export const PROSE_MIN_GLYPHS_PER_RUN = 20;
+export const DRAWING_MIN_PATHS = 40;
+export const CAPTION_GAP_PT = 30;
+export const FIGURE_CAPTION_GAP = 2.5;
+
+const area = (b: Box): number => Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
+const overlap = (a: Box, b: Box): number =>
+  Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+const grow = (a: Box | null, b: Box): Box =>
+  a ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : [b[0], b[1], b[2], b[3]];
+const near = (a: Box, b: Box, d: number): boolean => a[0] - d <= b[2] && b[0] - d <= a[2] && a[1] - d <= b[3] && b[1] - d <= a[3];
+const gap = (a: Box, b: Box): number => Math.hypot(Math.max(0, a[0] - b[2], b[0] - a[2]), Math.max(0, a[1] - b[3], b[1] - a[3]));
+const mostlyIn = (t: Box, b: Box): boolean => overlap(t, b) >= 0.5 * area(t);
+
+/** Path boxes within CLUSTER_TOUCH_PT of each other, joined until no two clusters touch. */
+function clusterPaths(paths: Box[]): Array<{ box: Box; paths: number }> {
+  const cs: Array<{ box: Box; paths: number }> = [];
+  for (const p of paths) {
+    const c = { box: grow(null, p), paths: 1 };
+    for (let i = cs.length - 1; i >= 0; i--) {
+      if (!near(cs[i].box, c.box, CLUSTER_TOUCH_PT)) continue;
+      c.box = grow(c.box, cs[i].box);
+      c.paths += cs[i].paths;
+      cs.splice(i, 1);
+    }
+    cs.push(c);
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    outer: for (let i = 0; i < cs.length; i++) {
+      for (let j = i + 1; j < cs.length; j++) {
+        if (!near(cs[i].box, cs[j].box, CLUSTER_TOUCH_PT)) continue;
+        cs[i] = { box: grow(cs[i].box, cs[j].box), paths: cs[i].paths + cs[j].paths };
+        cs.splice(j, 1);
+        changed = true;
+        break outer;
+      }
+    }
+  }
+  return cs;
+}
+
+/** Text runs: items on one baseline (within 2 pt) whose horizontal gap is at most 1.5 x their size. */
+function textRuns(text: PathOnlyFigureText[]): Array<{ glyphs: number }> {
+  const runs: Array<{ y: number; x0: number; x1: number; glyphs: number }> = [];
+  for (const t of [...text].sort((a, b) => b.box[1] - a.box[1] || a.box[0] - b.box[0])) {
+    const run = runs.find((r) => Math.abs(r.y - t.box[1]) <= 2 && t.box[0] - r.x1 <= 1.5 * t.size && t.box[0] >= r.x0 - 1);
+    if (run) { run.x1 = Math.max(run.x1, t.box[2]); run.glyphs += t.glyphs; } else runs.push({ y: t.box[1], x0: t.box[0], x1: t.box[2], glyphs: t.glyphs });
+  }
+  return runs;
+}
+
+/** Text reads as prose: at least PROSE_MIN_RUNS runs of body-size text averaging PROSE_MIN_GLYPHS_PER_RUN glyphs. */
+export function readsAsProse(text: PathOnlyFigureText[], bodySize: number): boolean {
+  const body = textRuns(text.filter((t) => Math.abs(t.size - bodySize) <= Math.max(1, bodySize * 0.25)));
+  const glyphs = body.reduce((s, r) => s + r.glyphs, 0);
+  return body.length >= PROSE_MIN_RUNS && glyphs / Math.max(1, body.length) >= PROSE_MIN_GLYPHS_PER_RUN;
+}
+
+/** Kinds counted, for per-job QC counts ({ icon: 2, banner: 1 }). */
+export function countPathOnlyKinds(kinds: readonly PathOnlyFigureKind[]): Partial<Record<PathOnlyFigureKind, number>> {
+  const out: Partial<Record<PathOnlyFigureKind, number>> = {};
+  for (const k of kinds) out[k] = (out[k] ?? 0) + 1;
+  return out;
+}
+
+/** Add one count by kind into another (in place); returns `into`. */
+export function addPathOnlyKindCounts(
+  into: Partial<Record<PathOnlyFigureKind, number>>,
+  more: Partial<Record<PathOnlyFigureKind, number>> | undefined,
+): Partial<Record<PathOnlyFigureKind, number>> {
+  for (const [k, n] of Object.entries(more ?? {}) as Array<[PathOnlyFigureKind, number]>) into[k] = (into[k] ?? 0) + n;
+  return into;
+}
+
+/** The rule over gathered geometry; see the module comment. */
+export function classifyPathOnlyFigureGeometry(input: PathOnlyFigureInput): PathOnlyFigureVerdict {
+  const { paths, text, imageFigureBoxes, bodySize: body } = input;
+  const clusters: PathOnlyFigureCluster[] = [];
+  for (const c of clusterPaths(paths)) {
+    const b = c.box;
+    const w = b[2] - b[0];
+    const h = b[3] - b[1];
+    const imagesIn = imageFigureBoxes.filter((ib) => overlap(ib, b) >= FRAME_IMAGE_INSIDE * area(ib));
+    const textIn = text.filter((t) => mostlyIn(t.box, b));
+    // Text over an image the cluster frames (a credit line) is the image's, not the cluster's.
+    const ownText = textIn.filter((t) => !imagesIn.some((ib) => mostlyIn(t.box, ib)));
+    const prose = readsAsProse(ownText, body);
+    const labels = !prose && ownText.length > 0;
+    const side = Math.max(w, h);
+    const headingBeside = text.some((t) => !textIn.includes(t) && gap(t.box, b) <= ICON_HEADING_GAP * side && (t.heading || t.size >= body + 1));
+    let kind: PathOnlyFigureKind;
+    if (Math.min(w, h) <= RULE_MAX_THICKNESS_PT) kind = 'rule';
+    else if (h <= BANNER_MAX_HEIGHT * body && w >= BANNER_MIN_ASPECT * h && c.paths <= BANNER_MAX_PATHS && ownText.every((t) => t.size >= body)) kind = 'banner';
+    else if (imagesIn.length > 0 && overlap(imagesIn.reduce<Box | null>(grow, null)!, b) >= FRAME_IMAGE_COVER * area(b) && c.paths <= FRAME_MAX_PATHS && !labels) kind = 'frame-image';
+    else if (prose && c.paths <= BACKDROP_MAX_PATHS) kind = 'backdrop-text';
+    else if (side <= ICON_MAX_SIDE * body && c.paths <= ICON_MAX_PATHS && ownText.length === 0 && headingBeside) kind = 'icon';
+    else kind = 'drawing';
+    const signals: PathOnlyFigureSignal[] = [];
+    if (labels && kind !== 'banner') signals.push('labels');
+    if (text.some((t) => t.caption && gap(t.box, b) <= CAPTION_GAP_PT)) signals.push('caption');
+    if (c.paths > DRAWING_MIN_PATHS && kind !== 'backdrop-text' && kind !== 'frame-image') signals.push('many-paths');
+    clusters.push({ kind, box: b, paths: c.paths, signals });
+  }
+
+  const figureBox = paths.reduce<Box | null>(grow, null);
+  const vetoes: PathOnlyFigureVeto[] = [];
+  if (figureBox && text.some((t) => t.caption && gap(t.box, figureBox) <= FIGURE_CAPTION_GAP * body)) vetoes.push('caption');
+  if (clusters.filter((c) => c.kind === 'backdrop-text').length > 1) vetoes.push('several-backdrops');
+
+  const decorative = clusters.length > 0 && vetoes.length === 0 && clusters.every((c) => c.kind !== 'drawing' && c.signals.length === 0);
+  const kinds = [...new Set(clusters.map((c) => c.kind))];
+  let kind: PathOnlyFigureKind = 'drawing';
+  if (decorative) {
+    const byArea = new Map<PathOnlyFigureKind, number>();
+    for (const c of clusters) byArea.set(c.kind, (byArea.get(c.kind) ?? 0) + area(c.box));
+    kind = [...byArea.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  }
+  return { decorative, kind, kinds, clusters, vetoes };
+}

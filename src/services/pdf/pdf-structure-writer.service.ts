@@ -76,6 +76,7 @@ import {
   buildArtifactSplitEdits,
   findPlacedPdfSpans,
   buildPlacedPdfRetagEdit,
+  buildPlacedPdfArtifactEdit,
   buildComplexArtifactFigureRetagEdit,
   findArtifactWrappedActualTextSiblings,
   findActualTextRunsMissingMcid,
@@ -112,6 +113,8 @@ import { planSequenceSplit, type GridCell, type ShowPlacement } from './tables/t
 import { decodePdfStringLiteralBytes } from './pdf-link-completeness-writer';
 import type { TableStructFixOutcome } from './table-struct-check';
 import { GENERIC_TITLE_RE } from './validators/pdf-bookmark.validator';
+import { parentTreePageArray } from './struct-parent-tree';
+import { classifyPathOnlyContentRange, classifyPathOnlyFigure, countPathOnlyKinds as countKinds, readPathOnlyPage, type PathOnlyFigureKind, type PathOnlyPage } from './path-only-figure-classifier';
 import {
   findUrlOperatorRun,
   buildLinkCompletenessSplice,
@@ -167,6 +170,11 @@ export interface FixResult {
    * runs stayed with their original element outside the table).
    */
   manualReview?: TableManualReview;
+  /**
+   * Path-only content this fix marked as an Artifact because the path-only
+   * classifier called it decorative, counted by kind (per-job QC count).
+   */
+  pathOnlyArtifacts?: Partial<Record<PathOnlyFigureKind, number>>;
 }
 
 export type { TableManualReview };
@@ -5517,6 +5525,101 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * Turns every path-only Figure the path-only classifier calls decorative
+   * (path-only-figure-classifier.ts: an icon, a frame around an image, a
+   * backdrop behind prose, a rule or a banner, with no real-drawing signal)
+   * into an Artifact: retags each of its MCIDs to /Artifact, removes the
+   * Figure from its parent's /K, and clears its /ParentTree slots. The
+   * cleanup for already-tagged files, whatever made the Figure (Seam-C, the
+   * /PlacedPDF retag, the complex-Artifact retag, or the source file).
+   *
+   * Same two-pass shape as dropEmptyFigures (read every page once, then
+   * mutate), and the same conservatism: a Figure with no parent, no page,
+   * content on another page, an /ActualText, or an undecodable page is left
+   * alone, and a refused content write fails that Figure alone. Safe to run
+   * once per round and on a clean document (nothing left to find). Each
+   * result carries its kind in pathOnlyArtifacts for the per-job count.
+   * `options.elementId` limits it to the one Figure with that id (a single
+   * suggestion applied on its own). A Figure is retagged only when every one
+   * of its MCIDs is: one that can't be leaves the Figure whole.
+   */
+  artifactDecorativePathOnlyFigures(doc: PDFDocument, options: { elementId?: string } = {}): Array<FixResult & { elementId: string }> {
+    const structRoot = this.getStructTreeRoot(doc);
+    if (!structRoot) return [];
+
+    const pageRefToNumber = new Map<number, number>();
+    doc.getPages().forEach((p, idx) => pageRefToNumber.set(p.ref.objectNumber, idx + 1));
+    const pages = new Map<number, PathOnlyPage | null>();
+    const pageFor = (n: number): PathOnlyPage | null => {
+      if (!pages.has(n)) pages.set(n, readPathOnlyPage(doc, n));
+      return pages.get(n) ?? null;
+    };
+
+    const toRetag: Array<{ figureRef: PDFRef; figureDict: PDFDict; parentRef: PDFRef; pageNumber: number; mcids: number[]; kind: PathOnlyFigureKind }> = [];
+
+    // Pass 1 (read-only): classify every path-only Figure.
+    this.traverseStructTree(doc, structRoot, (node, ref) => {
+      const sName = node.get(PDFName.of('S'));
+      if (!(sName instanceof PDFName) || sName.decodeText() !== 'Figure') return;
+      if (!(ref instanceof PDFRef)) return;
+      const parentRaw = node.get(PDFName.of('P'));
+      if (!(parentRaw instanceof PDFRef)) return;
+      if (node.get(PDFName.of('ActualText'))) return;
+      const pageNumber = this.resolveElementPageNumber(doc, node, pageRefToNumber);
+      if (pageNumber === null || pageNumber < 1 || pageNumber > doc.getPageCount()) return;
+      if (this.hasContentOnOtherPage(doc, node, doc.getPage(pageNumber - 1).ref)) return;
+      const mcids = this.collectLeafMcids(doc, node);
+      if (mcids.length === 0) return;
+      if (options.elementId !== undefined && `figure_p${pageNumber}_mc${mcids[0]}` !== options.elementId) return;
+      const page = pageFor(pageNumber);
+      if (!page) return;
+      const verdict = classifyPathOnlyFigure(doc, ref, { page });
+      if (!verdict?.decorative) return;
+      toRetag.push({ figureRef: ref, figureDict: node, parentRef: parentRaw, pageNumber, mcids, kind: verdict.kind });
+    });
+
+    // Pass 2: mutate.
+    const results: Array<FixResult & { elementId: string }> = [];
+    for (const { figureRef, figureDict, parentRef, pageNumber, mcids, kind } of toRetag) {
+      const issueId = `path-only-figure-artifact-${figureRef.objectNumber}`;
+      const elementId = `figure_p${pageNumber}_mc${mcids[0]}`;
+      const before = `Path-only Figure (${kind}) across ${mcids.length} MCID(s) on page ${pageNumber}`;
+      let content = decodePageContent(doc, pageNumber);
+      if (content === null) continue;
+      const missing: number[] = [];
+      for (const mcid of mcids) {
+        const retag = retagMcidToArtifact(content, mcid);
+        if (retag.retagged) content = retag.content; else missing.push(mcid);
+      }
+      if (missing.length > 0) {
+        results.push({ issueId, elementId, success: false, before, after: 'unchanged', error: `No marked-content sequence found for MCID(s) ${missing.join(', ')} of this Figure; left as it is` });
+        continue;
+      }
+      try {
+        writePageContent(doc, pageNumber, content);
+      } catch (err) {
+        if (!(err instanceof MarkedContentImbalanceError)) throw err;
+        results.push({ issueId, elementId, success: false, before, after: 'unchanged', error: err.message });
+        continue;
+      }
+      this.removeFromKids(doc, parentRef, figureRef);
+      figureDict.delete(PDFName.of('K'));
+      figureDict.delete(PDFName.of('P'));
+      const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+      if (pageArr) for (const mcid of mcids) if (mcid >= 0 && mcid < pageArr.size()) pageArr.set(mcid, PDFNull);
+      results.push({
+        issueId,
+        elementId,
+        success: true,
+        before,
+        after: 'Decorative: retagged to /Artifact and removed from the structure tree and /ParentTree',
+        pathOnlyArtifacts: { [kind]: 1 },
+      });
+    }
+    return results;
+  }
+
+  /**
    * HEADER-FOOTER-VARYING-TAGGED-AS-CONTENT fix: retags every real,
    * currently-confirmed occurrence of a per-chapter-varying running
    * head/footer (see header-footer-varying-content.ts's own header comment
@@ -10786,11 +10889,19 @@ export class PdfStructureWriterService {
    * same step it's created (confirmed live: "buildFigureFromImage: 1/1
    * image(s) could not get a Figure built -- setAltText will fail honestly
    * for these" is already a normal, non-crashing outcome this pipeline
-   * handles every day). Marking these Artifact instead was deliberately
-   * rejected — some of this content (labeled anatomy diagrams, step-by-step
-   * instructional figures) is genuinely informative, and silently excluding
-   * real content from the accessible tree is worse than leaving it for the
-   * alt-text pipeline to judge.
+   * handles every day). A block is not marked Artifact on a guess: some of
+   * this content (labeled anatomy diagrams, step-by-step instructional
+   * figures) is genuinely informative, and silently excluding real content
+   * from the accessible tree is worse than leaving it for the alt-text
+   * pipeline to judge. The one exception is a block the path-only classifier
+   * (path-only-figure-classifier.ts) calls decorative: paths only (no text,
+   * image or inline image of its own), every cluster of them a rule, banner,
+   * frame around an image, backdrop behind prose or icon beside a heading,
+   * and none of the real-drawing signals (labels on it, more than 40 paths in
+   * a cluster that is not a frame or backdrop, a caption near it, several
+   * boxed texts). That block becomes `/Artifact BMC` with no structure
+   * element and no neighbor anchor, and is counted by kind in
+   * FixResult.pathOnlyArtifacts.
    *
    * Document-flow insertion mirrors fixArtifactSwallowsContentComplex
    * exactly: resolves each span's own nearest EXISTING tagged neighbors by
@@ -10882,12 +10993,23 @@ export class PdfStructureWriterService {
     }
     let leftTagged = 0;
     let taggedInside = 0;
+    const pathPage = readPathOnlyPage(doc, pageNumber);
+    const artifacted: PathOnlyFigureKind[] = [];
 
     for (const span of spans) {
       const held = placedPdfSpanContent(originalContent, span, name => pageProps.get(name) ?? null);
       if (held.taggedSequences > 0) {
         leftTagged++;
         taggedInside += held.taggedSequences;
+        continue;
+      }
+      // Decorative path-only art (see the doc comment): an Artifact, needing no structure element or anchor.
+      const verdict = pathPage
+        ? classifyPathOnlyContentRange(doc, pageNumber, { start: span.contentStart, end: span.closeOpStart }, { page: pathPage, skipArtifacts: true })
+        : null;
+      if (verdict?.decorative) {
+        allEdits.push(buildPlacedPdfArtifactEdit(span));
+        artifacted.push(verdict.kind);
         continue;
       }
       const leftCandidate = [...positionedMcids].reverse().find((p) => p.start < span.tagStart);
@@ -10932,7 +11054,7 @@ export class PdfStructureWriterService {
       nextMcid++;
     }
 
-    if (planned.length === 0) {
+    if (planned.length === 0 && artifacted.length === 0) {
       return {
         issueId: issue.id,
         success: false,
@@ -10983,7 +11105,7 @@ export class PdfStructureWriterService {
 
       writePageContent(doc, pageNumber, newContent);
       parentTreeEntries.sort((a, b) => a.mcid - b.mcid);
-      this.extendParentTree(doc, pageNumber, parentTreeEntries);
+      if (parentTreeEntries.length > 0) this.extendParentTree(doc, pageNumber, parentTreeEntries);
     } catch (err) {
       // Same full-rollback reasoning as fixArtifactSwallowsContent/Complex above.
       writePageContent(doc, pageNumber, originalContent);
@@ -10998,7 +11120,9 @@ export class PdfStructureWriterService {
       issueId: issue.id,
       success: true,
       before: `${planned.length} /PlacedPDF span(s) with no real MCID, unreachable from the structure tree`,
-      after: `${planned.length} span(s) retagged as /Figure with a real MCID, wired into the document flow (alt text to follow via the normal missing-alt-text pipeline)${leftNote}`,
+      after: `${planned.length} span(s) retagged as /Figure with a real MCID, wired into the document flow (alt text to follow via the normal missing-alt-text pipeline)` +
+        `${artifacted.length > 0 ? `; ${artifacted.length} decorative path-only block(s) marked as Artifact` : ''}${leftNote}`,
+      ...(artifacted.length > 0 ? { pathOnlyArtifacts: countKinds(artifacted) } : {}),
     };
   }
 
@@ -12090,55 +12214,7 @@ export class PdfStructureWriterService {
    * page array.
    */
   private resolveParentTreePageArray(doc: PDFDocument, pageNumber: number): PDFArray | null {
-    const page = doc.getPage(pageNumber - 1);
-    const structParentsRaw = page.node.get(PDFName.of('StructParents'));
-    const structParents = structParentsRaw instanceof PDFRef ? doc.context.lookup(structParentsRaw) : structParentsRaw;
-    if (!(structParents instanceof PDFNumber)) return null;
-    const pageKey = structParents.asNumber();
-
-    const structRoot = this.getStructTreeRoot(doc);
-    if (!structRoot) return null;
-    const parentTreeRaw = structRoot.get(PDFName.of('ParentTree'));
-    const parentTreeDict = parentTreeRaw instanceof PDFRef ? doc.context.lookup(parentTreeRaw) : parentTreeRaw;
-    if (!(parentTreeDict instanceof PDFDict)) return null;
-
-    const findInNode = (node: PDFDict): PDFArray | null => {
-      const numsRaw = node.get(PDFName.of('Nums'));
-      if (numsRaw) {
-        const numsArr = numsRaw instanceof PDFRef ? doc.context.lookup(numsRaw) : numsRaw;
-        if (!(numsArr instanceof PDFArray)) return null;
-        const raw = numsArr.asArray();
-        for (let i = 0; i < raw.length; i += 2) {
-          const keyEntry = raw[i];
-          const key = keyEntry instanceof PDFNumber ? keyEntry.asNumber() : null;
-          if (key !== pageKey) continue;
-          const valRaw = raw[i + 1];
-          const val = valRaw instanceof PDFRef ? doc.context.lookup(valRaw) : valRaw;
-          return val instanceof PDFArray ? val : null;
-        }
-        return null;
-      }
-      const kidsRaw = node.get(PDFName.of('Kids'));
-      if (!kidsRaw) return null;
-      const kids = kidsRaw instanceof PDFRef ? doc.context.lookup(kidsRaw) : kidsRaw;
-      if (!(kids instanceof PDFArray)) return null;
-      for (const kidRef of kids.asArray()) {
-        const kid = kidRef instanceof PDFRef ? doc.context.lookup(kidRef) : kidRef;
-        if (!(kid instanceof PDFDict)) continue;
-        const limitsRaw = kid.get(PDFName.of('Limits'));
-        const limits = limitsRaw instanceof PDFRef ? doc.context.lookup(limitsRaw) : limitsRaw;
-        if (limits instanceof PDFArray) {
-          const bounds = limits.asArray();
-          const lo = bounds[0] instanceof PDFNumber ? (bounds[0] as PDFNumber).asNumber() : null;
-          const hi = bounds[1] instanceof PDFNumber ? (bounds[1] as PDFNumber).asNumber() : null;
-          if (lo !== null && hi !== null && (pageKey < lo || pageKey > hi)) continue;
-        }
-        const found = findInNode(kid);
-        if (found) return found;
-      }
-      return null;
-    };
-    return findInNode(parentTreeDict);
+    return parentTreePageArray(doc, pageNumber);
   }
 
   /**

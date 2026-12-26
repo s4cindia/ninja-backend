@@ -203,6 +203,7 @@ export async function autoTagIfNeeded(
         parsedFlags: unknown;
         zoneDetectionCache?: unknown;
         textOnlyFiguresRetagged?: unknown;
+        pathOnlyFiguresToArtifact?: unknown;
       };
       let taggerSource: 'seam-c' | 'adobe' = 'adobe';
       autoTagResult = await runWithJobHeartbeat(dbJobId, async () => {
@@ -272,6 +273,8 @@ export async function autoTagIfNeeded(
         // to job.output so the retag pass's own count/pages are observable
         // without AWS log access.
         ...(autoTagResult.textOnlyFiguresRetagged ? { textOnlyFiguresRetagged: autoTagResult.textOnlyFiguresRetagged } : {}),
+        // Seam C only: path-only figure zones made Artifacts at tagging time, by kind (QC count).
+        ...(autoTagResult.pathOnlyFiguresToArtifact ? { pathOnlyFiguresToArtifact: autoTagResult.pathOnlyFiguresToArtifact } : {}),
         ...(taggerSource === 'adobe' && seamCError ? { seamCError } : {}),
       };
       logger.info(`[PdfAutoTagOrchestrator] ${taggerSource} tagging complete for job ${dbJobId}`);

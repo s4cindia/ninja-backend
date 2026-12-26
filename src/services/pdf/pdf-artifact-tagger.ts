@@ -983,6 +983,16 @@ export function buildPlacedPdfRetagEdit(span: PlacedPdfSpan, mcid: number): { of
 }
 
 /**
+ * The edit that marks one /PlacedPDF block as an Artifact instead of a Figure:
+ * the whole "/PlacedPDF <properties> BDC" opening becomes "/Artifact BMC"
+ * (the block's own EMC still closes it). For a block the path-only classifier
+ * calls decorative (path-only-figure-classifier.ts).
+ */
+export function buildPlacedPdfArtifactEdit(span: PlacedPdfSpan): { offset: number; deleteThrough: number; text: string } {
+  return { offset: span.tagStart, deleteThrough: span.contentStart, text: '/Artifact BMC ' };
+}
+
+/**
  * Builds the single content-stream edit that retags one complex oversized
  * /Artifact span (findOversizedArtifactSpans, hasPathOps true, no real text
  * -- see ai-analysis.service.ts's ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES

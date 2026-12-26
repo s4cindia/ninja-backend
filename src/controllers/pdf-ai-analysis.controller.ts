@@ -749,6 +749,12 @@ export class PdfAiAnalysisController {
       } else if (suggestionType === 'span-illegal-nesting-fix') {
         const result = pdfStructureWriterService.fixSpanIllegalNesting(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };
+      } else if (suggestionType === 'path-only-figure-artifact-fix') {
+        // The round's sweep, limited to this one Figure (applyApprovedSuggestions runs it for the whole document).
+        const result = pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc, { elementId })[0];
+        modification = result
+          ? { success: result.success, description: result.after, error: result.error }
+          : { success: false, error: 'This Figure no longer reads as a decorative path-only Figure (it may have changed since analysis, or already been retagged)' };
       } else if (suggestionType === 'duplicate-figure-tiles-fix') {
         const result = await pdfStructureWriterService.fixDuplicateFigureTiles(doc, originalIssue);
         modification = { success: result.success, description: result.after, error: result.error };

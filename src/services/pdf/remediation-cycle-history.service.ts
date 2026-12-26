@@ -131,6 +131,11 @@ export interface LogCycleEventInput {
    * (see computeStuckSuggestionTypes below) -- only ever populated on
    * 'apply_fixes'. */
   stuckSuggestionTypes?: string[];
+  /** Per-kind count of path-only content marked as Artifacts this round
+   * (path-only-figure-artifact-fix, and decorative /PlacedPDF blocks) --
+   * only ever populated on 'apply_fixes'. See the Prisma field's own doc
+   * comment. */
+  pathOnlyArtifactsByKind?: Record<string, number>;
 }
 
 class RemediationCycleHistoryService {
