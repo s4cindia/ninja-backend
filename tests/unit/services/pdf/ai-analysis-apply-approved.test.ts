@@ -2395,7 +2395,8 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
       // once before the applies (matched to suggestions), once after them
       expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures).toHaveBeenCalledTimes(2);
-      expect(result.applied).toBe(1);
+      // the approved suggestion + the sweep's other retag (its own Figure isn't counted twice)
+      expect(result.applied).toBe(2);
       expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
         expect.objectContaining({
           action: 'apply_fixes',
@@ -2427,8 +2428,11 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
       const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
 
-      expect(result.applied).toBe(0);
+      // the returned count includes the sweep's retag, so the caller re-audits the saved file
+      expect(result.applied).toBe(1);
+      expect(result.modifiedBuffer).toBeDefined();
       expect(pdfModifierService.savePDF).toHaveBeenCalledTimes(1);
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(expect.objectContaining({ appliedCount: 0 }));
       expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
         expect.objectContaining({
           action: 'apply_fixes',
@@ -2465,7 +2469,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
       const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
 
-      expect(result.applied).toBe(1);
+      expect(result.applied).toBe(2); // the fix + the sweep's retag
       const sweep = vi.mocked(pdfStructureWriterService.artifactDecorativePathOnlyFigures).mock.invocationCallOrder;
       const fix = vi.mocked(pdfStructureWriterService.fixDuplicateFigureTiles).mock.invocationCallOrder[0];
       const save = vi.mocked(pdfModifierService.savePDF).mock.invocationCallOrder[0];

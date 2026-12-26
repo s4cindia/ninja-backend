@@ -11799,7 +11799,15 @@ markdown code fences. Your response must start with "{" and contain nothing else
       pathOnlyArtifactsByKind: pathOnlyArtifactsJson(pathOnlyArtifactsByKind, pathOnlySweptFigures),
     });
 
-    return { applied, failed, errors, modifiedBuffer, fileName };
+    // The returned count includes the sweep's retags that no approved
+    // suggestion already counted: both callers re-audit only when it is
+    // non-zero, and a round the sweep alone changed was saved all the same, so
+    // its audit must be redone. (The history row's appliedCount above stays
+    // the approved suggestions'; the retags are listed in
+    // pathOnlyArtifactsByKind.)
+    const pathOnlySuggestionIds = new Set(approved.filter(a => a.suggestionType === 'path-only-figure-artifact-fix').map(a => a.issueId));
+    const sweepOnlyRetagged = pathOnlySweptFigures.filter(f => !pathOnlySuggestionIds.has(f.elementId)).length;
+    return { applied: applied + sweepOnlyRetagged, failed, errors, modifiedBuffer, fileName };
   }
 
   /**
