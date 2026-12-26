@@ -18,8 +18,9 @@ import { decodePageContent, pageContentDecodeIncomplete } from '../pdf-content-s
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { markedContentBalance, imbalanceOf, MARKED_CONTENT_UNBALANCED_CODE } from '../marked-content-balance';
 import { paginationShowStarts } from '../artifact-pagination';
-import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
+import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, pageFormPaints, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
+import { findHiddenDrawings, hiddenDrawingKey, RECURRING_PAGES, type HiddenDrawing } from '../hidden-drawing';
 import { placedPdfSpanContent } from '../placed-pdf-content';
 import { pagePropertyMcids } from '../table-content-tagger';
 import { findPdfXClaims, PDFX_CLAIM_CODE } from '../pdfx-claim';
@@ -37,6 +38,8 @@ import { findNestedListsInItems, LIST_NESTED_L_IN_LI_CODE } from '../list-struct
 // (reused for the same reasoning, not literally shared/imported -- the two
 // files solve unrelated problems).
 const RECURRING_SIGNATURE_THRESHOLD = 3;
+/** A drawing hidden as Artifact beside its tagged labels or inside its Figure (hidden-drawing.ts). */
+export const HIDDEN_DRAWING_CODE = 'ARTIFACT-HIDES-DRAWING';
 
 // validateContentStreamWellFormedness's own operand-count table -- only the
 // operators this codebase's own remediation code writes (see that method's
@@ -159,7 +162,12 @@ class PDFStructureValidator {
     // validateArtifactSwallowsContent's own doc comment) -- tagged PDFs
     // only, same reasoning as the two checks above.
     if (structure.isTaggedPDF) {
-      issues.push(...this.validateArtifactSwallowsContent(parsedPdf));
+      // Drawings hidden as Artifact beside their tagged labels or inside their Figure (hidden-drawing.ts): checked
+      // first, so an oversized span that is such a drawing's art is reported once, as the drawing, whose fix also
+      // brings in its labels.
+      const hidden = this.validateHiddenDrawings(parsedPdf);
+      issues.push(...hidden.issues);
+      issues.push(...this.validateArtifactSwallowsContent(parsedPdf, hidden.spanStartsByPage));
     }
 
     // Validate real letters mis-marked /Artifact beside an already-tagged
@@ -851,7 +859,7 @@ class PDFStructureValidator {
    * and guessing at a path-content boundary without that signal risks
    * silently mis-splicing real graphical content.
    */
-  private validateArtifactSwallowsContent(parsedPdf: ParsedPDF): AuditIssue[] {
+  private validateArtifactSwallowsContent(parsedPdf: ParsedPDF, hiddenDrawingSpans: ReadonlyMap<number, ReadonlySet<number>> = new Map()): AuditIssue[] {
     const issues: AuditIssue[] = [];
     let pageCount: number;
     try {
@@ -884,7 +892,7 @@ class PDFStructureValidator {
       }
       if (!content) continue;
 
-      const spans = findOversizedArtifactSpans(content);
+      const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber));
       if (spans.length === 0) continue;
       const pagination = paginationShowStarts(parsedPdf.pdfLibDoc, pageNumber, content);
       perPage.push({ pageNumber, content, spans, pagination });
@@ -926,7 +934,9 @@ class PDFStructureValidator {
         return !!pages && pages.size >= RECURRING_SIGNATURE_THRESHOLD;
       };
 
-      const remainingSpans = spans.filter((s) => !isConfirmedDecorative(s));
+      // A span that is a reported hidden drawing's art is that issue's, not this one's.
+      const drawn = hiddenDrawingSpans.get(pageNumber);
+      const remainingSpans = spans.filter((s) => !isConfirmedDecorative(s) && !drawn?.has(s.contentStart));
       if (remainingSpans.length === 0) continue; // every span on this page is either simple-and-fine or Tier-1-confirmed decorative
 
       const hasPathOps = remainingSpans.some((s) => s.hasPathOps);
@@ -951,6 +961,63 @@ class PDFStructureValidator {
     }
 
     return issues;
+  }
+
+  /**
+   * A drawing whose art is /Artifact (outside any MCID) while its labels, or the Figure it lies in, are tagged
+   * (hidden-drawing.ts): the structure tree has the labels, or the Figure, without the drawing. One issue per page,
+   * its drawings' boxes and paint counts in `element`, for the Tier 2 vision check (ai-analysis.service.ts) and the
+   * fix that wraps each drawing with its labels (pdf-structure-writer.service.ts's fixHiddenDrawingAsFigure). Art of
+   * the same size and paint count on RECURRING_PAGES or more pages is recurring decoration (a page-size dot backdrop,
+   * say) and is left out, as validateArtifactSwallowsContent leaves out recurring curved spans. Also returns, per
+   * page, the content offsets of the reported drawings' Artifact spans, so validateArtifactSwallowsContent doesn't
+   * report them again.
+   */
+  private validateHiddenDrawings(parsedPdf: ParsedPDF): { issues: AuditIssue[]; spanStartsByPage: Map<number, Set<number>> } {
+    const issues: AuditIssue[] = [];
+    const spanStartsByPage = new Map<number, Set<number>>();
+    let pageCount: number;
+    try {
+      pageCount = parsedPdf.pdfLibDoc.getPageCount();
+    } catch {
+      return { issues, spanStartsByPage };
+    }
+    const perPage: HiddenDrawing[][] = [];
+    const signaturePages = new Map<string, Set<number>>();
+    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
+      const drawings = findHiddenDrawings(parsedPdf.pdfLibDoc, pageNumber);
+      if (drawings.length === 0) continue;
+      perPage.push(drawings);
+      for (const d of drawings) {
+        const pages = signaturePages.get(d.signature) ?? new Set<number>();
+        pages.add(pageNumber);
+        signaturePages.set(d.signature, pages);
+      }
+    }
+    for (const drawings of perPage) {
+      const kept = drawings.filter((d) => (signaturePages.get(d.signature)?.size ?? 0) < RECURRING_PAGES);
+      if (kept.length === 0) continue;
+      const pageNumber = kept[0].pageNumber;
+      spanStartsByPage.set(pageNumber, new Set(kept.flatMap((d) => d.spans.map((s) => s.contentStart))));
+      const hosts = [...new Set(kept.map((d) => d.host.kind))].join(', ');
+      issues.push(this.createIssue({
+        source: 'pdf-structure',
+        severity: 'serious',
+        code: HIDDEN_DRAWING_CODE,
+        message: `${kept.length} drawing(s) on this page are marked /Artifact while their labels or Figure are tagged (${hosts}) -- the structure tree has the labels without the drawing`,
+        wcagCriteria: ['1.1.1', '1.3.1'],
+        location: `Page ${pageNumber}`,
+        suggestion: 'Check the drawing; if it is informative, its art and labels are wrapped into one Figure for the alt-text pipeline to describe.',
+        category: 'structure',
+        pageNumber,
+        // Real content marked as artifact.
+        matterhornCheckpoint: '01-002',
+        matterhornHow: 'H',
+        // Each drawing's identity (rounded box, paint count), for re-matching at analysis and apply time.
+        element: JSON.stringify(kept.map(hiddenDrawingKey)),
+      }));
+    }
+    return { issues, spanStartsByPage };
   }
 
   /**

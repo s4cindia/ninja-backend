@@ -69,6 +69,7 @@ import {
   tagUntaggedPaintedPaths,
   splitArtifactAroundTaggedContent,
   findOversizedArtifactSpans,
+  pageFormPaints,
   extractArtifactTextRuns,
   applyArtifactUnwrap,
   findRealTextSegmentsInSpan,
@@ -114,6 +115,7 @@ import { decodePdfStringLiteralBytes } from './pdf-link-completeness-writer';
 import type { TableStructFixOutcome } from './table-struct-check';
 import { GENERIC_TITLE_RE } from './validators/pdf-bookmark.validator';
 import { parentTreePageArray } from './struct-parent-tree';
+import { findHiddenDrawings, matchHiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { classifyPathOnlyContentRange, classifyPathOnlyFigure, countPathOnlyKinds as countKinds, readPathOnlyPage, type PathOnlyFigureKind, type PathOnlyPage } from './path-only-figure-classifier';
 import {
   findUrlOperatorRun,
@@ -9725,7 +9727,7 @@ export class PdfStructureWriterService {
     // Page numbers and running heads are never freed (artifact-pagination.ts); a span holding only them is
     // page furniture, dropped here exactly as the analysis dropped it, so the span counts still match.
     const pagination = paginationShowStarts(doc, pageNumber, originalContent);
-    const spans = findOversizedArtifactSpans(originalContent).filter((s) => !isPaginationOnlySpan(originalContent!, s, pagination));
+    const spans = findOversizedArtifactSpans(originalContent, undefined, pageFormPaints(doc, pageNumber)).filter((s) => !isPaginationOnlySpan(originalContent!, s, pagination));
     if (spans.length === 0) {
       return { issueId: issue.id, success: false, before: 'oversized Artifact span(s) present', after: 'unknown', error: 'No oversized Artifact spans found on this page (already fixed or moved)' };
     }
@@ -9948,7 +9950,7 @@ export class PdfStructureWriterService {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Page ${pageNumber} has no content stream` };
     }
 
-    const spans = findOversizedArtifactSpans(originalContent).filter((s) => s.hasPathOps);
+    const spans = findOversizedArtifactSpans(originalContent, undefined, pageFormPaints(doc, pageNumber)).filter((s) => s.hasPathOps);
     if (spans.length === 0) {
       return { issueId: issue.id, success: false, before: 'oversized Artifact span(s) present', after: 'unknown', error: 'No complex oversized Artifact spans found on this page (already fixed or moved)' };
     }
@@ -10145,7 +10147,7 @@ export class PdfStructureWriterService {
     if (!originalContent) return fail(`Page ${pageNumber} has no content stream`);
 
     const signatureSet = new Set(confirmedSignatures);
-    const targetSpans = findOversizedArtifactSpans(originalContent)
+    const targetSpans = findOversizedArtifactSpans(originalContent, undefined, pageFormPaints(doc, pageNumber))
       .filter((s) => s.hasPathOps)
       .filter((s) => signatureSet.has(originalContent!.slice(s.contentStart, s.closeOpStart).replace(/\s+/g, ' ').trim()));
     if (targetSpans.length === 0) {
@@ -10268,6 +10270,186 @@ export class PdfStructureWriterService {
       success: true,
       before: `${targetSpans.length} complex oversized /Artifact span(s) confirmed (by AI vision) to be meaningful diagram(s)`,
       after: `Retagged as ${targetSpans.length} real /Figure struct element(s), reachable via /ParentTree -- no /Alt set yet, picked up by the existing alt-text pipeline on the next pass`,
+    };
+  }
+
+  /**
+   * hidden-drawing-figure-fix (ARTIFACT-HIDES-DRAWING, hidden-drawing.ts): wraps a drawing whose art is /Artifact and
+   * its tagged labels into one Figure. `storedValue` is the vision-confirmed drawings' keys (box, paint count); the
+   * page's drawings are re-derived from its current bytes and re-matched by key, never trusted from analysis time.
+   *
+   * Per drawing, each Artifact span holding its art (each paints nothing but that art) has its opener replaced by
+   * `/Figure <</MCID n>> BDC` (buildComplexArtifactFigureRetagEdit), a new MCID per span. Then, by the drawing's host:
+   * - 'figure' / 'labels-figure': the new MCIDs join that existing Figure (the one the art lies in, or the text-only
+   *   Figure that holds its labels).
+   * - 'labels-text': a new Figure, placed where the first label element was, takes the new MCIDs and every label
+   *   element's MCIDs (in content order); each label element is removed and its ParentTree slots point at the Figure.
+   *   A label element holding anything but this page's MCIDs (a link's OBJR, a child element) declines the drawing.
+   * The labels' own content openers are left as they are: the structure element owns the role, and a label whose
+   * opener says /Figure while its element was P (retagTextOnlyFigures moves MCRs in the tree only, never the stream)
+   * ends up under a Figure again, matching. No /Alt is set; the alt-text pipeline describes the Figure on its next
+   * pass, as for fixComplexArtifactAsFigure.
+   *
+   * All-or-nothing per page, with the same rollback as the other content-plus-tree fixes here.
+   */
+  fixHiddenDrawingAsFigure(doc: PDFDocument, issue: AuditIssue, storedValue: string | null): FixResult {
+    const fail = (error: string): FixResult => ({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error });
+    if (!issue.pageNumber) return fail('Issue has no pageNumber');
+    const pageNumber = issue.pageNumber;
+
+    let keys: HiddenDrawingKey[];
+    try {
+      const parsed: unknown = JSON.parse(storedValue ?? '');
+      if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('empty');
+      keys = parsed as HiddenDrawingKey[];
+    } catch {
+      return fail('Issue has no valid confirmed-drawing value -- cannot determine which drawing(s) to wrap');
+    }
+
+    const originalContent = decodePageContent(doc, pageNumber);
+    if (!originalContent) return fail(`Page ${pageNumber} has no content stream`);
+    const page = readPathOnlyPage(doc, pageNumber);
+    if (!page) return fail(`Page ${pageNumber} could not be read`);
+    const found = findHiddenDrawings(doc, pageNumber, page);
+    const drawings = keys.map((k) => matchHiddenDrawing(found, k));
+    if (drawings.some((d) => !d)) {
+      return fail('A confirmed drawing no longer matches this page -- already fixed, or the page changed since the AI assessment');
+    }
+
+    const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+    if (!pageArr) return fail(`No /ParentTree entry found for page ${pageNumber}`);
+    const refAt = (mcid: number): PDFRef | null => {
+      const e = mcid >= 0 && mcid < pageArr.size() ? pageArr.get(mcid) : undefined;
+      return e instanceof PDFRef ? e : null;
+    };
+    const firstAt = (mcid: number): number => page.items.find((it) => it.mcid === mcid)?.at ?? Number.MAX_SAFE_INTEGER;
+    const pageRef = doc.getPages()[pageNumber - 1].ref;
+
+    let nextMcid: number;
+    try {
+      nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+
+    // Plan every edit before touching anything.
+    const edits: Array<{ offset: number; deleteThrough: number; text: string }> = [];
+    interface Plan { art: Array<{ mcid: number; at: number }>; host: NonNullable<(typeof drawings)[number]>['host']; hostRef: PDFRef | null; labelRefs: PDFRef[] }
+    const plans: Plan[] = [];
+    for (const d of drawings as NonNullable<(typeof drawings)[number]>[]) {
+      const art = d.spans.map((s) => ({ mcid: nextMcid++, at: s.tagNameStart }));
+      d.spans.forEach((s, i) => edits.push(buildComplexArtifactFigureRetagEdit(s, art[i].mcid)));
+      if (d.host.kind === 'labels-text') {
+        const labelRefs: PDFRef[] = [];
+        for (const el of d.host.elements) {
+          const mcid = d.host.mcids.find((m) => page.elementOf(m) === el);
+          const ref = mcid !== undefined ? refAt(mcid) : null;
+          if (!ref) return fail('A label element has no ParentTree entry -- declining rather than guessing');
+          const k = el.get(PDFName.of('K'));
+          const kids = k instanceof PDFArray ? k.asArray() : k !== undefined ? [k] : [];
+          const onlyMcids = kids.every((x) => {
+            const v = x instanceof PDFRef ? doc.context.lookup(x) : x;
+            if (v instanceof PDFNumber) return true;
+            return v instanceof PDFDict && v.get(PDFName.of('MCID')) !== undefined && v.get(PDFName.of('Stm')) === undefined
+              && (v.get(PDFName.of('Pg')) === undefined || String(v.get(PDFName.of('Pg'))) === String(pageRef));
+          });
+          if (!onlyMcids || !(el.get(PDFName.of('P')) instanceof PDFRef)) return fail('A label element holds more than this page\'s marked content -- declining rather than guessing');
+          labelRefs.push(ref);
+        }
+        // Two drawings sharing a label are one drawing: merge into the plan that already holds it.
+        const key = (r: PDFRef): string => `${r.objectNumber} ${r.generationNumber}`;
+        const shared = plans.find((p) => !p.hostRef && p.labelRefs.some((r) => labelRefs.some((x) => key(x) === key(r))));
+        if (shared && shared.host.kind === 'labels-text' && d.host.kind === 'labels-text') {
+          shared.art.push(...art);
+          for (const r of labelRefs) if (!shared.labelRefs.some((x) => key(x) === key(r))) shared.labelRefs.push(r);
+          shared.host = { ...shared.host, elements: [...new Set([...shared.host.elements, ...d.host.elements])], mcids: [...new Set([...shared.host.mcids, ...d.host.mcids])].sort((a, b) => a - b) };
+        } else {
+          plans.push({ art, host: d.host, hostRef: null, labelRefs });
+        }
+      } else {
+        const hostRef = refAt(d.host.mcids[0]);
+        if (!hostRef) return fail('The drawing\'s Figure has no ParentTree entry -- declining rather than guessing');
+        plans.push({ art, host: d.host, hostRef, labelRefs: [] });
+      }
+    }
+
+    // Snapshot what the tree changes touch, for the rollback.
+    const touched = new Map<PDFDict, { K: PDFObject | undefined; P: PDFObject | undefined }>();
+    const snap = (dict: PDFDict | undefined): void => {
+      if (!dict || touched.has(dict)) return;
+      const K = dict.get(PDFName.of('K'));
+      touched.set(dict, { K: K instanceof PDFArray ? doc.context.obj(K.asArray()) : K, P: dict.get(PDFName.of('P')) });
+    };
+    const oldSlots = new Map<number, PDFObject | undefined>();
+    const createdRefs: PDFRef[] = [];
+
+    edits.sort((a, b) => b.offset - a.offset);
+    let newContent = originalContent;
+    for (const e of edits) newContent = newContent.slice(0, e.offset) + e.text + newContent.slice(e.deleteThrough);
+
+    const parentTreeEntries: Array<{ mcid: number; structElementRef: PDFRef }> = [];
+    try {
+      for (const p of plans) {
+        if (p.hostRef) {
+          const host = doc.context.lookup(p.hostRef, PDFDict);
+          snap(host);
+          const k = host.get(PDFName.of('K'));
+          const kids = k instanceof PDFArray ? k.asArray() : k !== undefined ? [k] : [];
+          host.set(PDFName.of('K'), doc.context.obj([...kids, ...p.art.map((a) => PDFNumber.of(a.mcid))]));
+          for (const a of p.art) parentTreeEntries.push({ mcid: a.mcid, structElementRef: p.hostRef });
+          continue;
+        }
+        if (p.host.kind !== 'labels-text') continue;
+        const labelHost = p.host;
+        const firstOf = (r: PDFRef): number => Math.min(...labelHost.mcids.filter((m) => refAt(m) === r).map(firstAt));
+        p.labelRefs.sort((a, b) => firstOf(a) - firstOf(b));
+        const first = doc.context.lookup(p.labelRefs[0], PDFDict);
+        const flowParent = first.get(PDFName.of('P')) as PDFRef;
+        const labelMcids = p.host.mcids;
+        const ordered = [...p.art, ...labelMcids.map((m) => ({ mcid: m, at: firstAt(m) }))].sort((a, b) => a.at - b.at);
+        const figureRef = doc.context.register(doc.context.obj({
+          Type: PDFName.of('StructElem'),
+          S: PDFName.of('Figure'),
+          P: flowParent,
+          Pg: pageRef,
+          K: ordered.map((o) => PDFNumber.of(o.mcid)),
+        }) as PDFDict);
+        createdRefs.push(figureRef);
+        snap(doc.context.lookup(flowParent, PDFDict));
+        this.insertIntoKidsBefore(doc, flowParent, p.labelRefs[0], figureRef);
+        for (const ref of p.labelRefs) {
+          const el = doc.context.lookup(ref, PDFDict);
+          snap(el);
+          const parent = el.get(PDFName.of('P'));
+          if (parent instanceof PDFRef) snap(doc.context.lookup(parent, PDFDict));
+          this.deleteElement(doc, ref);
+        }
+        for (const m of labelMcids) {
+          oldSlots.set(m, pageArr.get(m));
+          pageArr.set(m, figureRef);
+        }
+        for (const a of p.art) parentTreeEntries.push({ mcid: a.mcid, structElementRef: figureRef });
+      }
+      writePageContent(doc, pageNumber, newContent);
+      parentTreeEntries.sort((a, b) => a.mcid - b.mcid);
+      this.extendParentTree(doc, pageNumber, parentTreeEntries);
+    } catch (err) {
+      writePageContent(doc, pageNumber, originalContent);
+      for (const [dict, v] of touched) {
+        if (v.K === undefined) dict.delete(PDFName.of('K')); else dict.set(PDFName.of('K'), v.K);
+        if (v.P === undefined) dict.delete(PDFName.of('P')); else dict.set(PDFName.of('P'), v.P);
+      }
+      for (const [m, v] of oldSlots) if (v !== undefined) pageArr.set(m, v);
+      for (const ref of createdRefs) this.deleteElement(doc, ref);
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+
+    const kinds = [...new Set(plans.map((p) => p.host.kind))].join(', ');
+    return {
+      issueId: issue.id,
+      success: true,
+      before: `${plans.length} drawing(s) marked /Artifact beside tagged labels or inside a Figure (${kinds})`,
+      after: `Wrapped with their labels into ${plans.length} /Figure struct element(s) -- no /Alt set yet, picked up by the existing alt-text pipeline on the next pass`,
     };
   }
 

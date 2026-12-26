@@ -92,7 +92,9 @@ import { resolveTableRetagTarget, detectTableRetagPlan } from './table-prose-lis
 import type { ParsedPDF } from './pdf-parser.service';
 import type { TextRunMatch } from './contrast-content-stream';
 import { computeCompliantColor } from './color-contrast-correction';
-import { findOversizedArtifactSpans, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan } from './pdf-artifact-tagger';
+import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
+import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
+import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan } from './pdf-artifact-tagger';
 import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox } from './mcid-bounding-box';
 import { photoAltGenerator } from '../alt-text/photo-alt-generator.service';
@@ -418,7 +420,7 @@ const VALUELESS_TABLE_DECLINE_TYPES = new Set(['table-from-layout-fix', 'table-s
  * derives the value-less, dispatchable types from this file and fails when
  * one is missing here.
  */
-export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix', 'path-only-figure-artifact-fix']);
+export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix', 'path-only-figure-artifact-fix', 'hidden-drawing-figure-fix']);
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
 /**
@@ -5997,6 +5999,11 @@ class AiAnalysisService {
       return this.analyzeArtifactSwallowsContent(issue, parsed.parsedPdf);
     }
 
+    if (code === HIDDEN_DRAWING_CODE) {
+      if (!issue.pageNumber || !parsed.parsedPdf) return null;
+      return this.analyzeHiddenDrawing(issue, parsed.parsedPdf);
+    }
+
     if (ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES.has(code)) {
       // Contains real path-paint ops, not just text -- this module's
       // boundary detection only has a text-baseline-Y signal for the
@@ -6011,7 +6018,7 @@ class AiAnalysisService {
       // to free, so that case keeps declining to manual review below.
       if (issue.pageNumber && parsed.parsedPdf) {
         const content = decodePageContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber);
-        const complexSpans = content ? findOversizedArtifactSpans(content).filter((s) => s.hasPathOps) : [];
+        const complexSpans = content ? findOversizedArtifactSpans(content, undefined, pageFormPaints(parsed.parsedPdf.pdfLibDoc, issue.pageNumber)).filter((s) => s.hasPathOps) : [];
         // Page numbers and running heads are never freed (artifact-pagination.ts), so they are not real text here.
         const pagination = content ? paginationShowStarts(parsed.parsedPdf.pdfLibDoc, issue.pageNumber, content) : new Set<number>();
         const hasRealText = content !== null && complexSpans.some((s) => findRealTextSegmentsInSpan(content, s, pagination).length > 0);
@@ -9425,7 +9432,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // A span whose only text is pagination is page furniture, not reported (pdf-structure.validator.ts) and
     // never freed; the writer drops the same spans, so the counts match.
     const pagination = paginationShowStarts(parsedPdf.pdfLibDoc, issue.pageNumber, content);
-    const spans = findOversizedArtifactSpans(content).filter((s) => !isPaginationOnlySpan(content, s, pagination));
+    const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, issue.pageNumber)).filter((s) => !isPaginationOnlySpan(content, s, pagination));
     if (spans.length === 0) return null; // already fixed or moved since validation
 
     const confirmedSnippets: string[] = [];
@@ -9546,7 +9553,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const content = decodePageContent(parsedPdf.pdfLibDoc, pageNumber);
     if (!content) return null;
 
-    const spans = findOversizedArtifactSpans(content).filter((s) => s.hasPathOps);
+    const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber)).filter((s) => s.hasPathOps);
     const candidates = spans.filter((s) => findRealTextSegmentsInSpan(content, s).length === 0);
     if (candidates.length === 0) return null; // already fixed or moved since validation
 
@@ -9667,6 +9674,105 @@ markdown code fences. Your response must start with "{" and contain nothing else
         ' -- will be retagged as a real /Figure so the existing alt-text pipeline can describe it on the next pass.',
       confidence: Math.min(0.7, lowestConfidence),
       rationale: 'AI vision assessment of the rendered span -- a probabilistic judgment call, surfaced for review rather than silently auto-applied',
+      model: 'gemini-flash',
+      applyMode: 'apply-to-pdf',
+      requiresManualReview: true,
+      usage: totalUsage,
+    };
+  }
+
+  /**
+   * ARTIFACT-HIDES-DRAWING (pdf-structure.validator.ts, hidden-drawing.ts): a drawing whose art is /Artifact while its
+   * labels or its Figure are tagged. Re-derives the page's drawings fresh and keeps those the issue named (by box and
+   * paint count, `issue.element`), then -- the same Tier 2 judgment as analyzeComplexArtifactAsFigure -- renders each
+   * with its labels around it and asks the vision model whether it is a meaningful drawing. Confirmed ones go to
+   * hidden-drawing-figure-fix (fixHiddenDrawingAsFigure), which wraps the art and its labels into one Figure; the
+   * rest decline to manual review with the model's reasoning.
+   */
+  private async analyzeHiddenDrawing(issue: AuditIssue, parsedPdf: ParsedPDF): Promise<AiSuggestionResult | null> {
+    if (!issue.pageNumber) return null;
+    const pageNumber = issue.pageNumber;
+    let keys: HiddenDrawingKey[];
+    try {
+      const parsedKeys: unknown = JSON.parse(issue.element ?? '');
+      if (!Array.isArray(parsedKeys)) return null;
+      keys = parsedKeys as HiddenDrawingKey[];
+    } catch {
+      return null;
+    }
+    const drawings = findHiddenDrawings(parsedPdf.pdfLibDoc, pageNumber);
+    const candidates = keys.map((k) => matchHiddenDrawing(drawings, k)).filter((d): d is HiddenDrawing => !!d);
+    if (candidates.length === 0) return null; // already fixed or changed since validation
+
+    const { height: pageHeight } = parsedPdf.pdfLibDoc.getPage(pageNumber - 1).getSize();
+    const confirmed: HiddenDrawingKey[] = [];
+    const descriptions: string[] = [];
+    const declineNotes: string[] = [];
+    let lowestConfidence = 1.0;
+    let totalUsage: { promptTokens: number; completionTokens: number } | undefined;
+    let anyCallFailed = false;
+
+    for (const d of candidates) {
+      // The drawing with its labels around it, top-left PDF points.
+      const [x0, y0, x1, y1] = [d.box[0] - LABEL_PAD_PT, d.box[1] - LABEL_PAD_PT, d.box[2] + LABEL_PAD_PT, d.box[3] + LABEL_PAD_PT];
+      const region = { x: x0, y: pageHeight - y1, width: x1 - x0, height: y1 - y0 };
+      const base64 = await this.renderRegionToBase64(parsedPdf, pageNumber, region);
+      if (!base64) { declineNotes.push('one drawing could not be rendered to an image'); continue; }
+      const prompt =
+        'This image is a region cropped from a PDF page: vector art the document\'s producer marked as decorative ' +
+        '("Artifact"), with text labels on or around it that are tagged as real content.\n\n' +
+        'Does this image show a MEANINGFUL chart, diagram, map, or illustration that conveys information a reader ' +
+        'would need (e.g. a labeled diagram, a flowchart, an anatomical drawing) -- or is it genuinely decorative (a ' +
+        'background shape, a border, an ornament)?\n\n' +
+        'Respond ONLY with JSON: {"isMeaningfulDiagram": true|false, "description": "brief, 1 sentence", "confidence": 0.0-1.0}';
+      let data: { isMeaningfulDiagram: boolean; description?: string; confidence: number };
+      try {
+        const result = await geminiService.analyzeImageWithSchema(
+          base64, 'image/png', prompt, ComplexArtifactFigureResult,
+          { model: 'flash', temperature: 0.2, maxOutputTokens: 2048, responseSchema: COMPLEX_ARTIFACT_FIGURE_SCHEMA },
+          { maxRetries: 2 },
+        );
+        data = result.data;
+        if (result.usage) {
+          totalUsage = totalUsage
+            ? { promptTokens: totalUsage.promptTokens + result.usage.promptTokens, completionTokens: totalUsage.completionTokens + result.usage.completionTokens }
+            : { ...result.usage };
+        }
+      } catch (err) {
+        anyCallFailed = true;
+        declineNotes.push(`AI vision call failed: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+      if (data.isMeaningfulDiagram) {
+        confirmed.push(hiddenDrawingKey(d));
+        if (data.description) descriptions.push(data.description);
+        lowestConfidence = Math.min(lowestConfidence, typeof data.confidence === 'number' ? data.confidence : 0.5);
+      } else if (data.description) {
+        declineNotes.push(data.description);
+      }
+    }
+
+    if (confirmed.length === 0) {
+      return {
+        suggestionType: 'artifact-unwrap-review',
+        guidance: `This page has ${candidates.length} drawing(s) marked /Artifact beside tagged labels -- AI vision assessment: ${
+          declineNotes.length > 0 ? declineNotes.join('; ') : 'appears to be decorative, not a meaningful drawing'
+        }. Review manually if you believe otherwise.`,
+        confidence: 0.3,
+        rationale: 'AI vision judgment on the rendered region -- probabilistic, not a deterministic structural fact',
+        model: anyCallFailed ? 'rule-based' : 'gemini-flash',
+        applyMode: 'guidance-only',
+        requiresManualReview: true,
+      };
+    }
+    return {
+      suggestionType: 'hidden-drawing-figure-fix',
+      value: JSON.stringify(confirmed),
+      guidance: `${confirmed.length} drawing(s) on this page hidden as /Artifact appear to be meaningful` +
+        (descriptions.length > 0 ? ` (${descriptions.join('; ')})` : '') +
+        ' -- each drawing and its labels will be wrapped into one /Figure for the alt-text pipeline to describe on the next pass.',
+      confidence: Math.min(0.7, lowestConfidence),
+      rationale: 'AI vision assessment of the rendered drawing -- a probabilistic judgment call, surfaced for review rather than silently auto-applied',
       model: 'gemini-flash',
       applyMode: 'apply-to-pdf',
       requiresManualReview: true,
@@ -11028,6 +11134,13 @@ markdown code fences. Your response must start with "{" and contain nothing else
           const r = pdfStructureWriterService.fixArtifactSwallowsContentComplex(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
           // Same content-stream-rewrite reasoning as artifact-unwrap-fix above.
+          if (r.success && originalIssue.pageNumber !== undefined) {
+            pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
+          }
+        } else if (suggestionType === 'hidden-drawing-figure-fix') {
+          const r = pdfStructureWriterService.fixHiddenDrawingAsFigure(doc, originalIssue, value);
+          modification = { success: r.success, description: r.after, error: r.error };
+          // Rewrites the page's content stream (the art's Artifact openers), same tracking as below.
           if (r.success && originalIssue.pageNumber !== undefined) {
             pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
           }
