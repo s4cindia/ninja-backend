@@ -2866,6 +2866,12 @@ export function pageContextBlock(context: { heading?: string; nearbyText?: strin
  * drafted from its crop as before. An image-extraction element (img_p...)
  * always has a raster, so it is never one. No verdict (the Figure can't be
  * read) is drafted as before too.
+ *
+ * Path-only by either test: its own content (figureOwnContentKinds, which
+ * leaves a nested Artifact out), or the path-only classifier's 'drawing'
+ * verdict (which judges a Figure's nested Artifact art when it paints nothing
+ * else). Decorative verdicts never get here: they are retagged as Artifacts
+ * first (decorativePathOnlyFigureKind).
  */
 /**
  * The kind of a path-only Figure the path-only classifier calls decorative
@@ -2900,10 +2906,19 @@ export function pathOnlyFigureArtifactFix(kind: PathOnlyFigureKind): AiSuggestio
   };
 }
 
+/** Whether the path-only classifier calls the Figure an element id names a drawing (path-only, not decorative). */
+function classifiedPathOnlyDrawing(doc: PDFDocument, elementId: string): boolean {
+  const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
+  if (!figure || figure.get(PDFName.of('ActualText'))) return false;
+  const verdict = classifyPathOnlyFigure(doc, figure);
+  return verdict !== null && !verdict.decorative && verdict.kind === 'drawing';
+}
+
 function isStructTreeFigurePathOnly(doc: PDFDocument | undefined, elementId: string | undefined): boolean {
   if (!doc || !elementId || !/^figure_p\d+_/.test(elementId)) return false;
   try {
-    if (!isPathOnly(pdfStructureWriterService.figureOwnContentKinds(doc, elementId))) return false;
+    const pathOnly = isPathOnly(pdfStructureWriterService.figureOwnContentKinds(doc, elementId)) || classifiedPathOnlyDrawing(doc, elementId);
+    if (!pathOnly) return false;
     return pdfStructureWriterService.figureCoversOtherTaggedContent(doc, elementId) === true;
   } catch (err) {
     logger.debug(`[AiAnalysis] ${elementId}: path-only check failed, drafted as before: ${err instanceof Error ? err.message : String(err)}`);
