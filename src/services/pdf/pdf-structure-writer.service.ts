@@ -5271,9 +5271,14 @@ export class PdfStructureWriterService {
     // A photo placed through a Form (a placed PDF holding it) is an image under the Figure too.
     const resolveForm = buildFormXObjectResolver(doc, pageNumber);
     const lookup = this.ownContentLookup(page.node.Resources());
+    // Once per name: a page may place the same Form many times.
+    const formImages = new Map<string, FormXObjectInfo | null>();
     const formImage = (name: string): FormXObjectInfo | null => {
+      if (formImages.has(name)) return formImages.get(name) ?? null;
       const x = lookup(name);
-      return x && x.kind === 'form' && formDrawsRaster(x.content, x.lookup) ? resolveForm(name) : null;
+      const info = x && x.kind === 'form' && formDrawsRaster(x.content, x.lookup) ? resolveForm(name) : null;
+      formImages.set(name, info);
+      return info;
     };
     for (const p of locateTaggedPlacements(content, isImageXObject, { tokens, formImage })) {
       if (p.artifact || p.mcid === null || own.has(p.mcid)) continue;
@@ -5312,26 +5317,35 @@ export class PdfStructureWriterService {
    * Resolves an XObject name in `resources` for figure-own-content.ts: an
    * Image, or a Form with its decoded content and a lookup over its own
    * resources (the enclosing ones when it has none). Null for anything it
-   * can't resolve or decode.
+   * can't resolve or decode. Each name is resolved and decoded once, and the
+   * same object given back after, so a Form drawn many times is read once.
    */
   private ownContentLookup(resources: PDFDict | undefined): OwnContentLookup {
+    const resolved = new Map<string, OwnContentXObject>();
     return (name: string): OwnContentXObject => {
-      try {
-        const xObjects = resources?.lookup(PDFName.of('XObject'));
-        if (!(xObjects instanceof PDFDict)) return null;
-        const obj = xObjects.lookup(PDFName.of(name));
-        if (!(obj instanceof PDFRawStream)) return null;
-        const subtype = obj.dict.get(PDFName.of('Subtype'));
-        if (!(subtype instanceof PDFName)) return null;
-        if (subtype.decodeText() === 'Image') return { kind: 'image' };
-        if (subtype.decodeText() !== 'Form') return null;
-        const formContent = Buffer.from(decodePDFRawStream(obj).decode()).toString('latin1');
-        const formResources = obj.dict.lookup(PDFName.of('Resources'));
-        return { kind: 'form', content: formContent, lookup: this.ownContentLookup(formResources instanceof PDFDict ? formResources : resources) };
-      } catch {
-        return null;
-      }
+      if (resolved.has(name)) return resolved.get(name) ?? null;
+      const x = this.resolveOwnContentXObject(resources, name);
+      resolved.set(name, x);
+      return x;
     };
+  }
+
+  private resolveOwnContentXObject(resources: PDFDict | undefined, name: string): OwnContentXObject {
+    try {
+      const xObjects = resources?.lookup(PDFName.of('XObject'));
+      if (!(xObjects instanceof PDFDict)) return null;
+      const obj = xObjects.lookup(PDFName.of(name));
+      if (!(obj instanceof PDFRawStream)) return null;
+      const subtype = obj.dict.get(PDFName.of('Subtype'));
+      if (!(subtype instanceof PDFName)) return null;
+      if (subtype.decodeText() === 'Image') return { kind: 'image' };
+      if (subtype.decodeText() !== 'Form') return null;
+      const formContent = Buffer.from(decodePDFRawStream(obj).decode()).toString('latin1');
+      const formResources = obj.dict.lookup(PDFName.of('Resources'));
+      return { kind: 'form', content: formContent, lookup: this.ownContentLookup(formResources instanceof PDFDict ? formResources : resources) };
+    } catch {
+      return null;
+    }
   }
 
   /**

@@ -48,6 +48,9 @@ const INLINE_IMAGE_END = /[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ]|$)/g;
 /** The bare keywords an inline-image dictionary may hold, which tokenize() may read as operators. */
 const DICT_KEYWORDS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
 
+/** What ends an operator token, as the tokenizer reads it: PDF white space or a delimiter. */
+const TOKEN_END: ReadonlySet<string | undefined> = new Set([' ', '\t', '\r', '\n', '\f', '\0', '(', ')', '<', '>', '[', ']', '{', '}', '/', '%', undefined]);
+
 /**
  * The stream's tokens with every inline image's data left out. The data
  * (between `ID` and `EI`) is binary: a `(` or `<` in it would make the
@@ -57,21 +60,41 @@ const DICT_KEYWORDS: ReadonlySet<string> = new Set(['true', 'false', 'null']);
  * a white-space byte, `EI`, then white space or the end of the stream
  * (PDF32000-1:2008 §8.9.7, see INLINE_IMAGE_END); data holding that exact
  * sequence is ambiguous in every reader.
+ *
+ * Each pass tokenizes only up to the next place `ID` could be (and the
+ * window doubles while no inline image is found there), never the whole rest
+ * of the stream, so a page with many inline images stays linear to read. A
+ * token is the same read from any cut that doesn't split it, so the last
+ * token of a pass, which a cut may split, is read again in the next pass.
  */
 function tokensSkippingInlineImageData(
   content: string,
   dataRanges?: Array<[number, number]>,
 ): Array<ReturnType<typeof tokenize>[number]> {
   const out: Array<ReturnType<typeof tokenize>[number]> = [];
+  const n = content.length;
   let base = 0;
+  let lastOp: string | null = null;
+  // The least a pass reads past `base`: 0 after progress, doubling while a pass makes none.
+  let window = 0;
   for (;;) {
-    const part = tokenize(content.slice(base));
+    const id = content.indexOf('ID', Math.max(base, base + window - 2));
+    const cut = id === -1 ? n : id + 2;
+    const whole = cut >= n;
+    const part = tokenize(content.slice(base, cut));
     let resumeAt: number | null = null;
-    let lastOp: string | null = null;
-    for (const tk of part) {
+    let consumedTo = base;
+    for (let i = 0; i < part.length; i++) {
+      const tk = part[i];
+      const isId = tk.t === 'op' && tk.v === 'ID' && lastOp === 'BI';
+      // The cut may split the pass's last token (a string, name or comment
+      // running past it, or `ID` running on as `IDX`): it is read again in
+      // the next pass, unless it is an `ID` that ends at the cut.
+      if (!whole && i === part.length - 1 && !(isId && TOKEN_END.has(content[cut]))) break;
       out.push({ ...tk, start: tk.start + base, end: tk.end + base });
+      consumedTo = tk.end + base;
       if (tk.t !== 'op' || DICT_KEYWORDS.has(tk.v)) continue;
-      if (tk.v === 'ID' && lastOp === 'BI') {
+      if (isId) {
         // The data starts after the single white-space byte that ends ID.
         const dataStart = base + tk.end + 1;
         // Searched in place from dataStart (lastIndex), never on a copy of
@@ -79,7 +102,7 @@ function tokensSkippingInlineImageData(
         INLINE_IMAGE_END.lastIndex = dataStart;
         const ei = INLINE_IMAGE_END.exec(content);
         if (!ei) { // unterminated: nothing after ID is content
-          dataRanges?.push([Math.min(dataStart, content.length), content.length]);
+          dataRanges?.push([Math.min(dataStart, n), n]);
           return out;
         }
         const eiStart = ei.index + 1;
@@ -90,8 +113,18 @@ function tokensSkippingInlineImageData(
       }
       lastOp = tk.v;
     }
-    if (resumeAt === null) return out;
-    base = resumeAt;
+    if (resumeAt !== null) {
+      base = resumeAt;
+      lastOp = null;
+      window = 0;
+    } else if (whole) {
+      return out;
+    } else if (consumedTo > base) {
+      base = consumedTo;
+      window = 0;
+    } else {
+      window = Math.max(64, 2 * (cut - base));
+    }
   }
 }
 
