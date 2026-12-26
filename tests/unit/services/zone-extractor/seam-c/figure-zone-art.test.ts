@@ -189,4 +189,21 @@ describe('figure zone art', () => {
     });
     expect(tagAround(content, '/Bg0 Do')).toBe('/Artifact');
   });
+  it('makes a figure zone holding only a decorative rule an Artifact, with no element, and counts it', async () => {
+    const { result, els, content } = await build((page) => {
+      // A nearly flat curve: a drawn rule, 2 pt tall.
+      page.pushOperators(pushGraphicsState(), moveTo(111.25, 620), appendBezierCurve(200, 623, 300, 623, 400, 620), stroke(), popGraphicsState());
+    });
+    expect(result.pathOnlyFiguresToArtifact).toEqual({ rule: 1 });
+    expect(els.map((e) => e.tag)).not.toContain('Figure');
+    expect(tagAround(content, '111.25 620 m')).toBe('/Artifact');
+  });
+
+  it('keeps a figure zone holding only a drawing a Figure, with no path-only count', async () => {
+    const { result, els } = await build((page) => {
+      curve(page, 111.25, 620);
+    });
+    expect(result.pathOnlyFiguresToArtifact).toBeUndefined();
+    expect(els.map((e) => e.tag)).toEqual(['Figure']);
+  });
 });

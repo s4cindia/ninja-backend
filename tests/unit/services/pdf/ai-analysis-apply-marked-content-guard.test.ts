@@ -69,6 +69,7 @@ describe('applyApprovedSuggestions: marked-content guard', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(computeStuckSuggestionTypes).mockResolvedValue([]);
+    vi.mocked(pdfStructureWriterService.artifactDecorativePathOnlyFigures).mockReturnValue([]);
   });
 
   it('a fix that catches the refused write and reports success is rolled back on its page and counted failed', async () => {
