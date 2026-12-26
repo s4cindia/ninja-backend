@@ -2378,13 +2378,20 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
   // document-wide computation every time. Fixed the same way as
   // drop-empty-figure-fix/table-artifact-fix above: batch once upfront.
   describe('path-only-figure-artifact-fix', () => {
-    it('runs the sweep once, matches its result to the suggestion by elementId, and records counts by kind', async () => {
+    it('matches the first sweep to the suggestion by elementId, and records counts by kind and each retagged Figure', async () => {
+      // As in production: the suggestion's issue id is the validator's, its element id the Figure's.
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        ...jobRow,
+        output: { ...jobRow.output, auditReport: { issues: [
+          { id: 'pdf-figure-structtree-1', code: 'MATTERHORN-13-004', element: 'figure_p3_mc4', pageNumber: 3 },
+        ] } },
+      } as any);
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
-        { issueId: 'figure_p3_mc4', suggestionType: 'path-only-figure-artifact-fix', value: null },
+        { issueId: 'pdf-figure-structtree-1', suggestionType: 'path-only-figure-artifact-fix', value: null },
       ] as any);
       vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
       vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
-      vi.mocked(pdfStructureWriterService.artifactDecorativePathOnlyFigures).mockReturnValue([
+      vi.mocked(pdfStructureWriterService.artifactDecorativePathOnlyFigures).mockReturnValueOnce([
         { issueId: 'path-only-figure-artifact-9', elementId: 'figure_p3_mc4', success: true, before: 'b', after: 'retagged', pathOnlyArtifacts: { icon: 1 } },
         { issueId: 'path-only-figure-artifact-12', elementId: 'figure_p5_mc0', success: true, before: 'b', after: 'retagged', pathOnlyArtifacts: { rule: 1 } },
       ] as any);
@@ -2393,10 +2400,95 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
       const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
 
-      expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures).toHaveBeenCalledTimes(1);
-      expect(result.applied).toBe(1);
+      // once before the applies (matched to suggestions), once after them
+      expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures).toHaveBeenCalledTimes(2);
+      // the suggestion matched its Figure through the resolved element id (not its issue id)
+      expect(result.failed).toBe(0);
+      // the approved suggestion + the sweep's other retag (its own Figure isn't counted twice)
+      expect(result.applied).toBe(2);
       expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'apply_fixes', pathOnlyArtifactsByKind: { icon: 1, rule: 1 } })
+        expect.objectContaining({
+          action: 'apply_fixes',
+          pathOnlyArtifactsByKind: {
+            byKind: { icon: 1, rule: 1 },
+            figures: [
+              { page: 3, kind: 'icon', elementId: 'figure_p3_mc4' },
+              { page: 5, kind: 'rule', elementId: 'figure_p5_mc0' },
+            ],
+            total: 2,
+            truncated: false,
+          },
+        })
+      );
+    });
+
+    it('saves a round where only the sweep changed the document, listing what it retagged', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'figure_p9_mc1', suggestionType: 'path-only-figure-artifact-fix', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      // the sweep retags a different Figure; the approved suggestion's own Figure isn't retagged, so it fails
+      vi.mocked(pdfStructureWriterService.artifactDecorativePathOnlyFigures).mockReturnValueOnce([
+        { issueId: 'path-only-figure-artifact-20', elementId: 'figure_p2_mc0', success: true, before: 'b', after: 'retagged', pathOnlyArtifacts: { banner: 1 } },
+      ] as any);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      // the returned count includes the sweep's retag, so the caller re-audits the saved file
+      expect(result.applied).toBe(1);
+      expect(result.modifiedBuffer).toBeDefined();
+      expect(pdfModifierService.savePDF).toHaveBeenCalledTimes(1);
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(expect.objectContaining({ appliedCount: 0 }));
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'apply_fixes',
+          pathOnlyArtifactsByKind: expect.objectContaining({ figures: [{ page: 2, kind: 'banner', elementId: 'figure_p2_mc0' }], total: 1 }),
+        })
+      );
+    });
+
+    it('caps the listed Figures, keeping the total', async () => {
+      const { pathOnlyArtifactsJson, PATH_ONLY_FIGURES_CAP } = await import('../../../../src/services/pdf/ai-analysis.service');
+      const figures = Array.from({ length: PATH_ONLY_FIGURES_CAP + 5 }, (_, i) => ({ page: 1, kind: 'rule', elementId: `figure_p1_mc${i}` }));
+      const json = pathOnlyArtifactsJson({ rule: figures.length }, figures);
+      expect(json).toMatchObject({ total: PATH_ONLY_FIGURES_CAP + 5, truncated: true });
+      expect(json?.figures).toHaveLength(PATH_ONLY_FIGURES_CAP);
+      expect(pathOnlyArtifactsJson({}, [])).toBeUndefined();
+    });
+
+    it('sweeps a Figure a fix created in the round after that fix and before the save', async () => {
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+        { issueId: 'dup-1', suggestionType: 'duplicate-figure-tiles-fix', value: null },
+      ] as any);
+      vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
+      vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
+      mockFindDuplicateFigureTiles.mockResolvedValue([{ primaryRef: { objectNumber: 1 } }]);
+      vi.mocked(pdfStructureWriterService.fixDuplicateFigureTiles).mockResolvedValue({ issueId: '', success: true, before: '', after: 'merged' } as any);
+      // nothing decorative before the fix; the Figure the fix left is decorative after it
+      vi.mocked(pdfStructureWriterService.artifactDecorativePathOnlyFigures)
+        .mockReturnValueOnce([])
+        .mockReturnValueOnce([
+          { issueId: 'path-only-figure-artifact-30', elementId: 'figure_p7_mc2', success: true, before: 'b', after: 'retagged', pathOnlyArtifacts: { 'frame-image': 1 } } as any,
+        ]);
+      vi.mocked(pdfModifierService.savePDF).mockResolvedValue(Buffer.from('modified-pdf'));
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('s3://remediated/doc.pdf');
+
+      const result = await aiAnalysisService.applyApprovedSuggestions('job-1', 5, 'user-1', 'apply_all');
+
+      expect(result.applied).toBe(2); // the fix + the sweep's retag
+      const sweep = vi.mocked(pdfStructureWriterService.artifactDecorativePathOnlyFigures).mock.invocationCallOrder;
+      const fix = vi.mocked(pdfStructureWriterService.fixDuplicateFigureTiles).mock.invocationCallOrder[0];
+      const save = vi.mocked(pdfModifierService.savePDF).mock.invocationCallOrder[0];
+      expect(sweep).toHaveLength(2);
+      expect(sweep[1]).toBeGreaterThan(fix);
+      expect(sweep[1]).toBeLessThan(save);
+      expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pathOnlyArtifactsByKind: expect.objectContaining({ figures: [{ page: 7, kind: 'frame-image', elementId: 'figure_p7_mc2' }], total: 1 }),
+        })
       );
     });
 
