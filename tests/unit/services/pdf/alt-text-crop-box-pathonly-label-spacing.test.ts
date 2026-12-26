@@ -13,8 +13,9 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { PDFDocument, PDFName, PDFDict } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFRef } from 'pdf-lib';
 import { locateImageXObjectPlacements, locateTaggedPlacements } from '../../../../src/services/pdf/mcid-bounding-box';
+import { blankInlineImageData } from '../../../../src/services/pdf/marked-content-balance';
 import { imageExtractorService } from '../../../../src/services/pdf/image-extractor.service';
 import {
   joinShownText,
@@ -74,6 +75,41 @@ describe('locateImageXObjectPlacements: the box an image really covers', () => {
 
   it('lists only names the caller calls images (a Form is not one)', () => {
     expect(box('q 100 0 0 100 0 0 cm /Fm0 Do Q')).toEqual([]);
+  });
+});
+
+describe('an inline image\'s binary data never swallows the operators after it', () => {
+  it('blanks only the data, to spaces of the same length, NUL before EI included', () => {
+    const content = 'q BI /W 1 /H 1 /BPC 8 /CS /G ID (<%\x00EI Q';
+    const blanked = blankInlineImageData(content);
+    expect(blanked).toHaveLength(content.length);
+    expect(blanked).toBe('q BI /W 1 /H 1 /BPC 8 /CS /G ID     EI Q');
+    expect(blankInlineImageData('BT (ID) Tj ET')).toBe('BT (ID) Tj ET');
+  });
+
+  it('finds an image placed after a one-pixel inline image whose data is an unmatched "("', () => {
+    expect(box('BI /W 1 /H 1 /BPC 8 /CS /G ID ( EI q 100 0 0 50 20 30 cm /Im0 Do Q')).toEqual([['Im0', 20, 30, 120, 80]]);
+  });
+
+  it('finds it when the data ends with NUL before EI', () => {
+    expect(box('BI /W 1 /H 1 /BPC 8 /CS /G ID (\x00EI q 100 0 0 50 20 30 cm /Im0 Do Q')).toEqual([['Im0', 20, 30, 120, 80]]);
+  });
+
+  it('the own-content scan still sees the drawing and text after such an image', () => {
+    const content =
+      '/Figure <</MCID 0 >>BDC\nBI /W 1 /H 1 /BPC 8 /CS /G ID <%( EI\nEMC\n' +
+      '/Figure <</MCID 1 >>BDC\n10 10 m 90 10 l 90 90 l f\nEMC\n' +
+      '/Figure <</MCID 2 >>BDC\nBT (Inlet) Tj ET\nEMC\n';
+    const noForms: OwnContentLookup = () => null;
+    expect(mcidOwnContentKinds(content, new Set([0]), noForms).raster).toBe(true);
+    expect(isPathOnly(mcidOwnContentKinds(content, new Set([1]), noForms))).toBe(true);
+    expect(mcidOwnContentKinds(content, new Set([2]), noForms).text).toBe(true);
+  });
+
+  it('the readable-text joiner and the tagged-placement walker read past it too', () => {
+    const content = 'BI /W 1 /H 1 /BPC 8 /CS /G ID (\x00EI /P <</MCID 3 >>BDC BT 1 0 0 1 40 60 Tm (Outlet) Tj ET EMC';
+    expect(joinShownText(content, (raw) => raw.slice(1, -1)).trim()).toBe('Outlet');
+    expect(locateTaggedPlacements(content, isIm).map((p) => [p.kind, p.mcid, pt(p.minX), pt(p.minY)])).toEqual([['image', null, 0, 0], ['text', 3, 40, 60]]);
   });
 });
 
@@ -424,6 +460,70 @@ describe('looksLikePhotoCredit: spacing broken inside words', () => {
   it('still needs the agency set off as a credit sets it', () => {
     expect(looksLikePhotoCredit('Reu ters head quarters')).toBe(false);
     expect(looksLikePhotoCredit('Visit us / get ty images archive tour')).toBe(false);
+  });
+
+  it('an ordinary label that squeezes to an agency\'s name is not a credit; one at the start of a credit still is', () => {
+    expect(looksLikePhotoCredit('Master file')).toBe(false);
+    expect(looksLikePhotoCredit('Super stock')).toBe(false);
+    expect(looksLikePhotoCredit('Get ty Images/Jane Roe')).toBe(true);
+  });
+});
+
+describe('review fixes: content the first walk missed or misread', () => {
+  it('numbers a placement as the Figure resolver does, even after a string holding "/Im0 Do"', () => {
+    const content = '/P <</MCID 0 >>BDC BT (/Im0 Do) Tj ET EMC /Figure <</MCID 1 >>BDC q 50 0 0 50 10 10 cm /Im0 Do Q EMC';
+    const placements = (imageExtractorService as any).extractImagePlacementsFromContent(content, 800, new Set(['Im0']));
+    expect(placements).toHaveLength(1);
+    expect(placements[0].occurrence).toBe(1);
+  });
+
+  it('leaves comments out: a text operand, an Artifact tag and a dict before BDC are read through them', () => {
+    expect(join('BT (River) % note\n Tj 0 -12 Td (Delta) Tj ET')).toBe('River Delta');
+    expect(mcidOwnContentKinds('/Figure <</MCID 0 >>BDC\n10 10 m 90 10 l S BT (Inlet) %label\n Tj ET\nEMC\n', new Set([0]), () => null).text).toBe(true);
+    expect(mcidOwnContentKinds('/Figure <</MCID 0 >> % c\n BDC\n10 10 m 90 10 l S\nEMC\n', new Set([0]), () => null).drawing).toBe(true);
+    const runs = locateTaggedPlacements('/P <</MCID 1 >>BDC /Artifact % marker\n BMC BT 1 0 0 1 50 50 Tm (4) Tj ET EMC EMC', isIm);
+    expect(runs.map((p) => [p.mcid, p.artifact])).toEqual([[1, true]]);
+  });
+
+  it('sizes an MCID\'s text by the font set before its BDC, so a subscript stays with its word', () => {
+    const content = 'BT /F1 9 Tf\n/Figure <</MCID 8 >>BDC\n(H)Tj 6 -2 Td (2)Tj 4 2 Td (O)Tj\nEMC ET';
+    expect(extractMcidReadableText(content, 8)).toBe('H2O');
+    const start = content.indexOf('(H)');
+    expect(joinShownText(content, (raw) => raw.slice(1, -1), { range: { start, end: content.indexOf('EMC') } })).toBe('H2O');
+  });
+
+  it('places another element\'s inline image, and a photo placed through a Form, as images', () => {
+    const list = locateTaggedPlacements(
+      '/Figure <</MCID 1 >>BDC q 270 0 0 270 20 20 cm BI /W 1 /H 1 /BPC 8 /CS /G ID ( EI Q EMC /Figure <</MCID 2 >>BDC q 1 0 0 1 20 20 cm /Fm0 Do Q EMC',
+      isIm,
+      { formImage: (name) => (name === 'Fm0' ? { bbox: [0, 0, 100, 50], matrix: [2, 0, 0, 2, 0, 0] } : null) },
+    );
+    expect(list.map((p) => [p.kind, p.mcid, pt(p.minX), pt(p.minY), pt(p.maxX), pt(p.maxY)])).toEqual([
+      ['image', 1, 20, 20, 290, 290],
+      ['image', 2, 20, 20, 220, 120],
+    ]);
+  });
+
+  it('a frame over another element\'s inline image, or over a photo placed through a Form, covers it; a Form of paths does not', async () => {
+    const inline = '/Figure <</MCID 1 >>BDC\nq 270 0 0 270 20 20 cm BI /W 1 /H 1 /BPC 8 /CS /G ID ( EI Q\nEMC\n';
+    expect(pdfStructureWriterService.figureCoversOtherTaggedContent(await pageDoc(FRAME + inline, [0]), 'figure_p1_mc0')).toBe(true);
+
+    const withForm = async (formContent: string) => {
+      const doc = await pageDoc(FRAME + '/Figure <</MCID 1 >>BDC\nq 1 0 0 1 20 20 cm /Fm0 Do Q\nEMC\n', [0], ['Im0']);
+      const form = doc.context.register(doc.context.flateStream(new TextEncoder().encode(formContent), { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 270, 270] }));
+      doc.getPage(0).node.setXObject(PDFName.of('Fm0'), form);
+      return pdfStructureWriterService.figureCoversOtherTaggedContent(doc, 'figure_p1_mc0');
+    };
+    expect(await withForm('q 270 0 0 270 0 0 cm /Im0 Do Q')).toBe(true);
+    expect(await withForm('0 0 m 270 0 l 270 270 l f')).toBe(false);
+  });
+
+  it('gives no verdict on a page whose content did not all decode', async () => {
+    const doc = await pageDoc(FRAME + PHOTO_UNDER, [0], ['Im0']);
+    const page = doc.getPage(0).node;
+    page.set(PDFName.of('Contents'), doc.context.obj([page.get(PDFName.of('Contents'))!, PDFRef.of(99999, 0)]));
+    expect(pdfStructureWriterService.figureOwnContentKinds(doc, 'figure_p1_mc0')).toBeNull();
+    expect(pdfStructureWriterService.figureCoversOtherTaggedContent(doc, 'figure_p1_mc0')).toBeNull();
   });
 });
 

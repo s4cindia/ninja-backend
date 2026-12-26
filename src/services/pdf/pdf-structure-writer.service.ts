@@ -44,11 +44,12 @@ import {
   pageContentMcids, orderedPageContentMcids, findBdcTagSpanForMcid, decodePageContent, writePageContent,
   mcidHasImageOrVectorContent, extractMcidText, retagMcidToArtifact, mcidSpanFingerprints, findMcidContentSpan, joinShownText,
   pageHasNamedPropertyListBdc,
+  pageContentDecodeIncomplete,
 } from './pdf-content-stream-io';
-import { mcidOwnContentKinds, type OwnContentKinds, type OwnContentLookup, type OwnContentXObject } from './figure-own-content';
+import { mcidOwnContentKinds, formDrawsRaster, type OwnContentKinds, type OwnContentLookup, type OwnContentXObject } from './figure-own-content';
 import { looksLikeProductionSlug } from './alt-text-furniture';
 import { MarkedContentImbalanceError } from './marked-content-balance';
-import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, locateMcidRasterPlacements, locateTaggedPlacements, tokenizeContent, type DeviceBoundingBox } from './mcid-bounding-box';
+import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, locateMcidRasterPlacements, locateTaggedPlacements, tokenizeSkippingInlineImageData, type DeviceBoundingBox, type FormXObjectInfo } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
 import { floatInsertionAnchor, staleFloatReason, type FloatInterruptionBatch } from './reading-order-float-batch';
@@ -5085,7 +5086,7 @@ export class PdfStructureWriterService {
     // Joined the way the text reads (joinShownText): a credit or label split
     // into kerned pieces stays whole, so the furniture check can match it,
     // and labels on separate lines stay separate words.
-    const tokens = tokenize(content);
+    const tokens = tokenizeSkippingInlineImageData(content);
     const pieces = mcids
       .map((m) => {
         const span = this.findMarkedContentSpanForMcid(content, m);
@@ -5182,7 +5183,8 @@ export class PdfStructureWriterService {
     if (this.hasObjectReferenceKid(doc, figureDict)) return null;
     const mcids = this.collectLeafMcids(doc, figureDict);
     const content = decodePageContent(doc, pageNumber);
-    if (mcids.length === 0 || content === null) return null;
+    // A /Contents segment that failed to decode may hold the Figure's text or image.
+    if (mcids.length === 0 || content === null || pageContentDecodeIncomplete(doc, pageNumber)) return null;
     const resources = page.node.Resources();
     if (pageHasNamedPropertyListBdc(content) && this.namedPropertyListMayHoldMcid(content, resources)) return null;
     return mcidOwnContentKinds(content, new Set(mcids), this.ownContentLookup(resources));
@@ -5197,7 +5199,7 @@ export class PdfStructureWriterService {
    */
   private namedPropertyListMayHoldMcid(content: string, resources: PDFDict | undefined): boolean {
     const properties = resources?.lookup(PDFName.of('Properties'));
-    const tokens = tokenizeContent(content);
+    const tokens = tokenizeSkippingInlineImageData(content).filter((tk) => tk.t !== 'c');
     for (let k = 2; k < tokens.length; k++) {
       const tk = tokens[k];
       if (tk.t !== 'op' || tk.v !== 'BDC') continue;
@@ -5234,10 +5236,11 @@ export class PdfStructureWriterService {
     if (this.hasContentOnOtherPage(doc, figureDict, page.ref)) return null;
     const mcids = this.collectLeafMcids(doc, figureDict);
     const content = decodePageContent(doc, pageNumber);
-    if (mcids.length === 0 || content === null) return null;
+    // A /Contents segment that failed to decode may hold the photo or text under the Figure.
+    if (mcids.length === 0 || content === null || pageContentDecodeIncomplete(doc, pageNumber)) return null;
 
     const own = new Set(mcids);
-    const tokens = tokenizeContent(content);
+    const tokens = tokenizeSkippingInlineImageData(content);
     const boxes = locateMcidBoundingBoxes(content, own, { resolveFormXObject: buildFormXObjectResolver(doc, pageNumber), tokens });
     let box: DeviceBoundingBox | null = null;
     for (const b of boxes.values()) {
@@ -5257,7 +5260,14 @@ export class PdfStructureWriterService {
     };
     const inset = FIGURE_OVER_INSET_PT;
     let textRuns = 0;
-    for (const p of locateTaggedPlacements(content, isImageXObject, { tokens })) {
+    // A photo placed through a Form (a placed PDF holding it) is an image under the Figure too.
+    const resolveForm = buildFormXObjectResolver(doc, pageNumber);
+    const lookup = this.ownContentLookup(page.node.Resources());
+    const formImage = (name: string): FormXObjectInfo | null => {
+      const x = lookup(name);
+      return x && x.kind === 'form' && formDrawsRaster(x.content, x.lookup) ? resolveForm(name) : null;
+    };
+    for (const p of locateTaggedPlacements(content, isImageXObject, { tokens, formImage })) {
       if (p.artifact || p.mcid === null || own.has(p.mcid)) continue;
       if (p.kind === 'image') {
         const w = Math.min(box.maxX, p.maxX) - Math.max(box.minX, p.minX);

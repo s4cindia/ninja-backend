@@ -8,6 +8,7 @@
  */
 
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
+import { blankInlineImageData } from './marked-content-balance';
 
 /** What a Figure's own content draws. `unknown`: something could not be read, so no verdict. */
 export interface OwnContentKinds {
@@ -68,7 +69,8 @@ function scan(
   seen: Set<string>,
 ): OwnContentKinds {
   const kinds = emptyKinds();
-  const tokens = tokenize(content);
+  // Inline image data blanked, comments left out: neither is content.
+  const tokens = tokenize(blankInlineImageData(content)).filter((tk) => tk.t !== 'c');
   const operands: Token[] = [];
   let mcDepth = 0;
   let dictDepth = 0;
@@ -126,15 +128,10 @@ function scan(
       case 'TJ':
         if (own && arrayShows) kinds.text = true;
         break;
-      case 'BI': {
+      case 'BI':
+        // Its data was blanked before tokenizing (blankInlineImageData).
         if (own) kinds.raster = true;
-        const idm = /\bID\b/.exec(content.slice(tk.end));
-        const from = idm ? tk.end + idm.index + 2 : tk.end;
-        const eim = /\sEI\b/.exec(content.slice(from));
-        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
-        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
         break;
-      }
       case 'Do': {
         if (!own) break;
         const nameTok = operands[operands.length - 1];
@@ -192,4 +189,13 @@ export function mcidOwnContentKinds(content: string, targetMcids: ReadonlySet<nu
 /** Drawn only with paths: drawing, no raster, no text, and nothing unread. */
 export function isPathOnly(kinds: OwnContentKinds | null): boolean {
   return !!kinds && !kinds.unknown && kinds.drawing && !kinds.raster && !kinds.text;
+}
+
+/**
+ * Whether a Form's content draws a raster (an Image XObject or inline image,
+ * here or in a Form it draws, to MAX_FORM_DEPTH): a photo placed through a
+ * Form is still a photo under whatever covers it.
+ */
+export function formDrawsRaster(content: string, lookup: OwnContentLookup): boolean {
+  return scan(content, lookup, 1, () => true, null, new Set()).raster;
 }

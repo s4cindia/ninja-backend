@@ -81,6 +81,7 @@
  */
 
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
+import { blankInlineImageData } from './marked-content-balance';
 
 export interface DeviceBoundingBox {
   minX: number;
@@ -97,6 +98,17 @@ export type ContentTokens = readonly Token[];
 /** Parses `content` once, for a caller that will locate boxes in it several times. */
 export function tokenizeContent(content: string): ContentTokens {
   return tokenize(content);
+}
+
+/**
+ * Like tokenizeContent, with every inline image's data blanked first
+ * (blankInlineImageData): binary data holding a `(`, `<` or `%` can't swallow
+ * the operators after it. Offsets are unchanged, so these tokens serve any
+ * walker given the same `content`. What locateImageXObjectPlacements and
+ * locateTaggedPlacements expect as `options.tokens`.
+ */
+export function tokenizeSkippingInlineImageData(content: string): ContentTokens {
+  return tokenize(blankInlineImageData(content));
 }
 
 const num = (t: Token | undefined): number => (t && t.t === 'n' ? parseFloat(t.v) : 0);
@@ -815,6 +827,8 @@ export function locateMcidRasterPlacements(
 /** One Image XObject placement: its name (no leading slash) and its device-space box. */
 export interface ImageXObjectPlacement extends DeviceBoundingBox {
   name: string;
+  /** Where the name before `Do` starts in the content. */
+  nameStart: number;
 }
 
 /**
@@ -835,7 +849,7 @@ export function locateImageXObjectPlacements(
   options?: { tokens?: ContentTokens },
 ): ImageXObjectPlacement[] {
   const placements: ImageXObjectPlacement[] = [];
-  const tokens = options?.tokens ?? tokenize(content);
+  const tokens = (options?.tokens ?? tokenizeSkippingInlineImageData(content)).filter((tk) => tk.t !== 'c');
 
   type Ctm = { a: number; b: number; c: number; d: number; e: number; f: number };
   let ctm: Ctm = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
@@ -881,17 +895,10 @@ export function locateImageXObjectPlacements(
         if (!isImageXObject(name)) break;
         const xs = [ctm.e, ctm.a + ctm.e, ctm.c + ctm.e, ctm.a + ctm.c + ctm.e];
         const ys = [ctm.f, ctm.b + ctm.f, ctm.d + ctm.f, ctm.b + ctm.d + ctm.f];
-        placements.push({ name, minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) });
+        placements.push({ name, nameStart: nameTok.start, minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) });
         break;
       }
-      case 'BI': {
-        const idm = /\bID\b/.exec(content.slice(tk.end));
-        const from = idm ? tk.end + idm.index + 2 : tk.end;
-        const eim = /\sEI\b/.exec(content.slice(from));
-        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
-        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
-        break;
-      }
+      // An inline image's data is blanked before tokenizing (blankInlineImageData).
       default: break;
     }
     operands.length = 0;
@@ -919,10 +926,18 @@ export interface TaggedPlacement extends DeviceBoundingBox {
 export function locateTaggedPlacements(
   content: string,
   isImageXObject: (name: string) => boolean,
-  options?: { tokens?: ContentTokens },
+  options?: {
+    tokens?: ContentTokens;
+    /**
+     * For a Form XObject that draws a raster, its /BBox and /Matrix: the
+     * Form is placed as an image (a photo placed through a Form). Null for
+     * any other name.
+     */
+    formImage?: (name: string) => FormXObjectInfo | null;
+  },
 ): TaggedPlacement[] {
   const out: TaggedPlacement[] = [];
-  const tokens = options?.tokens ?? tokenize(content);
+  const tokens = (options?.tokens ?? tokenizeSkippingInlineImageData(content)).filter((tk) => tk.t !== 'c');
 
   type M = { a: number; b: number; c: number; d: number; e: number; f: number };
   const identity = (): M => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
@@ -949,6 +964,18 @@ export function locateTaggedPlacements(
   };
   const nextLine = (tx: number, ty: number): void => {
     tlm = { ...tlm, e: tx * tlm.a + ty * tlm.c + tlm.e, f: tx * tlm.b + ty * tlm.d + tlm.f };
+  };
+  /** An image's corners, through `inner` (a Form's /Matrix) and then the CTM. */
+  const placeImage = (corners: Array<[number, number]>, inner: M): void => {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const [u, v] of corners) {
+      const x = inner.a * u + inner.c * v + inner.e;
+      const y = inner.b * u + inner.d * v + inner.f;
+      xs.push(ctm.a * x + ctm.c * y + ctm.e);
+      ys.push(ctm.b * x + ctm.d * y + ctm.f);
+    }
+    out.push({ kind: 'image', ...context(), minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) });
   };
   const recordText = (): void => {
     const x = ctm.a * tlm.e + ctm.c * tlm.f + ctm.e;
@@ -1035,20 +1062,17 @@ export function locateTaggedPlacements(
       case 'Do': {
         const nameTok = operands[operands.length - 1];
         if (!nameTok || nameTok.t !== 'name') break;
-        if (!isImageXObject(nameTok.v.replace(/^\//, ''))) break;
-        const xs = [ctm.e, ctm.a + ctm.e, ctm.c + ctm.e, ctm.a + ctm.c + ctm.e];
-        const ys = [ctm.f, ctm.b + ctm.f, ctm.d + ctm.f, ctm.b + ctm.d + ctm.f];
-        out.push({ kind: 'image', ...context(), minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) });
+        const name = nameTok.v.replace(/^\//, '');
+        if (isImageXObject(name)) { placeImage([[0, 0], [1, 0], [0, 1], [1, 1]], identity()); break; }
+        const form = options?.formImage?.(name);
+        if (!form) break;
+        const [x0, y0, x1, y1] = form.bbox;
+        const [a, b, c, d, e, f] = form.matrix;
+        placeImage([[x0, y0], [x1, y0], [x0, y1], [x1, y1]], { a, b, c, d, e, f });
         break;
       }
-      case 'BI': {
-        const idm = /\bID\b/.exec(content.slice(tk.end));
-        const from = idm ? tk.end + idm.index + 2 : tk.end;
-        const eim = /\sEI\b/.exec(content.slice(from));
-        const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
-        while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
-        break;
-      }
+      // An inline image (its data was blanked before tokenizing): the unit square, as an Image XObject.
+      case 'BI': placeImage([[0, 0], [1, 0], [0, 1], [1, 1]], identity()); break;
       default: break;
     }
     operands.length = 0;

@@ -15,6 +15,7 @@ import {
   imbalanceOf,
   recordImbalanceRefusal,
   MarkedContentImbalanceError,
+  blankInlineImageData,
   type MarkedContentBalance,
 } from './marked-content-balance';
 
@@ -956,14 +957,23 @@ export type ShownStringDecoder = (raw: string, kind: 's' | 'h') => string;
 export function joinShownText(
   source: string,
   decode: ShownStringDecoder,
-  options?: { range?: { start: number; end: number }; tokens?: ReadonlyArray<{ t: string; v: string; start: number; end: number }> },
+  options?: {
+    range?: { start: number; end: number };
+    tokens?: ReadonlyArray<{ t: string; v: string; start: number; end: number }>;
+    /** The font size in force where `source` (or `range`) starts, when set before it. */
+    fontSize?: number;
+  },
 ): string {
-  const tokens = options?.tokens ?? tokenize(source);
+  // An inline image's binary data is blanked first, so it can't swallow the
+  // text after it into a string; `options.tokens` must be tokenized the same
+  // way. Comments are not operands.
+  const tokens = (options?.tokens ?? tokenize(blankInlineImageData(source))).filter((tk) => tk.t !== 'c');
   const range = options?.range;
   let out = '';
   let breakPending = false;
   let runChars = 0;
-  let fontSize = 1;
+  // The font set before the range (a Tf ahead of the MCID's BDC) still sizes its text.
+  let fontSize = options?.fontSize ?? (range ? fontSizeBefore(tokens, range.start) : null) ?? 1;
   const operands: Array<{ t: string; v: string }> = [];
   // The array being read, and the last one closed (a TJ's operand).
   let array: Array<{ t: string; v: string }> | null = null;
@@ -1041,16 +1051,34 @@ export function joinShownText(
 }
 
 /**
+ * The size of the last font set (Tf) before `offset`, or null when none is.
+ * Comments must already be left out of `tokens`.
+ */
+export function fontSizeBefore(tokens: ReadonlyArray<{ t: string; v: string; start: number }>, offset: number): number | null {
+  let size: number | null = null;
+  for (let k = 1; k < tokens.length && tokens[k].start < offset; k++) {
+    const tk = tokens[k];
+    if (tk.t !== 'op' || tk.v !== 'Tf' || tokens[k - 1].t !== 'n') continue;
+    const s = Math.abs(parseFloat(tokens[k - 1].v));
+    if (s > 0) size = s;
+  }
+  return size;
+}
+
+/**
  * The text an MCID's own content shows (nested Artifacts and child MCIDs
  * left out, as extractMcidText does), joined the way it reads
- * (joinShownText). For alt text grounded in a Figure's own text;
- * extractMcidText stays the raw concatenation its other callers compare.
+ * (joinShownText), sized by the font set before its BDC when it sets none
+ * itself. For alt text grounded in a Figure's own text; extractMcidText
+ * stays the raw concatenation its other callers compare.
  */
 export function extractMcidReadableText(content: string, mcid: number, decodeLiteral: (s: string) => string = collapseEscapes): string {
   const span = findMcidContentSpan(content, mcid);
   if (!span) return '';
   const body = stripNestedMarkedContent(content.slice(span.start, span.end));
-  return joinShownText(body, (raw, kind) => (kind === 's' ? decodeLiteral(raw.slice(1, -1)) : decodeHexString(raw.slice(1, -1))));
+  const before = tokenize(blankInlineImageData(content.slice(0, span.start))).filter((tk) => tk.t !== 'c');
+  const fontSize = fontSizeBefore(before, span.start) ?? undefined;
+  return joinShownText(body, (raw, kind) => (kind === 's' ? decodeLiteral(raw.slice(1, -1)) : decodeHexString(raw.slice(1, -1))), { fontSize });
 }
 
 /**

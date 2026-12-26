@@ -390,6 +390,12 @@ interface ImagePlacement {
   y: number;
   width: number;
   height: number;
+  /**
+   * Its ordinal among `/{xObjectName} Do` matches as mcidForXObject counts
+   * them (in the raw text, strings included), so its image id resolves to
+   * its own Figure. Absent: its index among this name's placements.
+   */
+  occurrence?: number;
 }
 
 interface FigureAltInfo {
@@ -781,8 +787,10 @@ class ImageExtractorService {
                     ? matchingPlacements
                     : [{ xObjectName, x: 0, y: 0, width: 100, height: 100 }];
 
-                  for (let occurrence = 0; occurrence < placementsForThisResource.length; occurrence++) {
-                    const placement = placementsForThisResource[occurrence];
+                  for (let index = 0; index < placementsForThisResource.length; index++) {
+                    const placement: ImagePlacement = placementsForThisResource[index];
+                    // mcidForXObject's ordinal for this placement (see extractImagePlacementsFromContent).
+                    const occurrence = placement.occurrence ?? index;
 
                     // Resolve the SAME Figure setAltText itself would resolve for this
                     // exact image id (MCID-exact match, page-scoped positional fallback)
@@ -942,22 +950,39 @@ class ImageExtractorService {
    * translation as its lower-left corner put a mirrored photo's crop one
    * image-width to its right, over the text beside it.
    *
-   * Occurrence numbering still matches mcidForXObject and
-   * locateXObjectInvocation, which count `/name Do` in the raw text,
-   * except where a string literally contains "/name Do" for an image name
-   * on the page (those walkers count it, this one does not).
+   * Occurrence numbering is mcidForXObject's (pdf-modifier.service.ts),
+   * which counts `/name Do` in the raw text, strings included: each
+   * placement carries the ordinal of the match at its own name, so a
+   * string holding "/Im0 Do" ahead of the real placement can't shift the
+   * image id onto another Figure. When a placement's name isn't such a
+   * match, the name's placements keep their index order instead.
    */
   private extractImagePlacementsFromContent(
     content: string,
     viewportHeight: number,
     imageXObjectNames: ReadonlySet<string>
   ): ImagePlacement[] {
-    return locateImageXObjectPlacements(content, (name) => imageXObjectNames.has(name)).map((p) => ({
+    // Same alternation as mcidForXObject, so a match is found exactly where it finds one.
+    const re = /<<((?:(?!>>).)*)>>\s*BDC|\/[\w.#+-]+\s+BMC|\bEMC\b|\/([\w.#+-]+)\s+Do\b/g;
+    const ordinalAt = new Map<number, number>();
+    const counts = new Map<string, number>();
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) {
+      const name = m[2];
+      if (name === undefined || !imageXObjectNames.has(name)) continue;
+      const n = counts.get(name) ?? 0;
+      ordinalAt.set(m.index, n);
+      counts.set(name, n + 1);
+    }
+    const placements = locateImageXObjectPlacements(content, (name) => imageXObjectNames.has(name));
+    const unmatched = new Set(placements.filter((p) => !ordinalAt.has(p.nameStart)).map((p) => p.name));
+    return placements.map((p) => ({
       xObjectName: p.name,
       x: p.minX,
       y: viewportHeight - p.maxY,
       width: p.maxX - p.minX,
       height: p.maxY - p.minY,
+      ...(unmatched.has(p.name) ? {} : { occurrence: ordinalAt.get(p.nameStart) }),
     }));
   }
 

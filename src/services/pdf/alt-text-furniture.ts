@@ -104,11 +104,14 @@ const AGENCY_CREDIT = new RegExp(
  * is broken at random inside its words ("i St oc kphot o/Get t y Images",
  * as text pieces split for kerning come back): undoing letter spacing can't
  * mend it, because most of its pieces are longer than one letter. The
- * agency must still be set off by a separator or start the text, and be
- * followed by a separator or the end.
+ * agency must still be set off as a credit sets it: a separator before it
+ * and a separator or the end after it, or, at the start of the text, a
+ * separator after it. Alone, a squeezed agency name may be an ordinary
+ * label ("Master file" squeezes to an agency's name).
  */
+const SQUEEZED_AGENCY = PICTURE_AGENCY_NAMES.replace(/\\s\*/g, '');
 const SQUEEZED_AGENCY_CREDIT = new RegExp(
-  `(?:^|[/|,:\u00a9\u2013\u2014-])${PICTURE_AGENCY_NAMES.replace(/\\s\*/g, '')}(?:\\.com)?(?:[/|,;.)]|$)`,
+  `(?:[/|,:\u00a9\u2013\u2014-]${SQUEEZED_AGENCY}(?:\\.com)?(?:[/|,;.)]|$)|^${SQUEEZED_AGENCY}(?:\\.com)?[/|,;])`,
   'i'
 );
 
