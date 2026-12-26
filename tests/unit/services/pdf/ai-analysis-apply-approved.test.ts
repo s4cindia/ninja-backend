@@ -2378,7 +2378,7 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
   // document-wide computation every time. Fixed the same way as
   // drop-empty-figure-fix/table-artifact-fix above: batch once upfront.
   describe('path-only-figure-artifact-fix', () => {
-    it('runs the sweep once, matches its result to the suggestion by elementId, and logs counts by kind', async () => {
+    it('runs the sweep once, matches its result to the suggestion by elementId, and records counts by kind', async () => {
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
         { issueId: 'figure_p3_mc4', suggestionType: 'path-only-figure-artifact-fix', value: null },
       ] as any);
