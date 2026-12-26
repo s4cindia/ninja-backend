@@ -537,4 +537,19 @@ describe('retagPlacedPdfAsFigure', () => {
     expect(fixed).not.toContain('/PlacedPDF');
     expect(fixed).not.toContain('/Figure');
   });
+  it('marks a placed block whose only art is a nested /Artifact icon as /Artifact, not a Figure', async () => {
+    const body = [0, 1, 2, 3].map((k) => `BT /F1 10 Tf 50 ${400 - k * 14} Td (${'a'.repeat(40)}) Tj ET`).join('\n');
+    const content =
+      '/H1 <</MCID 0 >>BDC\nBT /F1 16 Tf 80 704 Td (Heading) Tj ET\nEMC\n' +
+      '/PlacedPDF BMC\n/Artifact BMC\n50 700 20 20 re\nf\nEMC\n0 0 m\nn\nEMC\n' +
+      `/P <</MCID 1 >>BDC\n${body}\nEMC\n`;
+    const { doc, flowParentRef } = await buildDocWithOwners(content, 2);
+
+    const result = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, issueForPage(1));
+
+    expect(result.success).toBe(true);
+    expect(result.pathOnlyArtifacts).toEqual({ icon: 1 });
+    expect(kidsOf(doc, flowParentRef)).toHaveLength(2);
+    expect(decodePageContent(doc, 1)!).not.toContain('/Figure');
+  });
 });

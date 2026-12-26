@@ -105,6 +105,41 @@ describe('classifyPathOnlyFigure', () => {
   });
 });
 
+describe('a Figure or block whose only art is nested /Artifact', () => {
+  // Its own painted content is inside an /Artifact sequence, plus a path that paints no box (a clip).
+  const nested = (art: string) => `/Artifact BMC ${art} EMC 0 0 m n`;
+
+  it('an icon beside a heading is decorative', async () => {
+    const content = ICON_PAGE.replace('50 700 20 20 re f', nested('50 700 20 20 re f'));
+    const { doc, refs } = await buildDoc(content, ICON_ELS);
+    expect(classifyPathOnlyFigure(doc, refs[1])).toMatchObject({ decorative: true, kind: 'icon' });
+    const results = pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc);
+    expect(results.map((r) => [r.success, r.pathOnlyArtifacts])).toEqual([[true, { icon: 1 }]]);
+    expect(inKids(doc, refs[1])).toBe(false);
+  });
+
+  it('a frame around an image Figure, in an untagged block, is decorative (frame-image)', async () => {
+    const content = [
+      '/Figure <</MCID 0>> BDC q 200 0 0 200 100 300 cm /Im0 Do Q EMC',
+      `/PlacedPDF BMC ${nested('90 290 220 220 re S')} EMC`,
+      `/P <</MCID 2>> BDC\n${BODY_LINES}\nEMC`,
+    ].join('\n');
+    const { doc } = await buildDoc(content, [{ role: 'Figure', mcid: 0 }, { role: 'P', mcid: 2 }]);
+    const start = content.indexOf('/PlacedPDF BMC') + '/PlacedPDF BMC'.length;
+    const end = content.lastIndexOf('EMC', content.indexOf('/P <</MCID 2>>'));
+    expect(classifyPathOnlyContentRange(doc, 1, { start, end }, { skipArtifacts: true })).toMatchObject({ decorative: true, kind: 'frame-image' });
+  });
+
+  it('a labelled drawing is kept', async () => {
+    const content = DIAGRAM_PAGE.replace('100 500 200 150 re S 120 520 m 280 630 l S', nested('100 500 200 150 re S 120 520 m 280 630 l S'));
+    const { doc, refs } = await buildDoc(content, DIAGRAM_ELS);
+    const v = classifyPathOnlyFigure(doc, refs[1]);
+    expect(v?.decorative).toBe(false);
+    expect(v?.clusters[0].signals).toContain('labels');
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
+  });
+});
+
 describe('artifactDecorativePathOnlyFigures', () => {
   it('retags a decorative path-only Figure to /Artifact, removes it from the tree and clears its ParentTree slot', async () => {
     const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);

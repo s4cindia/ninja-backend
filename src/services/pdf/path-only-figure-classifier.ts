@@ -125,6 +125,16 @@ function otherFigureImages(page: PathOnlyPage, own: (it: PathOnlyPageItem) => bo
     .map((it) => it.box as Box);
 }
 
+/**
+ * The items to judge: `own` (nested /Artifact content left out), unless they paint nothing at all (no path, form,
+ * text or image), in which case everything inside, nested /Artifact content included. A block or Figure whose only
+ * art sits in a nested /Artifact shows that art; judged on nothing, it would stay a Figure around what it shows.
+ */
+function ownOrNestedArtifacts(own: PathOnlyPageItem[], inside: PathOnlyPageItem[]): PathOnlyPageItem[] {
+  const paints = own.some((it) => it.kind !== 'path' || it.box);
+  return paints ? own : inside;
+}
+
 /** The rule applied to a set of own items, or null when they aren't paths only. */
 function classifyOwn(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean, ownItems: PathOnlyPageItem[]): PathOnlyFigureVerdict | null {
   if (ownItems.some((it) => it.kind === 'text' || it.kind === 'image' || (it.kind === 'form' && !it.pathsOnly))) return null;
@@ -183,8 +193,9 @@ export function classifyPathOnlyFigure(doc: PDFDocument, figure: PDFDict | PDFRe
     const role = page.roleOf(leaves.mcids[0]);
     if (role && role !== 'Figure') return null;
     const set = new Set(leaves.mcids);
-    const own = (it: PathOnlyPageItem): boolean => it.mcid !== null && set.has(it.mcid) && !it.artifact;
-    return classifyOwn(page, own, page.items.filter(own));
+    const inside = (it: PathOnlyPageItem): boolean => it.mcid !== null && set.has(it.mcid);
+    const own = (it: PathOnlyPageItem): boolean => inside(it) && !it.artifact;
+    return classifyOwn(page, inside, ownOrNestedArtifacts(page.items.filter(own), page.items.filter(inside)));
   } catch {
     return null;
   }
@@ -193,7 +204,8 @@ export function classifyPathOnlyFigure(doc: PDFDocument, figure: PDFDict | PDFRe
 /**
  * Classify the content between two offsets of a page's content stream (a /PlacedPDF block's or an Artifact span's
  * own content). `skipArtifacts`: leave out what is under an /Artifact (a /PlacedPDF block's nested artifacts are
- * artifacts either way); false for a span that is itself an Artifact. Null when the range isn't paths only.
+ * artifacts either way), unless that leaves nothing painted (ownOrNestedArtifacts); false for a span that is itself
+ * an Artifact. Null when the range isn't paths only.
  */
 export function classifyPathOnlyContentRange(
   doc: PDFDocument,
@@ -207,7 +219,7 @@ export function classifyPathOnlyContentRange(
     const skip = options?.skipArtifacts ?? true;
     const inRange = (it: PathOnlyPageItem): boolean => it.at >= range.start && it.at < range.end;
     const own = (it: PathOnlyPageItem): boolean => inRange(it) && !(skip && it.artifact);
-    return classifyOwn(page, inRange, page.items.filter(own));
+    return classifyOwn(page, inRange, ownOrNestedArtifacts(page.items.filter(own), page.items.filter(inRange)));
   } catch {
     return null;
   }
