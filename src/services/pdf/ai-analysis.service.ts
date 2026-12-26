@@ -2906,12 +2906,43 @@ export function pathOnlyFigureArtifactFix(kind: PathOnlyFigureKind): AiSuggestio
   };
 }
 
-/** Whether the path-only classifier calls the Figure an element id names a drawing (path-only, not decorative). */
-function classifiedPathOnlyDrawing(doc: PDFDocument, elementId: string): boolean {
-  const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
-  if (!figure || figure.get(PDFName.of('ActualText'))) return false;
-  const verdict = classifyPathOnlyFigure(doc, figure);
-  return verdict !== null && !verdict.decorative && verdict.kind === 'drawing';
+/**
+ * Whether the path-only classifier calls the Figure an element id names a
+ * drawing (path-only, not decorative). False for no verdict, a Figure with
+ * /ActualText, or anything that can't be read.
+ */
+function classifiedPathOnlyDrawing(doc: PDFDocument | undefined, elementId: string | undefined): boolean {
+  if (!doc || !elementId || !/^figure_p\d+_/.test(elementId)) return false;
+  try {
+    const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figure || figure.get(PDFName.of('ActualText'))) return false;
+    const verdict = classifyPathOnlyFigure(doc, figure);
+    return verdict !== null && !verdict.decorative && verdict.kind === 'drawing';
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: path-only classification failed, handled as before: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+/**
+ * For a Figure whose only art is marked as an Artifact inside it, which the
+ * path-only classifier still reads as a drawing: not dropped as empty (that
+ * would hide the drawing), and no alt drafted (its own content shows nothing).
+ */
+export const NESTED_ARTIFACT_DRAWING_GUIDANCE =
+  'This Figure has no content of its own: its only drawing is marked as decoration (an Artifact) inside it, but it reads as a real drawing, so the Figure was not removed and no alt text was drafted. ' +
+  'If the drawing carries meaning, write alt text for the Figure and remove the Artifact marking from its drawing; if it is decoration, mark the Figure decorative.';
+
+export function nestedArtifactDrawingReview(): AiSuggestionResult {
+  return {
+    suggestionType: 'alt-text',
+    guidance: NESTED_ARTIFACT_DRAWING_GUIDANCE,
+    confidence: 0,
+    rationale: "The Figure's own content paints nothing; the path-only classifier reads the art in its nested Artifact as a drawing, so dropping the Figure as empty could hide meaningful content",
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+  };
 }
 
 function isStructTreeFigurePathOnly(doc: PDFDocument | undefined, elementId: string | undefined): boolean {
@@ -4953,6 +4984,13 @@ class AiAnalysisService {
           // here (heading-fix, list-fix, etc.), never gated by altTextMode
           // since this isn't an alt-text decision at all.
           if (groundingText.length === 0) {
+            // Its only art inside a nested Artifact can still be a real
+            // drawing (the path-only classifier judges that art when the
+            // Figure paints nothing else): dropping the Figure would hide it.
+            // It goes to a person. Decorative, or no verdict: dropped as before.
+            if (classifiedPathOnlyDrawing(parsed.parsedPdf.pdfLibDoc, issue.element)) {
+              return nestedArtifactDrawingReview();
+            }
             return {
               suggestionType: 'drop-empty-figure-fix',
               guidance: 'This Figure has no image, vector drawing, or text under it -- nothing to describe. Retags it as /Artifact and removes it from the structure tree.',
