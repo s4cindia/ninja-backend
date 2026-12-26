@@ -7,6 +7,7 @@ import { s3Client } from '../s3.service';
 import type { CanonicalZoneType, BBox } from './types';
 import { logger } from '../../lib/logger';
 import { stripPgUnsafeChars } from '../../utils/pg-text';
+import { unitSquareDeviceBox } from '../pdf/mcid-bounding-box';
 import type { Readable } from 'stream';
 
 // Ensure pdfjs worker is configured (same pattern as pdf-parser.service.ts)
@@ -647,12 +648,13 @@ async function augmentContentIdMapFromOperatorList(
     else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject) {
       const activeMcid = mcidStack.length > 0 ? mcidStack[mcidStack.length - 1] : -1;
       const active = getNewActiveMcid();
+      // The unit square's four transformed corners: a mirrored (negative a or d) or rotated image lands on the
+      // other side of its origin, which the origin plus the axis lengths misses. Dormant for now: pdfjs passes a
+      // BDC's MCID as a bare number, but beginMarkedContentProps above reads props.mcid, so every MCID here is -1
+      // and this branch never maps a box. Fixing that read is a separate follow-up change.
       const [a, b, c, d, e, f] = currentTransform;
-      const width = Math.sqrt(a * a + b * b);
-      const height = Math.sqrt(c * c + d * d);
-      const x = e;
-      const y = viewport.height - f - height;
-      const imgBbox = { x, y, w: width, h: height };
+      const box = unitSquareDeviceBox({ a, b, c, d, e, f });
+      const imgBbox = { x: box.minX, y: viewport.height - box.maxY, w: box.maxX - box.minX, h: box.maxY - box.minY };
 
       if (active) {
         const isNew = !map.has(active.contentId);

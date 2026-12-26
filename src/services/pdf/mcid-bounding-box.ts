@@ -690,6 +690,19 @@ export function locateByteRangeBoundingBox(
 }
 
 /**
+ * The device-space box the unit square covers under a CTM: all four corners
+ * transformed, so a mirrored (negative a or d), rotated or skewed placement
+ * gets its real box. An image is drawn into the unit square, so this is
+ * where it lands. Shared by locateMcidRasterPlacements,
+ * locateImageXObjectPlacements and the tagged extractor's image boxes.
+ */
+export function unitSquareDeviceBox(ctm: { a: number; b: number; c: number; d: number; e: number; f: number }): { minX: number; minY: number; maxX: number; maxY: number } {
+  const xs = [ctm.e, ctm.a + ctm.e, ctm.c + ctm.e, ctm.a + ctm.c + ctm.e];
+  const ys = [ctm.f, ctm.b + ctm.f, ctm.d + ctm.f, ctm.b + ctm.d + ctm.f];
+  return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
+}
+
+/**
  * The device-space size of each raster image placed directly in a target
  * MCID's own span: an XObject `Do` that `isImageXObject` names as an Image,
  * or an inline image (`BI`), each measured as its own unit square through
@@ -726,9 +739,8 @@ export function locateMcidRasterPlacements(
 
   const placeUnitSquare = (): void => {
     if (activeMcid === null || mcDepth !== activeDepth) return;
-    const xs = [0, ctm.a, ctm.c, ctm.a + ctm.c];
-    const ys = [0, ctm.b, ctm.d, ctm.b + ctm.d];
-    const size = { width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+    const box = unitSquareDeviceBox(ctm);
+    const size = { width: box.maxX - box.minX, height: box.maxY - box.minY };
     const list = results.get(activeMcid) ?? [];
     list.push(size);
     results.set(activeMcid, list);
@@ -893,9 +905,7 @@ export function locateImageXObjectPlacements(
         if (!nameTok || nameTok.t !== 'name') break;
         const name = nameTok.v.replace(/^\//, '');
         if (!isImageXObject(name)) break;
-        const xs = [ctm.e, ctm.a + ctm.e, ctm.c + ctm.e, ctm.a + ctm.c + ctm.e];
-        const ys = [ctm.f, ctm.b + ctm.f, ctm.d + ctm.f, ctm.b + ctm.d + ctm.f];
-        placements.push({ name, nameStart: nameTok.start, minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) });
+        placements.push({ name, nameStart: nameTok.start, ...unitSquareDeviceBox(ctm) });
         break;
       }
       // An inline image's data is blanked before tokenizing (blankInlineImageData).
