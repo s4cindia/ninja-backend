@@ -390,6 +390,30 @@ describe('review follow-ups', () => {
     }
   });
 
+  it('declines when an ancestor of a label carries replacement text', async () => {
+    const { doc, docRef } = await buildDoc(LABELLED, LABELLED_ELS);
+    (doc.context.lookup(docRef) as PDFDict).set(PDFName.of('ActualText'), PDFString.of('x'));
+    const issue = { id: 'x', code: HIDDEN_DRAWING_CODE, pageNumber: 1, element: JSON.stringify(findHiddenDrawings(doc, 1).map(hiddenDrawingKey)) } as AuditIssue;
+    const before = decodePageContent(doc, 1);
+    expect(pdfStructureWriterService.fixHiddenDrawingAsFigure(doc, issue, issue.element ?? null).success).toBe(false);
+    expect(decodePageContent(doc, 1)).toBe(before);
+  });
+
+  it('declines a page whose content is only partly decodable (the rewrite would drop the rest)', async () => {
+    const { doc } = await buildDoc(LABELLED, LABELLED_ELS);
+    const issue = { id: 'x', code: HIDDEN_DRAWING_CODE, pageNumber: 1, element: JSON.stringify(findHiddenDrawings(doc, 1).map(hiddenDrawingKey)) } as AuditIssue;
+    const node = doc.getPage(0).node;
+    node.set(PDFName.of('Contents'), doc.context.obj([node.get(PDFName.of('Contents')) as PDFRef, PDFRef.of(99999, 0)]));
+    const r = pdfStructureWriterService.fixHiddenDrawingAsFigure(doc, issue, issue.element ?? null);
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('partly decodable');
+  });
+
+  it('sees a nested Artifact after a comment', () => {
+    const c = `/Artifact BMC % note\n/Artifact BMC 0 0 m 1 1 l S EMC EMC`;
+    expect(nestedSpanContent(c, findOversizedArtifactSpans(c, -1)[0]).artifact).toBe(true);
+  });
+
   it('keys the same drawing geometry on two pages apart', () => {
     const a = { id: 'a', code: HIDDEN_DRAWING_CODE, element: '[{"box":[1,2,3,4],"paints":25}]', pageNumber: 3 } as AuditIssue;
     const b = { ...a, id: 'b', pageNumber: 4 };

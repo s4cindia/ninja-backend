@@ -9724,6 +9724,10 @@ export class PdfStructureWriterService {
     if (!originalContent) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Page ${pageNumber} has no content stream` };
     }
+    // Writing the page back replaces all of /Contents: a segment that couldn't be decoded would be lost.
+    if (pageContentDecodeIncomplete(doc, pageNumber)) {
+      return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Page ${pageNumber}'s content stream is only partly decodable -- declining rather than dropping the undecoded part` };
+    }
 
     // Page numbers and running heads are never freed (artifact-pagination.ts); a span holding only them is
     // page furniture, dropped here exactly as the analysis dropped it, so the span counts still match.
@@ -9954,6 +9958,10 @@ export class PdfStructureWriterService {
     if (!originalContent) {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Page ${pageNumber} has no content stream` };
     }
+    // Writing the page back replaces all of /Contents: a segment that couldn't be decoded would be lost.
+    if (pageContentDecodeIncomplete(doc, pageNumber)) {
+      return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: `Page ${pageNumber}'s content stream is only partly decodable -- declining rather than dropping the undecoded part` };
+    }
 
     const spans = findOversizedArtifactSpans(originalContent, undefined, pageFormPaints(doc, pageNumber), pagePropertyMcids(doc, pageNumber)).filter((s) => s.hasPathOps);
     if (spans.length === 0) {
@@ -10154,6 +10162,7 @@ export class PdfStructureWriterService {
       return fail(`Could not decode page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (!originalContent) return fail(`Page ${pageNumber} has no content stream`);
+    if (pageContentDecodeIncomplete(doc, pageNumber)) return fail(`Page ${pageNumber}'s content stream is only partly decodable -- declining rather than dropping the undecoded part`);
 
     const signatureSet = new Set(confirmedSignatures);
     const targetSpans = findOversizedArtifactSpans(originalContent, undefined, pageFormPaints(doc, pageNumber), pagePropertyMcids(doc, pageNumber))
@@ -10321,6 +10330,7 @@ export class PdfStructureWriterService {
 
     const originalContent = decodePageContent(doc, pageNumber);
     if (!originalContent) return fail(`Page ${pageNumber} has no content stream`);
+    if (pageContentDecodeIncomplete(doc, pageNumber)) return fail(`Page ${pageNumber}'s content stream is only partly decodable -- declining rather than dropping the undecoded part`);
     const page = readPathOnlyPage(doc, pageNumber);
     if (!page) return fail(`Page ${pageNumber} could not be read`);
     const found = findHiddenDrawings(doc, pageNumber, page);
@@ -10377,9 +10387,15 @@ export class PdfStructureWriterService {
             return pg === undefined ? elOnPage : onPage(pg);
           });
           if (!onlyMcids || !(el.get(PDFName.of('P')) instanceof PDFRef)) return fail('A label element holds more than this page\'s marked content -- declining rather than guessing');
-          // The element is removed: its own replacement text would be lost, so decline it.
-          if (['ActualText', 'Alt', 'E'].some((key) => el.get(PDFName.of(key)) !== undefined)) {
-            return fail('A label element carries replacement text (/ActualText, /Alt or /E) -- declining rather than dropping it');
+          // The element is removed and its content moved under a new Figure: replacement text on it, or on any
+          // ancestor (which would then stand in for the Figure, or be left with nothing), declines it.
+          const replaces = (d: PDFDict): boolean => ['ActualText', 'Alt', 'E'].some((key) => d.get(PDFName.of(key)) !== undefined);
+          let anc: PDFDict | undefined = el;
+          for (let depth = 0; anc && depth < 64; depth++) {
+            if (replaces(anc)) return fail('A label element, or one of its ancestors, carries replacement text (/ActualText, /Alt or /E) -- declining rather than changing what it replaces');
+            const up = anc.get(PDFName.of('P'));
+            const next = up instanceof PDFRef ? doc.context.lookup(up) : undefined;
+            anc = next instanceof PDFDict && next.get(PDFName.of('Type'))?.toString() !== '/StructTreeRoot' ? next : undefined;
           }
           // Every MCID it owns must be one this fix moves; one with no geometry (an empty sequence, say) would be left
           // pointing at the removed element.

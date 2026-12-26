@@ -564,6 +564,7 @@ export function nestedSpanContent(content: string, span: Pick<OversizedArtifactS
   let first: Token | undefined;
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
+    if (tk.t === 'c') continue; // a comment isn't an operand
     if (tk.t !== 'op') { first ??= tk; continue; }
     if (tk.v === 'BI') { k = skipInlineImage(body, tokens, k); first = undefined; continue; }
     if (tk.v === 'BDC' || tk.v === 'BMC') { if (first?.v === '/Artifact') out.artifact = true; depth++; }
