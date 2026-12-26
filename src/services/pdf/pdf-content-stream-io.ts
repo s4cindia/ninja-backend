@@ -9,11 +9,13 @@
 
 import { PDFDocument, PDFName, PDFArray, PDFRef, PDFRawStream, decodePDFRawStream, type PDFDict } from 'pdf-lib';
 import { logger } from '../../lib/logger';
+import { tokenize } from '../zone-extractor/seam-c/content-stream';
 import {
   markedContentBalance,
   imbalanceOf,
   recordImbalanceRefusal,
   MarkedContentImbalanceError,
+  blankInlineImageData,
   type MarkedContentBalance,
 } from './marked-content-balance';
 
@@ -922,6 +924,161 @@ export function extractMcidText(content: string, mcid: number, decodeLiteral: (s
     else out += decodeTJArrayBody(m[3] ?? '', decodeLiteral);
   }
   return out;
+}
+
+/** A kern of at least this much (thousandths of an em, as a negative TJ number) reads as a word gap. */
+export const TJ_WORD_GAP_THOUSANDTHS = 250;
+// A glyph's advance is guessed at half an em; a forward Td past the previous
+// run's guessed width by more than a quarter em reads as a word gap.
+const GUESSED_GLYPH_ADVANCE_EM = 0.5;
+const FORWARD_GAP_EM = 0.25;
+// A rise or drop of at most this much (with no jump past the previous run)
+// is a sub- or superscript ("H2O"), not a new line.
+const SCRIPT_SHIFT_EM = 0.6;
+
+/**
+ * Decodes one string operand as the tokenizer gives it: `raw` keeps its
+ * delimiters, `(...)` for a literal (kind 's') and `<...>` for hex (kind 'h').
+ */
+export type ShownStringDecoder = (raw: string, kind: 's' | 'h') => string;
+
+/**
+ * The text shown in `source` (or in `range` of it), joined the way it reads:
+ * a space where the text moves to a new line or block (BT, Tm, T*, ' and ",
+ * Td/TD back, or down or up by more than a script's shift), where a Td
+ * jumps forward further than the previous run's guessed width, and where a TJ kern opens a gap of
+ * TJ_WORD_GAP_THOUSANDTHS or more. Pieces of one word split for kerning
+ * stay together. extractMcidText concatenates every piece with nothing
+ * between, so labels set on separate lines ran together as one word, and a
+ * reader that spaced every TJ piece split kerned words apart; alt text
+ * grounded in a Figure's own text needs neither. No font metrics are read,
+ * so a forward jump is judged against a guessed advance.
+ */
+export function joinShownText(
+  source: string,
+  decode: ShownStringDecoder,
+  options?: {
+    range?: { start: number; end: number };
+    tokens?: ReadonlyArray<{ t: string; v: string; start: number; end: number }>;
+    /** The font size in force where `source` (or `range`) starts, when set before it. */
+    fontSize?: number;
+  },
+): string {
+  // An inline image's binary data is blanked first, so it can't swallow the
+  // text after it into a string; `options.tokens` must be tokenized the same
+  // way. Comments are not operands.
+  const tokens = (options?.tokens ?? tokenize(blankInlineImageData(source))).filter((tk) => tk.t !== 'c');
+  const range = options?.range;
+  let out = '';
+  let breakPending = false;
+  let runChars = 0;
+  // The font set before the range (a Tf ahead of the MCID's BDC) still sizes its text.
+  let fontSize = options?.fontSize ?? (range ? fontSizeBefore(tokens, range.start) : null) ?? 1;
+  const operands: Array<{ t: string; v: string }> = [];
+  // The array being read, and the last one closed (a TJ's operand).
+  let array: Array<{ t: string; v: string }> | null = null;
+  let closedArray: Array<{ t: string; v: string }> | null = null;
+
+  const append = (text: string): void => {
+    if (text.length === 0) return;
+    if (breakPending && out.length > 0 && !/\s$/.test(out) && !/^\s/.test(text)) out += ' ';
+    breakPending = false;
+    out += text;
+    runChars += text.length;
+  };
+  const gap = (): void => {
+    if (out.length > 0 && !/\s$/.test(out)) breakPending = true;
+  };
+  const decodeOperand = (tk: { t: string; v: string }): string => (tk.t === 's' || tk.t === 'h' ? decode(tk.v, tk.t) : '');
+  const numberAt = (fromEnd: number): number => {
+    const tk = operands[operands.length - fromEnd];
+    return tk && tk.t === 'n' ? parseFloat(tk.v) : NaN;
+  };
+
+  for (const tk of tokens) {
+    if (range && (tk.start < range.start || tk.start >= range.end)) continue;
+    if (array) {
+      if (tk.t === ']') { closedArray = array; array = null; operands.push({ t: 'array', v: '' }); continue; }
+      array.push(tk);
+      continue;
+    }
+    if (tk.t === '[') { array = []; continue; }
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    switch (tk.v) {
+      case 'Tf': {
+        const size = Math.abs(numberAt(1));
+        if (size > 0) fontSize = size;
+        break;
+      }
+      case 'BT': case 'ET': case 'Tm': case 'T*':
+        gap(); runChars = 0;
+        break;
+      case 'Td': case 'TD': {
+        const tx = numberAt(2);
+        const ty = numberAt(1);
+        const guessedRun = (runChars * GUESSED_GLYPH_ADVANCE_EM + FORWARD_GAP_EM) * fontSize;
+        if (!Number.isFinite(tx) || !Number.isFinite(ty) || tx < 0 || tx > guessedRun || Math.abs(ty) > SCRIPT_SHIFT_EM * fontSize) gap();
+        runChars = 0;
+        break;
+      }
+      case 'Tj': {
+        const s = operands[operands.length - 1];
+        if (s) append(decodeOperand(s));
+        break;
+      }
+      case "'": case '"': {
+        gap(); runChars = 0;
+        const s = operands[operands.length - 1];
+        if (s) append(decodeOperand(s));
+        break;
+      }
+      case 'TJ': {
+        for (const item of closedArray ?? []) {
+          if (item.t === 'n') {
+            if (parseFloat(item.v) <= -TJ_WORD_GAP_THOUSANDTHS) gap();
+          } else {
+            append(decodeOperand(item));
+          }
+        }
+        break;
+      }
+      default: break;
+    }
+    operands.length = 0;
+    closedArray = null;
+  }
+  return out;
+}
+
+/**
+ * The size of the last font set (Tf) before `offset`, or null when none is.
+ * Comments must already be left out of `tokens`.
+ */
+export function fontSizeBefore(tokens: ReadonlyArray<{ t: string; v: string; start: number }>, offset: number): number | null {
+  let size: number | null = null;
+  for (let k = 1; k < tokens.length && tokens[k].start < offset; k++) {
+    const tk = tokens[k];
+    if (tk.t !== 'op' || tk.v !== 'Tf' || tokens[k - 1].t !== 'n') continue;
+    const s = Math.abs(parseFloat(tokens[k - 1].v));
+    if (s > 0) size = s;
+  }
+  return size;
+}
+
+/**
+ * The text an MCID's own content shows (nested Artifacts and child MCIDs
+ * left out, as extractMcidText does), joined the way it reads
+ * (joinShownText), sized by the font set before its BDC when it sets none
+ * itself. For alt text grounded in a Figure's own text; extractMcidText
+ * stays the raw concatenation its other callers compare.
+ */
+export function extractMcidReadableText(content: string, mcid: number, decodeLiteral: (s: string) => string = collapseEscapes): string {
+  const span = findMcidContentSpan(content, mcid);
+  if (!span) return '';
+  const body = stripNestedMarkedContent(content.slice(span.start, span.end));
+  const before = tokenize(blankInlineImageData(content.slice(0, span.start))).filter((tk) => tk.t !== 'c');
+  const fontSize = fontSizeBefore(before, span.start) ?? undefined;
+  return joinShownText(body, (raw, kind) => (kind === 's' ? decodeLiteral(raw.slice(1, -1)) : decodeHexString(raw.slice(1, -1))), { fontSize });
 }
 
 /**

@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { pdfParserService, ParsedPDF } from './pdf-parser.service';
 import { pdfModifierService } from './pdf-modifier.service';
 import { decodePageContent } from './pdf-content-stream-io';
+import { locateImageXObjectPlacements } from './mcid-bounding-box';
 import { findMultiPanelFigureClusters } from './multi-panel-figure-grouping';
 import { figureElementId, firstFigureMcid } from './figure-element-id';
 
@@ -389,6 +390,12 @@ interface ImagePlacement {
   y: number;
   width: number;
   height: number;
+  /**
+   * Its ordinal among `/{xObjectName} Do` matches as mcidForXObject counts
+   * them (in the raw text, strings included), so its image id resolves to
+   * its own Figure. Absent: its index among this name's placements.
+   */
+  occurrence?: number;
 }
 
 interface FigureAltInfo {
@@ -780,8 +787,10 @@ class ImageExtractorService {
                     ? matchingPlacements
                     : [{ xObjectName, x: 0, y: 0, width: 100, height: 100 }];
 
-                  for (let occurrence = 0; occurrence < placementsForThisResource.length; occurrence++) {
-                    const placement = placementsForThisResource[occurrence];
+                  for (let index = 0; index < placementsForThisResource.length; index++) {
+                    const placement: ImagePlacement = placementsForThisResource[index];
+                    // mcidForXObject's ordinal for this placement (see extractImagePlacementsFromContent).
+                    const occurrence = placement.occurrence ?? index;
 
                     // Resolve the SAME Figure setAltText itself would resolve for this
                     // exact image id (MCID-exact match, page-scoped positional fallback)
@@ -933,49 +942,48 @@ class ImageExtractorService {
    * invoked /Image resources; a Form's own nested images are out of scope
    * here exactly as they were before this change).
    *
-   * Deliberately a lightweight regex walk, not a full PDF content-stream
-   * tokenizer -- matches this codebase's own established convention for
-   * this exact class of task (mcidForXObject's identical BDC/EMC/Do walk).
+   * The walk is token-based (mcid-bounding-box.ts's
+   * locateImageXObjectPlacements), so a "Do" or "cm" inside a string is
+   * never read as an operator. The box comes from all four corners of the
+   * image's unit square through the CTM: an image drawn mirrored, flipped
+   * or rotated covers e+a..e (and so on), not e..e+|a|, and reading the
+   * translation as its lower-left corner put a mirrored photo's crop one
+   * image-width to its right, over the text beside it.
+   *
+   * Occurrence numbering is mcidForXObject's (pdf-modifier.service.ts),
+   * which counts `/name Do` in the raw text, strings included: each
+   * placement carries the ordinal of the match at its own name, so a
+   * string holding "/Im0 Do" ahead of the real placement can't shift the
+   * image id onto another Figure. When a placement's name isn't such a
+   * match, the name's placements keep their index order instead.
    */
   private extractImagePlacementsFromContent(
     content: string,
     viewportHeight: number,
     imageXObjectNames: ReadonlySet<string>
   ): ImagePlacement[] {
-    const placements: ImagePlacement[] = [];
-    const transformStack: number[][] = [];
-    let currentTransform = [1, 0, 0, 1, 0, 0];
-
-    const NUM = '([+-]?(?:\\d+\\.\\d*|\\.\\d+|\\d+))';
-    const re = new RegExp(
-      `\\bq\\b|\\bQ\\b|${NUM}\\s+${NUM}\\s+${NUM}\\s+${NUM}\\s+${NUM}\\s+${NUM}\\s+cm\\b|/([\\w.#+-]+)\\s+Do\\b`,
-      'g'
-    );
+    // Same alternation as mcidForXObject, so a match is found exactly where it finds one.
+    const re = /<<((?:(?!>>).)*)>>\s*BDC|\/[\w.#+-]+\s+BMC|\bEMC\b|\/([\w.#+-]+)\s+Do\b/g;
+    const ordinalAt = new Map<number, number>();
+    const counts = new Map<string, number>();
     let m: RegExpExecArray | null;
     while ((m = re.exec(content)) !== null) {
-      if (m[0] === 'q') {
-        transformStack.push([...currentTransform]);
-      } else if (m[0] === 'Q') {
-        if (transformStack.length > 0) currentTransform = transformStack.pop()!;
-      } else if (m[7] !== undefined) {                       // `/name Do`
-        const xObjectName = m[7];
-        if (!imageXObjectNames.has(xObjectName)) continue;    // Form XObject, or unknown -- not an image placement
-        const [a, b, c, d, e, f] = currentTransform;
-        const scaleX = Math.sqrt(a * a + b * b);
-        const scaleY = Math.sqrt(c * c + d * d);
-        const width = scaleX;
-        const height = scaleY;
-        const x = e;
-        const y = viewportHeight - f - height;
-        placements.push({ xObjectName, x, y, width, height });
-      } else if (m[1] !== undefined) {                        // `a b c d e f cm`
-        currentTransform = this.multiplyTransforms(currentTransform, [
-          Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]),
-        ]);
-      }
+      const name = m[2];
+      if (name === undefined || !imageXObjectNames.has(name)) continue;
+      const n = counts.get(name) ?? 0;
+      ordinalAt.set(m.index, n);
+      counts.set(name, n + 1);
     }
-
-    return placements;
+    const placements = locateImageXObjectPlacements(content, (name) => imageXObjectNames.has(name));
+    const unmatched = new Set(placements.filter((p) => !ordinalAt.has(p.nameStart)).map((p) => p.name));
+    return placements.map((p) => ({
+      xObjectName: p.name,
+      x: p.minX,
+      y: viewportHeight - p.maxY,
+      width: p.maxX - p.minX,
+      height: p.maxY - p.minY,
+      ...(unmatched.has(p.name) ? {} : { occurrence: ordinalAt.get(p.nameStart) }),
+    }));
   }
 
   /**
@@ -1125,17 +1133,6 @@ class ImageExtractorService {
       }
     }
     return false;
-  }
-
-  private multiplyTransforms(t1: number[], t2: number[]): number[] {
-    return [
-      t1[0] * t2[0] + t1[2] * t2[1],
-      t1[1] * t2[0] + t1[3] * t2[1],
-      t1[0] * t2[2] + t1[2] * t2[3],
-      t1[1] * t2[2] + t1[3] * t2[3],
-      t1[0] * t2[4] + t1[2] * t2[5] + t1[4],
-      t1[1] * t2[4] + t1[3] * t2[5] + t1[5],
-    ];
   }
 
   private async processImage(

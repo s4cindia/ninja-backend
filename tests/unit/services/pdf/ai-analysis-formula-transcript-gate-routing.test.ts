@@ -118,11 +118,12 @@ describe('dispatchIssue: formula-transcript size/shape gate (Theme B2)', () => {
     // Falls through from the formula-transcript path (confirmed below: its
     // own AI call never fires) to Rule 2's grounded-text-only gate --
     // INLINE_FORMULA_CONTENT has no image/vector content, just the short
-    // text "PXL", so it's grounded literally rather than falling all the
-    // way through to a vision guess.
+    // text "P" and "XL", so it's grounded literally rather than falling all
+    // the way through to a vision guess. "XL" is moved two text units up and
+    // forward past "P", which the grounding reads as a separate word.
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('alt-text-grounded-text-only-literal');
-    expect(res.value).toBe('PXL');
+    expect(res.value).toBe('P XL');
     expect(geminiService.generateWithSchema).not.toHaveBeenCalled();
   });
 
