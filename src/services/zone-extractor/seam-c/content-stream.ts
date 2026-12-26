@@ -239,6 +239,8 @@ interface WalkUnit {
   shading?: boolean;
   /** a painted path filled or stroked with a pattern (whose own content isn't walked). */
   pattern?: boolean;
+  /** a painted path built with a curve (c, v or y), or a paths-only form that draws one. */
+  curved?: boolean;
   /** a painted path's device-space box including what its stroke paints past its points (half the line width). */
   painted?: [number, number, number, number];
   /** an image's, a form's or a painted path's device-space box [x0, y0, x1, y1]. */
@@ -310,7 +312,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
   let splitAt: number | null = null;
   let pathStart: number | null = null;
   // The path under construction's device-space box (its points and control points), so a figure zone can take it.
-  const path: { box: [number, number, number, number] | null } = { box: null };
+  const path: { box: [number, number, number, number] | null; curved: boolean } = { box: null, curved: false };
   const units: WalkUnit[] = [];
   const operands: Token[] = [];
   const pathPoint = (x: number, y: number): void => {
@@ -322,6 +324,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
   };
   const pathPoints = (op: string): void => {
     const v = (back: number): number => num(operands[operands.length - back]);
+    if (op === 'c' || op === 'v' || op === 'y') path.curved = true;
     if (op === 'm' || op === 'l') pathPoint(v(2), v(1));
     else if (op === 'c') { pathPoint(v(6), v(5)); pathPoint(v(4), v(3)); pathPoint(v(2), v(1)); }
     else if (op === 'v' || op === 'y') { pathPoint(v(4), v(3)); pathPoint(v(2), v(1)); }
@@ -407,7 +410,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
         const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;
         if (form) {
           const box = formDeviceBox(form, ctm);
-          units.push({ start, end: tk.end, kind: 'image', x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, box, form: form.pathsOnly ? 'paths' : 'mixed', paints: form.paints });
+          units.push({ start, end: tk.end, kind: 'image', x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, box, form: form.pathsOnly ? 'paths' : 'mixed', paints: form.paints, ...(form.curves ? { curved: true } : {}) });
           break;
         }
         const [cx, cy] = unitSquareCenter(ctm);
@@ -445,12 +448,13 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
           const pattern = (fills && patternFill) || (strokes && patternStroke);
           const half = strokes ? (lineWidth / 2) * Math.max(Math.hypot(ctm[0], ctm[1]), Math.hypot(ctm[2], ctm[3])) : 0;
           const painted: [number, number, number, number] | undefined = box && half > 0 ? [box[0] - half, box[1] - half, box[2] + half, box[3] + half] : box ?? undefined;
-          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined, painted, ...(pattern ? { pattern: true } : {}) });
+          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined, painted, ...(pattern ? { pattern: true } : {}), ...(path.curved ? { curved: true } : {}) });
           pathStart = null;
         }
         path.box = null;
+        path.curved = false;
         break;
-      case 'n': pathStart = null; path.box = null; break;   // path used for clipping — not painted content
+      case 'n': pathStart = null; path.box = null; path.curved = false; break;   // path used for clipping — not painted content
 
       default: break;
     }
@@ -478,6 +482,8 @@ export interface ContentGeometryItem {
   paths?: number;
   /** a path painted with a pattern colour: what it shows is the pattern's own content, not read here. */
   pattern?: boolean;
+  /** a path built with a curve (c, v or y), or a paths-only form that draws one. */
+  curved?: boolean;
   /** a path: its box including what its stroke paints (half the line width past its points); `box` is its points only. */
   painted?: [number, number, number, number] | null;
 }
@@ -495,11 +501,11 @@ export function contentGeometry(content: string, formBox?: FormBoxResolver): Con
         out.push({ kind: 'text', at: sh.at, box: [sh.x, sh.y, Math.max(sh.endX, sh.x), sh.y + sh.size], size: sh.size, glyphs: sh.glyphs, raw: sh.raw });
       }
     } else if (u.form) {
-      out.push({ kind: 'form', at: u.start, box: u.box ?? null, pathsOnly: u.form === 'paths', ...(u.paints !== undefined ? { paths: u.paints } : {}) });
+      out.push({ kind: 'form', at: u.start, box: u.box ?? null, pathsOnly: u.form === 'paths', ...(u.paints !== undefined ? { paths: u.paints } : {}), ...(u.curved ? { curved: true } : {}) });
     } else if (u.shading) {
       out.push({ kind: 'shading', at: u.start, box: null });
     } else {
-      out.push({ kind: u.kind, at: u.start, box: u.box ?? null, ...(u.kind === 'path' ? { painted: u.painted ?? u.box ?? null, ...(u.pattern ? { pattern: true } : {}) } : {}) });
+      out.push({ kind: u.kind, at: u.start, box: u.box ?? null, ...(u.kind === 'path' ? { painted: u.painted ?? u.box ?? null, ...(u.pattern ? { pattern: true } : {}), ...(u.curved ? { curved: true } : {}) } : {}) });
     }
   }
   return out;
@@ -561,6 +567,8 @@ function markedContentEvents(
 export interface McidGeometryItem extends ContentGeometryItem {
   /** innermost MCID around it, or null. */
   mcid: number | null;
+  /** the content tag of that MCID's sequence (e.g. 'P', 'Figure'), or null with no MCID. */
+  mcidTag?: string | null;
   /** inside an /Artifact sequence (at any depth). */
   artifact: boolean;
   /** inside a sequence whose properties carry replacement text (/ActualText, /Alt or /E), at any depth. */
@@ -591,8 +599,9 @@ export function contentGeometryByMcid(
       else stack.pop();
     }
     let mcid: number | null = null;
-    for (let i = stack.length - 1; i >= 0; i--) if (stack[i].mcid !== null) { mcid = stack[i].mcid; break; }
-    items.push({ ...g, mcid, artifact: stack.some((x) => x.tag === 'Artifact'), replacement: stack.some((x) => x.replacement) });
+    let mcidTag: string | null = null;
+    for (let i = stack.length - 1; i >= 0; i--) if (stack[i].mcid !== null) { mcid = stack[i].mcid; mcidTag = stack[i].tag; break; }
+    items.push({ ...g, mcid, mcidTag, artifact: stack.some((x) => x.tag === 'Artifact'), replacement: stack.some((x) => x.replacement) });
   }
   return items;
 }
@@ -808,7 +817,7 @@ const RECTILINEAR_TOL = 0.5;
 
 /** A form XObject's /BBox and /Matrix, by its resource name (without the slash); null for an image or an unknown name.
  *  `pathsOnly`: the form itself paints only paths (no text, image or nested form), so it is drawing art. */
-export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number]; pathsOnly?: boolean; paints?: number } | null;
+export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number]; pathsOnly?: boolean; paints?: number; curves?: boolean } | null;
 
 /**
  * The device-space box of every painted path on the page itself (fill,
