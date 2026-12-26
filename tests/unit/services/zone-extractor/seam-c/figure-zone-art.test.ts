@@ -6,7 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   PDFDocument, PDFName, PDFArray, PDFRawStream, StandardFonts, decodePDFRawStream, drawObject,
-  moveTo, appendBezierCurve, stroke, pushGraphicsState, popGraphicsState,
+  moveTo, appendBezierCurve, stroke, pushGraphicsState, popGraphicsState, PDFOperator, PDFString,
   type PDFFont, type PDFPage, type PDFObject,
 } from 'pdf-lib';
 import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
@@ -188,5 +188,41 @@ describe('figure zone art', () => {
       textLines(page, font, 300, 640, ['aaaa']);
     });
     expect(tagAround(content, '/Bg0 Do')).toBe('/Artifact');
+  });
+  it('makes a figure zone holding only a decorative rule an Artifact, with no element, and counts it', async () => {
+    const { result, els, content } = await build((page) => {
+      // A nearly flat curve: a drawn rule, 2 pt tall.
+      page.pushOperators(pushGraphicsState(), moveTo(111.25, 620), appendBezierCurve(200, 623, 300, 623, 400, 620), stroke(), popGraphicsState());
+    });
+    expect(result.pathOnlyFiguresToArtifact).toEqual({ rule: 1 });
+    expect(els.map((e) => e.tag)).not.toContain('Figure');
+    expect(tagAround(content, '111.25 620 m')).toBe('/Artifact');
+  });
+
+  it('keeps a rule-only figure zone whose rule carries replacement text, inline or through a named list', async () => {
+    const rule = (page: PDFPage, opener: PDFOperator) => {
+      page.pushOperators(opener, pushGraphicsState(), moveTo(111.25, 620), appendBezierCurve(200, 623, 300, 623, 400, 620), stroke(), popGraphicsState(), PDFOperator.of('EMC' as never));
+    };
+    for (const named of [false, true]) {
+      const { result, els, content } = await build((page, _font, doc) => {
+        if (named) {
+          page.node.set(PDFName.of('Resources'), doc.context.obj({ Properties: { P0: { ActualText: PDFString.of('Z') } } }));
+          rule(page, PDFOperator.of('BDC' as never, [PDFName.of('Span'), PDFName.of('P0')]));
+        } else {
+          rule(page, PDFOperator.of('BDC' as never, [PDFName.of('Span'), doc.context.obj({ ActualText: PDFString.of('Z') })]));
+        }
+      });
+      expect(result.pathOnlyFiguresToArtifact).toBeUndefined();
+      expect(els.map((e) => e.tag)).toContain('Figure');
+      expect(content).toContain(named ? '/P0' : '/ActualText');
+    }
+  });
+
+  it('keeps a figure zone holding only a drawing a Figure, with no path-only count', async () => {
+    const { result, els } = await build((page) => {
+      curve(page, 111.25, 620);
+    });
+    expect(result.pathOnlyFiguresToArtifact).toBeUndefined();
+    expect(els.map((e) => e.tag)).toEqual(['Figure']);
   });
 });

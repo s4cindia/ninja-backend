@@ -12,6 +12,8 @@ import { lookupCachedZones, storeDetectedZones } from '../zone-extractor/zone-de
 import { s3Service } from '../s3.service';
 import { config } from '../../config';
 import { logger } from '../../lib/logger';
+import type { PathOnlyFigureKind } from './path-only-figure-rule';
+
 
 // Seam C — Phase 3: the tagging producer.
 //
@@ -56,6 +58,8 @@ export interface SeamCTagResult {
   buildResult: { elements: number; mcids: number; pages: number };
   zoneDetectionCache: ZoneDetectionCacheOutcome;
   textOnlyFiguresRetagged: RetagTextOnlyFiguresResult;
+  /** Path-only figure zones the path-only rule called decorative, made Artifacts at tagging time, by kind. */
+  pathOnlyFiguresToArtifact?: Partial<Record<PathOnlyFigureKind, number>>;
 }
 
 type DetectResponse = { zones: RawYoloZone[]; modelInfo?: { weightsSha256?: string | null } };
@@ -256,6 +260,7 @@ export class SeamCTagService {
       buildResult,
       zoneDetectionCache: cacheOutcome,
       textOnlyFiguresRetagged,
+      ...(buildResult.pathOnlyFiguresToArtifact ? { pathOnlyFiguresToArtifact: buildResult.pathOnlyFiguresToArtifact } : {}),
     };
   }
 }

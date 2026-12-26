@@ -6,12 +6,14 @@ import { synthesizeReadingOrder, findColumnGutters, splitZonesAtTextGutters, spl
 import { tagOrderedZones, assembleHierarchy, type StructNode, type TaggedZone } from './hierarchy';
 import { canonicalToTag } from './canonical-to-tag';
 import { RUNNING_HEAD_BANDS, PAGE_NUMBER_TEXT } from './pagination-text';
-import { tokenize, tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
+import { contentGeometryByMcid, type McidGeometryItem, type McidAssignment, tokenize, tagContentStream, findUnzonedTextLines, zoneTexts, zoneTextLines, textSizeHistogram, paintedPathBoxes, type PaintedPathBox, type FormBoxResolver, type ZoneBand, type UnzonedTextLine, type ZoneTextStats } from './content-stream';
 import { mcidHasImageOrVectorContent, extractMcidText, looksLikeProductionStamp, retagMcidToArtifact } from '../../pdf/pdf-content-stream-io';
 import { pageFontTraits, type FontTraits } from '../../pdf/pdf-font-traits';
 import { logger } from '../../../lib/logger';
 import { bandLineVerdicts } from '../../pdf/artifact-pagination';
 import { isHeaderFooterStamp } from '../../pdf/alt-text-furniture';
+import { pagePropertyMcids } from '../../pdf/table-content-tagger';
+import { classifyPathOnlyFigureGeometry, countPathOnlyKinds, type Box, type PathOnlyFigureKind, type PathOnlyFigureText, type PathOnlyFigureVerdict } from '../../pdf/path-only-figure-rule';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
 //
@@ -74,6 +76,8 @@ export interface BuildResult {
   figuresWithDrawings?: number;
   /** Figure zones whose drawing's painted paths joined their Figure (takesArt) and stayed in it. */
   figuresWithArt?: number;
+  /** Figure zones holding only path art that the path-only rule called decorative, made Artifacts, by kind. */
+  pathOnlyFiguresToArtifact?: Partial<Record<PathOnlyFigureKind, number>>;
   /**
    * The struct elements of those that were built as Figures, as element ids
    * (`<object>-<generation>` of the ref, as structure-tag-inventory's
@@ -826,7 +830,7 @@ export function pageNumberZones(doc: PDFDocument, zones: OrderableZone[]): Map<O
 }
 
 /** The document's body font size: the size most of its text runs are set in (0.5 pt bins). */
-function documentBodySize(doc: PDFDocument): number {
+export function documentBodySize(doc: PDFDocument): number {
   const hist = new Map<number, number>();
   for (const page of doc.getPages()) {
     const content = pageContent(doc, page.node);
@@ -862,7 +866,7 @@ const byGlyphs = (st: ZoneTextStats | undefined): ZoneTextStats | undefined => (
 /** A caption's opening word: a piece that starts with one stays with its figure, whatever its size. */
 // The word must end there (no letter follows): a number may follow with no space when the shows split it.
 // Words that also open ordinary sentences keep such a paragraph in its Figure: the safe side.
-const CAPTION_LEAD = /^\s*(?:fig(?:ure)?s?|tables?|photo(?:graph)?s?|images?|illustrations?|plates?|charts?|maps?|exhibits?|diagrams?|sources?|credits?|courtesy)(?![a-z])/i;
+export const CAPTION_LEAD = /^\s*(?:fig(?:ure)?s?|tables?|photo(?:graph)?s?|images?|illustrations?|plates?|charts?|maps?|exhibits?|diagrams?|sources?|credits?|courtesy)(?![a-z])/i;
 /**
  * Opening bytes that read as text: a letter, and no control byte (2-byte or
  * custom codes are full of them, and their caption word can't be checked).
@@ -1006,7 +1010,24 @@ function holdsDrawing(zone: OrderableZone, paths: readonly PaintedPathBox[]): bo
 
 /** A page's form XObjects' /BBox and /Matrix by resource name, for paintedPathBoxes and tagContentStream; null for an
  *  image or a name it can't read. `pathsOnly` when the form has no XObjects of its own and its content shows no text. */
-function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver {
+/** Marked-content property keys that carry replacement text (ISO 32000 14.9). */
+const FORM_REPLACEMENT_KEYS = ['ActualText', 'Alt', 'E'];
+
+/** The page's named property lists (/Resources /Properties, inherited too) that carry replacement text (/ActualText, /Alt, /E). */
+export function replacementPropertyLists(doc: PDFDocument, pageNode: PDFPageLeaf): Set<string> {
+  const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
+  const out = new Set<string>();
+  const resources = pageNode.Resources();
+  const props = resources instanceof PDFDict ? look(resources.get(PDFName.of('Properties'))) : undefined;
+  if (!(props instanceof PDFDict)) return out;
+  for (const [key, raw] of props.entries()) {
+    const d = look(raw);
+    if (d instanceof PDFDict && FORM_REPLACEMENT_KEYS.some((k) => d.get(PDFName.of(k)) !== undefined)) out.add(key.decodeText());
+  }
+  return out;
+}
+
+export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver {
   const look = (o: PDFObject | undefined): PDFObject | undefined => (o instanceof PDFRef ? doc.context.lookup(o) : o);
   const numbers = (o: PDFObject | undefined, n: number): number[] | null => {
     const a = look(o);
@@ -1022,23 +1043,45 @@ function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver
   } catch { xobjects = undefined; }
   // What a form's own content paints, read by tokens (so a comment or a string never hides or fakes an operator):
   // 'paths' when it paints paths and nothing else, 'none' when it paints nothing (empty or clipping only), else
-  // 'mixed' (text, an image, an inline image, a shading or a nested form; or content that can't be read).
-  const formPaint = (s: PDFStream): 'paths' | 'none' | 'mixed' => {
+  // 'mixed' (text, an image, an inline image, a shading or a nested form; or content that can't be read). `paints`: how
+  // many path-painting operators a 'paths' form has, so a form's artwork keeps its complexity.
+  const formPaint = (s: PDFStream): { kind: 'paths' | 'none' | 'mixed'; paints: number } => {
+    const mixed = { kind: 'mixed' as const, paints: 0 };
     try {
       const res = look(s.dict.get(PDFName.of('Resources')));
       const xo = res instanceof PDFDict ? look(res.get(PDFName.of('XObject'))) : undefined;
-      if (xo instanceof PDFDict && xo.keys().length > 0) return 'mixed';
+      if (xo instanceof PDFDict && xo.keys().length > 0) return mixed;
       const anyS = s as unknown as { decode?: () => Uint8Array };
       const bytes = typeof anyS.decode === 'function' ? anyS.decode() : s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : null;
-      if (!bytes) return 'mixed';
-      let paints = false;
+      if (!bytes) return mixed;
+      // Marked content inside the form that carries replacement text (inline, or through the form's own named property
+      // list) is content, not drawing art; a named list that can't be found is treated the same way.
+      const formProps = res instanceof PDFDict ? look(res.get(PDFName.of('Properties'))) : undefined;
+      const listHasReplacement = (name: string): boolean => {
+        const d = formProps instanceof PDFDict ? look(formProps.get(PDFName.of(name))) : undefined;
+        return !(d instanceof PDFDict) || FORM_REPLACEMENT_KEYS.some((k) => d.get(PDFName.of(k)) !== undefined);
+      };
+      let paints = 0;
+      let operands: Array<{ t: string; v: string }> = [];
+      let dictDepth = 0;
       for (const tk of tokenize(Buffer.from(bytes).toString('latin1'))) {
-        if (tk.t !== 'op') continue;
-        if (FORM_NON_PATH_OPS.has(tk.v)) return 'mixed';
-        if (FORM_PAINT_OPS.has(tk.v)) paints = true;
+        if (tk.t === '<<') dictDepth++;
+        else if (tk.t === '>>') dictDepth = Math.max(0, dictDepth - 1);
+        if (tk.t !== 'op' || dictDepth > 0) { operands.push(tk); continue; }
+        if (FORM_NON_PATH_OPS.has(tk.v)) return mixed;
+        if (FORM_PAINT_OPS.has(tk.v)) paints++;
+        // A pattern colour paints the pattern's own content (text or an image, maybe), which isn't read here.
+        if ((tk.v === 'scn' || tk.v === 'SCN') && operands.some((o) => o.t === 'name')) return mixed;
+        if ((tk.v === 'cs' || tk.v === 'CS') && operands.some((o) => o.v === '/Pattern')) return mixed;
+        if (tk.v === 'BDC') {
+          if (operands.some((o) => o.t === 'name' && FORM_REPLACEMENT_KEYS.includes(o.v.replace(/^\//, '')))) return mixed;
+          const names = operands.filter((o) => o.t === 'name');
+          if (!operands.some((o) => o.t === '<<') && names.length >= 2 && listHasReplacement(names[1].v.replace(/^\//, ''))) return mixed;
+        }
+        operands = [];
       }
-      return paints ? 'paths' : 'none';
-    } catch { return 'mixed'; }
+      return { kind: paints > 0 ? 'paths' : 'none', paints };
+    } catch { return mixed; }
   };
   const cache = new Map<string, ReturnType<FormBoxResolver>>();
   return (name) => {
@@ -1050,12 +1093,53 @@ function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxResolver
       const matrix = numbers(s.dict.get(PDFName.of('Matrix')), 6) ?? [1, 0, 0, 1, 0, 0];
       // A form that paints nothing is left unresolved, so it is placed as before (the unit square at the transform):
       // its box alone is no drawing, and must not make one.
-      const paint = bbox ? formPaint(s) : 'none';
-      if (bbox && paint !== 'none') out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: paint === 'paths' };
+      const paint = bbox ? formPaint(s) : { kind: 'none' as const, paints: 0 };
+      if (bbox && paint.kind !== 'none') out = { bbox: bbox as [number, number, number, number], matrix: matrix as [number, number, number, number, number, number], pathsOnly: paint.kind === 'paths', paints: paint.paints };
     }
     cache.set(name, out);
     return out;
   };
+}
+
+/**
+ * The path-only rule on a figure zone that holds only art (`art`, its MCIDs), from the page's drawn items by MCID:
+ * its paths and path-only forms; the page's other tagged text (not Artifact), a heading by its zone's H tag, a caption
+ * by its Caption tag or caption lead word; and images in the page's other Figure zones.
+ */
+function pathOnlyZoneVerdict(
+  items: McidGeometryItem[],
+  zoneIndex: number,
+  art: ReadonlySet<number>,
+  assignments: McidAssignment[],
+  zoneIndexToTag: ReadonlyMap<number, string>,
+  bodySize: number,
+): PathOnlyFigureVerdict | null {
+  const zoneOf = new Map(assignments.map((a) => [a.mcid, a.zoneIndex]));
+  const tagOf = (mcid: number): string => zoneIndexToTag.get(zoneOf.get(mcid) ?? -1) ?? '';
+  const paths: Box[] = [];
+  for (const it of items) {
+    if (it.mcid === null || !art.has(it.mcid)) continue;
+    if (it.replacement || it.pattern) return null; // replacement text is content; a pattern paint's content isn't read
+    if (it.kind === 'path' && it.box) paths.push(it.painted ?? it.box); // what it paints, stroke width included
+    else if (it.kind === 'form' && it.pathsOnly && it.box) for (let k = 0; k < Math.max(1, it.paths ?? 1); k++) paths.push(it.box);
+    else if (it.kind !== 'path') return null; // text, an image, a form holding more than paths, or a shading
+  }
+  if (paths.length === 0) return null;
+  const firstRaw = new Map<number, string>();
+  for (const it of items) if (it.kind === 'text' && it.mcid !== null && !firstRaw.has(it.mcid)) firstRaw.set(it.mcid, it.raw ?? '');
+  const text: PathOnlyFigureText[] = [];
+  const imageFigureBoxes: Box[] = [];
+  for (const it of items) {
+    if (it.mcid === null || it.artifact || !it.box || zoneOf.get(it.mcid) === zoneIndex) continue;
+    const tag = tagOf(it.mcid);
+    if (!tag || tag === 'Artifact') continue;
+    if (it.kind === 'text') {
+      text.push({ box: it.box, size: it.size ?? 0, glyphs: it.glyphs ?? 0, heading: HEADING_TAG.test(tag), caption: tag === 'Caption' || CAPTION_LEAD.test(firstRaw.get(it.mcid) ?? '') });
+    } else if (tag === 'Figure' && (it.kind === 'image' || (it.kind === 'form' && !it.pathsOnly))) {
+      imageFigureBoxes.push(it.box);
+    }
+  }
+  return classifyPathOnlyFigureGeometry({ paths, text, imageFigureBoxes, bodySize });
 }
 
 /** Operators that put something other than a path on the page: text, images (inline too), shadings, nested XObjects. */
@@ -1316,6 +1400,7 @@ export function buildStructTreeFromZones(
   const drawnFigureZones = new Set<number>();
   // Figure zones whose drawing's art joined their Figure and stayed there (key = zone index).
   const artFigureZones = new Set<number>();
+  const pathOnlyKinds: PathOnlyFigureKind[] = [];
   // Figure zones that stay Figures but whose body-prose pieces are tagged P beside them (key = zone index → those MCIDs).
   const prosePiecesByZone = new Map<number, Set<number>>();
   const drawnFigureIds: string[] = [];
@@ -1382,6 +1467,8 @@ export function buildStructTreeFromZones(
     const fontTraits = pageFontTraits(page);
     // Art MCIDs a figure zone gave back to Artifact (its text all went to P), left out of the zone's element.
     const artReleased = new Set<number>();
+    // The page's drawn items by MCID, read once and only when a zone holds nothing but art (pathOnlyZoneVerdict).
+    let pageItems: McidGeometryItem[] | null | undefined;
 
     // Real bug, 2026-11-25 (see git log): tagContentStream assigns an MCID
     // to a zone whenever ANY marked content falls inside its bbox -- but
@@ -1423,6 +1510,21 @@ export function buildStructTreeFromZones(
         if (isFigureZone && !hasImageOrVector && !drawnFigureZones.has(zoneIndex) && combinedText.length > 0 && isBodyProse(zoneText.get(zoneIndex), bodySize)) {
           for (const m of mcids) tagged2 = tagged2.replace(`/Figure <</MCID ${m}>> BDC`, `/P <</MCID ${m}>> BDC`);
           proseFigureZones.add(zoneIndex);
+        }
+        if (isFigureZone && pieces.length === 0 && art.length > 0) {
+          // Nothing but path art: the path-only rule decides whether it is a drawing (kept) or decoration (an icon,
+          // a frame, a backdrop, a rule or a banner), which goes back to Artifact with no element built for it.
+          if (pageItems === undefined) pageItems = contentGeometryByMcid(initiallyTagged, pageFormBoxes(doc, page.node), pagePropertyMcids(doc, pageNum), replacementPropertyLists(doc, page.node));
+          const verdict = pageItems ? pathOnlyZoneVerdict(pageItems, zoneIndex, new Set(art), assignments, zoneIndexToTag, bodySize) : null;
+          if (verdict?.decorative) {
+            for (const m of art) {
+              const retag = retagMcidToArtifact(tagged2, m);
+              if (retag.retagged) { tagged2 = retag.content; artReleased.add(m); }
+            }
+            droppedZoneIndexes.add(zoneIndex);
+            pathOnlyKinds.push(verdict.kind);
+            continue;
+          }
         }
         if (isFigureZone && !proseFigureZones.has(zoneIndex)) {
           // Piece by piece: body prose the figure box took in, set as a paragraph, is read as text (figureProsePieces).
@@ -1705,5 +1807,5 @@ export function buildStructTreeFromZones(
   // Declare PDF/UA-1 conformance in XMP (5-1).
   setPdfUaIdentifier(doc);
 
-  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, unzonedBandZones: bandZones.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, figuresWithProsePieces: prosePiecesByZone.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, figuresWithArt: artFigureZones.size, drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
+  return { elements: elemCount, mcids: mcidCount, pages: zonesByPage.size, droppedZoneCounts, unzonedParagraphZones: unzoned.length, unzonedBandZones: bandZones.length, runningHeadZones: runningHeads.size, pageNumberZones: pageNumbers.size, zonesSplitAtGutters: zones.length - retyped.length, proseFigures: proseFigureZones.size + proseAcross.size, figuresWithProsePieces: prosePiecesByZone.size, proseHeadings: proseHeadingZones.size, proseFiguresAcrossGutters: proseAcross.size, captionsAcrossHeadings: captionZonesAsP.size, figuresWithDrawings: drawnFigureZones.size, figuresWithArt: artFigureZones.size, ...(pathOnlyKinds.length > 0 ? { pathOnlyFiguresToArtifact: countPathOnlyKinds(pathOnlyKinds) } : {}), drawnFigureIds, hasParts, headingCappedHeadings, headerFooterZones: headerFooterCounts };
 }

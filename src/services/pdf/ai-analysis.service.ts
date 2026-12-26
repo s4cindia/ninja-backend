@@ -32,6 +32,7 @@ import { getHeadingPlan } from './heading-plan-store';
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
+import { classifyPathOnlyFigure, classifyPathOnlyContentRange, readPathOnlyPage, addPathOnlyKindCounts, type PathOnlyFigureKind } from './path-only-figure-classifier';
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
@@ -417,7 +418,7 @@ const VALUELESS_TABLE_DECLINE_TYPES = new Set(['table-from-layout-fix', 'table-s
  * derives the value-less, dispatchable types from this file and fails when
  * one is missing here.
  */
-export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix']);
+export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix', 'path-only-figure-artifact-fix']);
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
 /**
@@ -2866,6 +2867,39 @@ export function pageContextBlock(context: { heading?: string; nearbyText?: strin
  * always has a raster, so it is never one. No verdict (the Figure can't be
  * read) is drafted as before too.
  */
+/**
+ * The kind of a path-only Figure the path-only classifier calls decorative
+ * (path-only-figure-classifier.ts: an icon, a frame around an image, a
+ * backdrop behind prose, a rule or a banner, with no real-drawing signal),
+ * or null: not a structure-tree Figure, not path-only, a real drawing, an
+ * /ActualText on it, or unreadable.
+ */
+function decorativePathOnlyFigureKind(doc: PDFDocument | undefined, elementId: string | undefined): PathOnlyFigureKind | null {
+  if (!doc || !elementId || !/^figure_p\d+_/.test(elementId)) return null;
+  try {
+    const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figure || figure.get(PDFName.of('ActualText'))) return null;
+    const verdict = classifyPathOnlyFigure(doc, figure);
+    return verdict?.decorative ? verdict.kind : null;
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: path-only classification failed, handled as before: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/** The structural fix a decorative path-only Figure gets in place of an alt-text draft. */
+export function pathOnlyFigureArtifactFix(kind: PathOnlyFigureKind): AiSuggestionResult {
+  return {
+    suggestionType: 'path-only-figure-artifact-fix',
+    guidance: `This Figure is drawn only with lines and shapes, with no image or text of its own, and reads as decoration (${kind}). ` +
+      'Retags it as /Artifact and removes it from the structure tree.',
+    confidence: 1.0,
+    rationale: 'Deterministic fix -- the path-only classifier found every cluster of its paths decorative and no real-drawing signal (labels, many paths, a caption, several boxed texts).',
+    model: 'rule-based',
+    applyMode: 'apply-to-pdf',
+  };
+}
+
 function isStructTreeFigurePathOnly(doc: PDFDocument | undefined, elementId: string | undefined): boolean {
   if (!doc || !elementId || !/^figure_p\d+_/.test(elementId)) return false;
   try {
@@ -4947,6 +4981,11 @@ class AiAnalysisService {
         }
       }
 
+      // Drawn only with paths and decorative (an icon, a frame, a backdrop, a
+      // rule or a banner): retagged as an Artifact, not described.
+      const decorativeKind = decorativePathOnlyFigureKind(parsed.parsedPdf?.pdfLibDoc, issue.element);
+      if (decorativeKind) return pathOnlyFigureArtifactFix(decorativeKind);
+
       // Drawn only with paths and lying over another element's photo or text
       // (a frame, a backdrop): the vision step below would crop its box and
       // describe that other content. It goes to a person instead.
@@ -5121,6 +5160,9 @@ class AiAnalysisService {
     }
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
+      // A decorative path-only Figure is retagged as an Artifact, whatever its alt says.
+      const decorativeImproveKind = decorativePathOnlyFigureKind(parsed.parsedPdf?.pdfLibDoc, issue.element);
+      if (decorativeImproveKind) return pathOnlyFigureArtifactFix(decorativeImproveKind);
       // Same reason as drafting: a crop of a path-only Figure over another
       // element's photo or text shows that content, not the Figure.
       if (isStructTreeFigurePathOnly(parsed.parsedPdf?.pdfLibDoc, issue.element)) {
@@ -9487,8 +9529,18 @@ markdown code fences. Your response must start with "{" and contain nothing else
     let anyCallFailed = false;
 
     const { height: pageHeight } = parsedPdf.pdfLibDoc.getPage(pageNumber - 1).getSize();
+    const pathPage = readPathOnlyPage(parsedPdf.pdfLibDoc, pageNumber);
 
     for (const span of candidates) {
+      // Decoration by the path-only rule (an icon, a frame, a backdrop, a rule or a banner): it stays an Artifact,
+      // with no vision call. The span is itself an Artifact, so its nested Artifacts count as its own content.
+      const pathVerdict = pathPage
+        ? classifyPathOnlyContentRange(parsedPdf.pdfLibDoc, pageNumber, { start: span.contentStart, end: span.closeOpStart }, { page: pathPage, skipArtifacts: false })
+        : null;
+      if (pathVerdict?.decorative) {
+        declineNotes.push(`one span is decoration by the path-only rule (${pathVerdict.kind})`);
+        continue;
+      }
       const box = locateByteRangeBoundingBox(content, { start: span.contentStart, end: span.closeOpStart });
       if (!box) {
         declineNotes.push('one span\'s geometry could not be located for rendering');
@@ -10255,6 +10307,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
       );
     }
 
+    // Path-only Figures the path-only classifier calls decorative: one
+    // whole-document sweep per apply round, the cleanup for already-tagged
+    // files (whatever made the Figure), not only the ones an alt-text issue
+    // named this round -- a decorative Figure with an alt raises none.
+    // Matched back to path-only-figure-artifact-fix suggestions by elementId,
+    // as drop-empty-figure-fix is; every retag counts by kind.
+    const pathOnlyArtifactsByKind: Partial<Record<PathOnlyFigureKind, number>> = {};
+    const pathOnlyFigureResults = pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc);
+    const pathOnlyFigureResultByElementId = new Map<string, FixResult>(pathOnlyFigureResults.map(r => [r.elementId, r] as const));
+    for (const r of pathOnlyFigureResults) if (r.success) addPathOnlyKindCounts(pathOnlyArtifactsByKind, r.pathOnlyArtifacts);
+    if (pathOnlyFigureResults.length > 0) {
+      logger.info(`[AiAnalysis] applyApprovedSuggestions: path-only Figures retagged as Artifact ${pathOnlyFigureResults.filter(r => r.success).length}/${pathOnlyFigureResults.length}`);
+    }
+
     // Same "batch the whole-document scan once, not once per issue" fix as
     // drop-empty-figure-fix above, for the other two suggestion types that
     // showed the identical pattern in T2's own per-round timing (2026-11-28):
@@ -10675,6 +10741,12 @@ markdown code fences. Your response must start with "{" and contain nothing else
           modification = r
             ? { success: r.success, description: r.after, error: r.error }
             : { success: false, error: 'drop-empty-figure-fix result missing from batch -- Figure may already have real content, or already been dropped by an earlier suggestion in this batch' };
+        } else if (suggestionType === 'path-only-figure-artifact-fix') {
+          // Already applied above by the round's whole-document sweep; matched back by elementId.
+          const r = elementId ? pathOnlyFigureResultByElementId.get(elementId) : undefined;
+          modification = r
+            ? { success: r.success, description: r.after, error: r.error }
+            : { success: false, error: 'path-only-figure-artifact-fix result missing from the sweep -- the Figure may have changed since analysis, or no longer reads as decorative' };
         } else if (suggestionType === 'list-fix') {
           const results = pdfStructureWriterService.rewrapListItems(doc, [originalIssue]);
           const r = results[0];
@@ -11035,6 +11107,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         } else if (suggestionType === 'placedpdf-retag-fix') {
           const r = pdfStructureWriterService.retagPlacedPdfAsFigure(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
+          if (r.success) addPathOnlyKindCounts(pathOnlyArtifactsByKind, r.pathOnlyArtifacts);
           // Same content-stream-rewrite reasoning as artifact-unwrap-fix above.
           if (r.success && originalIssue.pageNumber !== undefined) {
             pagesRewrittenSincePreResolve.add(originalIssue.pageNumber);
@@ -11673,6 +11746,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
       declinedExistingContentByType,
       alreadyTaggedSkippedByType,
       stuckSuggestionTypes: stuckSuggestionTypes.length > 0 ? stuckSuggestionTypes : undefined,
+      pathOnlyArtifactsByKind: Object.keys(pathOnlyArtifactsByKind).length > 0 ? pathOnlyArtifactsByKind : undefined,
     });
 
     return { applied, failed, errors, modifiedBuffer, fileName };

@@ -208,6 +208,8 @@ interface TextShow {
   font: string;
   /** the show's bytes in pieces split where a TJ array moves on by TJ_WORD_GAP or more (one piece for other shows). */
   pieces: string[];
+  /** offset of the show's first operand (its operator's when it has none). */
+  at: number;
 }
 
 /** A TJ displacement (thousandths of an em, negative = to the right) this wide or wider sets the strings around it apart, like a space. */
@@ -231,6 +233,14 @@ interface WalkUnit {
   start: number; end: number; kind: 'text' | 'image' | 'path'; x: number; y: number; obj?: TextObject;
   /** a form XObject paint (placed by its /BBox under its /Matrix): 'paths' when it paints only paths, else 'mixed'. */
   form?: 'paths' | 'mixed';
+  /** a 'paths' form: how many path-painting operators it has. */
+  paints?: number;
+  /** a shading paint (sh). */
+  shading?: boolean;
+  /** a painted path filled or stroked with a pattern (whose own content isn't walked). */
+  pattern?: boolean;
+  /** a painted path's device-space box including what its stroke paints past its points (half the line width). */
+  painted?: [number, number, number, number];
   /** an image's, a form's or a painted path's device-space box [x0, y0, x1, y1]. */
   box?: [number, number, number, number];
 }
@@ -287,12 +297,15 @@ function glyphCount(operands: Token[]): number {
 function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver): WalkUnit[] {
   let ctm: Mat = IDENTITY;
   // q/Q save and restore the graphics state, which holds the text state's font, size and leading as well as the CTM.
-  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number }> = [];
+  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number; lineWidth: number; patternFill: boolean; patternStroke: boolean }> = [];
   let obj: TextObject | null = null;
   let tld = 0;                // text leading (TL)
   let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
   let fontSize = 0;
   let fontName = '';
+  let lineWidth = 1;          // the graphics state's line width (w), in user space
+  let patternFill = false;    // the fill / stroke colour is a pattern (its own content, which isn't walked)
+  let patternStroke = false;
   let depth = 0;              // marked-content depth inside the current text object
   let splitAt: number | null = null;
   let pathStart: number | null = null;
@@ -324,8 +337,16 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
     const op = tk.v;
     const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
-      case 'q': stateStack.push({ ctm, fontSize, fontName, tld }); break;
-      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld } = p); break; }
+      case 'q': stateStack.push({ ctm, fontSize, fontName, tld, lineWidth, patternFill, patternStroke }); break;
+      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld, lineWidth, patternFill, patternStroke } = p); break; }
+      // A pattern colour: '/Pattern cs' (or CS), or scn/SCN naming a pattern. Any other colour operator clears it.
+      case 'cs': case 'scn': case 'sc': case 'g': case 'rg': case 'k':
+        patternFill = operands.some((o) => o.t === 'name') && (op !== 'cs' || operands.some((o) => o.v === '/Pattern'));
+        break;
+      case 'CS': case 'SCN': case 'SC': case 'G': case 'RG': case 'K':
+        patternStroke = operands.some((o) => o.t === 'name') && (op !== 'CS' || operands.some((o) => o.v === '/Pattern'));
+        break;
+      case 'w': if (operands.length >= 1) { const lw = num(operands[operands.length - 1]); if (Number.isFinite(lw) && lw >= 0) lineWidth = lw; } break;
       case 'cm': if (operands.length >= 6) ctm = matMul(lastSix(), ctm); break;
       case 'BT':
         obj = { start: tk.start, end: tk.end, shows: [] };
@@ -363,7 +384,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
           const scale = Math.hypot(m[2], m[3]);
           const size = Math.abs(fontSize) * scale || scale;
           const glyphs = glyphCount(operands);
-          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName, pieces: showPieces(operands) });
+          obj.shows.push({ x, y, size, endX: x + glyphs * size * 0.5, depth, splitAt: obj.shows.length === 0 ? null : splitAt, raw: showBytes(operands), glyphs, font: fontName, pieces: showPieces(operands), at: operands.length ? operands[0].start : tk.start });
           if (depth === 0) splitAt = nextStart;
         }
         break;
@@ -386,7 +407,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
         const form = nameTok?.t === 'name' && formBox ? formBox(nameTok.v.replace(/^\//, '')) : null;
         if (form) {
           const box = formDeviceBox(form, ctm);
-          units.push({ start, end: tk.end, kind: 'image', x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, box, form: form.pathsOnly ? 'paths' : 'mixed' });
+          units.push({ start, end: tk.end, kind: 'image', x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, box, form: form.pathsOnly ? 'paths' : 'mixed', paints: form.paints });
           break;
         }
         const [cx, cy] = unitSquareCenter(ctm);
@@ -395,7 +416,7 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
       }
       case 'sh': {                                         // shading fill → Artifact
         const start = operands.length ? operands[operands.length - 1].start : tk.start;
-        units.push({ start, end: tk.end, kind: 'path', x: NaN, y: NaN });
+        units.push({ start, end: tk.end, kind: 'path', x: NaN, y: NaN, shading: true });
         break;
       }
       case 'BI': {
@@ -418,7 +439,13 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
       case 'f': case 'F': case 'f*': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
         if (pathStart !== null) {
           const box = path.box;
-          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined });
+          // What a stroke paints reaches half the line width past its points, in device space (the larger axis scale).
+          const strokes = op === 'S' || op === 's' || op === 'B' || op === 'B*' || op === 'b' || op === 'b*';
+          const fills = op !== 'S' && op !== 's';
+          const pattern = (fills && patternFill) || (strokes && patternStroke);
+          const half = strokes ? (lineWidth / 2) * Math.max(Math.hypot(ctm[0], ctm[1]), Math.hypot(ctm[2], ctm[3])) : 0;
+          const painted: [number, number, number, number] | undefined = box && half > 0 ? [box[0] - half, box[1] - half, box[2] + half, box[3] + half] : box ?? undefined;
+          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined, painted, ...(pattern ? { pattern: true } : {}) });
           pathStart = null;
         }
         path.box = null;
@@ -430,6 +457,144 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
     operands.length = 0;
   }
   return units;
+}
+
+/** One thing a content stream draws, for readers that judge geometry (contentGeometry). */
+export interface ContentGeometryItem {
+  kind: 'text' | 'image' | 'form' | 'path' | 'shading';
+  /** offset where it starts in the content: a text show's first operand, a Do's name, a path's first operator's operands. */
+  at: number;
+  /** device-space box [x0, y0, x1, y1]; a text show's is [x, baseline, rough end x, baseline + size]. Null for a shading or a
+   *  path with no points. */
+  box: [number, number, number, number] | null;
+  /** text: device-space font size and rough glyph count. */
+  size?: number;
+  glyphs?: number;
+  /** text: the show's string bytes (one char per byte), compared, never read as text. */
+  raw?: string;
+  /** form: it paints only paths (no text, image or nested form). */
+  pathsOnly?: boolean;
+  /** a paths-only form: how many path-painting operators it has. */
+  paths?: number;
+  /** a path painted with a pattern colour: what it shows is the pattern's own content, not read here. */
+  pattern?: boolean;
+  /** a path: its box including what its stroke paints (half the line width past its points); `box` is its points only. */
+  painted?: [number, number, number, number] | null;
+}
+
+/**
+ * Read-only: every text show, image (XObject or inline), form XObject, painted path and shading on a content stream,
+ * with its offset and device-space geometry, as tagContentStream sees them (a form is placed by its /BBox under its
+ * /Matrix when `formBox` names it; its own content is not walked). A clipping-only path is left out.
+ */
+export function contentGeometry(content: string, formBox?: FormBoxResolver): ContentGeometryItem[] {
+  const out: ContentGeometryItem[] = [];
+  for (const u of walkContent(content, tokenize(content), formBox)) {
+    if (u.kind === 'text') {
+      for (const sh of u.obj?.shows ?? []) {
+        out.push({ kind: 'text', at: sh.at, box: [sh.x, sh.y, Math.max(sh.endX, sh.x), sh.y + sh.size], size: sh.size, glyphs: sh.glyphs, raw: sh.raw });
+      }
+    } else if (u.form) {
+      out.push({ kind: 'form', at: u.start, box: u.box ?? null, pathsOnly: u.form === 'paths', ...(u.paints !== undefined ? { paths: u.paints } : {}) });
+    } else if (u.shading) {
+      out.push({ kind: 'shading', at: u.start, box: null });
+    } else {
+      out.push({ kind: u.kind, at: u.start, box: u.box ?? null, ...(u.kind === 'path' ? { painted: u.painted ?? u.box ?? null, ...(u.pattern ? { pattern: true } : {}) } : {}) });
+    }
+  }
+  return out;
+}
+
+/**
+ * Offsets of the marked-content operators in a content stream, in order, with each opener's tag and MCID. A named
+ * property list (`/Tag /Name BDC`) takes its MCID from the page's /Properties (`properties`); null when a name isn't
+ * there, since that sequence might hold an MCID this reader can't place.
+ */
+/** Property-list keys that carry replacement text for the content they mark (ISO 32000 14.9). */
+const REPLACEMENT_TEXT_KEYS = new Set(['/ActualText', '/Alt', '/E']);
+
+function markedContentEvents(
+  content: string,
+  properties: ReadonlyMap<string, number | null>,
+  replacementLists: ReadonlySet<string> = new Set(),
+): Array<{ at: number; open: boolean; tag: string; mcid: number | null; replacement: boolean }> | null {
+  const events: Array<{ at: number; open: boolean; tag: string; mcid: number | null; replacement: boolean }> = [];
+  const tokens = tokenize(content);
+  let operands: Array<{ t: string; v: string }> = [];
+  let dictDepth = 0;
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t === '<<') { dictDepth++; operands.push(tk); continue; }
+    if (tk.t === '>>') { dictDepth = Math.max(0, dictDepth - 1); operands.push(tk); continue; }
+    if (tk.t !== 'op' || dictDepth > 0) { operands.push(tk); continue; }
+    if (tk.v === 'BI') {
+      // inline image: skip its binary data, as walkContent does
+      const idm = /\bID\b/.exec(content.slice(tk.end));
+      const from = idm ? tk.end + idm.index + 2 : tk.end;
+      const eim = /\sEI\b/.exec(content.slice(from));
+      const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+      while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+    } else if (tk.v === 'BDC' || tk.v === 'BMC') {
+      const names = operands.filter((o) => o.t === 'name');
+      const tag = names[0]?.v.replace(/^\//, '') ?? '';
+      let mcid: number | null = null;
+      let replacement = tk.v === 'BDC' && operands.some((o) => o.t === 'name' && REPLACEMENT_TEXT_KEYS.has(o.v));
+      if (tk.v === 'BDC' && !operands.some((o) => o.t === '<<') && names.length >= 2) {
+        const listName = names[1].v.replace(/^\//, '');
+        if (!properties.has(listName)) return null;
+        mcid = properties.get(listName) ?? null;
+        replacement = replacementLists.has(listName);
+      }
+      for (let i = 0; i < operands.length - 1; i++) {
+        if (operands[i].t === 'name' && operands[i].v === '/MCID' && operands[i + 1].t === 'n') { mcid = Number(operands[i + 1].v); break; }
+      }
+      events.push({ at: tk.start, open: true, tag, mcid: Number.isInteger(mcid) ? mcid : null, replacement });
+    } else if (tk.v === 'EMC') {
+      events.push({ at: tk.start, open: false, tag: '', mcid: null, replacement: false });
+    }
+    operands = [];
+  }
+  return events;
+}
+
+/** A ContentGeometryItem with the marked content it sits in. */
+export interface McidGeometryItem extends ContentGeometryItem {
+  /** innermost MCID around it, or null. */
+  mcid: number | null;
+  /** inside an /Artifact sequence (at any depth). */
+  artifact: boolean;
+  /** inside a sequence whose properties carry replacement text (/ActualText, /Alt or /E), at any depth. */
+  replacement: boolean;
+}
+
+/**
+ * Read-only: contentGeometry, each item with its innermost MCID and whether an /Artifact sequence encloses it. A
+ * named property list (`/Tag /Name BDC`) takes its MCID from `properties` (the page's /Properties, name -> MCID or
+ * null); null when the content opens one whose name isn't there. `replacementLists`: the names of those lists that
+ * carry replacement text.
+ */
+export function contentGeometryByMcid(
+  content: string,
+  formBox: FormBoxResolver | undefined,
+  properties: ReadonlyMap<string, number | null>,
+  replacementLists?: ReadonlySet<string>,
+): McidGeometryItem[] | null {
+  const events = markedContentEvents(content, properties, replacementLists);
+  if (events === null) return null;
+  const geometry = contentGeometry(content, formBox).sort((a, b) => a.at - b.at);
+  const stack: Array<{ tag: string; mcid: number | null; replacement: boolean }> = [];
+  const items: McidGeometryItem[] = [];
+  let e = 0;
+  for (const g of geometry) {
+    for (; e < events.length && events[e].at < g.at; e++) {
+      if (events[e].open) stack.push({ tag: events[e].tag, mcid: events[e].mcid, replacement: events[e].replacement });
+      else stack.pop();
+    }
+    let mcid: number | null = null;
+    for (let i = stack.length - 1; i >= 0; i--) if (stack[i].mcid !== null) { mcid = stack[i].mcid; break; }
+    items.push({ ...g, mcid, artifact: stack.some((x) => x.tag === 'Artifact'), replacement: stack.some((x) => x.replacement) });
+  }
+  return items;
 }
 
 const NEAREST_TOL = 12;
@@ -643,7 +808,7 @@ const RECTILINEAR_TOL = 0.5;
 
 /** A form XObject's /BBox and /Matrix, by its resource name (without the slash); null for an image or an unknown name.
  *  `pathsOnly`: the form itself paints only paths (no text, image or nested form), so it is drawing art. */
-export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number]; pathsOnly?: boolean } | null;
+export type FormBoxResolver = (name: string) => { bbox: [number, number, number, number]; matrix: [number, number, number, number, number, number]; pathsOnly?: boolean; paints?: number } | null;
 
 /**
  * The device-space box of every painted path on the page itself (fill,
