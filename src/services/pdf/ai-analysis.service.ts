@@ -66,7 +66,7 @@ import {
   LONG_DESCRIPTION_MISSING_CODE,
 } from './figure-image-classification-store';
 import { pdfContrastWriterService, resolveColorContrastTargets, isContrastDetectionFalsePositive, isContrastFixRevertedForReview } from './pdf-contrast-writer.service';
-import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT } from './remediation-cycle-history.service';
+import { remediationCycleHistoryService, computeStuckSuggestionTypes, STUCK_SUGGESTION_TYPE_ROUND_LIMIT, type PathOnlyArtifactsJson } from './remediation-cycle-history.service';
 import { sseService } from '../../sse/sse.service';
 import { AppError } from '../../utils/app-error';
 import { pdfComprehensiveParserService } from './pdf-comprehensive-parser.service';
@@ -2867,6 +2867,35 @@ export function pageContextBlock(context: { heading?: string; nearbyText?: strin
  * always has a raster, so it is never one. No verdict (the Figure can't be
  * read) is drafted as before too.
  */
+/** One Figure the path-only sweep retagged as Artifact, as the round's history row lists it. */
+export interface PathOnlySweptFigure { page: number; kind: string; elementId: string }
+
+/** Cap on the Figures one round's history row lists; `truncated` says when it was hit (`total` keeps the count). */
+export const PATH_ONLY_FIGURES_CAP = 200;
+
+/** A successful sweep result as its listed Figure (page from the writer's figure_p<page>_mc<mcid> element id). */
+function sweptFigure(r: FixResult & { elementId?: string }): PathOnlySweptFigure[] {
+  if (!r.success || !r.elementId) return [];
+  const page = Number(/^figure_p(\d+)_mc/.exec(r.elementId)?.[1] ?? NaN);
+  const kind = Object.keys(r.pathOnlyArtifacts ?? {})[0] ?? 'unknown';
+  return [{ page: Number.isFinite(page) ? page : 0, kind, elementId: r.elementId }];
+}
+
+/**
+ * The round's pathOnlyArtifactsByKind history value: counts by kind (sweep
+ * retags and decorative /PlacedPDF blocks) and the sweep's retagged Figures,
+ * capped at PATH_ONLY_FIGURES_CAP. Undefined when the round marked nothing.
+ */
+export function pathOnlyArtifactsJson(byKind: Partial<Record<string, number>>, figures: PathOnlySweptFigure[]): PathOnlyArtifactsJson | undefined {
+  if (Object.keys(byKind).length === 0 && figures.length === 0) return undefined;
+  return {
+    byKind: byKind as Record<string, number>,
+    figures: figures.slice(0, PATH_ONLY_FIGURES_CAP),
+    total: figures.length,
+    truncated: figures.length > PATH_ONLY_FIGURES_CAP,
+  };
+}
+
 /**
  * The kind of a path-only Figure the path-only classifier calls decorative
  * (path-only-figure-classifier.ts: an icon, a frame around an image, a
@@ -10317,6 +10346,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const pathOnlyFigureResults = pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc);
     const pathOnlyFigureResultByElementId = new Map<string, FixResult>(pathOnlyFigureResults.map(r => [r.elementId, r] as const));
     for (const r of pathOnlyFigureResults) if (r.success) addPathOnlyKindCounts(pathOnlyArtifactsByKind, r.pathOnlyArtifacts);
+    // Every Figure either sweep retagged this round, for the round's history
+    // row (pathOnlyArtifactsByKind.figures), so review and QC see exactly what
+    // the sweep removed from the tree.
+    const pathOnlySweptFigures: PathOnlySweptFigure[] = pathOnlyFigureResults.flatMap(sweptFigure);
     if (pathOnlyFigureResults.length > 0) {
       logger.info(`[AiAnalysis] applyApprovedSuggestions: path-only Figures retagged as Artifact ${pathOnlyFigureResults.filter(r => r.success).length}/${pathOnlyFigureResults.length}`);
     }
@@ -11528,6 +11561,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // failure paths pairs a failed++ with an errors.push keyed on issueId,
     // so for each suggestionType: count in `approved` == applied + failed.
     const failedIssueIds = new Set(errors.map((e) => e.issueId));
+    // The sweep again, after this round's applies and before the save: a
+    // Figure a fix created this round (a rebuilt or retagged one) is judged in
+    // this round, so the round's saved output -- the final round's included --
+    // never leaves one for a round that may not come. Figures the first sweep
+    // already retagged are gone from the tree, so this only sees new ones.
+    for (const r of pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)) {
+      if (!r.success) continue;
+      addPathOnlyKindCounts(pathOnlyArtifactsByKind, r.pathOnlyArtifacts);
+      pathOnlySweptFigures.push(...sweptFigure(r));
+    }
+    // The sweep changes the document on its own, whether or not any approved
+    // suggestion applies this round: the save below must not depend on `applied`.
+    const pathOnlySweepRetagged = pathOnlySweptFigures.length;
+
     const suggestionTypeBreakdown: Record<string, { applied: number; failed: number }> = {};
     for (const analysis of approved) {
       if (alreadyTaggedIssueIds.has(analysis.issueId)) continue; // a no-op skip is neither
@@ -11585,7 +11632,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
         ? { issues: appliedIssues.slice(0, APPLY_ERRORS_CAP), totalApplied: appliedIssues.length, truncated: appliedIssues.length > APPLY_ERRORS_CAP }
         : undefined;
 
-    if (applied === 0) {
+    // Nothing to save only when no suggestion applied AND the path-only sweep
+    // retagged nothing; a round where only the sweep changed the document
+    // still saves, so the final round's output includes its retags.
+    if (applied === 0 && pathOnlySweepRetagged === 0) {
       applyEventLoopDelay.disable();
       const maxEventLoopLagMs = Math.round(applyEventLoopDelay.max / 1e6);
       await remediationCycleHistoryService.logEvent({
@@ -11746,7 +11796,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
       declinedExistingContentByType,
       alreadyTaggedSkippedByType,
       stuckSuggestionTypes: stuckSuggestionTypes.length > 0 ? stuckSuggestionTypes : undefined,
-      pathOnlyArtifactsByKind: Object.keys(pathOnlyArtifactsByKind).length > 0 ? pathOnlyArtifactsByKind : undefined,
+      pathOnlyArtifactsByKind: pathOnlyArtifactsJson(pathOnlyArtifactsByKind, pathOnlySweptFigures),
     });
 
     return { applied, failed, errors, modifiedBuffer, fileName };

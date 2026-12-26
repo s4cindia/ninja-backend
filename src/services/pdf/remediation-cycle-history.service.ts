@@ -13,6 +13,18 @@ import { logger } from '../../lib/logger';
 import type { RemediationCycleEvent } from '@prisma/client';
 import type { RegressionDetailsJson } from './regression-details';
 
+/** RemediationCycleEvent.pathOnlyArtifactsByKind's shape. */
+export type PathOnlyArtifactsJson = { // a type, not an interface, so Prisma takes it as a JSON value
+  /** count per kind (rule, banner, frame-image, backdrop-text, icon); only kinds with a count. */
+  byKind: Record<string, number>;
+  /** the Figures the path-only sweep retagged as Artifact, at most PATH_ONLY_FIGURES_CAP. */
+  figures: Array<{ page: number; kind: string; elementId: string }>;
+  /** how many Figures the sweep retagged, listed or not. */
+  total: number;
+  /** the list was cut at the cap. */
+  truncated: boolean;
+};
+
 export interface LogCycleEventInput {
   jobId: string;
   cycleNumber: number;
@@ -131,11 +143,12 @@ export interface LogCycleEventInput {
    * (see computeStuckSuggestionTypes below) -- only ever populated on
    * 'apply_fixes'. */
   stuckSuggestionTypes?: string[];
-  /** Per-kind count of path-only content marked as Artifacts this round
-   * (path-only-figure-artifact-fix, and decorative /PlacedPDF blocks) --
+  /** Path-only content marked as Artifacts this round: per-kind counts
+   * (path-only Figures the sweep retagged, and decorative /PlacedPDF blocks)
+   * plus the sweep's retagged Figures, each by page, kind and element id --
    * only ever populated on 'apply_fixes'. See the Prisma field's own doc
    * comment. */
-  pathOnlyArtifactsByKind?: Record<string, number>;
+  pathOnlyArtifactsByKind?: PathOnlyArtifactsJson;
 }
 
 class RemediationCycleHistoryService {
