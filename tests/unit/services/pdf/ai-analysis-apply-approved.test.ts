@@ -2379,8 +2379,15 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
   // drop-empty-figure-fix/table-artifact-fix above: batch once upfront.
   describe('path-only-figure-artifact-fix', () => {
     it('matches the first sweep to the suggestion by elementId, and records counts by kind and each retagged Figure', async () => {
+      // As in production: the suggestion's issue id is the validator's, its element id the Figure's.
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        ...jobRow,
+        output: { ...jobRow.output, auditReport: { issues: [
+          { id: 'pdf-figure-structtree-1', code: 'MATTERHORN-13-004', element: 'figure_p3_mc4', pageNumber: 3 },
+        ] } },
+      } as any);
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
-        { issueId: 'figure_p3_mc4', suggestionType: 'path-only-figure-artifact-fix', value: null },
+        { issueId: 'pdf-figure-structtree-1', suggestionType: 'path-only-figure-artifact-fix', value: null },
       ] as any);
       vi.mocked(fileStorageService.getRemediatedFile).mockResolvedValue(Buffer.from('pdf'));
       vi.mocked(pdfModifierService.loadPDF).mockResolvedValue({} as any);
@@ -2395,6 +2402,8 @@ describe('aiAnalysisService.applyApprovedSuggestions', () => {
 
       // once before the applies (matched to suggestions), once after them
       expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures).toHaveBeenCalledTimes(2);
+      // the suggestion matched its Figure through the resolved element id (not its issue id)
+      expect(result.failed).toBe(0);
       // the approved suggestion + the sweep's other retag (its own Figure isn't counted twice)
       expect(result.applied).toBe(2);
       expect(remediationCycleHistoryService.logEvent).toHaveBeenCalledWith(

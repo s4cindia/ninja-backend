@@ -10350,6 +10350,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // row (pathOnlyArtifactsByKind.figures), so review and QC see exactly what
     // the sweep removed from the tree.
     const pathOnlySweptFigures: PathOnlySweptFigure[] = pathOnlyFigureResults.flatMap(sweptFigure);
+    // Element ids (as the apply dispatch resolved them) of the Figures an
+    // approved path-only-figure-artifact-fix suggestion applied, so the
+    // returned count doesn't count those retags twice.
+    const pathOnlyAppliedElementIds = new Set<string>();
     if (pathOnlyFigureResults.length > 0) {
       logger.info(`[AiAnalysis] applyApprovedSuggestions: path-only Figures retagged as Artifact ${pathOnlyFigureResults.filter(r => r.success).length}/${pathOnlyFigureResults.length}`);
     }
@@ -10777,6 +10781,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         } else if (suggestionType === 'path-only-figure-artifact-fix') {
           // Already applied above by the round's whole-document sweep; matched back by elementId.
           const r = elementId ? pathOnlyFigureResultByElementId.get(elementId) : undefined;
+          if (r?.success && elementId) pathOnlyAppliedElementIds.add(elementId);
           modification = r
             ? { success: r.success, description: r.after, error: r.error }
             : { success: false, error: 'path-only-figure-artifact-fix result missing from the sweep -- the Figure may have changed since analysis, or no longer reads as decorative' };
@@ -11805,8 +11810,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // its audit must be redone. (The history row's appliedCount above stays
     // the approved suggestions'; the retags are listed in
     // pathOnlyArtifactsByKind.)
-    const pathOnlySuggestionIds = new Set(approved.filter(a => a.suggestionType === 'path-only-figure-artifact-fix').map(a => a.issueId));
-    const sweepOnlyRetagged = pathOnlySweptFigures.filter(f => !pathOnlySuggestionIds.has(f.elementId)).length;
+    const sweepOnlyRetagged = pathOnlySweptFigures.filter(f => !pathOnlyAppliedElementIds.has(f.elementId)).length;
     return { applied: applied + sweepOnlyRetagged, failed, errors, modifiedBuffer, fileName };
   }
 
