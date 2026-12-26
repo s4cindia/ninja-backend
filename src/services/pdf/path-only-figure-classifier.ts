@@ -162,8 +162,12 @@ function classifyOwn(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean,
   return classifyPathOnlyFigureGeometry({ paths, text: contextText(page, own), imageFigureBoxes: otherFigureImages(page, own), bodySize: page.bodySize });
 }
 
-/** A structure element's own MCIDs and the page refs of any marked-content references (OBJR kids are skipped). */
-function leafMcids(doc: PDFDocument, el: PDFDict, out: { mcids: number[]; pages: Set<string> }, depth = 0): void {
+/**
+ * A structure element's own MCIDs and the page refs of any marked-content references (OBJR kids are skipped).
+ * `foreign`: a reference names content in another stream (/Stm, a form XObject's own MCIDs), which the page's MCIDs
+ * can't stand for.
+ */
+function leafMcids(doc: PDFDocument, el: PDFDict, out: { mcids: number[]; pages: Set<string>; foreign?: boolean }, depth = 0): void {
   if (depth > 16) return;
   const visit = (k: PDFObject | undefined): void => {
     const v = look(doc, k);
@@ -174,6 +178,7 @@ function leafMcids(doc: PDFDocument, el: PDFDict, out: { mcids: number[]; pages:
     if (type instanceof PDFName && type.decodeText() === 'OBJR') return;
     const mcid = look(doc, v.get(PDFName.of('MCID')));
     if (mcid instanceof PDFNumber) {
+      if (v.get(PDFName.of('Stm')) !== undefined) out.foreign = true;
       out.mcids.push(mcid.asNumber());
       const pg = v.get(PDFName.of('Pg'));
       if (pg instanceof PDFRef) out.pages.add(pg.toString());
@@ -203,10 +208,10 @@ export function classifyPathOnlyFigure(doc: PDFDocument, figure: PDFDict | PDFRe
     if (!(el instanceof PDFDict)) return null;
     const pageNumber = figurePageNumber(doc, el);
     if (pageNumber === null) return null;
-    const leaves = { mcids: [] as number[], pages: new Set<string>() };
+    const leaves: { mcids: number[]; pages: Set<string>; foreign?: boolean } = { mcids: [], pages: new Set<string>() };
     leafMcids(doc, el, leaves);
     const pageRef = doc.getPage(pageNumber - 1).ref.toString();
-    if (leaves.mcids.length === 0 || [...leaves.pages].some((p) => p !== pageRef)) return null;
+    if (leaves.foreign || leaves.mcids.length === 0 || [...leaves.pages].some((p) => p !== pageRef)) return null;
     const page = options?.page && options.page.pageNumber === pageNumber ? options.page : readPathOnlyPage(doc, pageNumber);
     if (!page) return null;
     const role = page.roleOf(leaves.mcids[0]);

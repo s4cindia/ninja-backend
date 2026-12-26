@@ -1037,11 +1037,28 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
       const anyS = s as unknown as { decode?: () => Uint8Array };
       const bytes = typeof anyS.decode === 'function' ? anyS.decode() : s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : null;
       if (!bytes) return mixed;
+      // Marked content inside the form that carries replacement text (inline, or through the form's own named property
+      // list) is content, not drawing art; a named list that can't be found is treated the same way.
+      const formProps = res instanceof PDFDict ? look(res.get(PDFName.of('Properties'))) : undefined;
+      const listHasReplacement = (name: string): boolean => {
+        const d = formProps instanceof PDFDict ? look(formProps.get(PDFName.of(name))) : undefined;
+        return !(d instanceof PDFDict) || FORM_REPLACEMENT_KEYS.some((k) => d.get(PDFName.of(k)) !== undefined);
+      };
       let paints = 0;
+      let operands: Array<{ t: string; v: string }> = [];
+      let dictDepth = 0;
       for (const tk of tokenize(Buffer.from(bytes).toString('latin1'))) {
-        if (tk.t !== 'op') continue;
+        if (tk.t === '<<') dictDepth++;
+        else if (tk.t === '>>') dictDepth = Math.max(0, dictDepth - 1);
+        if (tk.t !== 'op' || dictDepth > 0) { operands.push(tk); continue; }
         if (FORM_NON_PATH_OPS.has(tk.v)) return mixed;
         if (FORM_PAINT_OPS.has(tk.v)) paints++;
+        if (tk.v === 'BDC') {
+          if (operands.some((o) => o.t === 'name' && FORM_REPLACEMENT_KEYS.includes(o.v.replace(/^\//, '')))) return mixed;
+          const names = operands.filter((o) => o.t === 'name');
+          if (!operands.some((o) => o.t === '<<') && names.length >= 2 && listHasReplacement(names[1].v.replace(/^\//, ''))) return mixed;
+        }
+        operands = [];
       }
       return { kind: paints > 0 ? 'paths' : 'none', paints };
     } catch { return mixed; }
@@ -1108,6 +1125,8 @@ function pathOnlyZoneVerdict(
 const FORM_NON_PATH_OPS = new Set(['BT', 'Tj', 'TJ', "'", '"', 'BI', 'ID', 'EI', 'Do', 'sh', 'd0', 'd1']);
 /** Path-painting operators (a clipping-only path ends with n). */
 const FORM_PAINT_OPS = new Set(['f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*']);
+/** Marked-content property keys that carry replacement text (ISO 32000 14.9). */
+const FORM_REPLACEMENT_KEYS = ['ActualText', 'Alt', 'E'];
 
 /** A page's painted paths and forms (paintedPathBoxes) in zone space (top-left origin, points). */
 function pagePathsInZoneSpace(doc: PDFDocument, page: PDFPage, content: string): PaintedPathBox[] {

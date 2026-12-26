@@ -184,6 +184,40 @@ describe('content the rule cannot measure keeps the Figure', () => {
     expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
   });
 
+  const formIcon = async (formContent: string, formResources?: Record<string, unknown>) => {
+    const { doc, refs } = await buildDoc(ICON_PAGE.replace('50 700 20 20 re f', 'q 1 0 0 1 50 700 cm /Fm0 Do Q'), ICON_ELS);
+    const form = doc.context.register(
+      doc.context.stream(formContent, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 20, 20], ...(formResources ? { Resources: formResources } : {}) }),
+    );
+    doc.getPage(0).node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Fm0: form } }));
+    return { doc, refs };
+  };
+
+  it('a paths-only form is judged on its paths', async () => {
+    const { doc, refs } = await formIcon('0 0 20 20 re f');
+    expect(classifyPathOnlyFigure(doc, refs[1])).toMatchObject({ decorative: true, kind: 'icon' });
+  });
+
+  it('a form whose paths carry replacement text, inline or through its named property list, is kept', async () => {
+    const inline = await formIcon('/Span <</ActualText (Z)>> BDC 0 0 20 20 re f EMC');
+    expect(classifyPathOnlyFigure(inline.doc, inline.refs[1])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(inline.doc)).toEqual([]);
+    const named = await formIcon('/Span /P0 BDC 0 0 20 20 re f EMC', { Properties: { P0: { Alt: 'Z' } } });
+    expect(classifyPathOnlyFigure(named.doc, named.refs[1])).toBeNull();
+  });
+
+  it('a Figure whose content reference names another stream (/Stm) is never matched to page MCIDs', async () => {
+    const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);
+    const form = doc.context.register(doc.context.stream('/Figure <</MCID 1>> BDC 0 0 5 5 re f EMC', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 5, 5] }));
+    const fig = doc.context.lookup(refs[1]) as PDFDict;
+    fig.set(PDFName.of('K'), doc.context.obj({ Type: 'MCR', MCID: 1, Pg: doc.getPage(0).ref, Stm: form }));
+    const before = decodePageContent(doc, 1);
+    expect(classifyPathOnlyFigure(doc, refs[1])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
+    expect(decodePageContent(doc, 1)).toBe(before);
+    expect(inKids(doc, refs[1])).toBe(true);
+  });
+
   it('a page with a content stream that does not decode is never read or rewritten', async () => {
     const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);
     const page = doc.getPage(0).node;
