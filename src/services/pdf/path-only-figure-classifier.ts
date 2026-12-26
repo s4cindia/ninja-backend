@@ -152,7 +152,7 @@ function classifyOwn(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean,
 /**
  * A structure element's own MCIDs and the page refs of any marked-content references (OBJR kids are skipped).
  * `foreign`: a reference names content in another stream (/Stm, a form XObject's own MCIDs), which the page's MCIDs
- * can't stand for.
+ * can't stand for, or a descendant element carries replacement text (/ActualText, /Alt or /E), which is content.
  */
 function leafMcids(doc: PDFDocument, el: PDFDict, out: { mcids: number[]; pages: Set<string>; foreign?: boolean }, depth = 0): void {
   if (depth > 16) return;
@@ -171,7 +171,10 @@ function leafMcids(doc: PDFDocument, el: PDFDict, out: { mcids: number[]; pages:
       if (pg instanceof PDFRef) out.pages.add(pg.toString());
       return;
     }
-    if (v.get(PDFName.of('S'))) leafMcids(doc, v, out, depth + 1);
+    if (v.get(PDFName.of('S'))) {
+      if (['ActualText', 'Alt', 'E'].some((key) => v.get(PDFName.of(key)) !== undefined)) out.foreign = true;
+      leafMcids(doc, v, out, depth + 1);
+    }
   };
   visit(el.get(PDFName.of('K')));
 }

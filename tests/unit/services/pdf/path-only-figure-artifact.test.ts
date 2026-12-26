@@ -206,6 +206,19 @@ describe('content the rule cannot measure keeps the Figure', () => {
     expect(classifyPathOnlyFigure(named.doc, named.refs[1])).toBeNull();
   });
 
+  it('a Figure with a child element carrying replacement text is kept', async () => {
+    const content = ['/Figure <</MCID 0>> BDC 50 600 200 2 re f EMC', '/Span <</MCID 1>> BDC 50 560 200 2 re f EMC', `/P <</MCID 2>> BDC\n${BODY_LINES}\nEMC`].join('\n');
+    const { doc, refs } = await buildDoc(content, [{ role: 'Figure', mcid: 0 }, { role: 'Span', mcid: 1, actualText: true }, { role: 'P', mcid: 2 }]);
+    const fig = doc.context.lookup(refs[0]) as PDFDict;
+    fig.set(PDFName.of('K'), doc.context.obj([PDFNumber.of(0), refs[1]]));
+    (doc.context.lookup(refs[1]) as PDFDict).set(PDFName.of('P'), refs[0]);
+    const before = decodePageContent(doc, 1);
+    expect(classifyPathOnlyFigure(doc, refs[0])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(doc)).toEqual([]);
+    expect(decodePageContent(doc, 1)).toBe(before);
+    expect(inKids(doc, refs[0])).toBe(true);
+  });
+
   it('a Figure whose content reference names another stream (/Stm) is never matched to page MCIDs', async () => {
     const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);
     const form = doc.context.register(doc.context.stream('/Figure <</MCID 1>> BDC 0 0 5 5 re f EMC', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 5, 5] }));
