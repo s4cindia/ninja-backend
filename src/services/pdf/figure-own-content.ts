@@ -21,7 +21,8 @@ export interface OwnContentKinds {
 /**
  * What an XObject name resolves to: an image, a Form with its decoded
  * content and its own lookup (a Form's names resolve in its own resources),
- * or null when it can't be resolved or decoded.
+ * or null when it can't be resolved or decoded. A lookup that gives back the
+ * same object for the same name lets the scan read a repeated Form once.
  */
 export type OwnContentXObject =
   | { kind: 'image' }
@@ -58,7 +59,9 @@ function showsSomething(tk: Token | undefined): boolean {
  * content belongs to the Do that drew it). A Form is read through `lookup`,
  * to MAX_FORM_DEPTH; one that can't be read, or nests deeper, makes the
  * verdict unknown. Token-based, so operator names inside strings are never
- * read as operators; an inline image's data is skipped.
+ * read as operators; an inline image's data is skipped. A Form's content is
+ * all its own, so what it draws depends only on the Form and its depth:
+ * `memo` keeps that, and a Form drawn many times is read once per depth.
  */
 function scan(
   content: string,
@@ -67,6 +70,7 @@ function scan(
   ownAt: (mcDepth: number, activeOwn: boolean) => boolean,
   track: { onBdc: (mcid: number | null, artifact: boolean, mcDepth: number) => void; onEmc: (mcDepth: number) => void; active: () => boolean } | null,
   seen: Set<string>,
+  memo: Map<object, Map<number, OwnContentKinds>>,
 ): OwnContentKinds {
   const kinds = emptyKinds();
   // Inline image data blanked, comments left out: neither is content.
@@ -142,9 +146,16 @@ function scan(
         if (xobject.kind === 'image') { kinds.raster = true; break; }
         const key = `${depth}:${name}`;
         if (depth >= MAX_FORM_DEPTH || seen.has(key)) { kinds.unknown = true; break; }
-        seen.add(key);
-        merge(kinds, scan(xobject.content, xobject.lookup, depth + 1, () => true, null, seen));
-        seen.delete(key);
+        let byDepth = memo.get(xobject);
+        if (!byDepth) memo.set(xobject, (byDepth = new Map()));
+        let formKinds = byDepth.get(depth + 1);
+        if (!formKinds) {
+          seen.add(key);
+          formKinds = scan(xobject.content, xobject.lookup, depth + 1, () => true, null, seen, memo);
+          seen.delete(key);
+          byDepth.set(depth + 1, formKinds);
+        }
+        merge(kinds, formKinds);
         break;
       }
       default:
@@ -183,7 +194,7 @@ export function mcidOwnContentKinds(content: string, targetMcids: ReadonlySet<nu
     },
     active: (): boolean => activeDepth !== -1 && foreignDepth === -1,
   };
-  return scan(content, lookup, 0, (_mcDepth, active) => active, track, new Set());
+  return scan(content, lookup, 0, (_mcDepth, active) => active, track, new Set(), new Map());
 }
 
 /** Drawn only with paths: drawing, no raster, no text, and nothing unread. */
@@ -197,5 +208,5 @@ export function isPathOnly(kinds: OwnContentKinds | null): boolean {
  * Form is still a photo under whatever covers it.
  */
 export function formDrawsRaster(content: string, lookup: OwnContentLookup): boolean {
-  return scan(content, lookup, 1, () => true, null, new Set()).raster;
+  return scan(content, lookup, 1, () => true, null, new Set(), new Map()).raster;
 }
