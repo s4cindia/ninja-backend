@@ -892,7 +892,7 @@ class PDFStructureValidator {
       }
       if (!content) continue;
 
-      const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber));
+      const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber), pagePropertyMcids(parsedPdf.pdfLibDoc, pageNumber));
       if (spans.length === 0) continue;
       const pagination = paginationShowStarts(parsedPdf.pdfLibDoc, pageNumber, content);
       perPage.push({ pageNumber, content, spans, pagination });

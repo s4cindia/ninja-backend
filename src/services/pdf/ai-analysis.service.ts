@@ -92,6 +92,7 @@ import { resolveTableRetagTarget, detectTableRetagPlan } from './table-prose-lis
 import type { ParsedPDF } from './pdf-parser.service';
 import type { TextRunMatch } from './contrast-content-stream';
 import { computeCompliantColor } from './color-contrast-correction';
+import { pagePropertyMcids } from './table-content-tagger';
 import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
 import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan } from './pdf-artifact-tagger';
@@ -1017,8 +1018,14 @@ const DOC_LEVEL_CODES = new Set([
  * dependencies (storage, Prisma, AI clients) make it impractical to test
  * this in-place.
  */
+/** ARTIFACT-HIDES-DRAWING's identity: page (as `_p<N>`, which approvedSortKey reads) and the drawings' keys. */
+const hiddenDrawingIdentity = (issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber'>): string =>
+  `${issue.code}:hidden_p${issue.pageNumber ?? ''}:${issue.element ?? ''}`;
+
 export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber' | 'id'>): string {
   if (DOC_LEVEL_CODES.has(issue.code)) return issue.code;
+  // A hidden drawing's element is its geometry only; the same art on two pages is two findings.
+  if (issue.code === HIDDEN_DRAWING_CODE) return hiddenDrawingIdentity(issue);
   if (
     CONTRAST_CODES.has(issue.code) ||
     LINK_CODES.has(issue.code) ||
@@ -1098,6 +1105,7 @@ export function buildIssueFingerprint(
   issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>
 ): string {
   if (DOC_LEVEL_CODES.has(issue.code)) return issue.code;
+  if (issue.code === HIDDEN_DRAWING_CODE) return hiddenDrawingIdentity(issue);
   // LINK_ANNOT_TAGGING_CODES: keyed on the annotation's own object identity,
   // same shape and reasoning as MATTERHORN-28-004 just below.
   if (LINK_ANNOT_TAGGING_CODES.has(issue.code) && issue.linkAnnotRef?.objNum !== undefined) {
@@ -6018,7 +6026,7 @@ class AiAnalysisService {
       // to free, so that case keeps declining to manual review below.
       if (issue.pageNumber && parsed.parsedPdf) {
         const content = decodePageContent(parsed.parsedPdf.pdfLibDoc, issue.pageNumber);
-        const complexSpans = content ? findOversizedArtifactSpans(content, undefined, pageFormPaints(parsed.parsedPdf.pdfLibDoc, issue.pageNumber)).filter((s) => s.hasPathOps) : [];
+        const complexSpans = content ? findOversizedArtifactSpans(content, undefined, pageFormPaints(parsed.parsedPdf.pdfLibDoc, issue.pageNumber), pagePropertyMcids(parsed.parsedPdf.pdfLibDoc, issue.pageNumber)).filter((s) => s.hasPathOps) : [];
         // Page numbers and running heads are never freed (artifact-pagination.ts), so they are not real text here.
         const pagination = content ? paginationShowStarts(parsed.parsedPdf.pdfLibDoc, issue.pageNumber, content) : new Set<number>();
         const hasRealText = content !== null && complexSpans.some((s) => findRealTextSegmentsInSpan(content, s, pagination).length > 0);
@@ -9432,7 +9440,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     // A span whose only text is pagination is page furniture, not reported (pdf-structure.validator.ts) and
     // never freed; the writer drops the same spans, so the counts match.
     const pagination = paginationShowStarts(parsedPdf.pdfLibDoc, issue.pageNumber, content);
-    const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, issue.pageNumber)).filter((s) => !isPaginationOnlySpan(content, s, pagination));
+    const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, issue.pageNumber), pagePropertyMcids(parsedPdf.pdfLibDoc, issue.pageNumber)).filter((s) => !isPaginationOnlySpan(content, s, pagination));
     if (spans.length === 0) return null; // already fixed or moved since validation
 
     const confirmedSnippets: string[] = [];
@@ -9553,7 +9561,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const content = decodePageContent(parsedPdf.pdfLibDoc, pageNumber);
     if (!content) return null;
 
-    const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber)).filter((s) => s.hasPathOps);
+    const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber), pagePropertyMcids(parsedPdf.pdfLibDoc, pageNumber)).filter((s) => s.hasPathOps);
     const candidates = spans.filter((s) => findRealTextSegmentsInSpan(content, s).length === 0);
     if (candidates.length === 0) return null; // already fixed or moved since validation
 

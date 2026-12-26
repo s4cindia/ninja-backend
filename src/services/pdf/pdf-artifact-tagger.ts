@@ -522,8 +522,12 @@ export function pageFormPaints(doc: PDFDocument, pageNumber: number): FormPaints
         const bytes = typeof anyS.decode === 'function' ? anyS.decode() : s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : null;
         if (bytes) {
           out = { paints: 0, paths: false, curves: false };
-          for (const tk of tokenize(Buffer.from(bytes).toString('latin1'))) {
+          const text = Buffer.from(bytes).toString('latin1');
+          const tokens = tokenize(text);
+          for (let k = 0; k < tokens.length; k++) {
+            const tk = tokens[k];
             if (tk.t !== 'op') continue;
+            if (tk.v === 'BI') { k = skipInlineImage(text, tokens, k); continue; }
             if (TEXT_SHOW_OPS.has(tk.v) || tk.v === 'Do') out.paints++;
             else if (PATH_PAINT_OPS.has(tk.v)) { out.paints++; out.paths = true; }
             else if (CURVE_OPS.has(tk.v)) out.curves = true;
@@ -534,6 +538,40 @@ export function pageFormPaints(doc: PDFDocument, pageNumber: number): FormPaints
     cache.set(name, out);
     return out;
   };
+}
+
+/** Index of the last token of the inline image whose `BI` is tokens[k] (its binary payload isn't operators). */
+function skipInlineImage(content: string, tokens: Token[], k: number): number {
+  const tk = tokens[k];
+  const idm = /\bID\b/.exec(content.slice(tk.end));
+  const from = idm ? tk.end + idm.index + 2 : tk.end;
+  const eim = /\sEI\b/.exec(content.slice(from));
+  const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
+  while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
+  return k;
+}
+
+/**
+ * What an Artifact span holds inside nested marked-content sequences: another /Artifact, or text shows. The fixes
+ * that splice a span at its own level (unwrap, Figure retag) decline these shapes rather than report a repair that
+ * leaves nested content marked Artifact.
+ */
+export function nestedSpanContent(content: string, span: Pick<OversizedArtifactSpan, 'contentStart' | 'closeOpStart'>): { artifact: boolean; text: boolean } {
+  const body = content.slice(span.contentStart, span.closeOpStart);
+  const tokens = tokenize(body);
+  const out = { artifact: false, text: false };
+  let depth = 0;
+  let first: Token | undefined;
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t !== 'op') { first ??= tk; continue; }
+    if (tk.v === 'BI') { k = skipInlineImage(body, tokens, k); first = undefined; continue; }
+    if (tk.v === 'BDC' || tk.v === 'BMC') { if (first?.v === '/Artifact') out.artifact = true; depth++; }
+    else if (tk.v === 'EMC') depth = Math.max(0, depth - 1);
+    else if (depth > 0 && TEXT_SHOW_OPS.has(tk.v)) out.text = true;
+    first = undefined;
+  }
+  return out;
 }
 
 // Real legitimate decorative spans (page numbers, running heads) confirmed
@@ -576,6 +614,9 @@ export function findOversizedArtifactSpans(
   content: string,
   opThreshold = DEFAULT_SWALLOWED_CONTENT_OP_THRESHOLD,
   formPaints?: FormPaintsResolver,
+  /** The page's /Properties (pagePropertyMcids): resolves a named property list's MCID. Without it, or for a name
+   * missing from it, a named list counts as carrying one. */
+  propertyMcids?: ReadonlyMap<string, number | null>,
 ): OversizedArtifactSpan[] {
   const tokens = tokenize(content);
   const spans: OversizedArtifactSpan[] = [];
@@ -595,7 +636,11 @@ export function findOversizedArtifactSpans(
 
     if (op === 'BDC' || op === 'BMC') {
       const tagName = operands.length ? operands[0].v : '';
-      const hasMcid = op === 'BDC' && operands.some((o, i) => o.v === '/MCID' && operands[i + 1]?.t === 'n');
+      // A named property list (`/Tag /Name BDC`) carries an MCID when the page's /Properties says so, or when it can't
+      // be resolved.
+      const named = op === 'BDC' && tagName !== '/Artifact' && operands.length === 2 && operands[1].t === 'name' ? operands[1].v.slice(1) : null;
+      const hasMcid = op === 'BDC' && (operands.some((o, i) => o.v === '/MCID' && operands[i + 1]?.t === 'n')
+        || (named !== null && (!propertyMcids?.has(named) || typeof propertyMcids.get(named) === 'number')));
       if (!current && tagName === '/Artifact' && !open.some(Boolean)) {
         current = { tagNameStart: operands[0].start, openOpStart: tk.start, contentStart: tk.end, opCount: 0, hasPathOps: false, hasCurves: false };
         spanDepth = depth;

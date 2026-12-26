@@ -6,13 +6,13 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { PDFDocument, PDFName, PDFArray, PDFRef, PDFDict, PDFNumber } from 'pdf-lib';
 import { findHiddenDrawings, hiddenDrawingKey } from '../../../../src/services/pdf/hidden-drawing';
-import { findOversizedArtifactSpans, pageFormPaints } from '../../../../src/services/pdf/pdf-artifact-tagger';
+import { findOversizedArtifactSpans, nestedSpanContent, pageFormPaints } from '../../../../src/services/pdf/pdf-artifact-tagger';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { parentTreePageArray } from '../../../../src/services/pdf/struct-parent-tree';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 import { pdfStructureValidator, HIDDEN_DRAWING_CODE } from '../../../../src/services/pdf/validators/pdf-structure.validator';
-import { aiAnalysisService, type AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, buildSuggestionCacheKey, buildIssueFingerprint, type AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
 
 const BODY = [0, 1, 2, 3, 4, 5].map((i) => `BT /F1 10 Tf 50 ${300 - i * 14} Td (${'A'.repeat(40)}) Tj ET`).join('\n');
@@ -278,5 +278,108 @@ describe('analysis: ARTIFACT-HIDES-DRAWING routing', () => {
   it('a decorative verdict goes to manual review, nothing to apply', async () => {
     const { res } = await routed(false);
     expect(res).toMatchObject({ suggestionType: 'artifact-unwrap-review', applyMode: 'guidance-only' });
+  });
+});
+
+describe('review follow-ups', () => {
+  /** A paths-only form drawing `n` curves, named Fm0 on page 1. */
+  const addForm = (doc: PDFDocument, body = curves(0, 0, 25)): void => {
+    const form = doc.context.register(doc.context.stream(body, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 110, 10] }));
+    doc.getPage(0).node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Fm0: form } }));
+  };
+
+  it('finds a drawing packaged in a form, counted by the form\'s own paints', async () => {
+    const content = LABELLED.replace(curves(100, 500), 'q 1 0 0 1 100 500 cm /Fm0 Do Q');
+    const { doc } = await buildDoc(content, LABELLED_ELS);
+    addForm(doc);
+    expect(findHiddenDrawings(doc, 1)[0]).toMatchObject({ paints: 25, host: { kind: 'labels-text' } });
+  });
+
+  it('does not count an inline image\'s bytes inside a form as paints', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([600, 800]);
+    addForm(doc, `BI /W 34 /H 1 /BPC 8 /CS /G ID ${'S '.repeat(16)}c  EI`);
+    expect(pageFormPaints(doc, 1)('Fm0')).toMatchObject({ paints: 0, curves: false });
+  });
+
+  it('resolves a named-property sequence\'s MCID before excluding the Artifact inside it', () => {
+    const c = `/Figure /Pr0 BDC\n/Artifact BMC\n${curves(100, 500)}\nEMC\nEMC`;
+    expect(findOversizedArtifactSpans(c)).toHaveLength(0); // unresolved: may carry an MCID
+    expect(findOversizedArtifactSpans(c, undefined, undefined, new Map([['Pr0', 4]]))).toHaveLength(0);
+    expect(findOversizedArtifactSpans(c, undefined, undefined, new Map([['Pr0', null]]))).toHaveLength(1);
+  });
+
+  it('reports what a span nests', () => {
+    const c = `/Artifact BMC /Span BMC BT (x) Tj ET EMC /Artifact BMC 0 0 m 1 1 l S EMC EMC`;
+    const [span] = findOversizedArtifactSpans(c, -1);
+    expect(nestedSpanContent(c, span)).toEqual({ artifact: true, text: true });
+    const flat = `/Artifact BMC BT (x) Tj ET EMC`;
+    expect(nestedSpanContent(flat, findOversizedArtifactSpans(flat, -1)[0])).toEqual({ artifact: false, text: false });
+  });
+
+  it('declines art under a nested Artifact (the inner one would stay)', async () => {
+    const content = LABELLED.replace(`/Artifact BMC\n${curves(100, 500)}\nEMC`, `/Artifact BMC\n/Artifact BMC\n${curves(100, 500)}\nEMC\nEMC`);
+    const { doc } = await buildDoc(content, LABELLED_ELS);
+    expect(findHiddenDrawings(doc, 1)).toEqual([]);
+  });
+
+  it('ignores art far off the page without looping on huge coordinates', async () => {
+    const content = LABELLED.replace(curves(100, 500), curves(1e20, 500));
+    const { doc } = await buildDoc(content, LABELLED_ELS);
+    expect(findHiddenDrawings(doc, 1)).toEqual([]);
+  });
+
+  it('gives one span to one drawing when two clusters share it', async () => {
+    // two clusters 10 pt apart in ONE Artifact span, labels between them
+    const content = [
+      `/P <</MCID 0>> BDC\n${BODY}\nEMC`,
+      `/Artifact BMC\n${curves(100, 500)}\n${curves(211, 500)}\nEMC`,
+      '/P <</MCID 1>> BDC BT /F1 8 Tf 204 512 Td (AB) Tj ET EMC',
+      '/P <</MCID 2>> BDC BT /F1 8 Tf 204 490 Td (CD) Tj ET EMC',
+    ].join('\n');
+    const { doc } = await buildDoc(content, LABELLED_ELS);
+    const found = findHiddenDrawings(doc, 1);
+    expect(found).toHaveLength(1);
+    expect(found[0].paints).toBe(50);
+    const issue = { id: 'x', code: HIDDEN_DRAWING_CODE, pageNumber: 1, element: JSON.stringify(found.map(hiddenDrawingKey)) } as AuditIssue;
+    expect(pdfStructureWriterService.fixHiddenDrawingAsFigure(doc, issue, issue.element ?? null).success).toBe(true);
+    expect(decodePageContent(doc, 1)!.match(/\/Figure <</g)).toHaveLength(1);
+  });
+
+  it('declines a label element whose bare MCIDs belong to another page', async () => {
+    const { doc, refs } = await buildDoc(LABELLED, LABELLED_ELS);
+    const other = doc.addPage([600, 800]);
+    (doc.context.lookup(refs[1]) as PDFDict).set(PDFName.of('Pg'), other.ref);
+    const issue = { id: 'x', code: HIDDEN_DRAWING_CODE, pageNumber: 1, element: JSON.stringify(findHiddenDrawings(doc, 1).map(hiddenDrawingKey)) } as AuditIssue;
+    const before = decodePageContent(doc, 1);
+    expect(pdfStructureWriterService.fixHiddenDrawingAsFigure(doc, issue, issue.element ?? null).success).toBe(false);
+    expect(decodePageContent(doc, 1)).toBe(before);
+  });
+
+  it('adds art to a Figure on another page as MCRs for this page, keeping an indirect /K array', async () => {
+    const content = [`/P <</MCID 0>> BDC\n${BODY}\nEMC`, '/Figure <</MCID 1>> BDC q 200 0 0 100 90 460 cm /Im0 Do Q EMC', `/Artifact BMC\n${curves(100, 500)}\nEMC`].join('\n');
+    const { doc, refs } = await buildDoc(content, [{ role: 'P', mcid: 0 }, { role: 'Figure', mcid: 1 }]);
+    const other = doc.addPage([600, 800]);
+    const fig = doc.context.lookup(refs[1]) as PDFDict;
+    const page1 = doc.getPage(0).ref;
+    fig.set(PDFName.of('Pg'), other.ref);
+    const kArr = doc.context.obj([doc.context.obj({ Type: 'MCR', Pg: page1, MCID: 1 })]);
+    fig.set(PDFName.of('K'), doc.context.register(kArr));
+    const issue = { id: 'x', code: HIDDEN_DRAWING_CODE, pageNumber: 1, element: JSON.stringify(findHiddenDrawings(doc, 1).map(hiddenDrawingKey)) } as AuditIssue;
+
+    expect(pdfStructureWriterService.fixHiddenDrawingAsFigure(doc, issue, issue.element ?? null).success).toBe(true);
+    expect(fig.get(PDFName.of('K'))).toBeInstanceOf(PDFRef);
+    expect(kArr.size()).toBe(2);
+    const added = kArr.get(1) as PDFDict;
+    expect((added.get(PDFName.of('Pg')) as PDFRef).objectNumber).toBe(page1.objectNumber);
+    expect((added.get(PDFName.of('MCID')) as PDFNumber).asNumber()).toBe(2);
+  });
+
+  it('keys the same drawing geometry on two pages apart', () => {
+    const a = { id: 'a', code: HIDDEN_DRAWING_CODE, element: '[{"box":[1,2,3,4],"paints":25}]', pageNumber: 3 } as AuditIssue;
+    const b = { ...a, id: 'b', pageNumber: 4 };
+    expect(buildSuggestionCacheKey(a)).not.toBe(buildSuggestionCacheKey(b));
+    expect(buildIssueFingerprint(a)).not.toBe(buildIssueFingerprint(b));
+    expect(buildIssueFingerprint(a)).toContain('_p3');
   });
 });

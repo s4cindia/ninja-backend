@@ -24,7 +24,8 @@
  */
 import type { PDFDict, PDFDocument } from 'pdf-lib';
 import { decodePageContent } from './pdf-content-stream-io';
-import { findOversizedArtifactSpans, pageFormPaints } from './pdf-artifact-tagger';
+import { findOversizedArtifactSpans, nestedSpanContent, pageFormPaints } from './pdf-artifact-tagger';
+import { pagePropertyMcids } from './table-content-tagger';
 import { readPathOnlyPage, type PathOnlyPage, type PathOnlyPageItem } from './path-only-figure-classifier';
 
 type Box = [number, number, number, number];
@@ -77,8 +78,13 @@ const isArt = (it: PathOnlyPageItem): boolean =>
   it.mcid === null && it.artifact && !!it.box && (it.kind === 'path' || (it.kind === 'form' && !!it.pathsOnly));
 const paintsOf = (it: PathOnlyPageItem): number => (it.kind === 'form' ? Math.max(1, it.paths ?? 1) : 1);
 
-/** Union of boxes within CLUSTER_TOUCH_PT, through a coarse grid so a page of thousands of paths stays cheap. */
-function cluster(items: PathOnlyPageItem[]): PathOnlyPageItem[][] {
+/**
+ * Union of boxes within CLUSTER_TOUCH_PT, through a coarse grid so a page of thousands of paths stays cheap. Boxes
+ * must already lie on the page (findHiddenDrawings drops the rest), so the grid stays a page's size. Items sharing a
+ * `spanOf` key (the Artifact span holding them) join one cluster too: a span is retagged whole, so it belongs to one
+ * drawing.
+ */
+function cluster(items: PathOnlyPageItem[], spanOf: (it: PathOnlyPageItem) => number | undefined): PathOnlyPageItem[][] {
   const parent = items.map((_, i) => i);
   const find = (i: number): number => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
   const CELL = 50;
@@ -94,6 +100,13 @@ function cluster(items: PathOnlyPageItem[]): PathOnlyPageItem[][] {
         cell.push(i);
       }
     }
+  });
+  const bySpan = new Map<number, number>();
+  items.forEach((it, i) => {
+    const key = spanOf(it);
+    if (key === undefined) return;
+    const j = bySpan.get(key);
+    if (j === undefined) bySpan.set(key, i); else parent[find(i)] = find(j);
   });
   const groups = new Map<number, PathOnlyPageItem[]>();
   items.forEach((it, i) => { const r = find(i); const g = groups.get(r); if (g) g.push(it); else groups.set(r, [it]); });
@@ -124,22 +137,29 @@ export function findHiddenDrawings(doc: PDFDocument, pageNumber: number, page?: 
     const content = decodePageContent(doc, pageNumber);
     // No Artifact on the page, nothing hidden: skip the geometry read (the audit runs this on every page).
     if (content === null || !content.includes('/Artifact')) return [];
-    // Fewer paint operators (and form paints) on the whole page than a drawing needs: nothing to cluster.
-    if ((content.match(/(?:^|\s)(?:f\*?|F|S|s|B\*?|b\*?|Do)(?=\s|$)/g)?.length ?? 0) < MIN_PAINTS) return [];
+    // Fewer paint operators on the whole page than a drawing needs, and no form (whose own paints count): nothing to
+    // cluster.
+    if ((content.match(/(?:^|\s)(?:f\*?|F|S|s|B\*?|b\*?)(?=\s|$)/g)?.length ?? 0) < MIN_PAINTS && !/(?:^|\s)Do(?=\s|$)/.test(content)) return [];
     const read = page && page.pageNumber === pageNumber ? page : readPathOnlyPage(doc, pageNumber);
     if (!read) return [];
     const { width: pw, height: ph } = doc.getPage(pageNumber - 1).getSize();
 
-    // Full-page backgrounds are page furniture, never a drawing.
+    // Full-page backgrounds are page furniture, never a drawing; art off the page (or not finite) shows nothing.
     const art = read.items.filter(isArt).filter((it) => {
       const b = it.box as Box;
+      if (!b.every(Number.isFinite) || b[2] < -pw || b[0] > 2 * pw || b[3] < -ph || b[1] > 2 * ph) return false;
       return !(b[2] - b[0] > 0.9 * pw && b[3] - b[1] > 0.9 * ph);
+    }).map((it) => {
+      // Clipped to a page's margin around the page, so the grid below stays bounded.
+      const b = it.box as Box;
+      return { ...it, box: [Math.max(b[0], -pw), Math.max(b[1], -ph), Math.min(b[2], 2 * pw), Math.min(b[3], 2 * ph)] as Box };
     });
-    if (art.length < MIN_PAINTS) return [];
+    if (art.reduce((n, it) => n + paintsOf(it), 0) < MIN_PAINTS) return [];
 
     // Every outermost Artifact span on the page (opThreshold -1: all of them), to find what holds each cluster.
-    const spans = findOversizedArtifactSpans(content, -1, pageFormPaints(doc, pageNumber));
+    const spans = findOversizedArtifactSpans(content, -1, pageFormPaints(doc, pageNumber), pagePropertyMcids(doc, pageNumber));
     const spanOf = (at: number) => spans.find((s) => s.contentStart <= at && at < s.closeOpStart);
+    
 
     const elements = itemsByElement(read);
     const figures = [...elements.entries()].filter(([el]) => read.roleOf([...(elements.get(el)?.mcids ?? [])][0]) === 'Figure');
@@ -147,7 +167,7 @@ export function findHiddenDrawings(doc: PDFDocument, pageNumber: number, page?: 
       items.reduce<Box | null>((b, it) => (it.box ? (b ? grow(b, it.box as Box) : (it.box as Box)) : b), null);
 
     const out: HiddenDrawing[] = [];
-    for (const group of cluster(art)) {
+    for (const group of cluster(art, (it) => spanOf(it.at)?.contentStart)) {
       const paints = group.reduce((n, it) => n + paintsOf(it), 0);
       if (paints < MIN_PAINTS) continue;
       const curved = group.some((it) => it.curved);
@@ -161,7 +181,7 @@ export function findHiddenDrawings(doc: PDFDocument, pageNumber: number, page?: 
       if (prose) continue;
 
       // The Artifact spans holding the art must paint nothing else, or the art can't be wrapped on its own.
-      const groupSet = new Set(group);
+      const groupAt = new Set(group.map((it) => it.at));
       const held = new Map<number, (typeof spans)[number]>();
       let separable = true;
       for (const it of group) {
@@ -173,9 +193,10 @@ export function findHiddenDrawings(doc: PDFDocument, pageNumber: number, page?: 
       for (const s of held.values()) {
         // A shading, path or form with no box of its own, or inside the drawing's padded box (a gradient filling the
         // art's clip, say), is the drawing's; text or anything painted elsewhere is not.
-        const strays = read.items.some((it) => it.at >= s.contentStart && it.at < s.closeOpStart && !groupSet.has(it)
+        const strays = read.items.some((it) => it.at >= s.contentStart && it.at < s.closeOpStart && !groupAt.has(it.at)
           && (it.kind === 'text' || (!!it.box && overlap(it.box as Box, around) < 0.5 * area(it.box as Box))));
-        if (strays) { separable = false; break; }
+        // An Artifact nested inside would stay Artifact under the span's new Figure opener.
+        if (strays || nestedSpanContent(content, s).artifact) { separable = false; break; }
       }
       if (!separable) continue;
 
