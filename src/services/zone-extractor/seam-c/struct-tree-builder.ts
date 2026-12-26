@@ -1070,6 +1070,9 @@ export function pageFormBoxes(doc: PDFDocument, pageNode: PDFPageLeaf): FormBoxR
         if (tk.t !== 'op' || dictDepth > 0) { operands.push(tk); continue; }
         if (FORM_NON_PATH_OPS.has(tk.v)) return mixed;
         if (FORM_PAINT_OPS.has(tk.v)) paints++;
+        // A pattern colour paints the pattern's own content (text or an image, maybe), which isn't read here.
+        if ((tk.v === 'scn' || tk.v === 'SCN') && operands.some((o) => o.t === 'name')) return mixed;
+        if ((tk.v === 'cs' || tk.v === 'CS') && operands.some((o) => o.v === '/Pattern')) return mixed;
         if (tk.v === 'BDC') {
           if (operands.some((o) => o.t === 'name' && FORM_REPLACEMENT_KEYS.includes(o.v.replace(/^\//, '')))) return mixed;
           const names = operands.filter((o) => o.t === 'name');
@@ -1116,7 +1119,7 @@ function pathOnlyZoneVerdict(
   const paths: Box[] = [];
   for (const it of items) {
     if (it.mcid === null || !art.has(it.mcid)) continue;
-    if (it.replacement) return null; // replacement text on the art is content, never decoration
+    if (it.replacement || it.pattern) return null; // replacement text is content; a pattern paint's content isn't read
     if (it.kind === 'path' && it.box) paths.push(it.painted ?? it.box); // what it paints, stroke width included
     else if (it.kind === 'form' && it.pathsOnly && it.box) for (let k = 0; k < Math.max(1, it.paths ?? 1); k++) paths.push(it.box);
     else if (it.kind !== 'path') return null; // text, an image, a form holding more than paths, or a shading

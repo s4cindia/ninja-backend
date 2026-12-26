@@ -139,8 +139,9 @@ function ownOrNestedArtifacts(own: PathOnlyPageItem[], inside: PathOnlyPageItem[
 
 /** The rule applied to a set of own items, or null when they aren't paths only. */
 function classifyOwn(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean, ownItems: PathOnlyPageItem[]): PathOnlyFigureVerdict | null {
-  // Text, an image, a form holding more than paths, or a shading (artwork the rule can't measure): not paths only.
-  if (ownItems.some((it) => it.kind === 'text' || it.kind === 'image' || it.kind === 'shading' || (it.kind === 'form' && !it.pathsOnly))) return null;
+  // Text, an image, a form holding more than paths, a shading or a pattern paint (artwork the rule can't measure): not
+  // paths only.
+  if (ownItems.some((it) => it.kind === 'text' || it.kind === 'image' || it.kind === 'shading' || it.pattern || (it.kind === 'form' && !it.pathsOnly))) return null;
   // A paths-only form counts once per path it paints, so artwork packaged in a form keeps its complexity.
   // A path is measured by what it paints (a stroke reaches half its line width past its points).
   const paths = ownItems

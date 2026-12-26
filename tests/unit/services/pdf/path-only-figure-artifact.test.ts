@@ -239,6 +239,16 @@ describe('content the rule cannot measure keeps the Figure', () => {
     expect(inKids(doc, refs[1])).toBe(true);
   });
 
+  it('a path painted with a pattern is not path-only, inline or in a form; a plain colour after it is', async () => {
+    const banner = await buildDoc(ICON_PAGE.replace('50 700 20 20 re f', '/Pattern cs /P1 scn 100 500 200 20 re f'), ICON_ELS);
+    expect(classifyPathOnlyFigure(banner.doc, banner.refs[1])).toBeNull();
+    expect(pdfStructureWriterService.artifactDecorativePathOnlyFigures(banner.doc)).toEqual([]);
+    const restored = await buildDoc(ICON_PAGE.replace('50 700 20 20 re f', 'q /Pattern cs /P1 scn Q 0 g 50 700 20 20 re f'), ICON_ELS);
+    expect(classifyPathOnlyFigure(restored.doc, restored.refs[1])).toMatchObject({ decorative: true, kind: 'icon' });
+    const inForm = await formIcon('/Pattern cs /P1 scn 0 0 20 20 re f');
+    expect(classifyPathOnlyFigure(inForm.doc, inForm.refs[1])).toBeNull();
+  });
+
   it('a Figure whose content reference names another stream (/Stm) is never matched to page MCIDs', async () => {
     const { doc, refs } = await buildDoc(ICON_PAGE, ICON_ELS);
     const form = doc.context.register(doc.context.stream('/Figure <</MCID 1>> BDC 0 0 5 5 re f EMC', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 5, 5] }));

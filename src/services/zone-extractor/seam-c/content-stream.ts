@@ -237,6 +237,8 @@ interface WalkUnit {
   paints?: number;
   /** a shading paint (sh). */
   shading?: boolean;
+  /** a painted path filled or stroked with a pattern (whose own content isn't walked). */
+  pattern?: boolean;
   /** a painted path's device-space box including what its stroke paints past its points (half the line width). */
   painted?: [number, number, number, number];
   /** an image's, a form's or a painted path's device-space box [x0, y0, x1, y1]. */
@@ -295,13 +297,15 @@ function glyphCount(operands: Token[]): number {
 function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver): WalkUnit[] {
   let ctm: Mat = IDENTITY;
   // q/Q save and restore the graphics state, which holds the text state's font, size and leading as well as the CTM.
-  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number; lineWidth: number }> = [];
+  const stateStack: Array<{ ctm: Mat; fontSize: number; fontName: string; tld: number; lineWidth: number; patternFill: boolean; patternStroke: boolean }> = [];
   let obj: TextObject | null = null;
   let tld = 0;                // text leading (TL)
   let tlm: Mat = IDENTITY;    // text line matrix (Tm is reset to it at each line move)
   let fontSize = 0;
   let fontName = '';
   let lineWidth = 1;          // the graphics state's line width (w), in user space
+  let patternFill = false;    // the fill / stroke colour is a pattern (its own content, which isn't walked)
+  let patternStroke = false;
   let depth = 0;              // marked-content depth inside the current text object
   let splitAt: number | null = null;
   let pathStart: number | null = null;
@@ -333,8 +337,15 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
     const op = tk.v;
     const nextStart = k + 1 < tokens.length ? tokens[k + 1].start : tk.end;
     switch (op) {
-      case 'q': stateStack.push({ ctm, fontSize, fontName, tld, lineWidth }); break;
-      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld, lineWidth } = p); break; }
+      case 'q': stateStack.push({ ctm, fontSize, fontName, tld, lineWidth, patternFill, patternStroke }); break;
+      case 'Q': { const p = stateStack.pop(); if (p) ({ ctm, fontSize, fontName, tld, lineWidth, patternFill, patternStroke } = p); break; }
+      // A pattern colour: '/Pattern cs' (or CS), or scn/SCN naming a pattern. Any other colour operator clears it.
+      case 'cs': case 'scn': case 'sc': case 'g': case 'rg': case 'k':
+        patternFill = operands.some((o) => o.t === 'name') && (op !== 'cs' || operands.some((o) => o.v === '/Pattern'));
+        break;
+      case 'CS': case 'SCN': case 'SC': case 'G': case 'RG': case 'K':
+        patternStroke = operands.some((o) => o.t === 'name') && (op !== 'CS' || operands.some((o) => o.v === '/Pattern'));
+        break;
       case 'w': if (operands.length >= 1) { const lw = num(operands[operands.length - 1]); if (Number.isFinite(lw) && lw >= 0) lineWidth = lw; } break;
       case 'cm': if (operands.length >= 6) ctm = matMul(lastSix(), ctm); break;
       case 'BT':
@@ -430,9 +441,11 @@ function walkContent(content: string, tokens: Token[], formBox?: FormBoxResolver
           const box = path.box;
           // What a stroke paints reaches half the line width past its points, in device space (the larger axis scale).
           const strokes = op === 'S' || op === 's' || op === 'B' || op === 'B*' || op === 'b' || op === 'b*';
+          const fills = op !== 'S' && op !== 's';
+          const pattern = (fills && patternFill) || (strokes && patternStroke);
           const half = strokes ? (lineWidth / 2) * Math.max(Math.hypot(ctm[0], ctm[1]), Math.hypot(ctm[2], ctm[3])) : 0;
           const painted: [number, number, number, number] | undefined = box && half > 0 ? [box[0] - half, box[1] - half, box[2] + half, box[3] + half] : box ?? undefined;
-          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined, painted });
+          units.push({ start: pathStart, end: tk.end, kind: 'path', x: box ? (box[0] + box[2]) / 2 : NaN, y: box ? (box[1] + box[3]) / 2 : NaN, box: box ?? undefined, painted, ...(pattern ? { pattern: true } : {}) });
           pathStart = null;
         }
         path.box = null;
@@ -463,6 +476,8 @@ export interface ContentGeometryItem {
   pathsOnly?: boolean;
   /** a paths-only form: how many path-painting operators it has. */
   paths?: number;
+  /** a path painted with a pattern colour: what it shows is the pattern's own content, not read here. */
+  pattern?: boolean;
   /** a path: its box including what its stroke paints (half the line width past its points); `box` is its points only. */
   painted?: [number, number, number, number] | null;
 }
@@ -484,7 +499,7 @@ export function contentGeometry(content: string, formBox?: FormBoxResolver): Con
     } else if (u.shading) {
       out.push({ kind: 'shading', at: u.start, box: null });
     } else {
-      out.push({ kind: u.kind, at: u.start, box: u.box ?? null, ...(u.kind === 'path' ? { painted: u.painted ?? u.box ?? null } : {}) });
+      out.push({ kind: u.kind, at: u.start, box: u.box ?? null, ...(u.kind === 'path' ? { painted: u.painted ?? u.box ?? null, ...(u.pattern ? { pattern: true } : {}) } : {}) });
     }
   }
   return out;
