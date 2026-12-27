@@ -68,6 +68,23 @@ export interface PathOnlyFigureText {
   captionWord?: boolean;
 }
 
+/** Bytes kept per MCID by leadingTextByMcid: enough for a caption lead word and its number. */
+const LEAD_TEXT_MAX = 64;
+
+/**
+ * Each MCID's opening text bytes, joined across its shows in content order (up to LEAD_TEXT_MAX): a caption word
+ * split over consecutive shows (`(F)Tj (igure 2)Tj`) reads whole. A TJ array is one show, its strings already joined.
+ */
+export function leadingTextByMcid(items: Iterable<{ kind: string; mcid: number | null; raw?: string }>): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const it of items) {
+    if (it.kind !== 'text' || it.mcid === null) continue;
+    const prev = out.get(it.mcid) ?? '';
+    if (prev.length < LEAD_TEXT_MAX) out.set(it.mcid, (prev + (it.raw ?? '')).slice(0, LEAD_TEXT_MAX));
+  }
+  return out;
+}
+
 export interface PathOnlyFigureInput {
   /** The Figure's own painted paths (fill, stroke or both; clip-only paths left out), one box each. */
   paths: Box[];

@@ -9,31 +9,76 @@ import {
   findOversizedArtifactSpans,
   listedArtifactSpanKeys,
   sameArtifactArt,
-  type ArtifactSpanArt,
 } from '../../../../src/services/pdf/pdf-artifact-tagger';
 
-const art = (paints: number, ops: Record<string, number>, size: [number, number] | null = null): ArtifactSpanArt =>
-  ({ paints, ops: new Map(Object.entries(ops)), size });
+/** The art of the first path span in `body` wrapped as one Artifact span, measured at `size`. */
+const spanArt = (body: string, size: [number, number] | null = null) => {
+  const content = `/Artifact BMC\n${body}EMC\n`;
+  return artifactSpanArt(content, findOversizedArtifactSpans(content).find((s) => s.hasPathOps)!, size);
+};
+const f2 = (v: number) => Math.round(v * 100) / 100;
+
+/** A hand-drawn-like ring of `n` stroked curve pieces, stretched by (sx, sy) and moved by (dx, dy). */
+function ring(n: number, sx: number, sy: number, dx: number, dy: number, extraLine = false): string {
+  const p = (t: number) => `${f2(dx + sx * Math.cos(t))} ${f2(dy + sy * Math.sin(t))}`;
+  const d = (2 * Math.PI) / n;
+  let out = '';
+  for (let i = 0; i < n; i++) {
+    const t = i * d;
+    out += `${p(t)} m\n${p(t + d / 3)} ${p(t + (2 * d) / 3)} ${p(t + d)} c\n`;
+    if (extraLine && i === 0) out += `${p(t + d)} l\n`;
+    out += 'S\n';
+  }
+  return out;
+}
+
+/** A small icon: 16 stroked curves around a 20 x 20 box at (dx, dy), scaled by k. */
+function icon(dx: number, dy: number, k = 1): string {
+  return Array.from({ length: 16 }, (_, i) => {
+    const x = dx + k * (i % 4) * 5;
+    const y = dy + k * Math.floor(i / 4) * 5;
+    return `${f2(x)} ${f2(y)} m\n${f2(x + 2 * k)} ${f2(y + 4 * k)} ${f2(x + 3 * k)} ${f2(y + 4 * k)} ${f2(x + 5 * k)} ${f2(y)} c\nS\n`;
+  }).join('');
+}
+
+/** A line chart of one template: a frame, 20 grid lines, and a curved data line through `data` (0..1 each). */
+function chart(data: number[], dx = 0, dy = 0): string {
+  let out = `${dx} ${dy} 200 100 re\nf\n`;
+  for (let i = 0; i < 20; i++) out += `${dx} ${dy + i * 5} m\n${dx + 200} ${dy + i * 5} l\nS\n`;
+  const pt = (i: number) => `${f2(dx + (i * 200) / (data.length - 1))} ${f2(dy + data[i] * 100)}`;
+  out += `${pt(0)} m\n`;
+  for (let i = 1; i < data.length; i++) out += `${pt(i - 1)} ${pt(i)} ${pt(i)} c\n`;
+  return out + 'S\n';
+}
 
 describe('sameArtifactArt', () => {
-  it('matches a large hand-drawn mark stretched to different sizes when its operator counts differ by one or two', () => {
-    const a = art(240, { m: 260, c: 1466, l: 344, h: 54, re: 1, Q: 244 }, [50, 240]);
-    const b = art(240, { m: 259, c: 1467, l: 346, h: 55, Q: 245 }, [75, 270]);
-    expect(sameArtifactArt(a, b)).toBe(true);
+  it('matches a large hand-drawn mark stretched to other widths and heights, x and y each, and a copy with a stroke more', () => {
+    const a = spanArt(ring(120, 25, 120, 300, 400), [50, 240]);
+    expect(sameArtifactArt(a, spanArt(ring(120, 37, 135, 100, 200), [74, 270]))).toBe(true);
+    expect(sameArtifactArt(a, spanArt(ring(120, 40, 97, 50, 600, true), [80, 194]))).toBe(true);
   });
 
-  it('matches a small mark only at its own size', () => {
-    const a = art(16, { m: 20, c: 22, l: 40, f: 16 }, [47, 47]);
-    expect(sameArtifactArt(a, art(16, { m: 20, c: 22, l: 40, f: 16 }, [48, 46]))).toBe(true);
-    expect(sameArtifactArt(a, art(16, { m: 20, c: 22, l: 40, f: 16 }, [190, 280]))).toBe(false);
-    expect(sameArtifactArt(a, art(16, { m: 20, c: 22, l: 40, f: 16 }, null))).toBe(false);
+  it('does not match a large mark of the same counts with another shape', () => {
+    // Same 120 pieces, but a figure of eight instead of a ring.
+    const eight = ring(120, 25, 120, 300, 400).replace(/(-?[\d.]+) (-?[\d.]+)/g, (_, x, y) => `${f2(300 + (Number(x) - 300) * Math.sin(((Number(y) - 400) / 120) * Math.PI))} ${y}`);
+    expect(sameArtifactArt(spanArt(ring(120, 25, 120, 300, 400)), spanArt(eight))).toBe(false);
   });
 
-  it('does not match two charts of one template with different data', () => {
-    // Same frame and axes, a different number of bars: different paint and operator counts.
-    expect(sameArtifactArt(art(130, { re: 12, f: 12, l: 118, S: 118 }), art(136, { re: 18, f: 18, l: 118, S: 118 }))).toBe(false);
-    // Same paint count, but the curves and lines are traded: an operator count is off by more than the slack.
-    expect(sameArtifactArt(art(150, { c: 300, l: 100, f: 150 }), art(150, { c: 200, l: 200, f: 150 }))).toBe(false);
+  it('matches a small mark moved elsewhere, only at its own size', () => {
+    const a = spanArt(icon(50, 50), [20, 19]);
+    expect(sameArtifactArt(a, spanArt(icon(300, 600), [21, 18]))).toBe(true);
+    expect(sameArtifactArt(a, spanArt(icon(300, 600, 4), [80, 76]))).toBe(false);
+    expect(sameArtifactArt(a, spanArt(icon(300, 600), null))).toBe(false);
+  });
+
+  it('does not match charts of one template with different data, though every count is the same', () => {
+    const a = spanArt(chart([0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8]), [200, 100]);
+    const b = spanArt(chart([0.7, 0.2, 0.6, 0.1, 0.4, 0.9, 0.3], 150, 300), [200, 100]);
+    expect(a.paints).toBe(b.paints);
+    expect([...a.ops]).toEqual([...b.ops]);
+    expect(sameArtifactArt(a, b)).toBe(false);
+    // The same data elsewhere is the same chart (same size: under 100 paints, size is compared too).
+    expect(sameArtifactArt(a, spanArt(chart([0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8], 150, 300), [200, 100]))).toBe(true);
   });
 });
 

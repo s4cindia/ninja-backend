@@ -695,6 +695,26 @@ describe('PDFStructureValidator', () => {
         expect(await complexIssues([mark(50, 100), mark(200, 400, 2), mark(70, 650, 3)])).toHaveLength(3);
       });
 
+      it('reports three same-template line charts with different data: every count matches, the points do not', async () => {
+        const chart = (data: number[], dx: number, dy: number): string => {
+          let out = `/Artifact BMC\n${dx} ${dy} 200 100 re\nf\n`;
+          for (let i = 0; i < 20; i++) out += `${dx} ${dy + i * 5} m\n${dx + 200} ${dy + i * 5} l\nS\n`;
+          const pt = (i: number) => `${dx + (i * 200) / (data.length - 1)} ${dy + data[i] * 100}`;
+          out += `${pt(0)} m\n`;
+          for (let i = 1; i < data.length; i++) out += `${pt(i - 1)} ${pt(i)} ${pt(i)} c\n`;
+          return `${out}S\nEMC\n`;
+        };
+        const pages = [
+          chart([0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8], 50, 100),
+          chart([0.7, 0.2, 0.6, 0.1, 0.4, 0.9, 0.3], 200, 400),
+          chart([0.4, 0.8, 0.1, 0.5, 0.95, 0.3, 0.6], 70, 600),
+        ];
+        expect(await complexIssues(pages)).toHaveLength(3);
+        // The same chart on three pages is recurring.
+        const same = [0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8];
+        expect(await complexIssues([chart(same, 50, 100), chart(same, 200, 400), chart(same, 70, 600)])).toHaveLength(0);
+      });
+
       it('lists the reported spans by key on the issue', async () => {
         const content = mark(50, 100);
         const [issue] = await complexIssues([content]);

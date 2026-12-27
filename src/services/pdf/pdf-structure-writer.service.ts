@@ -296,6 +296,11 @@ export const isDecorativeFigureHasText = (error: string | undefined): boolean =>
  *  ignore dictionary keys they do not know. */
 export const NINJA_PLACEDPDF_FIGURE_MARK = PDFName.of('NinjaPlacedPdfFigure');
 
+/** Where fixComplexArtifactAsFigure keeps a host Figure's /Alt when a drawing fragment joins it: the /Alt is taken
+ *  off so the alt-text audit reports the enlarged Figure as missing its alternate (it is drafted and reviewed again),
+ *  and the author's text stays in the file for the reviewer. A private key, as NINJA_PLACEDPDF_FIGURE_MARK. */
+export const NINJA_ALT_BEFORE_JOIN = PDFName.of('NinjaAltBeforeJoin');
+
 /** retagDecorativeFigureAsArtifact's error prefix for the PlacedPDF-origin
  *  decline above. Callers check it the same way as isDecorativeFigureHasText,
  *  so this falls through to the same "leave it tagged, let the alt-text
@@ -10129,12 +10134,16 @@ export class PdfStructureWriterService {
    * another fix having shifted this page's byte offsets first, same
    * "re-confirm fresh" discipline as every other value-based fixer here.
    *
-   * A span whose art lies at least half inside an existing tagged image
-   * Figure's image (a piece of a drawing over that drawing's own image)
-   * joins that Figure --
-   * its new MCID is appended to the Figure's /K, as fixHiddenDrawingAsFigure
-   * does for its 'figure' host -- rather than becoming a second Figure
-   * beside it.
+   * A span whose art lies at least half inside one image placement of an
+   * existing tagged Figure (a piece of a drawing over that drawing's own
+   * image) joins that Figure -- its new MCID is appended to the Figure's /K,
+   * as fixHiddenDrawingAsFigure does for its 'figure' host -- rather than
+   * becoming a second Figure beside it. Each placement is measured on its
+   * own rectangle (a gap between two images of one Figure is not image). It
+   * stays a Figure of its own when the overlap is ambiguous (a quarter or
+   * more of it also over another placement) and when the host is decorative
+   * (an empty /Alt or /ActualText). A host with an /Alt has it moved to
+   * NINJA_ALT_BEFORE_JOIN, so the enlarged Figure goes back to alt review.
    *
    * Otherwise, document-flow anchoring mirrors fixArtifactSwallowsContentComplex
    * exactly: resolves each span's own nearest EXISTING tagged neighbors by
@@ -10217,18 +10226,27 @@ export class PdfStructureWriterService {
     const boxGrow = (a: Box4 | null, b: Box4): Box4 => (a ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : [b[0], b[1], b[2], b[3]]);
     const sameRef = (a: PDFRef, b: PDFRef): boolean => a.objectNumber === b.objectNumber && a.generationNumber === b.generationNumber;
     const pathPage = readPathOnlyPage(doc, pageNumber);
-    const figureBoxes: Array<{ ref: PDFRef; box: Box4 }> = [];
+    // One entry per image placement, never their enclosing box.
+    const placements: Array<{ ref: PDFRef; box: Box4 }> = [];
     if (pathPage) {
       for (const it of pathPage.items) {
         const picture = it.kind === 'image' || (it.kind === 'form' && !it.pathsOnly);
         if (!picture || it.mcid === null || it.artifact || !it.box || pathPage.roleOf(it.mcid) !== 'Figure') continue;
         const ref = resolveEntry(it.mcid);
-        if (!ref) continue;
-        const known = figureBoxes.find((f) => sameRef(f.ref, ref));
-        if (known) known.box = boxGrow(known.box, it.box as Box4);
-        else figureBoxes.push({ ref, box: boxGrow(null, it.box as Box4) });
+        if (ref) placements.push({ ref, box: boxGrow(null, it.box as Box4) });
       }
     }
+    /** A fragment joins a placement holding at least this share of its art... */
+    const JOIN_MIN_SHARE = 0.5;
+    /** ...unless another placement holds this share or more too. */
+    const JOIN_AMBIGUOUS_SHARE = 0.25;
+    // Decorative: an explicitly empty alternate. No /Alt at all is a Figure still waiting for its draft.
+    const emptyText = (v: PDFObject | undefined): boolean =>
+      (v instanceof PDFString || v instanceof PDFHexString) && v.decodeText().trim() === '';
+    const decorativeHost = (ref: PDFRef): boolean => {
+      const d = doc.context.lookup(ref);
+      return !(d instanceof PDFDict) || emptyText(d.get(PDFName.of('Alt'))) || emptyText(d.get(PDFName.of('ActualText')));
+    };
     const hostFigureOf = (span: (typeof targetSpans)[number]): PDFRef | null => {
       if (!pathPage) return null;
       let art: Box4 | null = null;
@@ -10236,12 +10254,12 @@ export class PdfStructureWriterService {
         if (it.at >= span.contentStart && it.at < span.closeOpStart && it.box && it.kind !== 'text') art = boxGrow(art, it.box as Box4);
       }
       if (!art || boxArea(art) <= 0) return null;
-      let best: { ref: PDFRef; overlap: number } | null = null;
-      for (const f of figureBoxes) {
-        const o = boxOverlap(art, f.box);
-        if (o >= 0.5 * boxArea(art) && (!best || o > best.overlap)) best = { ref: f.ref, overlap: o };
-      }
-      return best?.ref ?? null;
+      const artBox = art;
+      const shares = placements.map((f) => ({ ref: f.ref, share: boxOverlap(artBox, f.box) / boxArea(artBox) })).sort((a, b) => b.share - a.share);
+      const [best, next] = shares;
+      if (!best || best.share < JOIN_MIN_SHARE) return null;
+      if (next && next.share >= JOIN_AMBIGUOUS_SHARE) return null; // split between placements: ambiguous
+      return decorativeHost(best.ref) ? null : best.ref;
     };
     const joins: Array<{ mcid: number; hostRef: PDFRef }> = [];
 
@@ -10304,7 +10322,7 @@ export class PdfStructureWriterService {
     const parentTreeEntries: Array<{ mcid: number; structElementRef: PDFRef }> = [];
     const lastInsertedByAnchor = new Map<number, PDFRef>();
     // Host Figures' /K before the joins, for the rollback (an indirect /K array is changed in place, so its items too).
-    const hostSnapshots = new Map<PDFDict, { K: PDFObject | undefined; indirect: { arr: PDFArray; items: PDFObject[] } | null }>();
+    const hostSnapshots = new Map<PDFDict, { K: PDFObject | undefined; alt: PDFObject | undefined; prior: PDFObject | undefined; indirect: { arr: PDFArray; items: PDFObject[] } | null }>();
 
     try {
       for (const j of joins) {
@@ -10315,8 +10333,16 @@ export class PdfStructureWriterService {
         if (!hostSnapshots.has(host)) {
           hostSnapshots.set(host, {
             K: raw instanceof PDFArray ? doc.context.obj(raw.asArray()) : raw,
+            alt: host.get(PDFName.of('Alt')),
+            prior: host.get(NINJA_ALT_BEFORE_JOIN),
             indirect: raw instanceof PDFRef && arr ? { arr, items: [...arr.asArray()] } : null,
           });
+          // The Figure now holds more than its alternate described: back to alt review, the old text kept aside.
+          const alt = host.get(PDFName.of('Alt'));
+          if (alt !== undefined) {
+            host.set(NINJA_ALT_BEFORE_JOIN, alt);
+            host.delete(PDFName.of('Alt'));
+          }
         }
         // A bare MCID takes the Figure's /Pg: when that isn't this page (or is missing), qualify it with an MCR.
         const pg = host.get(PDFName.of('Pg'));
@@ -10361,6 +10387,8 @@ export class PdfStructureWriterService {
           for (const x of snap.indirect.items) snap.indirect.arr.push(x);
         } else if (snap.K === undefined) host.delete(PDFName.of('K'));
         else host.set(PDFName.of('K'), snap.K);
+        if (snap.alt === undefined) host.delete(PDFName.of('Alt')); else host.set(PDFName.of('Alt'), snap.alt);
+        if (snap.prior === undefined) host.delete(NINJA_ALT_BEFORE_JOIN); else host.set(NINJA_ALT_BEFORE_JOIN, snap.prior);
       }
       return fail(err instanceof Error ? err.message : String(err));
     }
@@ -10369,7 +10397,7 @@ export class PdfStructureWriterService {
       issueId: issue.id,
       success: true,
       before: `${targetSpans.length} complex oversized /Artifact span(s) confirmed (by AI vision) to be meaningful diagram(s)`,
-      after: `${[planned.length > 0 ? `Retagged as ${planned.length} real /Figure struct element(s)` : '', joins.length > 0 ? `${joins.length} span(s) joined the image Figure each lies in` : ''].filter(Boolean).join('; ')}, reachable via /ParentTree -- no /Alt set yet, picked up by the existing alt-text pipeline on the next pass`,
+      after: `${[planned.length > 0 ? `Retagged as ${planned.length} real /Figure struct element(s)` : '', joins.length > 0 ? `${joins.length} span(s) joined the image Figure each lies in (its alt text goes back to review)` : ''].filter(Boolean).join('; ')}, reachable via /ParentTree -- no /Alt set yet, picked up by the existing alt-text pipeline on the next pass`,
     };
   }
 

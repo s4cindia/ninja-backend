@@ -3,9 +3,11 @@ import {
   classifyPathOnlyFigureGeometry,
   countPathOnlyKinds,
   addPathOnlyKindCounts,
+  leadingTextByMcid,
   type Box,
   type PathOnlyFigureText,
 } from '../../../../src/services/pdf/path-only-figure-rule';
+import { CAPTION_LEAD } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 
 const BODY = 10;
 const text = (box: Box, over: Partial<PathOnlyFigureText> = {}): PathOnlyFigureText => ({ box, size: BODY, glyphs: 30, ...over });
@@ -128,5 +130,25 @@ describe('path-only kind counts', () => {
     expect(into).toEqual({ icon: 2, rule: 1 });
     expect(addPathOnlyKindCounts(into, { rule: 2, banner: 1 })).toEqual({ icon: 2, rule: 3, banner: 1 });
     expect(addPathOnlyKindCounts({}, undefined)).toEqual({});
+  });
+});
+
+describe('leadingTextByMcid', () => {
+  it('joins an MCID\'s text across its shows, so a caption word split over two shows reads whole', () => {
+    const lead = leadingTextByMcid([
+      { kind: 'text', mcid: 4, raw: 'F' },
+      { kind: 'path', mcid: 4 },
+      { kind: 'text', mcid: 5, raw: 'Aaaa' },
+      { kind: 'text', mcid: 4, raw: 'igure 2 ' },
+      { kind: 'text', mcid: null, raw: 'x' },
+    ]);
+    expect(lead.get(4)).toBe('Figure 2 ');
+    expect(CAPTION_LEAD.test(lead.get(4)!)).toBe(true);
+    expect(CAPTION_LEAD.test(lead.get(5)!)).toBe(false);
+  });
+
+  it('keeps only the opening bytes', () => {
+    const lead = leadingTextByMcid(Array.from({ length: 40 }, () => ({ kind: 'text', mcid: 1, raw: 'abcd' })));
+    expect(lead.get(1)!.length).toBe(64);
   });
 });

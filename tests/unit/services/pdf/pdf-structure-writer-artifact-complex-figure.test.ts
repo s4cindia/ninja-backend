@@ -7,8 +7,8 @@
  * the existing alt-text pipeline's next pass as retagPlacedPdfAsFigure.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, PDFName, PDFRef, PDFDict, PDFArray, PDFNumber } from 'pdf-lib';
-import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { PDFDocument, PDFName, PDFRef, PDFDict, PDFArray, PDFNumber, PDFString } from 'pdf-lib';
+import { pdfStructureWriterService, NINJA_ALT_BEFORE_JOIN } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { findOversizedArtifactSpans } from '../../../../src/services/pdf/pdf-artifact-tagger';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
@@ -220,14 +220,15 @@ describe('fixComplexArtifactAsFigure', () => {
     const image = '/Figure <</MCID 1 >>BDC\nq 200 0 0 200 100 400 cm /Im0 Do Q\nEMC\n';
     const lines = (x0: number, y0: number, w: number) =>
       Array.from({ length: 9 }, (_, k) => `${x0} ${y0 + k * 10} m\n${x0 + w} ${y0 + k * 10} l\nS\n${x0} ${y0} m\n${x0} ${y0 + 80} l\nS\n`).join('');
-    async function withImageFigure(span: string) {
-      const content = `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n${image}/Artifact BMC\n${span}EMC\n/P <</MCID 2 >>BDC\n(After)Tj\nEMC\n`;
+    async function withImageFigure(span: string, images = image, alt?: string) {
+      const content = `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n${images}/Artifact BMC\n${span}EMC\n/P <</MCID 2 >>BDC\n(After)Tj\nEMC\n`;
       const { doc, flowParentRef, leftRef, rightRef } = await buildDoc(content);
       const page = doc.getPage(0);
       // A 1x1 grey image as /Im0, and a Figure element for MCID 1 between the two P elements.
       const im = doc.context.register(doc.context.stream(new Uint8Array([128]), { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }));
       page.node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Im0: im } }));
       const figRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), P: flowParentRef, Pg: page.ref, K: 1 }));
+      if (alt !== undefined) doc.context.lookup(figRef, PDFDict).set(PDFName.of('Alt'), PDFString.of(alt));
       const right2 = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('P'), P: flowParentRef, Pg: page.ref, K: 2 }));
       doc.context.lookup(flowParentRef, PDFDict).set(PDFName.of('K'), doc.context.obj([leftRef, figRef, right2]));
       const root = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
@@ -258,6 +259,47 @@ describe('fixComplexArtifactAsFigure', () => {
       expect(result.success).toBe(true);
       expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
       expect(doc.context.lookup(figRef, PDFDict).get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+    });
+
+    // Two images of one Figure, side by side with a gap: 100-300 and 400-600 across, 400-600 up.
+    const twoImages = '/Figure <</MCID 1 >>BDC\nq 200 0 0 200 100 400 cm /Im0 Do Q\nq 200 0 0 200 400 400 cm /Im0 Do Q\nEMC\n';
+    const apply = (doc: PDFDocument, content: string) =>
+      pdfStructureWriterService.fixComplexArtifactAsFigure(doc, issueForPage(1), JSON.stringify([signatureOf(content)]));
+
+    it('stays a Figure of its own in the gap between two images of one Figure', async () => {
+      const { doc, content, flowParentRef, figRef } = await withImageFigure(lines(310, 420, 80), twoImages);
+      expect(apply(doc, content).success).toBe(true);
+      expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
+      expect(doc.context.lookup(figRef, PDFDict).get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+    });
+
+    it('stays a Figure of its own when split between two images', async () => {
+      const { doc, content, flowParentRef } = await withImageFigure(lines(220, 420, 260), twoImages);
+      expect(apply(doc, content).success).toBe(true);
+      expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
+    });
+
+    it('joins one of two images when it lies over that image only', async () => {
+      const { doc, content, figRef } = await withImageFigure(lines(420, 420, 150), twoImages);
+      expect(apply(doc, content).success).toBe(true);
+      expect(kidsOf(doc, figRef).map((x) => (x as PDFNumber).asNumber())).toEqual([1, 3]);
+    });
+
+    it('does not join a decorative Figure (empty /Alt)', async () => {
+      const { doc, content, flowParentRef, figRef } = await withImageFigure(lines(120, 420, 150), image, '');
+      const result = apply(doc, content);
+      expect(result.success).toBe(true);
+      expect(result.after).toContain('1 real /Figure');
+      expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
+      expect(doc.context.lookup(figRef, PDFDict).get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+    });
+
+    it('sends the host back to alt review on a join, keeping its old /Alt aside', async () => {
+      const { doc, content, figRef } = await withImageFigure(lines(120, 420, 150), image, 'An old description');
+      expect(apply(doc, content).success).toBe(true);
+      const host = doc.context.lookup(figRef, PDFDict);
+      expect(host.get(PDFName.of('Alt'))).toBeUndefined();
+      expect((host.get(NINJA_ALT_BEFORE_JOIN) as PDFString).decodeText()).toBe('An old description');
     });
   });
 });

@@ -13,7 +13,7 @@ import { logger } from '../../../lib/logger';
 import { bandLineVerdicts } from '../../pdf/artifact-pagination';
 import { isHeaderFooterStamp } from '../../pdf/alt-text-furniture';
 import { pagePropertyMcids } from '../../pdf/table-content-tagger';
-import { classifyPathOnlyFigureGeometry, countPathOnlyKinds, type Box, type PathOnlyFigureKind, type PathOnlyFigureText, type PathOnlyFigureVerdict } from '../../pdf/path-only-figure-rule';
+import { classifyPathOnlyFigureGeometry, countPathOnlyKinds, leadingTextByMcid, type Box, type PathOnlyFigureKind, type PathOnlyFigureText, type PathOnlyFigureVerdict } from '../../pdf/path-only-figure-rule';
 
 // Seam C — Phase 2b/2c: build a /StructTreeRoot from detector zones.
 //
@@ -1153,8 +1153,7 @@ function pathOnlyZoneVerdict(
     else if (it.kind !== 'path') return null; // text, an image, a form holding more than paths, or a shading
   }
   if (paths.length === 0) return null;
-  const firstRaw = new Map<number, string>();
-  for (const it of items) if (it.kind === 'text' && it.mcid !== null && !firstRaw.has(it.mcid)) firstRaw.set(it.mcid, it.raw ?? '');
+  const firstRaw = leadingTextByMcid(items);
   const text: PathOnlyFigureText[] = [];
   const imageFigureBoxes: Box[] = [];
   for (const it of items) {
