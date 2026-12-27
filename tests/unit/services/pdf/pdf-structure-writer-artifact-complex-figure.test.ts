@@ -220,7 +220,7 @@ describe('fixComplexArtifactAsFigure', () => {
     const image = '/Figure <</MCID 1 >>BDC\nq 200 0 0 200 100 400 cm /Im0 Do Q\nEMC\n';
     const lines = (x0: number, y0: number, w: number) =>
       Array.from({ length: 9 }, (_, k) => `${x0} ${y0 + k * 10} m\n${x0 + w} ${y0 + k * 10} l\nS\n${x0} ${y0} m\n${x0} ${y0 + 80} l\nS\n`).join('');
-    async function withImageFigure(span: string, images = image, alt?: string) {
+    async function withImageFigure(span: string, images = image, alt?: string, actualText?: string) {
       const content = `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n${images}/Artifact BMC\n${span}EMC\n/P <</MCID 2 >>BDC\n(After)Tj\nEMC\n`;
       const { doc, flowParentRef, leftRef, rightRef } = await buildDoc(content);
       const page = doc.getPage(0);
@@ -229,6 +229,7 @@ describe('fixComplexArtifactAsFigure', () => {
       page.node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Im0: im } }));
       const figRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), P: flowParentRef, Pg: page.ref, K: 1 }));
       if (alt !== undefined) doc.context.lookup(figRef, PDFDict).set(PDFName.of('Alt'), PDFString.of(alt));
+      if (actualText !== undefined) doc.context.lookup(figRef, PDFDict).set(PDFName.of('ActualText'), PDFString.of(actualText));
       const right2 = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('P'), P: flowParentRef, Pg: page.ref, K: 2 }));
       doc.context.lookup(flowParentRef, PDFDict).set(PDFName.of('K'), doc.context.obj([leftRef, figRef, right2]));
       const root = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
@@ -292,6 +293,19 @@ describe('fixComplexArtifactAsFigure', () => {
       expect(result.after).toContain('1 real /Figure');
       expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
       expect(doc.context.lookup(figRef, PDFDict).get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+    });
+
+    it('does not join a host with /ActualText: the fragment stays a Figure of its own', async () => {
+      const { doc, content, flowParentRef, figRef } = await withImageFigure(lines(120, 420, 150), image, 'An old description', 'Replacement text');
+      const result = apply(doc, content);
+      expect(result.success).toBe(true);
+      expect(result.after).toContain('1 real /Figure');
+      expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
+      const host = doc.context.lookup(figRef, PDFDict);
+      expect(host.get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+      expect((host.get(PDFName.of('ActualText')) as PDFString).decodeText()).toBe('Replacement text');
+      expect((host.get(PDFName.of('Alt')) as PDFString).decodeText()).toBe('An old description');
+      expect(host.get(NINJA_ALT_BEFORE_JOIN)).toBeUndefined();
     });
 
     it('sends the host back to alt review on a join, keeping its old /Alt aside', async () => {

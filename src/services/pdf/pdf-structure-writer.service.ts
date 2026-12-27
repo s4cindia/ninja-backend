@@ -10141,8 +10141,10 @@ export class PdfStructureWriterService {
    * becoming a second Figure beside it. Each placement is measured on its
    * own rectangle (a gap between two images of one Figure is not image). It
    * stays a Figure of its own when the overlap is ambiguous (a quarter or
-   * more of it also over another placement) and when the host is decorative
-   * (an empty /Alt or /ActualText). A host with an /Alt has it moved to
+   * more of it also over another placement), when the host is decorative
+   * (an empty /Alt), and when the host has any /ActualText (its replacement
+   * text would not cover the fragment; the fragment gets its own Figure and
+   * its own alt review instead). A host with an /Alt has it moved to
    * NINJA_ALT_BEFORE_JOIN, so the enlarged Figure goes back to alt review.
    *
    * Otherwise, document-flow anchoring mirrors fixArtifactSwallowsContentComplex
@@ -10240,12 +10242,14 @@ export class PdfStructureWriterService {
     const JOIN_MIN_SHARE = 0.5;
     /** ...unless another placement holds this share or more too. */
     const JOIN_AMBIGUOUS_SHARE = 0.25;
-    // Decorative: an explicitly empty alternate. No /Alt at all is a Figure still waiting for its draft.
+    // Not joined: a decorative host (an explicitly empty /Alt), and any host with /ActualText -- its replacement text
+    // stands for the Figure's whole content and would not cover the fragment, and only /Alt is sent back to review
+    // below. No /Alt at all is a Figure still waiting for its draft.
     const emptyText = (v: PDFObject | undefined): boolean =>
       (v instanceof PDFString || v instanceof PDFHexString) && v.decodeText().trim() === '';
-    const decorativeHost = (ref: PDFRef): boolean => {
+    const unjoinableHost = (ref: PDFRef): boolean => {
       const d = doc.context.lookup(ref);
-      return !(d instanceof PDFDict) || emptyText(d.get(PDFName.of('Alt'))) || emptyText(d.get(PDFName.of('ActualText')));
+      return !(d instanceof PDFDict) || emptyText(d.get(PDFName.of('Alt'))) || d.get(PDFName.of('ActualText')) !== undefined;
     };
     const hostFigureOf = (span: (typeof targetSpans)[number]): PDFRef | null => {
       if (!pathPage) return null;
@@ -10259,7 +10263,7 @@ export class PdfStructureWriterService {
       const [best, next] = shares;
       if (!best || best.share < JOIN_MIN_SHARE) return null;
       if (next && next.share >= JOIN_AMBIGUOUS_SHARE) return null; // split between placements: ambiguous
-      return decorativeHost(best.ref) ? null : best.ref;
+      return unjoinableHost(best.ref) ? null : best.ref;
     };
     const joins: Array<{ mcid: number; hostRef: PDFRef }> = [];
 
