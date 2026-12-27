@@ -18,7 +18,7 @@ import { decodePageContent, pageContentDecodeIncomplete } from '../pdf-content-s
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { markedContentBalance, imbalanceOf, MARKED_CONTENT_UNBALANCED_CODE } from '../marked-content-balance';
 import { paginationShowStarts } from '../artifact-pagination';
-import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, pageFormPaints, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid } from '../pdf-artifact-tagger';
+import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, pageFormPaints, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid, artifactSpanKey, spanUsesInheritedColour } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
 import { findHiddenDrawings, hiddenDrawingKey, RECURRING_PAGES, type HiddenDrawing } from '../hidden-drawing';
 import { placedPdfSpanContent } from '../placed-pdf-content';
@@ -878,7 +878,9 @@ class PDFStructureValidator {
     // apply-to-pdf fix -- see ai-analysis.service.ts's
     // ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES routing -- so it's excluded
     // from this signature tracking entirely, not just from the final
-    // "confirmed decorative" classification below).
+    // "confirmed decorative" classification below). A span whose paints use
+    // a colour set outside it (spanUsesInheritedColour) is left out too:
+    // the same bytes can paint in another colour on another page.
     const perPage: Array<{ pageNumber: number; content: string; spans: ReturnType<typeof findOversizedArtifactSpans>; pagination: ReadonlySet<number> }> = [];
     const signaturePages = new Map<string, Set<number>>();
 
@@ -900,6 +902,7 @@ class PDFStructureValidator {
       for (const span of spans) {
         if (!span.hasPathOps || !span.hasCurves) continue;
         if (findRealTextSegmentsInSpan(content, span, pagination).length > 0) continue;
+        if (spanUsesInheritedColour(content, span)) continue;
         const signature = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
         if (!signaturePages.has(signature)) signaturePages.set(signature, new Set());
         signaturePages.get(signature)!.add(pageNumber);
@@ -957,6 +960,9 @@ class PDFStructureValidator {
         pageNumber,
         matterhornCheckpoint: '01-005',
         matterhornHow: 'M',
+        // The reported spans (artifactSpanKey), so analysis and apply judge only these, never a span found decorative
+        // above or a hidden drawing's art.
+        ...(hasPathOps ? { element: JSON.stringify(remainingSpans.map((sp) => artifactSpanKey(content, sp))) } : {}),
       }));
     }
 

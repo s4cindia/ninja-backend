@@ -28,6 +28,7 @@ import { readRoleMap, resolveStructureRole } from './structure-role';
 import { pagePropertyMcids } from './table-content-tagger';
 import {
   classifyPathOnlyFigureGeometry,
+  leadingTextByMcid,
   type Box,
   type PathOnlyFigureText,
   type PathOnlyFigureVerdict,
@@ -102,8 +103,7 @@ export function readPathOnlyPage(doc: PDFDocument, pageNumber: number): PathOnly
 
 /** The page's tagged text outside `own` (not under an Artifact), with heading and caption flags. */
 function contextText(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean): PathOnlyFigureText[] {
-  const firstRaw = new Map<number, string>();
-  for (const it of page.items) if (it.kind === 'text' && it.mcid !== null && !firstRaw.has(it.mcid)) firstRaw.set(it.mcid, it.raw ?? '');
+  const firstRaw = leadingTextByMcid(page.items);
   const out: PathOnlyFigureText[] = [];
   for (const it of page.items) {
     if (it.kind !== 'text' || it.mcid === null || it.artifact || !it.box || own(it)) continue;
@@ -115,6 +115,7 @@ function contextText(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean)
       glyphs: it.glyphs ?? 0,
       heading: /^H[1-6]?$/.test(role),
       caption: role === 'Caption' || CAPTION_LEAD.test(firstRaw.get(it.mcid) ?? ''),
+      captionWord: CAPTION_LEAD.test(firstRaw.get(it.mcid) ?? ''),
     });
   }
   return out;

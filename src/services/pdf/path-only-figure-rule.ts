@@ -6,7 +6,9 @@
  *
  * The Figure's painted paths are split into clusters (path boxes within
  * CLUSTER_TOUCH_PT of each other join one cluster), and each cluster gets a
- * kind:
+ * kind. A panel's backdrop (a path with prose over it that holds other
+ * paths, such as an icon set on the panel) is a cluster of its own: what it
+ * holds is judged apart, not merged into one large shape with it.
  *  - rule:          thinner than RULE_MAX_THICKNESS_PT.
  *  - banner:        a band at most BANNER_MAX_HEIGHT x body size tall, at
  *                   least BANNER_MIN_ASPECT x as wide as tall, with at most
@@ -30,7 +32,12 @@
  *  - a cluster with more than DRAWING_MIN_PATHS paths that is not a frame or a
  *    backdrop;
  *  - a caption (a caption lead word or a Caption role) within CAPTION_GAP_PT of
- *    a cluster, or within FIGURE_CAPTION_GAP x body size of the Figure's box;
+ *    a cluster, or within FIGURE_CAPTION_GAP x body size of the Figure's box.
+ *    When every cluster is an icon or a panel backdrop, a Caption role on
+ *    text lying mostly inside a backdrop (the panel's own lines, a detector
+ *    caption label beside the panel's icon) does not count; a caption lead
+ *    word there still does, and a Caption mostly outside every backdrop (or
+ *    with no backdrop at all) still counts;
  *  - more than one backdrop-text cluster (several boxed texts read as a
  *    diagram).
  *
@@ -59,6 +66,25 @@ export interface PathOnlyFigureText {
   heading?: boolean;
   /** a caption: tagged Caption, or opening with a caption lead word. */
   caption?: boolean;
+  /** opening with a caption lead word (CAPTION_LEAD), whatever its tag. */
+  captionWord?: boolean;
+}
+
+/** Bytes kept per MCID by leadingTextByMcid: enough for a caption lead word and its number. */
+const LEAD_TEXT_MAX = 64;
+
+/**
+ * Each MCID's opening text bytes, joined across its shows in content order (up to LEAD_TEXT_MAX): a caption word
+ * split over consecutive shows (`(F)Tj (igure 2)Tj`) reads whole. A TJ array is one show, its strings already joined.
+ */
+export function leadingTextByMcid(items: Iterable<{ kind: string; mcid: number | null; raw?: string }>): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const it of items) {
+    if (it.kind !== 'text' || it.mcid === null) continue;
+    const prev = out.get(it.mcid) ?? '';
+    if (prev.length < LEAD_TEXT_MAX) out.set(it.mcid, (prev + (it.raw ?? '')).slice(0, LEAD_TEXT_MAX));
+  }
+  return out;
 }
 
 export interface PathOnlyFigureInput {
@@ -122,8 +148,38 @@ const near = (a: Box, b: Box, d: number): boolean => a[0] - d <= b[2] && b[0] - 
 const gap = (a: Box, b: Box): number => Math.hypot(Math.max(0, a[0] - b[2], b[0] - a[2]), Math.max(0, a[1] - b[3], b[1] - a[3]));
 const mostlyIn = (t: Box, b: Box): boolean => overlap(t, b) >= 0.5 * area(t);
 
-/** Path boxes within CLUSTER_TOUCH_PT of each other, joined until no two clusters touch. */
-function clusterPaths(paths: Box[]): Array<{ box: Box; paths: number }> {
+/** `a` lies inside `b`, within `d` points on every side. */
+const within = (a: Box, b: Box, d: number): boolean => a[0] >= b[0] - d && a[1] >= b[1] - d && a[2] <= b[2] + d && a[3] <= b[3] + d;
+
+/**
+ * The indexes of panel backdrops among the paths: a path holding at least one smaller path (inside its box) with prose
+ * over it (readsAsProse on the text mostly inside its box). A panel's fill with an icon set on it is one; the icon
+ * is judged apart.
+ */
+function panelBackdrops(paths: Box[], text: PathOnlyFigureText[], body: number): Set<number> {
+  const out = new Set<number>();
+  paths.forEach((p, i) => {
+    if (!paths.some((q, j) => j !== i && within(q, p, CLUSTER_TOUCH_PT) && !within(p, q, CLUSTER_TOUCH_PT))) return;
+    if (readsAsProse(text.filter((t) => mostlyIn(t.box, p)), body)) out.add(i);
+  });
+  return out;
+}
+
+/**
+ * Path boxes within CLUSTER_TOUCH_PT of each other, joined until no two clusters touch. Panel backdrops
+ * (`panels`, indexes into `paths`) are left out of that: each is a cluster of its own, one per distinct box (a fill and
+ * the stroke around it are one backdrop).
+ */
+function clusterPaths(paths: Box[], panels: ReadonlySet<number> = new Set()): Array<{ box: Box; paths: number }> {
+  const backdrops: Array<{ box: Box; paths: number }> = [];
+  for (const i of panels) {
+    const same = backdrops.find((c) => within(c.box, paths[i], CLUSTER_TOUCH_PT) && within(paths[i], c.box, CLUSTER_TOUCH_PT));
+    if (same) { same.box = grow(same.box, paths[i]); same.paths++; } else backdrops.push({ box: grow(null, paths[i]), paths: 1 });
+  }
+  return [...backdrops, ...clusterTouching(paths.filter((_, i) => !panels.has(i)))];
+}
+
+function clusterTouching(paths: Box[]): Array<{ box: Box; paths: number }> {
   const cs: Array<{ box: Box; paths: number }> = [];
   for (const p of paths) {
     const c = { box: grow(null, p), paths: 1 };
@@ -186,8 +242,8 @@ export function addPathOnlyKindCounts(
 /** The rule over gathered geometry; see the module comment. */
 export function classifyPathOnlyFigureGeometry(input: PathOnlyFigureInput): PathOnlyFigureVerdict {
   const { paths, text, imageFigureBoxes, bodySize: body } = input;
-  const clusters: PathOnlyFigureCluster[] = [];
-  for (const c of clusterPaths(paths)) {
+  const measured: Array<{ cluster: PathOnlyFigureCluster; labels: boolean }> = [];
+  for (const c of clusterPaths(paths, panelBackdrops(paths, text, body))) {
     const b = c.box;
     const w = b[2] - b[0];
     const h = b[3] - b[1];
@@ -206,16 +262,28 @@ export function classifyPathOnlyFigureGeometry(input: PathOnlyFigureInput): Path
     else if (prose && c.paths <= BACKDROP_MAX_PATHS) kind = 'backdrop-text';
     else if (side <= ICON_MAX_SIDE * body && c.paths <= ICON_MAX_PATHS && ownText.length === 0 && headingBeside) kind = 'icon';
     else kind = 'drawing';
-    const signals: PathOnlyFigureSignal[] = [];
-    if (labels && kind !== 'banner') signals.push('labels');
-    if (text.some((t) => t.caption && gap(t.box, b) <= CAPTION_GAP_PT)) signals.push('caption');
-    if (c.paths > DRAWING_MIN_PATHS && kind !== 'backdrop-text' && kind !== 'frame-image') signals.push('many-paths');
-    clusters.push({ kind, box: b, paths: c.paths, signals });
+    measured.push({ cluster: { kind, box: b, paths: c.paths, signals: [] }, labels });
   }
+
+  // An icon on a panel and the panel's backdrop: the panel's own lines (mostly inside its backdrop, the same test that
+  // makes them the backdrop's text) are the panel's, so a Caption role on them (a detector caption label) is not a
+  // caption of theirs; a caption lead word still is. Only then: with no backdrop, or for a Caption mostly outside it
+  // (a lone icon's real caption below it), the role still counts.
+  const panelOnly = measured.length > 0 && measured.every(({ cluster }) => cluster.kind === 'icon' || cluster.kind === 'backdrop-text');
+  const backdrops = panelOnly ? measured.filter(({ cluster }) => cluster.kind === 'backdrop-text').map(({ cluster }) => cluster.box) : [];
+  const panelLine = (t: PathOnlyFigureText): boolean => backdrops.some((b) => mostlyIn(t.box, b));
+  const isCaption = (t: PathOnlyFigureText): boolean => !!t.captionWord || (!!t.caption && !panelLine(t));
+  const clusters: PathOnlyFigureCluster[] = measured.map(({ cluster, labels }) => {
+    const { kind, box: b } = cluster;
+    if (labels && kind !== 'banner') cluster.signals.push('labels');
+    if (text.some((t) => isCaption(t) && gap(t.box, b) <= CAPTION_GAP_PT)) cluster.signals.push('caption');
+    if (cluster.paths > DRAWING_MIN_PATHS && kind !== 'backdrop-text' && kind !== 'frame-image') cluster.signals.push('many-paths');
+    return cluster;
+  });
 
   const figureBox = paths.reduce<Box | null>(grow, null);
   const vetoes: PathOnlyFigureVeto[] = [];
-  if (figureBox && text.some((t) => t.caption && gap(t.box, figureBox) <= FIGURE_CAPTION_GAP * body)) vetoes.push('caption');
+  if (figureBox && text.some((t) => isCaption(t) && gap(t.box, figureBox) <= FIGURE_CAPTION_GAP * body)) vetoes.push('caption');
   if (clusters.filter((c) => c.kind === 'backdrop-text').length > 1) vetoes.push('several-backdrops');
 
   const decorative = clusters.length > 0 && vetoes.length === 0 && clusters.every((c) => c.kind !== 'drawing' && c.signals.length === 0);

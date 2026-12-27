@@ -5,9 +5,9 @@
  * Synthetic PDFs only.
  */
 import { describe, it, expect } from 'vitest';
-import { PDFDocument, StandardFonts, type PDFFont, type PDFPage } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
 import type { OrderableZone } from '../../../../../src/services/zone-extractor/seam-c/reading-order';
-import { buildStructTreeFromZones, figureProsePieces } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
+import { buildStructTreeFromZones, figureProsePieces, pieceOnFigureDrawing } from '../../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 import { tagContentStream, type ZoneTextStats } from '../../../../../src/services/zone-extractor/seam-c/content-stream';
 import { serializeStructTreeAsync } from '../../../../../src/services/zone-extractor/struct-tree-serializer';
 
@@ -29,13 +29,13 @@ function rule(page: PDFPage, y: number): void {
 /** The figure zone used below: page space x 76-516, device y 570-700. */
 const FIGURE: OrderableZone = { pageNumber: 1, zoneType: 'figure', bbox: { x: 76, y: 100, w: 440, h: 130 } };
 
-async function build(draw: (page: PDFPage, font: PDFFont, doc: PDFDocument) => Promise<void> | void) {
+async function build(draw: (page: PDFPage, font: PDFFont, doc: PDFDocument) => Promise<void> | void, zones: OrderableZone[] = [FIGURE]) {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const page = doc.addPage([600, 800]);
   await draw(page, font, doc);
   const loaded = await PDFDocument.load(await doc.save());
-  const result = buildStructTreeFromZones(loaded, [FIGURE]);
+  const result = buildStructTreeFromZones(loaded, zones);
   const { tree } = await serializeStructTreeAsync((await loaded.save()) as unknown as Parameters<typeof serializeStructTreeAsync>[0]);
   const els = (tree[0].children || []).map((c) => ({ tag: c.tag, mcids: (c.mcids ?? []).length }));
   return { result, els };
@@ -125,6 +125,94 @@ describe('Figure zone prose pieces', () => {
   });
 });
 
+describe('Figure zone heading pieces', () => {
+  // Body-size prose below the figure zone sets the page's body size (10 pt); the pieces in the zone are 16 pt.
+  const body = (page: PDFPage, font: PDFFont) => { rule(page, 320); textLines(page, font, 76, 500, Array.from({ length: 8 }, () => LINE)); };
+  const figure = (els: Array<{ tag: string; mcids: number }>) => els.filter((e) => e.tag === 'Figure');
+
+  it('moves a heading the detector boxed apart from its photo: the empty Figure is dropped, the photo\'s Figure stays', async () => {
+    // The photo's own figure zone: page space y 220-610 (device 190-580), across the page.
+    const PHOTO: OrderableZone = { pageNumber: 1, zoneType: 'figure', bbox: { x: 0, y: 220, w: 600, h: 390 } };
+    const { els } = await build(async (page, font, doc) => {
+      page.drawImage(await doc.embedPng(PNG), { x: 0, y: 200, width: 600, height: 378 }); // its top runs into the heading's zone
+      rule(page, 150);
+      textLines(page, font, 100, 670, [LINE], 16);
+      rule(page, 140);
+      textLines(page, font, 76, 170, Array.from({ length: 6 }, () => LINE)); // body text below both zones
+    }, [FIGURE, PHOTO]);
+    expect(figure(els)).toEqual([{ tag: 'Figure', mcids: 1 }]); // the photo, untouched
+    expect(els.filter((e) => e.tag === 'P').length).toBeGreaterThanOrEqual(1);
+    const { els: before } = await build(async (page, font, doc) => {
+      page.drawImage(await doc.embedPng(PNG), { x: 0, y: 200, width: 600, height: 378 });
+      rule(page, 150);
+      textLines(page, font, 100, 670, [LINE], 10); // body size: not a heading piece
+      rule(page, 140);
+      textLines(page, font, 76, 170, Array.from({ length: 6 }, () => LINE));
+    }, [FIGURE, PHOTO]);
+    expect(figure(before)).toHaveLength(2); // a body-size line stays its own Figure, as before
+  });
+
+  it('moves a title set beside a "FIGURE n" label with an image Figure; the label stays', async () => {
+    const { els } = await build(async (page, font, doc) => {
+      await image(page, doc);
+      rule(page, 300);
+      textLines(page, font, 80, 580, ['FIGURE 3'], 12);
+      rule(page, 310);
+      textLines(page, font, 200, 680, [LINE], 16);
+      body(page, font);
+    });
+    expect(figure(els)).toEqual([{ tag: 'Figure', mcids: 2 }]);
+  });
+
+  it('keeps a drawing\'s only label row, set large, in its Figure: moving it would leave only the drawing', async () => {
+    const { els } = await build((page, font) => {
+      page.drawCircle({ x: 150, y: 650, size: 40, borderWidth: 1 });
+      page.drawCircle({ x: 300, y: 650, size: 40, borderWidth: 1 });
+      textLines(page, font, 100, 585, [LINE], 16);
+      body(page, font);
+    });
+    expect(figure(els)).toHaveLength(1);
+    expect(figure(els)[0].mcids).toBeGreaterThanOrEqual(2); // the label row and the drawing's art
+  });
+
+  it('keeps large labels set on a diagram\'s cell fills in the Figure', async () => {
+    const { els } = await build((page, font) => {
+      page.drawCircle({ x: 90, y: 600, size: 8, borderWidth: 1 }); // a curve: the zone holds a drawing
+      page.drawRectangle({ x: 110, y: 640, width: 380, height: 50, color: rgb(0.7, 0.7, 0.7) });
+      page.drawRectangle({ x: 110, y: 580, width: 380, height: 50, color: rgb(0.7, 0.7, 0.7) });
+      textLines(page, font, 120, 660, [LINE], 16);
+      rule(page, 300);
+      textLines(page, font, 120, 600, ['aaaa'], 16); // a short label in the other cell: the Figure keeps text
+      body(page, font);
+    });
+    expect(figure(els)).toHaveLength(1);
+    expect(els.filter((e) => e.tag === 'P').every((e) => e.mcids > 0)).toBe(true);
+    const { els: bare } = await build((page, font) => {
+      page.drawCircle({ x: 90, y: 600, size: 8, borderWidth: 1 });
+      textLines(page, font, 120, 660, [LINE], 16);
+      rule(page, 300);
+      textLines(page, font, 120, 600, ['aaaa'], 16);
+      body(page, font);
+    });
+    // The same label with no fill under it is a heading piece and moves: one more P than on the cells.
+    expect(bare.filter((e) => e.tag === 'P').length).toBe(els.filter((e) => e.tag === 'P').length + 1);
+  });
+});
+
+describe('pieceOnFigureDrawing', () => {
+  const zone = { xLeft: 100, xRight: 500, yBottom: 500, yTop: 700 };
+  const piece = [120, 650, 300, 666] as const;
+  const path = (x0: number, y0: number, x1: number, y1: number) => ({ x0, y0, x1, y1, rectilinear: true });
+  it('is true for a path of the zone\'s drawing under most of the piece (a cell fill)', () => {
+    expect(pieceOnFigureDrawing(piece, zone, [path(110, 640, 400, 690)])).toBe(true);
+  });
+  it('is false with no path under it (a photo is not a path), a path under a corner only, or a path mostly outside the zone', () => {
+    expect(pieceOnFigureDrawing(piece, zone, [])).toBe(false);
+    expect(pieceOnFigureDrawing(piece, zone, [path(110, 640, 150, 690)])).toBe(false);
+    expect(pieceOnFigureDrawing(piece, zone, [path(0, 0, 600, 800)])).toBe(false);
+  });
+});
+
 describe('figureProsePieces', () => {
   const stats = (size: number, lines: number, glyphs: number, lead = 'aaaa'): ZoneTextStats =>
     ({ sizes: new Map([[size, lines]]), baselines: Array.from({ length: lines }, (_, k) => 600 - 12 * k), glyphs, lead });
@@ -144,6 +232,35 @@ describe('figureProsePieces', () => {
   it('keeps a caption whose word runs straight into its number, and a piece whose bytes do not read as text (WinAnsi bullets and quotes do)', () => {
     const text = new Map<number, ZoneTextStats>([[1, stats(10, 3, 100, 'Figure2 aaaa')], [2, stats(10, 3, 100, '\x00\x12\x00\x05\x00\x07')], [3, stats(10, 3, 100, 'Mapping aaaa')], [4, stats(10, 3, 100, '\x95 aaaa \x93bbbb\x94')]]);
     expect(figureProsePieces([1, 2, 3, 4], () => false, text, 10)).toEqual([3, 4]);
+  });
+
+  it('takes a heading-sized piece (with a short line under it), never a caption, big callouts, or one with small type', () => {
+    const heading = (sizeGlyphs: Array<[number, number]>, lead = 'Aaaa'): ZoneTextStats => ({
+      sizes: new Map(sizeGlyphs.map(([s]) => [s, 1])), sizeGlyphs: new Map(sizeGlyphs), baselines: [600, 582, 566],
+      glyphs: sizeGlyphs.reduce((t, [, n]) => t + n, 0), lead,
+    });
+    const text = new Map<number, ZoneTextStats>([
+      [1, heading([[15, 40], [10, 12]])], // two heading lines and a short body line: a heading beside the photo
+      [2, heading([[15, 40]], 'Figure 4 ')], // a caption, whatever its size
+      [3, heading([[24, 3]])], // a few big letters: a diagram's callouts
+      [4, heading([[15, 40], [6, 20]])], // a badge's small type with it: the photo's own text
+      [5, heading([[11, 40]])], // barely above body size: not a heading size
+    ]);
+    expect(figureProsePieces([0, 1, 2, 3, 4, 5], (m) => m === 0, text, 10)).toEqual([1]);
+  });
+
+  it('keeps heading pieces that would empty a Figure holding art, or that lie on the drawing', () => {
+    const big: ZoneTextStats = { sizes: new Map([[15, 1]]), sizeGlyphs: new Map([[15, 40]]), baselines: [600], glyphs: 40, lead: 'Aaaa' };
+    const label: ZoneTextStats = { sizes: new Map([[15, 1]]), sizeGlyphs: new Map([[15, 4]]), baselines: [500], glyphs: 4, lead: 'Aaaa' };
+    // The only text of a Figure holding art (a drawing's paths): stays.
+    expect(figureProsePieces([1], () => false, new Map([[1, big]]), 10, { holdsArt: true })).toEqual([]);
+    // The only text of a Figure holding nothing else: moves (nothing goes to Artifact).
+    expect(figureProsePieces([1], () => false, new Map([[1, big]]), 10)).toEqual([1]);
+    // With an image piece, or another label that stays: moves, art or not.
+    expect(figureProsePieces([0, 1], (m) => m === 0, new Map([[1, big]]), 10, { holdsArt: true })).toEqual([1]);
+    expect(figureProsePieces([1, 2], () => false, new Map([[1, big], [2, label]]), 10, { holdsArt: true })).toEqual([1]);
+    // On the drawing: stays.
+    expect(figureProsePieces([0, 1], (m) => m === 0, new Map([[1, big]]), 10, { onDrawing: (m) => m === 1 })).toEqual([]);
   });
 });
 

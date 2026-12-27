@@ -3,9 +3,11 @@ import {
   classifyPathOnlyFigureGeometry,
   countPathOnlyKinds,
   addPathOnlyKindCounts,
+  leadingTextByMcid,
   type Box,
   type PathOnlyFigureText,
 } from '../../../../src/services/pdf/path-only-figure-rule';
+import { CAPTION_LEAD } from '../../../../src/services/zone-extractor/seam-c/struct-tree-builder';
 
 const BODY = 10;
 const text = (box: Box, over: Partial<PathOnlyFigureText> = {}): PathOnlyFigureText => ({ box, size: BODY, glyphs: 30, ...over });
@@ -84,6 +86,64 @@ describe('classifyPathOnlyFigureGeometry', () => {
     const v = classify([[50, 400, 60, 410], [61.5, 400, 70, 410], [200, 400, 210, 410]]);
     expect(v.clusters.map((c) => c.paths).sort()).toEqual([1, 2]);
   });
+  describe('a panel: backdrop with prose over it, an icon set on it', () => {
+    const backdrop: Box = [50, 500, 400, 620];
+    const icon: Box[] = [0, 1, 2, 3, 4, 5].map((k) => [60 + 3 * k, 590, 63 + 3 * k, 610] as Box);
+    const prose = [0, 1, 2].map((k) => text([60, 560 - k * 14, 380, 570 - k * 14]));
+    const head = (over: Partial<PathOnlyFigureText> = {}) => text([90, 594, 300, 608], { size: 16, glyphs: 15, heading: true, ...over });
+
+    it('judges the icon apart from the backdrop: backdrop-text and icon, decorative', () => {
+      const v = classify([backdrop, ...icon], [head(), ...prose]);
+      expect(v.clusters.map((c) => c.kind).sort()).toEqual(['backdrop-text', 'icon']);
+      expect(v.decorative).toBe(true);
+    });
+
+    it('a fill and the stroke around it are one backdrop', () => {
+      const v = classify([backdrop, [49, 499, 401, 621], ...icon], [head(), ...prose]);
+      expect(v.clusters.filter((c) => c.kind === 'backdrop-text')).toHaveLength(1);
+      expect(v.decorative).toBe(true);
+    });
+
+    it('a box with no prose over it is not split off', () => {
+      const v = classify([backdrop, ...icon], [head()]);
+      expect(v.clusters).toHaveLength(1);
+    });
+
+    it('a Caption role on the panel\'s own line does not veto it; a caption word does', () => {
+      expect(classify([backdrop, ...icon], [head({ caption: true }), ...prose]).decorative).toBe(true);
+      const worded = classify([backdrop, ...icon], [head({ caption: true, captionWord: true }), ...prose]);
+      expect(worded.decorative).toBe(false);
+      expect(worded.vetoes).toContain('caption');
+    });
+
+    it('Caption-tagged lines of the panel\'s own, inside its backdrop, do not veto it', () => {
+      // The first line runs past the backdrop's right edge, as set text can; most of it is still over the backdrop.
+      const tagged = [text([60, 560, 414, 570], { caption: true }), ...prose.slice(1).map((t) => ({ ...t, caption: true }))];
+      const v = classify([backdrop, ...icon], [head({ caption: true }), ...tagged]);
+      expect(v.vetoes).not.toContain('caption');
+      expect(v.decorative).toBe(true);
+    });
+
+    it('a Caption outside the backdrop still vetoes the panel', () => {
+      const v = classify([backdrop, ...icon], [head(), ...prose, text([50, 470, 300, 480], { caption: true })]);
+      expect(v.vetoes).toContain('caption');
+      expect(v.decorative).toBe(false);
+    });
+
+    it('a lone icon (no backdrop) with a separate Caption below it, no lead word: the Caption vetoes it', () => {
+      const v = classify(icon, [head(), text([60, 570, 300, 580], { caption: true })]);
+      expect(v.clusters.map((c) => c.kind)).toEqual(['icon']);
+      expect(v.vetoes).toContain('caption');
+      expect(v.decorative).toBe(false);
+      expect(classify(icon, [head()]).decorative).toBe(true);
+    });
+
+    it('a Caption role still vetoes a Figure that is not only a panel', () => {
+      const v = classify([[100, 300, 160, 360], [100, 300, 101, 400]], [text([100, 280, 300, 290], { caption: true })]);
+      expect(v.vetoes).toContain('caption');
+    });
+  });
+
 });
 
 describe('path-only kind counts', () => {
@@ -92,5 +152,25 @@ describe('path-only kind counts', () => {
     expect(into).toEqual({ icon: 2, rule: 1 });
     expect(addPathOnlyKindCounts(into, { rule: 2, banner: 1 })).toEqual({ icon: 2, rule: 3, banner: 1 });
     expect(addPathOnlyKindCounts({}, undefined)).toEqual({});
+  });
+});
+
+describe('leadingTextByMcid', () => {
+  it('joins an MCID\'s text across its shows, so a caption word split over two shows reads whole', () => {
+    const lead = leadingTextByMcid([
+      { kind: 'text', mcid: 4, raw: 'F' },
+      { kind: 'path', mcid: 4 },
+      { kind: 'text', mcid: 5, raw: 'Aaaa' },
+      { kind: 'text', mcid: 4, raw: 'igure 2 ' },
+      { kind: 'text', mcid: null, raw: 'x' },
+    ]);
+    expect(lead.get(4)).toBe('Figure 2 ');
+    expect(CAPTION_LEAD.test(lead.get(4)!)).toBe(true);
+    expect(CAPTION_LEAD.test(lead.get(5)!)).toBe(false);
+  });
+
+  it('keeps only the opening bytes', () => {
+    const lead = leadingTextByMcid(Array.from({ length: 40 }, () => ({ kind: 'text', mcid: 1, raw: 'abcd' })));
+    expect(lead.get(1)!.length).toBe(64);
   });
 });

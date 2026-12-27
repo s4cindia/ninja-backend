@@ -6,6 +6,7 @@ import { geminiService } from '../../../../src/services/ai/gemini.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 import type { PdfParseResult } from '../../../../src/services/pdf/pdf-comprehensive-parser.service';
+import { artifactSpanKey, findOversizedArtifactSpans } from '../../../../src/services/pdf/pdf-artifact-tagger';
 
 /**
  * Regression coverage for ARTIFACT-SWALLOWS-CONTENT-COMPLEX's dispatch
@@ -64,6 +65,12 @@ function complexArtifactIssue(): AuditIssue {
   } as AuditIssue;
 }
 
+/** The issue as the audit writes it now: its `element` lists the reported spans' keys (every path span here). */
+function listedIssue(content: string): AuditIssue {
+  const keys = findOversizedArtifactSpans(content).filter((s) => s.hasPathOps).map((s) => artifactSpanKey(content, s));
+  return { ...complexArtifactIssue(), element: JSON.stringify(keys) };
+}
+
 async function buildParsed(content: string): Promise<PdfParseResult> {
   const doc = await PDFDocument.create();
   doc.addPage([612, 792]);
@@ -95,7 +102,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
     } as never);
 
-    const res = await svc.dispatchIssue(complexArtifactIssue(), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(listedIssue(content), parsed, CONFIG, new Map(), new Map(), new Map());
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('artifact-unwrap-review');
@@ -114,7 +121,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       text: '{"isMeaningfulDiagram": true, "description": "a labeled bar chart", "confidence": 0.8}',
     } as never);
 
-    const res = await svc.dispatchIssue(complexArtifactIssue(), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(listedIssue(content), parsed, CONFIG, new Map(), new Map(), new Map());
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('artifact-complex-figure-fix');
@@ -132,7 +139,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('ZmFrZQ==');
     vi.spyOn(geminiService, 'analyzeImage').mockRejectedValue(new Error('429 rate limit'));
 
-    const res = await svc.dispatchIssue(complexArtifactIssue(), parsed, CONFIG, new Map(), new Map(), new Map());
+    const res = await svc.dispatchIssue(listedIssue(content), parsed, CONFIG, new Map(), new Map(), new Map());
 
     expect(res).not.toBeNull();
     expect(res.suggestionType).toBe('artifact-unwrap-review');
@@ -152,5 +159,45 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     expect(res.suggestionType).toBe('artifact-unwrap-review');
     expect(res.applyMode).toBe('guidance-only');
     expect(visionSpy).not.toHaveBeenCalled();
+  });
+
+  describe('which spans Tier 2 judges', () => {
+    const CURVE = '0 0 m\n10 10 20 20 30 30 c\nf\n';
+    const curved = `/Artifact BMC\n${PATH_FILLER_2D}${CURVE}EMC\n`;
+    const straight = `/Artifact BMC\n${PATH_FILLER_2D.replace(/0 20 l/g, '0 30 l')}EMC\n`;
+    const confirm = () => {
+      vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('ZmFrZQ==');
+      return vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+        text: '{"isMeaningfulDiagram": true, "description": "a diagram", "confidence": 0.8}',
+      } as never);
+    };
+    const signature = (content: string, i: number) => {
+      const sp = findOversizedArtifactSpans(content).filter((s) => s.hasPathOps)[i];
+      return content.slice(sp.contentStart, sp.closeOpStart).replace(/\s+/g, ' ').trim();
+    };
+
+    it('judges only the spans the issue lists, not the page\'s other oversized spans', async () => {
+      const content = curved + straight;
+      const parsed = await buildParsed(content);
+      const vision = confirm();
+      const span = findOversizedArtifactSpans(content).filter((s) => s.hasPathOps)[1];
+      const issue = { ...complexArtifactIssue(), element: JSON.stringify([artifactSpanKey(content, span)]) };
+
+      const res = await svc.dispatchIssue(issue, parsed, CONFIG, new Map(), new Map(), new Map());
+
+      expect(vision).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(res.value)).toEqual([signature(content, 1)]);
+    });
+
+    it('judges only curved spans for an issue that lists none (saved before spans were listed)', async () => {
+      const content = straight + curved;
+      const parsed = await buildParsed(content);
+      const vision = confirm();
+
+      const res = await svc.dispatchIssue(complexArtifactIssue(), parsed, CONFIG, new Map(), new Map(), new Map());
+
+      expect(vision).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(res.value)).toEqual([signature(content, 1)]);
+    });
   });
 });

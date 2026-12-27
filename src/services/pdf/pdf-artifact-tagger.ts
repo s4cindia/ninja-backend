@@ -53,6 +53,7 @@
  * not have to trust that inspection at fix time).
  */
 
+import { createHash } from 'crypto';
 import { PDFDict, PDFName, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream, type PDFDocument, type PDFObject } from 'pdf-lib';
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
 import { BACKPLATE_MARKER_KEY } from './contrast-backplate-marker';
@@ -549,6 +550,92 @@ function skipInlineImage(content: string, tokens: Token[], k: number): number {
   const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
   while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
   return k;
+}
+
+/** Path-painting operators. */
+const PAINT_OPS = new Set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
+
+/** Paint operators that use the fill colour, the stroke colour, or both. */
+const FILL_PAINTS = new Set(['f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
+const STROKE_PAINTS = new Set(['S', 's', 'B', 'B*', 'b', 'b*']);
+
+/** The colours each paint of a span body uses, in order; null when a paint uses a colour the body does not set. */
+function spanPaintColours(body: string, tokens: Token[]): string[] | null {
+  interface Colour { space: string | null; value: string | null }
+  interface State { fill: Colour; stroke: Colour }
+  let st: State = { fill: { space: null, value: null }, stroke: { space: null, value: null } };
+  const stack: State[] = [];
+  const out: string[] = [];
+  let operands: string[] = [];
+  const known = (c: Colour): string | null => (c.space !== null && c.value !== null ? `${c.space}:${c.value}` : null);
+  const set = (which: 'fill' | 'stroke', space: string | null, value: string) => {
+    st = { ...st, [which]: { space: space ?? st[which].space, value } };
+  };
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t === 'n') { operands.push(String(Math.round(Number(tk.v) * 1e4) / 1e4)); continue; }
+    if (tk.t === 'name') { operands.push(tk.v); continue; }
+    if (tk.t !== 'op') { operands = []; continue; }
+    const ops = operands;
+    operands = [];
+    const v = ops.join(' ');
+    switch (tk.v) {
+      case 'q': stack.push(st); break;
+      case 'Q': st = stack.pop() ?? st; break;
+      case 'g': set('fill', '/DeviceGray', v); break;
+      case 'G': set('stroke', '/DeviceGray', v); break;
+      case 'rg': set('fill', '/DeviceRGB', v); break;
+      case 'RG': set('stroke', '/DeviceRGB', v); break;
+      case 'k': set('fill', '/DeviceCMYK', v); break;
+      case 'K': set('stroke', '/DeviceCMYK', v); break;
+      case 'cs': set('fill', ops[ops.length - 1] ?? '', 'initial'); break;
+      case 'CS': set('stroke', ops[ops.length - 1] ?? '', 'initial'); break;
+      case 'sc': case 'scn': set('fill', null, v); break;
+      case 'SC': case 'SCN': set('stroke', null, v); break;
+      case 'BI': k = skipInlineImage(body, tokens, k); break;
+      default: {
+        if (!PAINT_OPS.has(tk.v)) break;
+        const f = FILL_PAINTS.has(tk.v) ? known(st.fill) : '';
+        const sk = STROKE_PAINTS.has(tk.v) ? known(st.stroke) : '';
+        if (f === null || sk === null) return null;
+        out.push(`${tk.v} f=${f} s=${sk}`);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether any paint in the span uses a fill or stroke colour the span does not set itself (g/G, rg/RG, k/K, cs/CS,
+ * sc/scn/SC/SCN inside it, through q/Q): its colour comes from outside the span, so two byte-identical copies on two
+ * pages can still differ in colour. The recurring-decoration check never counts such a span as recurring.
+ */
+export function spanUsesInheritedColour(content: string, span: Pick<OversizedArtifactSpan, 'contentStart' | 'closeOpStart'>): boolean {
+  const body = content.slice(span.contentStart, span.closeOpStart);
+  return spanPaintColours(body, tokenize(body)) === null;
+}
+
+/**
+ * A span's identity across a re-parse of the same page: a short hash of its whitespace-normalised content. The audit
+ * lists the spans it reports by this key (the issue's `element`) so analysis and apply judge only those spans, never
+ * the page's other oversized spans the audit found decorative.
+ */
+export function artifactSpanKey(content: string, span: Pick<OversizedArtifactSpan, 'contentStart' | 'closeOpStart'>): string {
+  const normalized = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
+  return createHash('sha256').update(normalized, 'latin1').digest('hex').slice(0, 16);
+}
+
+/** The span keys an issue lists (artifactSpanKey), or null when it lists none (an issue saved before keys were listed). */
+export function listedArtifactSpanKeys(element: string | undefined | null): Set<string> | null {
+  if (!element) return null;
+  try {
+    const parsed: unknown = JSON.parse(element);
+    if (!Array.isArray(parsed) || !parsed.every((k) => typeof k === 'string')) return null;
+    return new Set(parsed as string[]);
+  } catch {
+    return null;
+  }
 }
 
 /**

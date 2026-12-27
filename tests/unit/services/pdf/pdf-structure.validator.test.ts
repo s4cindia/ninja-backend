@@ -10,6 +10,7 @@ import { pdfStructureValidator } from '../../../../src/services/pdf/validators/p
 import { structureAnalyzerService, DocumentStructure, TableCell } from '../../../../src/services/pdf/structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { artifactSpanKey, findOversizedArtifactSpans } from '../../../../src/services/pdf/pdf-artifact-tagger';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
 // Mock dependencies
@@ -645,7 +646,8 @@ describe('PDFStructureValidator', () => {
 
     it('does not report a curve-containing complex span whose own normalized content recurs identically across 3+ distinct pages (confirmed recurring decorative template element, not a one-off diagram)', async () => {
       const curvedShape = `0 0 m\n10 10 20 20 30 30 c\nf\n`;
-      const content = `/Artifact BMC\n${straightLineGrid(10)}${curvedShape}${straightLineGrid(10)}EMC\n`;
+      // The span sets its own colours: art whose colour is inherited from outside the span is never matched.
+      const content = `/Artifact BMC\n0 g 0 G\n${straightLineGrid(10)}${curvedShape}${straightLineGrid(10)}EMC\n`;
 
       const doc = await PDFDocument.create();
       for (let i = 0; i < 3; i++) {
@@ -664,6 +666,79 @@ describe('PDFStructureValidator', () => {
 
       expect(result.issues.find(i => i.code === 'ARTIFACT-SWALLOWS-CONTENT-COMPLEX')).toBeUndefined();
       expect(result.issues.find(i => i.code === 'ARTIFACT-SWALLOWS-CONTENT')).toBeUndefined();
+    });
+
+    describe('recurring art: identical normalized content only', () => {
+      // A small mark drawn at (dx, dy): 20 straight lines and a curve, so 21 paints, in `colour`.
+      const mark = (dx: number, dy: number, colour = '0 g 0 G'): string => {
+        const pt = (x: number, y: number) => `${dx + x} ${dy + y}`;
+        const lines = Array.from({ length: 10 }, () => `${pt(0, 0)} m\n${pt(100, 0)} l\nS\n`).join('');
+        return `/Artifact BMC\n${colour}\n${lines}${pt(0, 0)} m\n${pt(10, 10)} ${pt(20, 20)} ${pt(30, 30)} c\nf\n${lines}EMC\n`;
+      };
+      const complexIssues = async (pages: string[]) => {
+        const doc = await PDFDocument.create();
+        pages.forEach((content, i) => { doc.addPage([612, 792]); writePageContent(doc, i + 1, content); });
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc: doc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(createMockStructure({
+          isTaggedPDF: true, hasProperHeadingHierarchy: true, hasDocumentLanguage: true, hasLogicalReadingOrder: true,
+        }));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        return result.issues.filter((i) => i.code === 'ARTIFACT-SWALLOWS-CONTENT-COMPLEX');
+      };
+
+      it('reports the same mark drawn at different positions: its content differs, so it is not recurring', async () => {
+        expect(await complexIssues([mark(50, 100), mark(200, 400), mark(70, 650)])).toHaveLength(3);
+        expect(await complexIssues([mark(50, 100), mark(50, 100), mark(50, 100)])).toHaveLength(0);
+      });
+
+      it('reports drawings with the same corner points but different connections', async () => {
+        // A square's corners, joined around its sides, across its diagonals, or as two bars: same points, other art.
+        const corners = { a: '100 100', b: '200 100', c: '200 200', d: '100 200' };
+        const drawing = (pairs: Array<[keyof typeof corners, keyof typeof corners]>): string => {
+          const strokes = Array.from({ length: 5 }, () => pairs.map(([p, q]) => `${corners[p]} m\n${corners[q]} l\nS\n`).join('')).join('');
+          return `/Artifact BMC\n0 g 0 G\n${strokes}100 100 m\n120 140 160 160 200 200 c\nf\nEMC\n`;
+        };
+        const pages = [
+          drawing([['a', 'b'], ['b', 'c'], ['c', 'd'], ['d', 'a']]),
+          drawing([['a', 'c'], ['b', 'd'], ['a', 'c'], ['b', 'd']]),
+          drawing([['a', 'b'], ['d', 'c'], ['a', 'b'], ['d', 'c']]),
+        ];
+        expect(await complexIssues(pages)).toHaveLength(3);
+      });
+
+      it('reports three same-template line charts with different data', async () => {
+        const chart = (data: number[], dx: number, dy: number): string => {
+          let out = `/Artifact BMC\n0.9 g 0 G\n${dx} ${dy} 200 100 re\nf\n`;
+          for (let i = 0; i < 20; i++) out += `${dx} ${dy + i * 5} m\n${dx + 200} ${dy + i * 5} l\nS\n`;
+          const pt = (i: number) => `${dx + (i * 200) / (data.length - 1)} ${dy + data[i] * 100}`;
+          out += `${pt(0)} m\n`;
+          for (let i = 1; i < data.length; i++) out += `${pt(i - 1)} ${pt(i)} ${pt(i)} c\n`;
+          return `${out}S\nEMC\n`;
+        };
+        expect(await complexIssues([
+          chart([0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8], 50, 100),
+          chart([0.7, 0.2, 0.6, 0.1, 0.4, 0.9, 0.3], 50, 100),
+          chart([0.4, 0.8, 0.1, 0.5, 0.95, 0.3, 0.6], 50, 100),
+        ])).toHaveLength(3);
+      });
+
+      it('reports identical content painted in a different colour on each page', async () => {
+        expect(await complexIssues([mark(50, 100, '1 0 0 rg 0 G'), mark(50, 100, '0 0 1 rg 0 G'), mark(50, 100, '0 1 0 0 k 0 G')])).toHaveLength(3);
+      });
+
+      it('reports identical content whose colour is set outside its span (unknown here)', async () => {
+        const inherited = mark(50, 100).replace('0 g 0 G\n', '');
+        expect(await complexIssues([inherited, inherited, inherited])).toHaveLength(3);
+      });
+
+      it('lists the reported spans by key on the issue', async () => {
+        const content = mark(50, 100);
+        const [issue] = await complexIssues([content]);
+        const span = findOversizedArtifactSpans(content).find((s) => s.hasPathOps)!;
+        expect(JSON.parse(issue.element ?? 'null')).toEqual([artifactSpanKey(content, span)]);
+      });
     });
 
     it('still reports a complex span with real text interleaved, even when it also has no curves (Tier 1 never applies to the real-text case -- that already has its own deterministic apply-to-pdf fix)', async () => {
