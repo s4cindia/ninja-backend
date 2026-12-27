@@ -29,6 +29,7 @@ import {
   PDFObject,
   PDFRawStream,
   PDFBool,
+  type PDFPage,
   decodePDFRawStream,
 } from 'pdf-lib';
 import { AuditIssue } from '../audit/base-audit.service';
@@ -49,7 +50,7 @@ import {
 import { mcidOwnContentKinds, formDrawsRaster, type OwnContentKinds, type OwnContentLookup, type OwnContentXObject } from './figure-own-content';
 import { looksLikeProductionSlug } from './alt-text-furniture';
 import { MarkedContentImbalanceError } from './marked-content-balance';
-import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, locateMcidRasterPlacements, locateTaggedPlacements, tokenizeSkippingInlineImageData, type DeviceBoundingBox, type FormXObjectInfo } from './mcid-bounding-box';
+import { locateMcidBoundingBoxes, locateByteRangeBoundingBox, locateMcidRasterPlacements, locateTaggedPlacements, tokenizeSkippingInlineImageData, type DeviceBoundingBox, type FormXObjectInfo, type TaggedPlacement } from './mcid-bounding-box';
 import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
 import { floatInsertionAnchor, staleFloatReason, type FloatInterruptionBatch } from './reading-order-float-batch';
@@ -138,6 +139,18 @@ export { NO_DATA_CELLS_ERROR };
 export const FIGURE_OVER_IMAGE_MIN_SHARE = 0.1;
 /** Text runs of other elements that must start inside a Figure's box for it to count as lying over text. */
 export const FIGURE_OVER_TEXT_MIN_RUNS = 2;
+
+/** What lies under a Figure's box (see PdfStructureWriterService.figureOverlap). */
+export interface FigureOverlap {
+  /** It lies over another element's content: coversImage, or at least FIGURE_OVER_TEXT_MIN_RUNS text runs. */
+  covers: boolean;
+  /** It covers at least FIGURE_OVER_IMAGE_MIN_SHARE of another element's image. */
+  coversImage: boolean;
+  /** Text runs of other elements starting inside the box (inset by FIGURE_OVER_INSET_PT). */
+  textRuns: number;
+  /** There is such text, and every element owning it has all its text on the page inside the box: the Figure's own panel's text. */
+  textWhollyInside: boolean;
+}
 /** How far inside a Figure's box edge another element's text must start, in points. */
 export const FIGURE_OVER_INSET_PT = 2;
 
@@ -5237,29 +5250,24 @@ export class PdfStructureWriterService {
    * or it has content on another page).
    */
   figureCoversOtherTaggedContent(doc: PDFDocument, elementId: string): boolean | null {
-    const pageMatch = elementId.match(/^img_p(\d+)_/) ?? elementId.match(/^figure_p(\d+)_/);
-    if (!pageMatch) return null;
-    const pageNumber = parseInt(pageMatch[1], 10);
-    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
-    const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
-    if (!figureDict) return null;
-    const page = doc.getPage(pageNumber - 1);
-    if (this.hasContentOnOtherPage(doc, figureDict, page.ref)) return null;
-    const mcids = this.collectLeafMcids(doc, figureDict);
-    const content = decodePageContent(doc, pageNumber);
-    // A /Contents segment that failed to decode may hold the photo or text under the Figure.
-    if (mcids.length === 0 || content === null || pageContentDecodeIncomplete(doc, pageNumber)) return null;
+    const overlap = this.figureOverlap(doc, elementId);
+    return overlap ? overlap.covers : null;
+  }
 
-    const own = new Set(mcids);
-    const tokens = tokenizeSkippingInlineImageData(content);
-    const boxes = locateMcidBoundingBoxes(content, own, { resolveFormXObject: buildFormXObjectResolver(doc, pageNumber), tokens });
-    let box: DeviceBoundingBox | null = null;
-    for (const b of boxes.values()) {
-      box = box
-        ? { minX: Math.min(box.minX, b.minX), minY: Math.min(box.minY, b.minY), maxX: Math.max(box.maxX, b.maxX), maxY: Math.max(box.maxY, b.maxY) }
-        : { ...b };
-    }
-    if (!box || !(box.maxX > box.minX) || !(box.maxY > box.minY)) return null;
+  /**
+   * What lies under the box the Figure an element id names draws, as
+   * figureCoversOtherTaggedContent measures it: whether it covers another
+   * element's image, how many text runs of other elements start inside it,
+   * and whether that text is the Figure's own panel's. The text is the
+   * panel's when every element owning one of those runs has all its text runs
+   * on the page starting inside the box (steps, labels or a caption set inside
+   * a drawing's panel), not text that flows on past the box (a column a frame
+   * is drawn across). Null when figureCoversOtherTaggedContent has no verdict.
+   */
+  figureOverlap(doc: PDFDocument, elementId: string): FigureOverlap | null {
+    const ownBox = this.readFigureOwnBox(doc, elementId);
+    if (!ownBox) return null;
+    const { pageNumber, page, box, content, tokens, own } = ownBox;
 
     const xObjects = page.node.Resources()?.lookup(PDFName.of('XObject'));
     const isImageXObject = (name: string): boolean => {
@@ -5283,22 +5291,123 @@ export class PdfStructureWriterService {
       formImages.set(name, info);
       return info;
     };
-    for (const p of locateTaggedPlacements(content, isImageXObject, { tokens, formImage })) {
+    let coversImage = false;
+    const placements = locateTaggedPlacements(content, isImageXObject, { tokens, formImage });
+    const textMcids = new Set<number>();
+    for (const p of placements) {
       if (p.artifact || p.mcid === null || own.has(p.mcid)) continue;
       if (p.kind === 'image') {
         const w = Math.min(box.maxX, p.maxX) - Math.max(box.minX, p.minX);
         const h = Math.min(box.maxY, p.maxY) - Math.max(box.minY, p.minY);
         const area = (p.maxX - p.minX) * (p.maxY - p.minY);
-        if (w > 0 && h > 0 && area > 0 && (w * h) / area >= FIGURE_OVER_IMAGE_MIN_SHARE) return true;
+        if (w > 0 && h > 0 && area > 0 && (w * h) / area >= FIGURE_OVER_IMAGE_MIN_SHARE) coversImage = true;
       } else if (
         p.minX > box.minX + inset && p.minX < box.maxX - inset &&
         p.minY > box.minY + inset && p.minY < box.maxY - inset
       ) {
         textRuns++;
-        if (textRuns >= FIGURE_OVER_TEXT_MIN_RUNS) return true;
+        textMcids.add(p.mcid);
       }
     }
-    return false;
+    return { covers: coversImage || textRuns >= FIGURE_OVER_TEXT_MIN_RUNS, coversImage, textRuns, textWhollyInside: textRuns > 0 && this.textElementsWhollyInside(doc, pageNumber, placements, textMcids, own, box) };
+  }
+
+  /**
+   * Whether every element owning one of `mcids` has all its text runs on the
+   * page starting inside `box` (by FIGURE_OVER_INSET_PT of slack). An MCID the
+   * ParentTree doesn't map to an element counts as no: whose text it is can't
+   * be told.
+   */
+  private textElementsWhollyInside(
+    doc: PDFDocument,
+    pageNumber: number,
+    placements: TaggedPlacement[],
+    mcids: Set<number>,
+    own: Set<number>,
+    box: DeviceBoundingBox,
+  ): boolean {
+    const pageArray = parentTreePageArray(doc, pageNumber);
+    if (!pageArray) return false;
+    const elementKey = (mcid: number): string | null => {
+      if (mcid < 0 || mcid >= pageArray.size()) return null;
+      const entry = pageArray.get(mcid);
+      return entry instanceof PDFRef ? entry.toString() : null;
+    };
+    const elements = new Set<string>();
+    for (const mcid of mcids) {
+      const key = elementKey(mcid);
+      if (key === null) return false;
+      elements.add(key);
+    }
+    const slack = FIGURE_OVER_INSET_PT;
+    for (const p of placements) {
+      if (p.kind !== 'text' || p.artifact || p.mcid === null || own.has(p.mcid)) continue;
+      const key = elementKey(p.mcid);
+      if (key === null || !elements.has(key)) continue;
+      if (p.minX < box.minX - slack || p.minX > box.maxX + slack || p.minY < box.minY - slack || p.minY > box.maxY + slack) return false;
+    }
+    return true;
+  }
+
+  /**
+   * The region the Figure an element id names draws on its page (the union
+   * of every one of its own MCIDs' content: images, paths and text, Forms
+   * boxed by their /BBox), clipped to the page, in top-left page coordinates
+   * like AuditIssue.boundingBox. For drafting from the whole Figure, not only
+   * one of its MCIDs or its raster. Null when figureCoversOtherTaggedContent
+   * would have no verdict, or the region is empty once clipped.
+   */
+  figureOwnRegion(doc: PDFDocument, elementId: string): { x: number; y: number; width: number; height: number; pageWidth: number; pageHeight: number } | null {
+    const ownBox = this.readFigureOwnBox(doc, elementId);
+    if (!ownBox) return null;
+    const { width: pageWidth, height: pageHeight } = ownBox.page.getSize();
+    const minX = Math.max(0, ownBox.box.minX);
+    const maxX = Math.min(pageWidth, ownBox.box.maxX);
+    const minY = Math.max(0, ownBox.box.minY);
+    const maxY = Math.min(pageHeight, ownBox.box.maxY);
+    if (!(maxX > minX) || !(maxY > minY)) return null;
+    return { x: minX, y: pageHeight - maxY, width: maxX - minX, height: maxY - minY, pageWidth, pageHeight };
+  }
+
+  /**
+   * The box the Figure an element id names draws on its page (its own marked
+   * content, Forms boxed by their /BBox), in device space, with the page's
+   * decoded content and tokens. Null when the id names no Figure, the Figure
+   * has content on another page or no MCID, the page didn't decode
+   * completely, or the box is empty.
+   */
+  private readFigureOwnBox(doc: PDFDocument, elementId: string): {
+    pageNumber: number;
+    page: PDFPage;
+    box: DeviceBoundingBox;
+    content: string;
+    tokens: ReturnType<typeof tokenizeSkippingInlineImageData>;
+    own: Set<number>;
+  } | null {
+    const pageMatch = elementId.match(/^img_p(\d+)_/) ?? elementId.match(/^figure_p(\d+)_/);
+    if (!pageMatch) return null;
+    const pageNumber = parseInt(pageMatch[1], 10);
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
+    const figureDict = pdfModifierService.resolveFigureForImage(doc, elementId);
+    if (!figureDict) return null;
+    const page = doc.getPage(pageNumber - 1);
+    if (this.hasContentOnOtherPage(doc, figureDict, page.ref)) return null;
+    const mcids = this.collectLeafMcids(doc, figureDict);
+    const content = decodePageContent(doc, pageNumber);
+    // A /Contents segment that failed to decode may hold the photo or text under the Figure.
+    if (mcids.length === 0 || content === null || pageContentDecodeIncomplete(doc, pageNumber)) return null;
+
+    const own = new Set(mcids);
+    const tokens = tokenizeSkippingInlineImageData(content);
+    const boxes = locateMcidBoundingBoxes(content, own, { resolveFormXObject: buildFormXObjectResolver(doc, pageNumber), tokens });
+    let box: DeviceBoundingBox | null = null;
+    for (const b of boxes.values()) {
+      box = box
+        ? { minX: Math.min(box.minX, b.minX), minY: Math.min(box.minY, b.minY), maxX: Math.max(box.maxX, b.maxX), maxY: Math.max(box.maxY, b.maxY) }
+        : { ...b };
+    }
+    if (!box || !(box.maxX > box.minX) || !(box.maxY > box.minY)) return null;
+    return { pageNumber, page, box, content, tokens, own };
   }
 
   /** Whether an OBJR (object reference) sits anywhere under `el`, to `maxDepth`; past it, counted as yes. */
