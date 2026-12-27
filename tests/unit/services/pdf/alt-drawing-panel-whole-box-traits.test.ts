@@ -6,6 +6,10 @@
  *   box, and a frame (a handful of paths) over its panel's text are declined.
  * - A Figure whose labels and arrows reach well past its raster is drafted
  *   from its whole region; a photo with a credit line keeps its raster box.
+ *   When that crop fails and the raster alone is judged decorative, the
+ *   result still goes to review.
+ * - Judging an existing alt reads the caption and nearby page text; with none,
+ *   a protected trait the alt states goes to review rather than a rewrite.
  * - Every prompt that describes or judges a picture says never to guess a
  *   person's protected traits unless the page states them.
  */
@@ -20,7 +24,9 @@ import {
   figureCropPlan,
   PATH_ONLY_FIGURE_GUIDANCE,
   PARTIAL_REGION_GUIDANCE,
+  PARTIAL_REGION_DECORATIVE_GUIDANCE,
   PROTECTED_TRAITS_RULE,
+  PROTECTED_TRAIT_UNCHECKED_GUIDANCE,
 } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
@@ -205,12 +211,14 @@ const raster = (box: NonNullable<AuditIssue['boundingBox']>): ImageInfo => ({
   mimeType: 'image/png',
 });
 
+// A 100 x 70 raster at the centre, with labels and arrows of the same Figure all around it.
+const RASTER_BOX = topLeft(250, 400, 350, 470);
+const RASTER = '/Figure <</MCID 0 >>BDC\nq 100 0 0 70 250 400 cm /Im0 Do Q\nEMC\n';
+const LABELS = '/Figure <</MCID 1 >>BDC\nBT /F1 10 Tf 1 0 0 1 60 560 Tm (North)Tj 1 0 0 1 480 560 Tm (East)Tj 1 0 0 1 60 300 Tm (South)Tj 1 0 0 1 480 300 Tm (West)Tj ET\nEMC\n';
+const ARROWS = '/Figure <</MCID 2 >>BDC\n90 550 m 250 470 l S\n500 550 m 350 470 l S\n90 310 m 250 400 l S\n500 310 m 350 400 l S\nEMC\n';
+const DIAGRAM = RASTER + LABELS + ARROWS;
+
 describe('a Figure drawn well past its raster is drafted from its whole region', () => {
-  // A 100 x 70 raster at the centre, with labels and arrows of the same Figure all around it.
-  const RASTER_BOX = topLeft(250, 400, 350, 470);
-  const DIAGRAM = '/Figure <</MCID 0 >>BDC\nq 100 0 0 70 250 400 cm /Im0 Do Q\nEMC\n' +
-    '/Figure <</MCID 1 >>BDC\nBT /F1 10 Tf 1 0 0 1 60 560 Tm (North)Tj 1 0 0 1 480 560 Tm (East)Tj 1 0 0 1 60 300 Tm (South)Tj 1 0 0 1 480 300 Tm (West)Tj ET\nEMC\n' +
-    '/Figure <</MCID 2 >>BDC\n90 550 m 250 470 l S\n500 550 m 350 470 l S\n90 310 m 250 400 l S\n500 310 m 350 400 l S\nEMC\n';
   // A 300 x 300 photo with a short credit line of the same Figure just below it.
   const PHOTO_BOX = topLeft(100, 300, 400, 600);
   const PHOTO_WITH_CREDIT = '/Figure <</MCID 0 >>BDC\nq 300 0 0 300 100 300 cm /Im0 Do Q\nEMC\n' +
@@ -292,13 +300,14 @@ describe('no guessing of protected traits in alt text', () => {
     expect(spy.mock.calls.some((c) => (c[2] as string).includes(PROTECTED_TRAITS_RULE))).toBe(true);
   });
 
-  it('judging an existing alt: the rule, and a guess counts as inaccurate', async () => {
+  it('judging an existing alt with no page text: the rule, and a stated trait is not judged inaccurate for that alone', async () => {
     vi.spyOn(svc, 'classifyImageType').mockResolvedValue(null);
     const spy = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({ data: { keepExisting: true, improvedAltText: '', confidence: 0.9, rationale: 'r' }, usage: { promptTokens: 1, completionTokens: 1 } } as never);
     await svc.analyzeAltTextImprovement(PHOTO_ISSUE, { ...PHOTO, altText: 'A person holding a red umbrella' }, 'apply-to-pdf');
     const prompt = spy.mock.calls[0][2] as string;
     expect(prompt).toContain(PROTECTED_TRAITS_RULE);
-    expect(prompt).toContain('is not accurate');
+    expect(prompt).toContain('No page text is available');
+    expect(prompt).not.toContain('is not accurate');
   });
 
   it('the decorative-photo redraft and the long description prompts carry the rule', async () => {
@@ -309,5 +318,84 @@ describe('no guessing of protected traits in alt text', () => {
     await svc.draftLongDescriptionOnly(PHOTO_ISSUE, PHOTO, 'A person smiling at a window', 'job-1', undefined);
     const prompts = [...spy.mock.calls.map((c) => c[2] as string), ...(geminiService.analyzeImage as any).mock.calls.map((c: unknown[]) => c[2] as string)];
     expect(prompts.filter((p) => p.includes(PROTECTED_TRAITS_RULE)).length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('the whole-region crop failed and the raster alone was judged decorative', () => {
+  const decorativeVerdict = { suggestionType: 'alt-text-decorative', confidence: 0.9, rationale: 'r', model: 'gemini-flash', applyMode: 'apply-to-pdf' };
+
+  it('short labels of its own: the alt grounded on them still goes to review, with the partial-region note', async () => {
+    const img = raster(RASTER_BOX);
+    vi.spyOn(svc, 'figureImageFor').mockResolvedValue(img);
+    vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorativeVerdict);
+    const { doc } = await pageDoc(DIAGRAM, [], [0, 1, 2]);
+    const res = await run(doc, 'MATTERHORN-13-001', new Map([['figure_p1_mc0', img]]), RASTER_BOX);
+    expect(res.suggestionType).toBe('alt-text-grounded-text-only-literal');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toContain(PARTIAL_REGION_GUIDANCE);
+  });
+
+  it('no text of its own: not marked decorative and not redrafted from the raster -- a person checks the whole figure', async () => {
+    const img = raster(RASTER_BOX);
+    vi.spyOn(svc, 'figureImageFor').mockResolvedValue(img);
+    vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(decorativeVerdict);
+    const redraft = vi.spyOn(svc, 'redraftDecorativePhoto');
+    const { doc } = await pageDoc(RASTER + ARROWS, [], [0, 2]);
+    const res = await run(doc, 'MATTERHORN-13-001', new Map([['figure_p1_mc0', img]]), RASTER_BOX);
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toBe(PARTIAL_REGION_DECORATIVE_GUIDANCE);
+    expect(redraft).not.toHaveBeenCalled();
+  });
+});
+
+describe('judging an existing alt against the page text', () => {
+  // A 300 x 300 photo, with page text just below it.
+  const BOX = topLeft(100, 300, 400, 600);
+  const PHOTO = '/Figure <</MCID 0 >>BDC\nq 300 0 0 300 100 300 cm /Im0 Do Q\nEMC\n';
+  const CAPTION = line('Caption', 1, 100, 285, 'A Norwegian farmer mends a fence in the hills above the fjord');
+  const NEARBY = line('P', 2, 100, 270, 'Fences in the high pastures are mended every spring after the snow melts away');
+  const image = (altText: string): ImageInfo => ({ ...raster(BOX), altText });
+  const ask = (doc: PDFDocument | undefined, altText: string) =>
+    svc.analyzeAltTextImprovement(issue('ALT-TEXT-QUALITY', BOX), image(altText), 'apply-to-pdf', undefined, false, undefined, doc);
+  const answer = (data: Record<string, unknown>) => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue(null);
+    return vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({ data: { confidence: 0.9, rationale: 'r', ...data }, usage: { promptTokens: 1, completionTokens: 1 } } as never);
+  };
+
+  it('the caption names the trait: the prompt carries the caption, and the alt is kept', async () => {
+    const spy = answer({ keepExisting: true });
+    const { doc } = await pageDoc(PHOTO + CAPTION + NEARBY, [{ role: 'Caption', mcids: [1] }, { role: 'P', mcids: [2] }]);
+    const res = await ask(doc, 'A Norwegian farmer mending a wooden fence');
+    const prompt = spy.mock.calls[0][2] as string;
+    expect(prompt).toContain('Caption: A Norwegian farmer mends a fence');
+    expect(prompt).toContain('is not accurate');
+    expect(res.value).toBeUndefined();
+    expect(res.guidance).toContain('was judged to describe the image already');
+    expect(res.guidance).not.toBe(PROTECTED_TRAIT_UNCHECKED_GUIDANCE);
+  });
+
+  it('no caption, and the alt guesses a trait the page text never states: judged inaccurate, a replacement offered', async () => {
+    const spy = answer({ keepExisting: false, improvedAltText: 'A farmer mending a wooden fence' });
+    const { doc } = await pageDoc(PHOTO + NEARBY, [{ role: 'P', mcids: [2] }]);
+    const res = await ask(doc, 'A Norwegian farmer mending a wooden fence');
+    const prompt = spy.mock.calls[0][2] as string;
+    expect(prompt).not.toContain('Caption:');
+    expect(prompt).toContain('Nearby text: Fences in the high pastures');
+    expect(prompt).toContain('is not accurate');
+    expect(res.value).toBe('A farmer mending a wooden fence');
+    expect(res.applyMode).toBe('guidance-only');
+  });
+
+  it('no page text at all: a stated trait goes to review, not a rewrite', async () => {
+    const spy = answer({ keepExisting: false, improvedAltText: 'A farmer mending a wooden fence', statesProtectedTrait: true });
+    const res = await ask(undefined, 'A Norwegian farmer mending a wooden fence');
+    const prompt = spy.mock.calls[0][2] as string;
+    expect(prompt).toContain('No page text is available');
+    expect(prompt).not.toContain('is not accurate');
+    expect(res.value).toBeUndefined();
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toBe(PROTECTED_TRAIT_UNCHECKED_GUIDANCE);
   });
 });
