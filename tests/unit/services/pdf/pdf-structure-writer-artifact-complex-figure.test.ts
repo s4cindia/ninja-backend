@@ -8,7 +8,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFRef, PDFDict, PDFArray, PDFNumber, PDFString } from 'pdf-lib';
-import { pdfStructureWriterService, NINJA_ALT_BEFORE_JOIN } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, NINJA_ALT_BEFORE_JOIN, hostDeclinesFragmentJoin } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { findOversizedArtifactSpans } from '../../../../src/services/pdf/pdf-artifact-tagger';
 import { decodePageContent, writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
@@ -306,6 +306,31 @@ describe('fixComplexArtifactAsFigure', () => {
       expect((host.get(PDFName.of('ActualText')) as PDFString).decodeText()).toBe('Replacement text');
       expect((host.get(PDFName.of('Alt')) as PDFString).decodeText()).toBe('An old description');
       expect(host.get(NINJA_ALT_BEFORE_JOIN)).toBeUndefined();
+    });
+
+    it('does not join a host the image extractor reads as decorative (/Placement /Artifact, alone or in an /A array)', async () => {
+      for (const asArray of [false, true]) {
+        const { doc, content, flowParentRef, figRef } = await withImageFigure(lines(120, 420, 150));
+        const attr = doc.context.obj({ O: PDFName.of('Layout'), Placement: PDFName.of('Artifact') });
+        const host = doc.context.lookup(figRef, PDFDict);
+        host.set(PDFName.of('A'), asArray ? doc.context.obj([doc.context.obj({ O: PDFName.of('Layout') }), doc.context.register(attr)]) : attr);
+        const result = apply(doc, content);
+        expect(result.success).toBe(true);
+        expect(result.after).toContain('1 real /Figure');
+        expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
+        expect(host.get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+      }
+    });
+
+    it('hostDeclinesFragmentJoin: decorative, empty-alt and /ActualText hosts decline; /Alt-only and no-alt hosts take it', async () => {
+      const doc = await PDFDocument.create();
+      const fig = (extra: Record<string, unknown>) => doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), ...extra }) as PDFDict;
+      expect(hostDeclinesFragmentJoin(fig({}))).toBe(false);
+      expect(hostDeclinesFragmentJoin(fig({ Alt: PDFString.of('A photo') }))).toBe(false);
+      expect(hostDeclinesFragmentJoin(fig({ Alt: PDFString.of('  ') }))).toBe(true);
+      expect(hostDeclinesFragmentJoin(fig({ ActualText: PDFString.of('Text') }))).toBe(true);
+      expect(hostDeclinesFragmentJoin(fig({ ActualText: PDFString.of('') }))).toBe(true);
+      expect(hostDeclinesFragmentJoin(fig({ A: doc.context.obj({ O: PDFName.of('Layout'), Placement: PDFName.of('Artifact') }) }))).toBe(true);
     });
 
     it('sends the host back to alt review on a join, keeping its old /Alt aside', async () => {

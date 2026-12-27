@@ -570,6 +570,12 @@ export interface ArtifactSpanArt {
    * width and height has the same points here.
    */
   geometry: Float64Array;
+  /**
+   * Per paint, in order, the fill and/or stroke colour it uses (colour space and operands, as set by g/G, rg/RG, k/K,
+   * cs/CS, sc/scn/SC/SCN inside the span, through q/Q). Null when a paint uses a colour the span does not set itself
+   * (inherited from outside it): such a span is never matched, since its colour on each page is unknown here.
+   */
+  colours: readonly string[] | null;
 }
 
 /** Operator counts may differ by this share of the larger count, or by SAME_ART_MIN_SLACK, for the same art. */
@@ -642,6 +648,57 @@ function spanGeometry(body: string, tokens: Token[]): Float64Array {
   return out;
 }
 
+/** Paint operators that use the fill colour, the stroke colour, or both. */
+const FILL_PAINTS = new Set(['f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
+const STROKE_PAINTS = new Set(['S', 's', 'B', 'B*', 'b', 'b*']);
+
+/** The colours each paint of a span body uses (see ArtifactSpanArt.colours); null when one is inherited. */
+function spanPaintColours(body: string, tokens: Token[]): string[] | null {
+  interface Colour { space: string | null; value: string | null }
+  interface State { fill: Colour; stroke: Colour }
+  let st: State = { fill: { space: null, value: null }, stroke: { space: null, value: null } };
+  const stack: State[] = [];
+  const out: string[] = [];
+  let operands: string[] = [];
+  const known = (c: Colour): string | null => (c.space !== null && c.value !== null ? `${c.space}:${c.value}` : null);
+  const set = (which: 'fill' | 'stroke', space: string | null, value: string) => {
+    st = { ...st, [which]: { space: space ?? st[which].space, value } };
+  };
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t === 'n') { operands.push(String(Math.round(Number(tk.v) * 1e4) / 1e4)); continue; }
+    if (tk.t === 'name') { operands.push(tk.v); continue; }
+    if (tk.t !== 'op') { operands = []; continue; }
+    const ops = operands;
+    operands = [];
+    const v = ops.join(' ');
+    switch (tk.v) {
+      case 'q': stack.push(st); break;
+      case 'Q': st = stack.pop() ?? st; break;
+      case 'g': set('fill', '/DeviceGray', v); break;
+      case 'G': set('stroke', '/DeviceGray', v); break;
+      case 'rg': set('fill', '/DeviceRGB', v); break;
+      case 'RG': set('stroke', '/DeviceRGB', v); break;
+      case 'k': set('fill', '/DeviceCMYK', v); break;
+      case 'K': set('stroke', '/DeviceCMYK', v); break;
+      case 'cs': set('fill', ops[ops.length - 1] ?? '', 'initial'); break;
+      case 'CS': set('stroke', ops[ops.length - 1] ?? '', 'initial'); break;
+      case 'sc': case 'scn': set('fill', null, v); break;
+      case 'SC': case 'SCN': set('stroke', null, v); break;
+      case 'BI': k = skipInlineImage(body, tokens, k); break;
+      default: {
+        if (!PAINT_OPS.has(tk.v)) break;
+        const f = FILL_PAINTS.has(tk.v) ? known(st.fill) : '';
+        const sk = STROKE_PAINTS.has(tk.v) ? known(st.stroke) : '';
+        if (f === null || sk === null) return null;
+        out.push(`${tk.v} f=${f} s=${sk}`);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 /** How many of `a`'s points have no point of `b` within SAME_ART_POINT_TOLERANCE on both axes. */
 function unmatchedPoints(a: Float64Array, b: Float64Array): number {
   const t = SAME_ART_POINT_TOLERANCE;
@@ -692,11 +749,12 @@ export function artifactSpanArt(content: string, span: OversizedArtifactSpan, si
     ops.set(tk.v, (ops.get(tk.v) ?? 0) + 1);
     if (tk.v === 'BI') k = skipInlineImage(body, tokens, k);
   }
-  return { paints: span.opCount, ops, size, geometry: spanGeometry(body, tokens) };
+  return { paints: span.opCount, ops, size, geometry: spanGeometry(body, tokens), colours: spanPaintColours(body, tokens) };
 }
 
 /**
- * Whether two spans hold the same art: the same paint count, nearly the same operator mix, the same drawing once
+ * Whether two spans hold the same art: the same paint count, the same colours paint by paint (ArtifactSpanArt.colours;
+ * a span with an inherited colour never matches), nearly the same operator mix, the same drawing once
  * each is normalised to its own box (sameGeometry: x and y scaled separately, so a mark stretched to fit each
  * heading it circles still matches), and for small art (under SAME_ART_SIZE_FREE_PAINTS paints) the same size too.
  * Two charts of one template with different data can share every count, but not their points; a small icon matches
@@ -704,6 +762,8 @@ export function artifactSpanArt(content: string, span: OversizedArtifactSpan, si
  */
 export function sameArtifactArt(a: ArtifactSpanArt, b: ArtifactSpanArt): boolean {
   if (a.paints !== b.paints) return false;
+  // Same colours, paint by paint (a colour the span inherits is unknown: never the same).
+  if (!a.colours || !b.colours || a.colours.length !== b.colours.length || a.colours.some((c, i) => c !== b.colours![i])) return false;
   for (const op of new Set([...a.ops.keys(), ...b.ops.keys()])) {
     const x = a.ops.get(op) ?? 0;
     const y = b.ops.get(op) ?? 0;

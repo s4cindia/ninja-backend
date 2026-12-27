@@ -646,7 +646,8 @@ describe('PDFStructureValidator', () => {
 
     it('does not report a curve-containing complex span whose own normalized content recurs identically across 3+ distinct pages (confirmed recurring decorative template element, not a one-off diagram)', async () => {
       const curvedShape = `0 0 m\n10 10 20 20 30 30 c\nf\n`;
-      const content = `/Artifact BMC\n${straightLineGrid(10)}${curvedShape}${straightLineGrid(10)}EMC\n`;
+      // The span sets its own colours: art whose colour is inherited from outside the span is never matched.
+      const content = `/Artifact BMC\n0 g 0 G\n${straightLineGrid(10)}${curvedShape}${straightLineGrid(10)}EMC\n`;
 
       const doc = await PDFDocument.create();
       for (let i = 0; i < 3; i++) {
@@ -669,10 +670,10 @@ describe('PDFStructureValidator', () => {
 
     describe('recurring art matched by shape, not bytes', () => {
       // The same small mark drawn at (dx, dy), scaled by k: 20 straight lines and a curve, so 21 paints.
-      const mark = (dx: number, dy: number, k = 1): string => {
+      const mark = (dx: number, dy: number, k = 1, colour = '0 g 0 G'): string => {
         const pt = (x: number, y: number) => `${dx + x * k} ${dy + y * k}`;
         const lines = Array.from({ length: 10 }, () => `${pt(0, 0)} m\n${pt(100, 0)} l\nS\n`).join('');
-        return `/Artifact BMC\n${lines}${pt(0, 0)} m\n${pt(10, 10)} ${pt(20, 20)} ${pt(30, 30)} c\nf\n${lines}EMC\n`;
+        return `/Artifact BMC\n${colour}\n${lines}${pt(0, 0)} m\n${pt(10, 10)} ${pt(20, 20)} ${pt(30, 30)} c\nf\n${lines}EMC\n`;
       };
       const complexIssues = async (pages: string[]) => {
         const doc = await PDFDocument.create();
@@ -697,7 +698,7 @@ describe('PDFStructureValidator', () => {
 
       it('reports three same-template line charts with different data: every count matches, the points do not', async () => {
         const chart = (data: number[], dx: number, dy: number): string => {
-          let out = `/Artifact BMC\n${dx} ${dy} 200 100 re\nf\n`;
+          let out = `/Artifact BMC\n0.9 g 0 G\n${dx} ${dy} 200 100 re\nf\n`;
           for (let i = 0; i < 20; i++) out += `${dx} ${dy + i * 5} m\n${dx + 200} ${dy + i * 5} l\nS\n`;
           const pt = (i: number) => `${dx + (i * 200) / (data.length - 1)} ${dy + data[i] * 100}`;
           out += `${pt(0)} m\n`;
@@ -713,6 +714,16 @@ describe('PDFStructureValidator', () => {
         // The same chart on three pages is recurring.
         const same = [0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8];
         expect(await complexIssues([chart(same, 50, 100), chart(same, 200, 400), chart(same, 70, 600)])).toHaveLength(0);
+      });
+
+      it('reports the same mark in a different colour on each page; the same colours still recur', async () => {
+        expect(await complexIssues([mark(50, 100, 1, '1 0 0 rg 0 G'), mark(200, 400, 1, '0 0 1 rg 0 G'), mark(70, 650, 1, '0 1 0 0 k 0 G')])).toHaveLength(3);
+        expect(await complexIssues([mark(50, 100, 1, '1 0 0 rg 0 G'), mark(200, 400, 1, '1 0 0 rg 0 G'), mark(70, 650, 1, '1 0 0 rg 0 G')])).toHaveLength(0);
+      });
+
+      it('reports a mark whose colour is set outside its span (unknown here), even when it recurs', async () => {
+        const inherited = mark(50, 100).replace('0 g 0 G\n', '');
+        expect(await complexIssues([inherited, inherited, inherited])).toHaveLength(3);
       });
 
       it('lists the reported spans by key on the issue', async () => {

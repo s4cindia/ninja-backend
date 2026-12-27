@@ -34,6 +34,7 @@ import {
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
+import { imageExtractorService } from './image-extractor.service';
 import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
 import { nestedMcidDeclineError, emptyCellDeclineError, tableRebuildDeclineError, TABLE_REBUILD_DECLINE_KIND, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
@@ -300,6 +301,22 @@ export const NINJA_PLACEDPDF_FIGURE_MARK = PDFName.of('NinjaPlacedPdfFigure');
  *  off so the alt-text audit reports the enlarged Figure as missing its alternate (it is drafted and reviewed again),
  *  and the author's text stays in the file for the reviewer. A private key, as NINJA_PLACEDPDF_FIGURE_MARK. */
 export const NINJA_ALT_BEFORE_JOIN = PDFName.of('NinjaAltBeforeJoin');
+
+/**
+ * Whether a host Figure must not take a drawing fragment (fixComplexArtifactAsFigure): it is decorative by the image
+ * extractor's own reading of it (an /A attribute, or one in an /A array, with /Placement /Artifact; or an alternate
+ * that reads as empty), it has an explicitly empty /Alt, or it has any /ActualText (its replacement text stands for
+ * the Figure's whole content and would not cover the fragment; only /Alt is sent back to review on a join). No /Alt
+ * at all is a Figure still waiting for its draft: it may take the fragment.
+ */
+export function hostDeclinesFragmentJoin(figure: PDFDict): boolean {
+  const info = imageExtractorService['extractFigureInfo'](figure);
+  if (info.isDecorative) return true;
+  if (info.altText !== undefined && info.altText.trim() === '') return true;
+  const alt = figure.get(PDFName.of('Alt'));
+  if ((alt instanceof PDFString || alt instanceof PDFHexString) && alt.decodeText().trim() === '') return true;
+  return figure.get(PDFName.of('ActualText')) !== undefined;
+}
 
 /** retagDecorativeFigureAsArtifact's error prefix for the PlacedPDF-origin
  *  decline above. Callers check it the same way as isDecorativeFigureHasText,
@@ -10141,10 +10158,10 @@ export class PdfStructureWriterService {
    * becoming a second Figure beside it. Each placement is measured on its
    * own rectangle (a gap between two images of one Figure is not image). It
    * stays a Figure of its own when the overlap is ambiguous (a quarter or
-   * more of it also over another placement), when the host is decorative
-   * (an empty /Alt), and when the host has any /ActualText (its replacement
-   * text would not cover the fragment; the fragment gets its own Figure and
-   * its own alt review instead). A host with an /Alt has it moved to
+   * more of it also over another placement), and when the host declines it
+   * (hostDeclinesFragmentJoin: decorative by the image extractor's reading,
+   * an empty /Alt, or any /ActualText); the fragment then gets its own
+   * Figure and its own alt review. A host with an /Alt has it moved to
    * NINJA_ALT_BEFORE_JOIN, so the enlarged Figure goes back to alt review.
    *
    * Otherwise, document-flow anchoring mirrors fixArtifactSwallowsContentComplex
@@ -10242,14 +10259,9 @@ export class PdfStructureWriterService {
     const JOIN_MIN_SHARE = 0.5;
     /** ...unless another placement holds this share or more too. */
     const JOIN_AMBIGUOUS_SHARE = 0.25;
-    // Not joined: a decorative host (an explicitly empty /Alt), and any host with /ActualText -- its replacement text
-    // stands for the Figure's whole content and would not cover the fragment, and only /Alt is sent back to review
-    // below. No /Alt at all is a Figure still waiting for its draft.
-    const emptyText = (v: PDFObject | undefined): boolean =>
-      (v instanceof PDFString || v instanceof PDFHexString) && v.decodeText().trim() === '';
     const unjoinableHost = (ref: PDFRef): boolean => {
       const d = doc.context.lookup(ref);
-      return !(d instanceof PDFDict) || emptyText(d.get(PDFName.of('Alt'))) || d.get(PDFName.of('ActualText')) !== undefined;
+      return !(d instanceof PDFDict) || hostDeclinesFragmentJoin(d);
     };
     const hostFigureOf = (span: (typeof targetSpans)[number]): PDFRef | null => {
       if (!pathPage) return null;

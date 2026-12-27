@@ -22,7 +22,7 @@ const f2 = (v: number) => Math.round(v * 100) / 100;
 function ring(n: number, sx: number, sy: number, dx: number, dy: number, extraLine = false): string {
   const p = (t: number) => `${f2(dx + sx * Math.cos(t))} ${f2(dy + sy * Math.sin(t))}`;
   const d = (2 * Math.PI) / n;
-  let out = '';
+  let out = '0 G\n';
   for (let i = 0; i < n; i++) {
     const t = i * d;
     out += `${p(t)} m\n${p(t + d / 3)} ${p(t + (2 * d) / 3)} ${p(t + d)} c\n`;
@@ -34,7 +34,7 @@ function ring(n: number, sx: number, sy: number, dx: number, dy: number, extraLi
 
 /** A small icon: 16 stroked curves around a 20 x 20 box at (dx, dy), scaled by k. */
 function icon(dx: number, dy: number, k = 1): string {
-  return Array.from({ length: 16 }, (_, i) => {
+  return '0 G\n' + Array.from({ length: 16 }, (_, i) => {
     const x = dx + k * (i % 4) * 5;
     const y = dy + k * Math.floor(i / 4) * 5;
     return `${f2(x)} ${f2(y)} m\n${f2(x + 2 * k)} ${f2(y + 4 * k)} ${f2(x + 3 * k)} ${f2(y + 4 * k)} ${f2(x + 5 * k)} ${f2(y)} c\nS\n`;
@@ -43,7 +43,7 @@ function icon(dx: number, dy: number, k = 1): string {
 
 /** A line chart of one template: a frame, 20 grid lines, and a curved data line through `data` (0..1 each). */
 function chart(data: number[], dx = 0, dy = 0): string {
-  let out = `${dx} ${dy} 200 100 re\nf\n`;
+  let out = `0.9 g 0 G\n${dx} ${dy} 200 100 re\nf\n`;
   for (let i = 0; i < 20; i++) out += `${dx} ${dy + i * 5} m\n${dx + 200} ${dy + i * 5} l\nS\n`;
   const pt = (i: number) => `${f2(dx + (i * 200) / (data.length - 1))} ${f2(dy + data[i] * 100)}`;
   out += `${pt(0)} m\n`;
@@ -79,6 +79,39 @@ describe('sameArtifactArt', () => {
     expect(sameArtifactArt(a, b)).toBe(false);
     // The same data elsewhere is the same chart (same size: under 100 paints, size is compared too).
     expect(sameArtifactArt(a, spanArt(chart([0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8], 150, 300), [200, 100]))).toBe(true);
+  });
+});
+
+describe('sameArtifactArt: colours', () => {
+  const patches = (fill: string, stroke = '0 G') =>
+    `${stroke}\n` + Array.from({ length: 16 }, (_, i) => `${fill}\n${i * 6} 0 m\n${i * 6 + 2} 4 ${i * 6 + 3} 4 ${i * 6 + 5} 0 c\nB\n`).join('');
+  const size: [number, number] = [95, 4];
+
+  it('matches the same patches in the same colours, in any colour notation the span sets itself', () => {
+    expect(sameArtifactArt(spanArt(patches('1 0 0 rg'), size), spanArt(patches('1 0 0 rg'), size))).toBe(true);
+    expect(sameArtifactArt(spanArt(patches('/CS0 cs 0.2 0.4 0.6 sc'), size), spanArt(patches('/CS0 cs 0.2 0.4 0.6 sc'), size))).toBe(true);
+  });
+
+  it('does not match the same patches in another fill or stroke colour, space or pattern', () => {
+    const a = spanArt(patches('1 0 0 rg'), size);
+    expect(sameArtifactArt(a, spanArt(patches('0 0 1 rg'), size))).toBe(false);
+    expect(sameArtifactArt(a, spanArt(patches('1 0 0 rg', '1 G'), size))).toBe(false);
+    expect(sameArtifactArt(a, spanArt(patches('0 1 1 0 k'), size))).toBe(false);
+    expect(sameArtifactArt(spanArt(patches('/CS0 cs 0.5 sc'), size), spanArt(patches('/CS1 cs 0.5 sc'), size))).toBe(false);
+    expect(sameArtifactArt(spanArt(patches('/Pattern cs /P0 scn'), size), spanArt(patches('/Pattern cs /P1 scn'), size))).toBe(false);
+  });
+
+  it('never matches a span whose paints use a colour set outside it', () => {
+    const inherited = spanArt(patches('').replace(/^0 G\n/, ''), size);
+    expect(inherited.colours).toBeNull();
+    expect(sameArtifactArt(inherited, inherited)).toBe(false);
+  });
+
+  it('restores colours with Q', () => {
+    const body = (inner: string) => '0 G\n1 0 0 rg\n' + Array.from({ length: 16 }, (_, i) => `q\n${inner}\nQ\n${i * 6} 0 m\n${i * 6 + 2} 4 ${i * 6 + 3} 4 ${i * 6 + 5} 0 c\nB\n`).join('');
+    // A colour set inside q ... Q is gone after Q: both paint in the outer red.
+    expect(sameArtifactArt(spanArt(body('0 0 1 rg'), size), spanArt(body('0 1 0 rg'), size))).toBe(true);
+    expect(spanArt(body('0 0 1 rg'), size).colours).toEqual(spanArt(patches('1 0 0 rg'), size).colours);
   });
 });
 
