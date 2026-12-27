@@ -115,6 +115,7 @@ function contextText(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean)
       glyphs: it.glyphs ?? 0,
       heading: /^H[1-6]?$/.test(role),
       caption: role === 'Caption' || CAPTION_LEAD.test(firstRaw.get(it.mcid) ?? ''),
+      captionWord: CAPTION_LEAD.test(firstRaw.get(it.mcid) ?? ''),
     });
   }
   return out;

@@ -53,6 +53,7 @@
  * not have to trust that inspection at fix time).
  */
 
+import { createHash } from 'crypto';
 import { PDFDict, PDFName, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream, type PDFDocument, type PDFObject } from 'pdf-lib';
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
 import { BACKPLATE_MARKER_KEY } from './contrast-backplate-marker';
@@ -549,6 +550,81 @@ function skipInlineImage(content: string, tokens: Token[], k: number): number {
   const eiEnd = eim ? from + eim.index + eim[0].length : content.length;
   while (k + 1 < tokens.length && tokens[k + 1].start < eiEnd) k++;
   return k;
+}
+
+/**
+ * An oversized Artifact span's art, for recognising the same art on other pages: its paint count (`opCount`), how many
+ * of each operator it uses (operands left out, an inline image counted once), and its size when the caller measured
+ * it. The same art placed elsewhere on the page, or drawn again at another size, keeps its paint count and operator
+ * mix whatever its coordinates, so two copies differ in their bytes but not here.
+ */
+export interface ArtifactSpanArt {
+  paints: number;
+  ops: ReadonlyMap<string, number>;
+  /** device-space width and height, or null when not measured. */
+  size?: readonly [number, number] | null;
+}
+
+/** Operator counts may differ by this share of the larger count, or by SAME_ART_MIN_SLACK, for the same art. */
+export const SAME_ART_OP_SLACK = 0.01;
+/** Least slack on an operator count: art redrawn by another tool adds a path start or close here and there. */
+export const SAME_ART_MIN_SLACK = 2;
+/** Below this many paints the art must also be the same size (within SAME_ART_SIZE_PT): a small shape redrawn at another size is a different mark. */
+export const SAME_ART_SIZE_FREE_PAINTS = 100;
+/** Size tolerance, in points, for small art. */
+export const SAME_ART_SIZE_PT = 2;
+
+export function artifactSpanArt(content: string, span: OversizedArtifactSpan, size?: readonly [number, number] | null): ArtifactSpanArt {
+  const body = content.slice(span.contentStart, span.closeOpStart);
+  const tokens = tokenize(body);
+  const ops = new Map<string, number>();
+  for (let k = 0; k < tokens.length; k++) {
+    const tk = tokens[k];
+    if (tk.t !== 'op') continue;
+    ops.set(tk.v, (ops.get(tk.v) ?? 0) + 1);
+    if (tk.v === 'BI') k = skipInlineImage(body, tokens, k);
+  }
+  return { paints: span.opCount, ops, size };
+}
+
+/**
+ * Whether two spans hold the same art: the same paint count and nearly the same operator mix, and for small art
+ * (under SAME_ART_SIZE_FREE_PAINTS paints) the same size too. A hand-drawn mark of hundreds of strokes, stretched to
+ * fit each heading it circles, matches itself on every page; two charts of one template with different data differ
+ * in their paint or operator counts; a small icon matches only at its own size.
+ */
+export function sameArtifactArt(a: ArtifactSpanArt, b: ArtifactSpanArt): boolean {
+  if (a.paints !== b.paints) return false;
+  for (const op of new Set([...a.ops.keys(), ...b.ops.keys()])) {
+    const x = a.ops.get(op) ?? 0;
+    const y = b.ops.get(op) ?? 0;
+    if (Math.abs(x - y) > Math.max(SAME_ART_MIN_SLACK, SAME_ART_OP_SLACK * Math.max(x, y))) return false;
+  }
+  if (a.paints >= SAME_ART_SIZE_FREE_PAINTS) return true;
+  if (!a.size || !b.size) return false;
+  return Math.abs(a.size[0] - b.size[0]) <= SAME_ART_SIZE_PT && Math.abs(a.size[1] - b.size[1]) <= SAME_ART_SIZE_PT;
+}
+
+/**
+ * A span's identity across a re-parse of the same page: a short hash of its whitespace-normalised content. The audit
+ * lists the spans it reports by this key (the issue's `element`) so analysis and apply judge only those spans, never
+ * the page's other oversized spans the audit found decorative.
+ */
+export function artifactSpanKey(content: string, span: Pick<OversizedArtifactSpan, 'contentStart' | 'closeOpStart'>): string {
+  const normalized = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
+  return createHash('sha256').update(normalized, 'latin1').digest('hex').slice(0, 16);
+}
+
+/** The span keys an issue lists (artifactSpanKey), or null when it lists none (an issue saved before keys were listed). */
+export function listedArtifactSpanKeys(element: string | undefined | null): Set<string> | null {
+  if (!element) return null;
+  try {
+    const parsed: unknown = JSON.parse(element);
+    if (!Array.isArray(parsed) || !parsed.every((k) => typeof k === 'string')) return null;
+    return new Set(parsed as string[]);
+  } catch {
+    return null;
+  }
 }
 
 /**

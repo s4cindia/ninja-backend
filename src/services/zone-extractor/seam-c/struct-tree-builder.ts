@@ -881,7 +881,9 @@ const READABLE_LEAD = /^(?=[^]*[A-Za-z\xc0-\xff])[^\x00-\x08\x0b\x0e-\x1f\x7f]*$
  * drawn as two shows is still a few glyphs), set as a paragraph (readsAsParagraph: a
  * diagram's body-size labels are not), and opening with readable bytes
  * (READABLE_LEAD) that are not a caption word (CAPTION_LEAD). A detector figure box often takes in the text beside an
- * image, or a panel's text beside its icon; those pieces are read as text.
+ * image, or a panel's text beside its icon; those pieces are read as text. A heading-sized piece (readsAsHeadingPiece:
+ * a heading set beside a photo, perhaps with a short line under it) is read as text too, with the same lead checks;
+ * left in the Figure it would become part of the photo's description.
  * Image pieces, short or small-type labels, and captions stay in the Figure.
  */
 export function figureProsePieces(
@@ -893,8 +895,32 @@ export function figureProsePieces(
   return mcids.filter((m) => {
     const st = mcidText.get(m);
     const lead = st?.lead ?? '';
-    return !hasImageOrVector(m) && isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize) && READABLE_LEAD.test(lead) && !CAPTION_LEAD.test(lead);
+    if (hasImageOrVector(m) || !READABLE_LEAD.test(lead) || CAPTION_LEAD.test(lead)) return false;
+    return (isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize)) || readsAsHeadingPiece(st, bodySize);
   });
+}
+
+/** A heading-sized piece's text is at least this many points above body size, for most of its glyphs. */
+const HEADING_PIECE_MIN_STEP_PT = 2;
+/** ...and has at least this many glyphs (a diagram's big letter or number callouts do not). */
+const HEADING_PIECE_MIN_GLYPHS = 12;
+
+/**
+ * Whether a piece of a Figure zone is a heading set beside the figure: most of its glyphs at least
+ * HEADING_PIECE_MIN_STEP_PT above body size, none smaller than body type (a photo's small labels and badges are
+ * not), and at least HEADING_PIECE_MIN_GLYPHS glyphs. A short body-size line under the heading may share the piece.
+ */
+export function readsAsHeadingPiece(stats: ZoneTextStats | undefined, bodySize: number): boolean {
+  if (!stats || !(bodySize > 0) || stats.glyphs < HEADING_PIECE_MIN_GLYPHS) return false;
+  const sizes = stats.sizeGlyphs ?? stats.sizes;
+  let total = 0;
+  let large = 0;
+  for (const [size, n] of sizes) {
+    if (size < bodySize - 0.5) return false;
+    total += n;
+    if (size >= bodySize + HEADING_PIECE_MIN_STEP_PT) large += n;
+  }
+  return total > 0 && large * 2 > total;
 }
 
 /** A figure's text reads as a paragraph when its lines are this close (times the body size) or closer. */
@@ -1136,7 +1162,8 @@ function pathOnlyZoneVerdict(
     const tag = tagOf(it.mcid);
     if (!tag || tag === 'Artifact') continue;
     if (it.kind === 'text') {
-      text.push({ box: it.box, size: it.size ?? 0, glyphs: it.glyphs ?? 0, heading: HEADING_TAG.test(tag), caption: tag === 'Caption' || CAPTION_LEAD.test(firstRaw.get(it.mcid) ?? '') });
+      const captionWord = CAPTION_LEAD.test(firstRaw.get(it.mcid) ?? '');
+      text.push({ box: it.box, size: it.size ?? 0, glyphs: it.glyphs ?? 0, heading: HEADING_TAG.test(tag), caption: tag === 'Caption' || captionWord, captionWord });
     } else if (tag === 'Figure' && (it.kind === 'image' || (it.kind === 'form' && !it.pathsOnly))) {
       imageFigureBoxes.push(it.box);
     }

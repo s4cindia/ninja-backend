@@ -95,7 +95,7 @@ import { computeCompliantColor } from './color-contrast-correction';
 import { pagePropertyMcids } from './table-content-tagger';
 import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
-import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan } from './pdf-artifact-tagger';
+import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys } from './pdf-artifact-tagger';
 import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox } from './mcid-bounding-box';
 import { photoAltGenerator } from '../alt-text/photo-alt-generator.service';
@@ -1021,11 +1021,15 @@ const DOC_LEVEL_CODES = new Set([
 /** ARTIFACT-HIDES-DRAWING's identity: page (as `_p<N>`, which approvedSortKey reads) and the drawings' keys. */
 const hiddenDrawingIdentity = (issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber'>): string =>
   `${issue.code}:hidden_p${issue.pageNumber ?? ''}:${issue.element ?? ''}`;
+/** ARTIFACT-SWALLOWS-CONTENT-COMPLEX's identity: its page, one finding per page as before its element listed the
+ *  reported spans' keys (for analysis to judge only those; identical spans on two pages must not share a key). */
+const complexArtifactIdentity = (issue: Pick<AuditIssue, 'code' | 'pageNumber'>): string => `${issue.code}:${issue.pageNumber ?? ''}`;
 
 export function buildSuggestionCacheKey(issue: Pick<AuditIssue, 'code' | 'element' | 'pageNumber' | 'id'>): string {
   if (DOC_LEVEL_CODES.has(issue.code)) return issue.code;
   // A hidden drawing's element is its geometry only; the same art on two pages is two findings.
   if (issue.code === HIDDEN_DRAWING_CODE) return hiddenDrawingIdentity(issue);
+  if (ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES.has(issue.code)) return complexArtifactIdentity(issue);
   if (
     CONTRAST_CODES.has(issue.code) ||
     LINK_CODES.has(issue.code) ||
@@ -1106,6 +1110,7 @@ export function buildIssueFingerprint(
 ): string {
   if (DOC_LEVEL_CODES.has(issue.code)) return issue.code;
   if (issue.code === HIDDEN_DRAWING_CODE) return hiddenDrawingIdentity(issue);
+  if (ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES.has(issue.code)) return complexArtifactIdentity(issue);
   // LINK_ANNOT_TAGGING_CODES: keyed on the annotation's own object identity,
   // same shape and reasoning as MATTERHORN-28-004 just below.
   if (LINK_ANNOT_TAGGING_CODES.has(issue.code) && issue.linkAnnotRef?.objNum !== undefined) {
@@ -9615,7 +9620,12 @@ markdown code fences. Your response must start with "{" and contain nothing else
     if (!content) return null;
 
     const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber), pagePropertyMcids(parsedPdf.pdfLibDoc, pageNumber)).filter((s) => s.hasPathOps);
-    const candidates = spans.filter((s) => findRealTextSegmentsInSpan(content, s).length === 0);
+    // Only the spans the audit reported (the issue lists them by artifactSpanKey): the page's other oversized spans
+    // are ones it found decorative (straight-line art, art recurring across pages) or a hidden drawing's art, never
+    // this fix's to wrap. An issue saved before spans were listed still leaves out straight-line art.
+    const listed = listedArtifactSpanKeys(issue.element);
+    const candidates = spans.filter((s) => findRealTextSegmentsInSpan(content, s).length === 0
+      && (listed ? listed.has(artifactSpanKey(content, s)) : s.hasCurves));
     if (candidates.length === 0) return null; // already fixed or moved since validation
 
     const confirmedSignatures: string[] = [];

@@ -10129,7 +10129,14 @@ export class PdfStructureWriterService {
    * another fix having shifted this page's byte offsets first, same
    * "re-confirm fresh" discipline as every other value-based fixer here.
    *
-   * Document-flow anchoring mirrors fixArtifactSwallowsContentComplex
+   * A span whose art lies at least half inside an existing tagged image
+   * Figure's image (a piece of a drawing over that drawing's own image)
+   * joins that Figure --
+   * its new MCID is appended to the Figure's /K, as fixHiddenDrawingAsFigure
+   * does for its 'figure' host -- rather than becoming a second Figure
+   * beside it.
+   *
+   * Otherwise, document-flow anchoring mirrors fixArtifactSwallowsContentComplex
    * exactly: resolves each span's own nearest EXISTING tagged neighbors by
    * content-stream position (using the span's own tagNameStart as the left
    * boundary, same convention retagPlacedPdfAsFigure's own tagStart-based
@@ -10202,6 +10209,42 @@ export class PdfStructureWriterService {
       anchorBefore: boolean;
     }
 
+    // The page's tagged image Figures by the boxes of their images, for a span whose art lies mostly inside one (it
+    // joins that Figure). Unread page: no host, every span becomes its own Figure as before.
+    type Box4 = [number, number, number, number];
+    const boxArea = (b: Box4): number => Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+    const boxOverlap = (a: Box4, b: Box4): number => boxArea([Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])]);
+    const boxGrow = (a: Box4 | null, b: Box4): Box4 => (a ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : [b[0], b[1], b[2], b[3]]);
+    const sameRef = (a: PDFRef, b: PDFRef): boolean => a.objectNumber === b.objectNumber && a.generationNumber === b.generationNumber;
+    const pathPage = readPathOnlyPage(doc, pageNumber);
+    const figureBoxes: Array<{ ref: PDFRef; box: Box4 }> = [];
+    if (pathPage) {
+      for (const it of pathPage.items) {
+        const picture = it.kind === 'image' || (it.kind === 'form' && !it.pathsOnly);
+        if (!picture || it.mcid === null || it.artifact || !it.box || pathPage.roleOf(it.mcid) !== 'Figure') continue;
+        const ref = resolveEntry(it.mcid);
+        if (!ref) continue;
+        const known = figureBoxes.find((f) => sameRef(f.ref, ref));
+        if (known) known.box = boxGrow(known.box, it.box as Box4);
+        else figureBoxes.push({ ref, box: boxGrow(null, it.box as Box4) });
+      }
+    }
+    const hostFigureOf = (span: (typeof targetSpans)[number]): PDFRef | null => {
+      if (!pathPage) return null;
+      let art: Box4 | null = null;
+      for (const it of pathPage.items) {
+        if (it.at >= span.contentStart && it.at < span.closeOpStart && it.box && it.kind !== 'text') art = boxGrow(art, it.box as Box4);
+      }
+      if (!art || boxArea(art) <= 0) return null;
+      let best: { ref: PDFRef; overlap: number } | null = null;
+      for (const f of figureBoxes) {
+        const o = boxOverlap(art, f.box);
+        if (o >= 0.5 * boxArea(art) && (!best || o > best.overlap)) best = { ref: f.ref, overlap: o };
+      }
+      return best?.ref ?? null;
+    };
+    const joins: Array<{ mcid: number; hostRef: PDFRef }> = [];
+
     let nextMcid: number;
     try {
       nextMcid = this.allocateNextMcidForPage(doc, pageNumber);
@@ -10213,6 +10256,13 @@ export class PdfStructureWriterService {
     const planned: PlannedFigure[] = [];
 
     for (const span of targetSpans) {
+      const hostRef = hostFigureOf(span);
+      if (hostRef) {
+        joins.push({ mcid: nextMcid, hostRef });
+        allEdits.push(buildComplexArtifactFigureRetagEdit(span, nextMcid));
+        nextMcid++;
+        continue;
+      }
       const leftCandidate = [...positionedMcids].reverse().find((p) => p.start < span.tagNameStart);
       const rightCandidate = positionedMcids.find((p) => p.start > span.closeOpEnd);
       const leftEntry = resolveEntry(leftCandidate?.mcid);
@@ -10253,8 +10303,29 @@ export class PdfStructureWriterService {
     const createdRefs: PDFRef[] = [];
     const parentTreeEntries: Array<{ mcid: number; structElementRef: PDFRef }> = [];
     const lastInsertedByAnchor = new Map<number, PDFRef>();
+    // Host Figures' /K before the joins, for the rollback (an indirect /K array is changed in place, so its items too).
+    const hostSnapshots = new Map<PDFDict, { K: PDFObject | undefined; indirect: { arr: PDFArray; items: PDFObject[] } | null }>();
 
     try {
+      for (const j of joins) {
+        const host = doc.context.lookup(j.hostRef, PDFDict);
+        const raw = host.get(PDFName.of('K'));
+        const resolved = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
+        const arr = resolved instanceof PDFArray ? resolved : null;
+        if (!hostSnapshots.has(host)) {
+          hostSnapshots.set(host, {
+            K: raw instanceof PDFArray ? doc.context.obj(raw.asArray()) : raw,
+            indirect: raw instanceof PDFRef && arr ? { arr, items: [...arr.asArray()] } : null,
+          });
+        }
+        // A bare MCID takes the Figure's /Pg: when that isn't this page (or is missing), qualify it with an MCR.
+        const pg = host.get(PDFName.of('Pg'));
+        const bare = pg instanceof PDFRef && sameRef(pg, pageRef);
+        const add = bare ? PDFNumber.of(j.mcid) : doc.context.obj({ Type: PDFName.of('MCR'), Pg: pageRef, MCID: j.mcid });
+        if (arr && raw instanceof PDFRef) arr.push(add);
+        else host.set(PDFName.of('K'), doc.context.obj([...(arr ? arr.asArray() : raw !== undefined ? [raw] : []), add]));
+        parentTreeEntries.push({ mcid: j.mcid, structElementRef: j.hostRef });
+      }
       for (const p of planned) {
         const figureObj = doc.context.obj({
           Type: PDFName.of('StructElem'),
@@ -10284,6 +10355,13 @@ export class PdfStructureWriterService {
       // Same full-rollback reasoning as fixArtifactSwallowsContentComplex above.
       writePageContent(doc, pageNumber, originalContent);
       for (const ref of createdRefs) this.deleteElement(doc, ref);
+      for (const [host, snap] of hostSnapshots) {
+        if (snap.indirect) {
+          while (snap.indirect.arr.size() > 0) snap.indirect.arr.remove(snap.indirect.arr.size() - 1);
+          for (const x of snap.indirect.items) snap.indirect.arr.push(x);
+        } else if (snap.K === undefined) host.delete(PDFName.of('K'));
+        else host.set(PDFName.of('K'), snap.K);
+      }
       return fail(err instanceof Error ? err.message : String(err));
     }
 
@@ -10291,7 +10369,7 @@ export class PdfStructureWriterService {
       issueId: issue.id,
       success: true,
       before: `${targetSpans.length} complex oversized /Artifact span(s) confirmed (by AI vision) to be meaningful diagram(s)`,
-      after: `Retagged as ${targetSpans.length} real /Figure struct element(s), reachable via /ParentTree -- no /Alt set yet, picked up by the existing alt-text pipeline on the next pass`,
+      after: `${[planned.length > 0 ? `Retagged as ${planned.length} real /Figure struct element(s)` : '', joins.length > 0 ? `${joins.length} span(s) joined the image Figure each lies in` : ''].filter(Boolean).join('; ')}, reachable via /ParentTree -- no /Alt set yet, picked up by the existing alt-text pipeline on the next pass`,
     };
   }
 

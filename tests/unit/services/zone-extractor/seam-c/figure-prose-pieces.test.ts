@@ -145,6 +145,21 @@ describe('figureProsePieces', () => {
     const text = new Map<number, ZoneTextStats>([[1, stats(10, 3, 100, 'Figure2 aaaa')], [2, stats(10, 3, 100, '\x00\x12\x00\x05\x00\x07')], [3, stats(10, 3, 100, 'Mapping aaaa')], [4, stats(10, 3, 100, '\x95 aaaa \x93bbbb\x94')]]);
     expect(figureProsePieces([1, 2, 3, 4], () => false, text, 10)).toEqual([3, 4]);
   });
+
+  it('takes a heading-sized piece (with a short line under it), never a caption, big callouts, or one with small type', () => {
+    const heading = (sizeGlyphs: Array<[number, number]>, lead = 'Aaaa'): ZoneTextStats => ({
+      sizes: new Map(sizeGlyphs.map(([s]) => [s, 1])), sizeGlyphs: new Map(sizeGlyphs), baselines: [600, 582, 566],
+      glyphs: sizeGlyphs.reduce((t, [, n]) => t + n, 0), lead,
+    });
+    const text = new Map<number, ZoneTextStats>([
+      [1, heading([[15, 40], [10, 12]])], // two heading lines and a short body line: a heading beside the photo
+      [2, heading([[15, 40]], 'Figure 4 ')], // a caption, whatever its size
+      [3, heading([[24, 3]])], // a few big letters: a diagram's callouts
+      [4, heading([[15, 40], [6, 20]])], // a badge's small type with it: the photo's own text
+      [5, heading([[11, 40]])], // barely above body size: not a heading size
+    ]);
+    expect(figureProsePieces([0, 1, 2, 3, 4, 5], (m) => m === 0, text, 10)).toEqual([1]);
+  });
 });
 
 describe('tagContentStream mcidText', () => {

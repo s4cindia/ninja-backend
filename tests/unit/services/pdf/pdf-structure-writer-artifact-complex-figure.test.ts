@@ -214,4 +214,50 @@ describe('fixComplexArtifactAsFigure', () => {
     expect(pageArr.size()).toBe(6);
     expect((pageArr.get(5) as PDFRef).toString()).toBe(figureRef.toString());
   });
+
+  describe('a span lying over a tagged Figure', () => {
+    // A tagged image Figure (MCID 1) drawn at 100-300 x 400-600, then an Artifact span of paths.
+    const image = '/Figure <</MCID 1 >>BDC\nq 200 0 0 200 100 400 cm /Im0 Do Q\nEMC\n';
+    const lines = (x0: number, y0: number, w: number) =>
+      Array.from({ length: 9 }, (_, k) => `${x0} ${y0 + k * 10} m\n${x0 + w} ${y0 + k * 10} l\nS\n${x0} ${y0} m\n${x0} ${y0 + 80} l\nS\n`).join('');
+    async function withImageFigure(span: string) {
+      const content = `/P <</MCID 0 >>BDC\n(Before)Tj\nEMC\n${image}/Artifact BMC\n${span}EMC\n/P <</MCID 2 >>BDC\n(After)Tj\nEMC\n`;
+      const { doc, flowParentRef, leftRef, rightRef } = await buildDoc(content);
+      const page = doc.getPage(0);
+      // A 1x1 grey image as /Im0, and a Figure element for MCID 1 between the two P elements.
+      const im = doc.context.register(doc.context.stream(new Uint8Array([128]), { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }));
+      page.node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Im0: im } }));
+      const figRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), P: flowParentRef, Pg: page.ref, K: 1 }));
+      const right2 = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('P'), P: flowParentRef, Pg: page.ref, K: 2 }));
+      doc.context.lookup(flowParentRef, PDFDict).set(PDFName.of('K'), doc.context.obj([leftRef, figRef, right2]));
+      const root = doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef;
+      setFlatParentTree(doc, root, [leftRef, figRef, right2]);
+      void rightRef;
+      return { doc, content, flowParentRef, figRef };
+    }
+
+    it('joins the Figure it lies mostly inside, instead of becoming a Figure beside it', async () => {
+      const { doc, content, flowParentRef, figRef } = await withImageFigure(lines(120, 420, 150));
+      const result = pdfStructureWriterService.fixComplexArtifactAsFigure(doc, issueForPage(1), JSON.stringify([signatureOf(content)]));
+
+      expect(result.success).toBe(true);
+      expect(result.after).toContain('joined the image Figure');
+      expect(result.after).not.toContain('Retagged as 0');
+      expect(kidsOf(doc, flowParentRef)).toHaveLength(3);
+      const k = kidsOf(doc, figRef).map((x) => (x as PDFNumber).asNumber());
+      expect(k).toEqual([1, 3]);
+      expect(decodePageContent(doc, 1)!).toContain('/Figure <</MCID 3>> BDC');
+      const nums = (doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict).get(PDFName.of('ParentTree')) as PDFDict).get(PDFName.of('Nums')) as PDFArray;
+      expect((doc.context.lookup(nums.get(1), PDFArray).get(3) as PDFRef).toString()).toBe(figRef.toString());
+    });
+
+    it('still becomes its own Figure when it lies outside the Figure', async () => {
+      const { doc, content, flowParentRef, figRef } = await withImageFigure(lines(350, 100, 150));
+      const result = pdfStructureWriterService.fixComplexArtifactAsFigure(doc, issueForPage(1), JSON.stringify([signatureOf(content)]));
+
+      expect(result.success).toBe(true);
+      expect(kidsOf(doc, flowParentRef)).toHaveLength(4);
+      expect(doc.context.lookup(figRef, PDFDict).get(PDFName.of('K'))).toBeInstanceOf(PDFNumber);
+    });
+  });
 });

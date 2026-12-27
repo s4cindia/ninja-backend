@@ -10,6 +10,7 @@ import { pdfStructureValidator } from '../../../../src/services/pdf/validators/p
 import { structureAnalyzerService, DocumentStructure, TableCell } from '../../../../src/services/pdf/structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
+import { artifactSpanKey, findOversizedArtifactSpans } from '../../../../src/services/pdf/pdf-artifact-tagger';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
 // Mock dependencies
@@ -664,6 +665,42 @@ describe('PDFStructureValidator', () => {
 
       expect(result.issues.find(i => i.code === 'ARTIFACT-SWALLOWS-CONTENT-COMPLEX')).toBeUndefined();
       expect(result.issues.find(i => i.code === 'ARTIFACT-SWALLOWS-CONTENT')).toBeUndefined();
+    });
+
+    describe('recurring art matched by shape, not bytes', () => {
+      // The same small mark drawn at (dx, dy), scaled by k: 20 straight lines and a curve, so 21 paints.
+      const mark = (dx: number, dy: number, k = 1): string => {
+        const pt = (x: number, y: number) => `${dx + x * k} ${dy + y * k}`;
+        const lines = Array.from({ length: 10 }, () => `${pt(0, 0)} m\n${pt(100, 0)} l\nS\n`).join('');
+        return `/Artifact BMC\n${lines}${pt(0, 0)} m\n${pt(10, 10)} ${pt(20, 20)} ${pt(30, 30)} c\nf\n${lines}EMC\n`;
+      };
+      const complexIssues = async (pages: string[]) => {
+        const doc = await PDFDocument.create();
+        pages.forEach((content, i) => { doc.addPage([612, 792]); writePageContent(doc, i + 1, content); });
+        const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, hasTitle: true }), pdfLibDoc: doc };
+        vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+        vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+        vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(createMockStructure({
+          isTaggedPDF: true, hasProperHeadingHierarchy: true, hasDocumentLanguage: true, hasLogicalReadingOrder: true,
+        }));
+        const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+        return result.issues.filter((i) => i.code === 'ARTIFACT-SWALLOWS-CONTENT-COMPLEX');
+      };
+
+      it('does not report a small mark drawn at the same size at different positions on 3 pages', async () => {
+        expect(await complexIssues([mark(50, 100), mark(200, 400), mark(70, 650)])).toHaveLength(0);
+      });
+
+      it('reports a small mark drawn at a different size on each page', async () => {
+        expect(await complexIssues([mark(50, 100), mark(200, 400, 2), mark(70, 650, 3)])).toHaveLength(3);
+      });
+
+      it('lists the reported spans by key on the issue', async () => {
+        const content = mark(50, 100);
+        const [issue] = await complexIssues([content]);
+        const span = findOversizedArtifactSpans(content).find((s) => s.hasPathOps)!;
+        expect(JSON.parse(issue.element ?? 'null')).toEqual([artifactSpanKey(content, span)]);
+      });
     });
 
     it('still reports a complex span with real text interleaved, even when it also has no curves (Tier 1 never applies to the real-text case -- that already has its own deterministic apply-to-pdf fix)', async () => {
