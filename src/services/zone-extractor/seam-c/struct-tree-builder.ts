@@ -883,7 +883,12 @@ const READABLE_LEAD = /^(?=[^]*[A-Za-z\xc0-\xff])[^\x00-\x08\x0b\x0e-\x1f\x7f]*$
  * (READABLE_LEAD) that are not a caption word (CAPTION_LEAD). A detector figure box often takes in the text beside an
  * image, or a panel's text beside its icon; those pieces are read as text. A heading-sized piece (readsAsHeadingPiece:
  * a heading set beside a photo, perhaps with a short line under it) is read as text too, with the same lead checks;
- * left in the Figure it would become part of the photo's description.
+ * left in the Figure it would become part of the photo's description. A heading piece stays in the Figure, as a
+ * label of it, when it lies on the Figure's own vector drawing (`onDrawing`: a label on a diagram's cell), and when
+ * moving the heading pieces would leave the Figure with no image piece and no other text while it holds art
+ * (`holdsArt`: a drawing's paths): a diagram's only label row, set large, whose move would send the drawing back to
+ * Artifact (see the caller). A Figure holding only text -- a heading the detector boxed apart from its photo -- may
+ * be emptied: nothing goes to Artifact.
  * Image pieces, short or small-type labels, and captions stay in the Figure.
  */
 export function figureProsePieces(
@@ -891,12 +896,42 @@ export function figureProsePieces(
   hasImageOrVector: (mcid: number) => boolean,
   mcidText: ReadonlyMap<number, ZoneTextStats>,
   bodySize: number,
+  options: { onDrawing?: (mcid: number) => boolean; holdsArt?: boolean } = {},
 ): number[] {
-  return mcids.filter((m) => {
+  const { onDrawing = () => false, holdsArt = false } = options;
+  const body = new Set<number>();
+  const heading = new Set<number>();
+  for (const m of mcids) {
     const st = mcidText.get(m);
     const lead = st?.lead ?? '';
-    if (hasImageOrVector(m) || !READABLE_LEAD.test(lead) || CAPTION_LEAD.test(lead)) return false;
-    return (isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize)) || readsAsHeadingPiece(st, bodySize);
+    if (hasImageOrVector(m) || !READABLE_LEAD.test(lead) || CAPTION_LEAD.test(lead)) continue;
+    if (isBodyProse(byGlyphs(st), bodySize) && readsAsParagraph(st, bodySize)) body.add(m);
+    else if (readsAsHeadingPiece(st, bodySize) && !onDrawing(m)) heading.add(m);
+  }
+  // What stays in the Figure once the pieces move: an image piece, or text of its own. With neither, heading pieces
+  // move only from a Figure with no art, so the move never releases a drawing to Artifact.
+  const keeps = mcids.some((m) => !body.has(m) && !heading.has(m) && (hasImageOrVector(m) || (mcidText.get(m)?.glyphs ?? 0) > 0));
+  return mcids.filter((m) => body.has(m) || ((keeps || !holdsArt) && heading.has(m)));
+}
+
+/**
+ * Whether a piece's box (device space) lies on a vector path of the figure zone's own drawing: a path (or paths-only
+ * form) lying mostly inside the zone that covers most of the piece. Images are not paths: a heading over a photo is
+ * not on a drawing.
+ */
+export function pieceOnFigureDrawing(
+  piece: readonly [number, number, number, number],
+  zone: Pick<ZoneBand, 'xLeft' | 'xRight' | 'yBottom' | 'yTop'>,
+  vectorPaths: readonly PaintedPathBox[],
+): boolean {
+  const inter = (a: readonly number[], b: readonly number[]): number =>
+    Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const z = [zone.xLeft, zone.yBottom, zone.xRight, zone.yTop];
+  const pieceArea = Math.max(1e-6, (piece[2] - piece[0]) * (piece[3] - piece[1]));
+  return vectorPaths.some((p) => {
+    const box = [p.x0, p.y0, p.x1, p.y1];
+    const area = Math.max(1, p.x1 - p.x0) * Math.max(1, p.y1 - p.y0);
+    return inter(box, z) >= DRAWING_MIN_INSIDE_SHARE * area && inter(box, piece) >= DRAWING_MIN_INSIDE_SHARE * pieceArea;
   });
 }
 
@@ -1492,6 +1527,9 @@ export function buildStructTreeFromZones(
     for (const b of bands) if (pageDrawn.has(b.zoneIndex)) b.takesArt = true;
     const { content: initiallyTagged, assignments, zoneText, mcidText, artMcids } = tagContentStream(content, bands, 0, pageFormBoxes(doc, page.node));
     let pagePaths: PaintedPathBox[] | null = null;
+    // The page's vector paths in device space (paths, and forms that paint only paths; no images), for heading pieces.
+    let pageVectorPaths: PaintedPathBox[] | null = null;
+    const formBoxes = pageFormBoxes(doc, page.node);
     const fontTraits = pageFontTraits(page);
     // Art MCIDs a figure zone gave back to Artifact (its text all went to P), left out of the zone's element.
     const artReleased = new Set<number>();
@@ -1557,7 +1595,14 @@ export function buildStructTreeFromZones(
         if (isFigureZone && !proseFigureZones.has(zoneIndex)) {
           // Piece by piece: body prose the figure box took in, set as a paragraph, is read as text (figureProsePieces).
           const drawnOnly = !hasImageOrVector && drawnFigureZones.has(zoneIndex);
-          const prose = figureProsePieces(pieces, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize);
+          const band = bands.find((b) => b.zoneIndex === zoneIndex);
+          const onDrawing = (m: number): boolean => {
+            const box = mcidText.get(m)?.box;
+            if (!box || !band) return false;
+            pageVectorPaths ??= paintedPathBoxes(content, (name) => { const f = formBoxes(name); return f?.pathsOnly ? f : null; });
+            return pieceOnFigureDrawing(box, band, pageVectorPaths);
+          };
+          const prose = figureProsePieces(pieces, (m) => mcidHasImageOrVectorContent(tagged2, m), mcidText, bodySize, { onDrawing, holdsArt: art.length > 0 });
           // With no image piece, the zone's drawing is its figure: it stays whole when the drawing lies under that text
           // (prose set inside a diagram); a drawing beside it (a panel's icon) does not keep it.
           const drawingUnderText = (): boolean => {
