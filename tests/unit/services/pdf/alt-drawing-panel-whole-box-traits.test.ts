@@ -30,7 +30,9 @@ import {
   PARTIAL_REGION_DECORATIVE_GUIDANCE,
   PROTECTED_TRAITS_RULE,
   PROTECTED_TRAIT_UNCHECKED_GUIDANCE,
+  PROTECTED_TRAIT_REWRITE_GUIDANCE,
   protectedTraitsDraftPrompt,
+  mentionsProtectedTrait,
 } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
@@ -424,16 +426,49 @@ describe('judging an existing alt against the page text', () => {
     expect(res.guidance).not.toBe(PROTECTED_TRAIT_UNCHECKED_GUIDANCE);
   });
 
-  it('no caption, and the alt guesses a trait the page text never states: judged inaccurate, a replacement offered', async () => {
-    const spy = answer({ keepExisting: false, improvedAltText: 'A farmer mending a wooden fence' });
+  it('no caption, and the alt guesses a trait the page text never states: inaccurate for that alone, so a review item with the replacement', async () => {
+    const spy = answer({ keepExisting: false, improvedAltText: 'A farmer mending a wooden fence', onlyProtectedTrait: true });
     const { doc } = await pageDoc(PHOTO + NEARBY, [{ role: 'P', mcids: [2] }]);
     const res = await ask(doc, 'A Norwegian farmer mending a wooden fence');
     const prompt = spy.mock.calls[0][2] as string;
     expect(prompt).not.toContain('Caption:');
     expect(prompt).toContain('Nearby text: Fences in the high pastures');
     expect(prompt).toContain('is not accurate');
+    expect(prompt).toContain('"onlyProtectedTrait"');
     expect(res.value).toBe('A farmer mending a wooden fence');
     expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toContain(PROTECTED_TRAIT_REWRITE_GUIDANCE);
+  });
+
+  it('the flag is missing, but the reason names ethnicity: still a review item with the replacement', async () => {
+    answer({ keepExisting: false, improvedAltText: 'A farmer mending a wooden fence', rationale: 'The alt text guesses the ethnicity of the farmer.' });
+    const { doc } = await pageDoc(PHOTO + NEARBY, [{ role: 'P', mcids: [2] }]);
+    const res = await ask(doc, 'A Norwegian farmer mending a wooden fence');
+    expect(res.value).toBe('A farmer mending a wooden fence');
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toContain(PROTECTED_TRAIT_REWRITE_GUIDANCE);
+  });
+
+  it('mentionsProtectedTrait: whole trait-category words in any text, any case', () => {
+    expect(mentionsProtectedTrait('Guesses the ETHNICITY of the farmer')).toBe(true);
+    expect(mentionsProtectedTrait(undefined, 'A person with a visible disability')).toBe(true);
+    expect(mentionsProtectedTrait('names a skin color')).toBe(true);
+    expect(mentionsProtectedTrait('names the religious dress', undefined)).toBe(true);
+    expect(mentionsProtectedTrait('The fence is wooden, not metal', 'A farmer painting a barn door')).toBe(false);
+    expect(mentionsProtectedTrait('Misses the gracefully curved roof')).toBe(false);
+  });
+
+  it('inaccurate on other grounds: the replacement is offered as before, not as a trait review', async () => {
+    answer({ keepExisting: false, improvedAltText: 'A farmer mending a wooden fence', onlyProtectedTrait: false });
+    const { doc } = await pageDoc(PHOTO + NEARBY, [{ role: 'P', mcids: [2] }]);
+    const res = await ask(doc, 'A farmer painting a barn door');
+    expect(res.value).toBe('A farmer mending a wooden fence');
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBeUndefined();
+    expect(res.guidance).toContain('was not replaced automatically');
+    expect(res.guidance).not.toContain(PROTECTED_TRAIT_REWRITE_GUIDANCE);
   });
 
   it('no page text at all: a stated trait goes to review, not a rewrite', async () => {
@@ -468,6 +503,25 @@ describe('judging an existing alt against the page text', () => {
     expect(res.value).toBeUndefined();
     expect(res.requiresManualReview).toBe(false);
     expect(res.guidance).toContain('was judged to describe the whole 2-panel figure already');
+  });
+
+  it('separated panels: text beside the other panel is found, around the whole group', async () => {
+    const spy = answerGroup({ keepExisting: true });
+    const apart = [panel('A', 50, 150), panel('B', 400, 500)];
+    const { doc } = await pageDoc(PHOTO + line('P', 2, 400, 285, 'Two Norwegian farmers mend the fences each spring'), [{ role: 'P', mcids: [2] }]);
+    // The issue's box is panel A's alone, far from that text.
+    await svc.analyzeGroupAltTextImprovement(issue('ALT-TEXT-QUALITY', topLeft(50, 300, 150, 600)), { ...apart[0], altText: 'Two Norwegian farmers mending a fence' }, apart, undefined, doc);
+    expect(spy.mock.calls[0][1] as string).toContain('Nearby text: Two Norwegian farmers mend the fences');
+  });
+
+  it('a group judged inaccurate for a trait alone: a review item with the replacement', async () => {
+    answerGroup({ keepExisting: false, improvedAltText: 'Two farmers mending a fence', onlyProtectedTrait: true });
+    const { doc } = await pageDoc(PHOTO + NEARBY, [{ role: 'P', mcids: [2] }]);
+    const res = await askGroup(doc, 'Two Norwegian farmers mending a fence');
+    expect(res.value).toBe('Two farmers mending a fence');
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toContain(PROTECTED_TRAIT_REWRITE_GUIDANCE);
   });
 
   it('a group with no page text: a stated trait goes to review, not a rewrite', async () => {

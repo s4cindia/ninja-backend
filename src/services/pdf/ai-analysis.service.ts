@@ -2815,11 +2815,20 @@ export function protectedTraitsDraftPrompt(hasPageText: boolean): string {
 /** For a prompt that judges an existing alt: one that guesses a protected trait is wrong. */
 const PROTECTED_TRAITS_JUDGE_PROMPT =
   `${PROTECTED_TRAITS_PROMPT} An existing alt text that states or guesses one of these without the page saying so is not accurate: ` +
-  'set "keepExisting" to false and write it without the guess.';
+  'set "keepExisting" to false and write it without the guess. If that trait is the only thing wrong with it, also set ' +
+  '"onlyProtectedTrait" to true.';
 /** For judging an existing alt with no page text to check it against: a stated trait is left for a person, not judged inaccurate. */
 const PROTECTED_TRAITS_UNCHECKED_PROMPT =
   `${PROTECTED_TRAITS_PROMPT} No page text is available to check the existing alt text against, so the page may state a trait it names. ` +
   'If it states one of these traits, do not judge it inaccurate for that alone: set "statesProtectedTrait" to true and judge the rest of it.';
+
+/**
+ * An existing alt judged inaccurate only for a protected trait the page text
+ * doesn't state: the replacement is offered for a person to apply, never applied.
+ */
+export const PROTECTED_TRAIT_REWRITE_GUIDANCE =
+  'The existing alt text names a trait such as ethnicity that the page text near the image does not state, and nothing else in it ' +
+  'was found wrong. Check the page: if it does state the trait, keep the alt text; otherwise apply this replacement without it';
 
 /** An existing alt that states a protected trait, with no page text to check it against. */
 export const PROTECTED_TRAIT_UNCHECKED_GUIDANCE =
@@ -2863,6 +2872,60 @@ function unionOfPositions(images: ImageInfo[]): { x: number; y: number; width: n
     y,
     width: Math.max(...boxes.map((b) => b.x + b.width)) - x,
     height: Math.max(...boxes.map((b) => b.y + b.height)) - y,
+  };
+}
+
+/**
+ * Words naming a protected-trait category, for the backstop below: whole
+ * words, any case. A fixed list, kept short on purpose; a false match only
+ * sends a replacement to review.
+ */
+const PROTECTED_TRAIT_TERMS = new RegExp(
+  '\\b(?:' +
+    [
+      'ethnicity', 'ethnic', 'ethnically', 'race', 'racial', 'racially',
+      'nationality', 'national origin',
+      'religion', 'religious',
+      'disability', 'disabilities', 'disabled',
+      'health condition', 'medical condition',
+      'sexual orientation', 'gender identity',
+      'skin colou?r', 'skin tone',
+    ].join('|') +
+    ')\\b',
+  'i'
+);
+
+/**
+ * The backstop for a verdict that an existing alt is inaccurate: whether it
+ * looks to be about a protected trait (the model's reason or the alt names a
+ * trait category), so its replacement goes to review even when the model
+ * didn't set "onlyProtectedTrait".
+ */
+export function mentionsProtectedTrait(...texts: Array<string | undefined>): boolean {
+  return texts.some((t) => !!t && PROTECTED_TRAIT_TERMS.test(t));
+}
+
+/**
+ * An existing alt judged inaccurate for a protected trait (by the model's
+ * "onlyProtectedTrait", or the mentionsProtectedTrait backstop): a review item
+ * carrying the replacement, guidance-only, so Auto Mode never applies it.
+ */
+function protectedTraitRewriteReview(
+  replacement: string,
+  confidence: number,
+  rationale: string,
+  usage: AiSuggestionResult['usage'],
+): AiSuggestionResult {
+  return {
+    suggestionType: 'alt-text-improvement',
+    value: replacement,
+    guidance: `${PROTECTED_TRAIT_REWRITE_GUIDANCE}: "${replacement}"`,
+    confidence,
+    rationale,
+    model: 'gemini-flash',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+    usage,
   };
 }
 
@@ -3673,6 +3736,7 @@ const ALT_TEXT_IMPROVEMENT_SCHEMA: Schema = {
     keepExisting: { type: SchemaType.BOOLEAN },
     improvedAltText: { type: SchemaType.STRING },
     statesProtectedTrait: { type: SchemaType.BOOLEAN },
+    onlyProtectedTrait: { type: SchemaType.BOOLEAN },
     confidence: { type: SchemaType.NUMBER },
     rationale: { type: SchemaType.STRING },
   },
@@ -3683,6 +3747,7 @@ const GroupAltTextImprovementResult = z.object({
   keepExisting: z.boolean().optional(),
   improvedAltText: z.string().trim().max(250).optional(),
   statesProtectedTrait: z.boolean().optional(),
+  onlyProtectedTrait: z.boolean().optional(),
   confidence: z.number().min(0).max(1),
   rationale: z.string(),
 });
@@ -3721,6 +3786,8 @@ const AltTextImprovementResult = z.object({
   improvedAltText: z.string().trim().max(125).optional(),
   /** The existing alt states a protected trait (asked only when there is no page text to check it against). */
   statesProtectedTrait: z.boolean().optional(),
+  /** The existing alt was judged inaccurate for a protected trait alone (asked only with page text). */
+  onlyProtectedTrait: z.boolean().optional(),
   confidence: z.number().min(0).max(1),
   rationale: z.string(),
 });
@@ -7877,8 +7944,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
     const panelDescriptions = panels
       .map((p, i) => (p.multiPanelGroup?.panelLabel ? `panel ${i + 1} (printed label: "${p.multiPanelGroup.panelLabel}")` : `panel ${i + 1}`))
       .join('; ');
-    // The same page text the single-image judge reads, around the whole group.
-    const { block: pageTextBlock, hasPageText } = improvementPageText(doc, issue, issue.boundingBox ?? unionOfPositions(panels), groupCaptionText);
+    // The same page text the single-image judge reads, around the whole group:
+    // the issue's box is one panel's, and text beside another panel is the group's too.
+    const { block: pageTextBlock, hasPageText } = improvementPageText(doc, issue, unionOfPositions(panels) ?? issue.boundingBox, groupCaptionText);
     const prompt =
       `You are an accessibility expert. These ${panels.length} images are the panels of one figure` +
       `${groupCaptionText ? ` (captioned "${groupCaptionText}")` : ''}, in on-page order: ${panelDescriptions}. ` +
@@ -7910,6 +7978,11 @@ markdown code fences. Your response must start with "{" and contain nothing else
           requiresManualReview: true,
           usage,
         };
+      }
+      // Inaccurate for a protected trait alone: the replacement, for a person.
+      if (data.keepExisting !== true && data.improvedAltText &&
+          ((hasPageText && data.onlyProtectedTrait === true) || mentionsProtectedTrait(data.rationale, existingAlt))) {
+        return protectedTraitRewriteReview(data.improvedAltText, data.confidence, data.rationale, usage);
       }
       // Only an explicit keep keeps; "replace" with no text is a failed suggestion.
       const keep = data.keepExisting === true;
@@ -8054,6 +8127,12 @@ markdown code fences. Your response must start with "{" and contain nothing else
           requiresManualReview: true,
           usage,
         };
+      }
+
+      // Inaccurate for a protected trait alone: the replacement, for a person.
+      if (!existingIsGenericOrEmpty && data.keepExisting !== true && data.improvedAltText &&
+          ((hasPageText && data.onlyProtectedTrait === true) || mentionsProtectedTrait(data.rationale, existingAlt))) {
+        return protectedTraitRewriteReview(data.improvedAltText, data.confidence, data.rationale, usage);
       }
 
       // The existing alt is right: no replacement. A placeholder is never
