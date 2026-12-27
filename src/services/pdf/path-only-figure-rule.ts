@@ -33,9 +33,11 @@
  *    backdrop;
  *  - a caption (a caption lead word or a Caption role) within CAPTION_GAP_PT of
  *    a cluster, or within FIGURE_CAPTION_GAP x body size of the Figure's box.
- *    When every cluster is an icon or a backdrop, only a caption lead word
- *    counts: a Caption role on a panel's own lines (a detector caption label
- *    on the text beside the panel's icon) does not make the icon a drawing;
+ *    When every cluster is an icon or a panel backdrop, a Caption role on
+ *    text lying mostly inside a backdrop (the panel's own lines, a detector
+ *    caption label beside the panel's icon) does not count; a caption lead
+ *    word there still does, and a Caption mostly outside every backdrop (or
+ *    with no backdrop at all) still counts;
  *  - more than one backdrop-text cluster (several boxed texts read as a
  *    diagram).
  *
@@ -263,10 +265,14 @@ export function classifyPathOnlyFigureGeometry(input: PathOnlyFigureInput): Path
     measured.push({ cluster: { kind, box: b, paths: c.paths, signals: [] }, labels });
   }
 
-  // An icon on a panel, the panel's backdrop, or both: the text beside them is the panel's, so a Caption role on it
-  // (a detector caption label) is not a caption of theirs; a caption lead word still is.
+  // An icon on a panel and the panel's backdrop: the panel's own lines (mostly inside its backdrop, the same test that
+  // makes them the backdrop's text) are the panel's, so a Caption role on them (a detector caption label) is not a
+  // caption of theirs; a caption lead word still is. Only then: with no backdrop, or for a Caption mostly outside it
+  // (a lone icon's real caption below it), the role still counts.
   const panelOnly = measured.length > 0 && measured.every(({ cluster }) => cluster.kind === 'icon' || cluster.kind === 'backdrop-text');
-  const isCaption = (t: PathOnlyFigureText): boolean => (panelOnly ? !!t.captionWord : !!t.caption);
+  const backdrops = panelOnly ? measured.filter(({ cluster }) => cluster.kind === 'backdrop-text').map(({ cluster }) => cluster.box) : [];
+  const panelLine = (t: PathOnlyFigureText): boolean => backdrops.some((b) => mostlyIn(t.box, b));
+  const isCaption = (t: PathOnlyFigureText): boolean => !!t.captionWord || (!!t.caption && !panelLine(t));
   const clusters: PathOnlyFigureCluster[] = measured.map(({ cluster, labels }) => {
     const { kind, box: b } = cluster;
     if (labels && kind !== 'banner') cluster.signals.push('labels');

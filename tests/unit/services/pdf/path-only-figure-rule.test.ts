@@ -116,6 +116,28 @@ describe('classifyPathOnlyFigureGeometry', () => {
       expect(worded.vetoes).toContain('caption');
     });
 
+    it('Caption-tagged lines of the panel\'s own, inside its backdrop, do not veto it', () => {
+      // The first line runs past the backdrop's right edge, as set text can; most of it is still over the backdrop.
+      const tagged = [text([60, 560, 414, 570], { caption: true }), ...prose.slice(1).map((t) => ({ ...t, caption: true }))];
+      const v = classify([backdrop, ...icon], [head({ caption: true }), ...tagged]);
+      expect(v.vetoes).not.toContain('caption');
+      expect(v.decorative).toBe(true);
+    });
+
+    it('a Caption outside the backdrop still vetoes the panel', () => {
+      const v = classify([backdrop, ...icon], [head(), ...prose, text([50, 470, 300, 480], { caption: true })]);
+      expect(v.vetoes).toContain('caption');
+      expect(v.decorative).toBe(false);
+    });
+
+    it('a lone icon (no backdrop) with a separate Caption below it, no lead word: the Caption vetoes it', () => {
+      const v = classify(icon, [head(), text([60, 570, 300, 580], { caption: true })]);
+      expect(v.clusters.map((c) => c.kind)).toEqual(['icon']);
+      expect(v.vetoes).toContain('caption');
+      expect(v.decorative).toBe(false);
+      expect(classify(icon, [head()]).decorative).toBe(true);
+    });
+
     it('a Caption role still vetoes a Figure that is not only a panel', () => {
       const v = classify([[100, 300, 160, 360], [100, 300, 101, 400]], [text([100, 280, 300, 290], { caption: true })]);
       expect(v.vetoes).toContain('caption');
