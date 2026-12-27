@@ -3,7 +3,8 @@
  * - A real drawing (the path-only classifier's many-paths drawing) whose box
  *   lies only over its own panel's text is drafted, not declined. A drawing
  *   over another element's photo, a drawing over text that runs on past its
- *   box, and a frame (a handful of paths) over its panel's text are declined.
+ *   box (on this page or onto the next), and a frame (a handful of paths)
+ *   over its panel's text are declined.
  * - A Figure whose labels and arrows reach well past its raster is drafted
  *   from its whole region; a photo with a credit line keeps its raster box.
  *   When that crop fails and the raster alone is judged decorative, the
@@ -43,9 +44,10 @@ const PAGE_HEIGHT = 800;
 /**
  * One 600 x 800 page with an Image XObject Im0 and `content` as its stream: a
  * Figure over `figureMcids`, and `elements` (each a role over its MCIDs) under
- * the Document, all reachable through the page's ParentTree.
+ * the Document, all reachable through the page's ParentTree. An element with
+ * `nextPage` also holds MCID 0 of a second page, as text continued there.
  */
-async function pageDoc(content: string, elements: Array<{ role: string; mcids: number[] }> = [], figureMcids: number[] = [0]) {
+async function pageDoc(content: string, elements: Array<{ role: string; mcids: number[]; nextPage?: boolean }> = [], figureMcids: number[] = [0]) {
   const doc = await PDFDocument.create();
   const page = doc.addPage([600, PAGE_HEIGHT]);
   page.node.setXObject(PDFName.of('Im0'), doc.context.register(doc.context.flateStream(new Uint8Array(100), { Type: 'XObject', Subtype: 'Image', Width: 10, Height: 10, ColorSpace: 'DeviceGray', BitsPerComponent: 8 })));
@@ -60,8 +62,14 @@ async function pageDoc(content: string, elements: Array<{ role: string; mcids: n
   };
   for (const m of figureMcids) put(m, figureRef);
   const kids: PDFObject[] = [figureRef];
+  let nextPage: ReturnType<PDFDocument['addPage']> | undefined;
   for (const el of elements) {
-    const ref = doc.context.register(doc.context.obj({ S: PDFName.of(el.role), K: el.mcids, Pg: page.ref, P: documentRef }));
+    const elKids: PDFObject[] = el.mcids.map((m) => doc.context.obj(m));
+    if (el.nextPage) {
+      nextPage ??= doc.addPage([600, PAGE_HEIGHT]);
+      elKids.push(doc.context.obj({ Type: PDFName.of('MCR'), Pg: nextPage.ref, MCID: 0 }));
+    }
+    const ref = doc.context.register(doc.context.obj({ S: PDFName.of(el.role), K: elKids, Pg: page.ref, P: documentRef }));
     for (const m of el.mcids) put(m, ref);
     kids.push(ref);
   }
@@ -176,6 +184,17 @@ describe('a real drawing over its own panel\'s text is drafted; frames and other
   it('a drawing over text that runs on past its box: still declined', async () => {
     const analyze = vi.spyOn(svc, 'analyzeAltText');
     expectDeclined(await run((await pageDoc(DRAWING + FLOWING + BODY, [...FLOWING_EL, BODY_EL])).doc));
+    expect(analyze).not.toHaveBeenCalled();
+  });
+
+  it('a drawing over panel text where one element continues onto the next page: declined', async () => {
+    const continued = [STEP_ELS[0], { ...STEP_ELS[1], nextPage: true }, BODY_EL];
+    const { doc } = await pageDoc(DRAWING + STEPS + BODY, continued);
+    const overlap = pdfStructureWriterService.figureOverlap(doc, 'figure_p1_mc0');
+    expect(overlap?.covers).toBe(true);
+    expect(overlap?.textWhollyInside).toBe(false);
+    const analyze = vi.spyOn(svc, 'analyzeAltText');
+    expectDeclined(await run(doc));
     expect(analyze).not.toHaveBeenCalled();
   });
 

@@ -2997,7 +2997,8 @@ export function pageContextBlock(context: { heading?: string; nearbyText?: strin
  *
  * Not declined: a real drawing (the classifier's many-paths drawing) whose
  * box lies only over its own panel's text, every element of which starts
- * inside the box (numbered steps, labels, a caption set in the panel). The
+ * inside the box and has nothing on another page (numbered steps, labels, a
+ * caption set in the panel). The
  * crop shows the drawing with its own text, so it is drafted. Over another
  * element's image, or over text that runs on past the box, it is declined.
  */

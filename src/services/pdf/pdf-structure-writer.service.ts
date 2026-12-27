@@ -148,7 +148,7 @@ export interface FigureOverlap {
   coversImage: boolean;
   /** Text runs of other elements starting inside the box (inset by FIGURE_OVER_INSET_PT). */
   textRuns: number;
-  /** There is such text, and every element owning it has all its text on the page inside the box: the Figure's own panel's text. */
+  /** There is such text, and every element owning it has all its text on the page inside the box and none on another page: the Figure's own panel's text. */
   textWhollyInside: boolean;
 }
 /** How far inside a Figure's box edge another element's text must start, in points. */
@@ -5314,9 +5314,10 @@ export class PdfStructureWriterService {
 
   /**
    * Whether every element owning one of `mcids` has all its text runs on the
-   * page starting inside `box` (by FIGURE_OVER_INSET_PT of slack). An MCID the
-   * ParentTree doesn't map to an element counts as no: whose text it is can't
-   * be told.
+   * page starting inside `box` (by FIGURE_OVER_INSET_PT of slack), and none
+   * on another page (hasContentOnOtherPage): text that continues onto the next
+   * page runs on past the box too. An MCID the ParentTree doesn't map to an
+   * element counts as no: whose text it is can't be told.
    */
   private textElementsWhollyInside(
     doc: PDFDocument,
@@ -5334,10 +5335,14 @@ export class PdfStructureWriterService {
       return entry instanceof PDFRef ? entry.toString() : null;
     };
     const elements = new Set<string>();
+    const pageRef = doc.getPage(pageNumber - 1).ref;
     for (const mcid of mcids) {
       const key = elementKey(mcid);
       if (key === null) return false;
+      if (elements.has(key)) continue;
       elements.add(key);
+      const element = doc.context.lookup(pageArray.get(mcid));
+      if (!(element instanceof PDFDict) || this.hasContentOnOtherPage(doc, element, pageRef)) return false;
     }
     const slack = FIGURE_OVER_INSET_PT;
     for (const p of placements) {
