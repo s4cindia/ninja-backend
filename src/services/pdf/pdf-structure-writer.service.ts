@@ -140,6 +140,18 @@ export const FIGURE_OVER_IMAGE_MIN_SHARE = 0.1;
 /** Text runs of other elements that must start inside a Figure's box for it to count as lying over text. */
 export const FIGURE_OVER_TEXT_MIN_RUNS = 2;
 
+/**
+ * Whether a page renders in the same frame as its unrotated MediaBox from
+ * (0,0): no /Rotate, and a CropBox that is the whole MediaBox.
+ */
+function pageIsPlainViewport(page: PDFPage, width: number, height: number): boolean {
+  if (page.getRotation().angle % 360 !== 0) return false;
+  const media = page.getMediaBox();
+  const crop = page.getCropBox();
+  const near = (a: number, b: number) => Math.abs(a - b) < 0.5;
+  return near(media.x, 0) && near(media.y, 0) && near(crop.x, 0) && near(crop.y, 0) && near(crop.width, width) && near(crop.height, height);
+}
+
 /** What lies under a Figure's box (see PdfStructureWriterService.figureOverlap). */
 export interface FigureOverlap {
   /** It lies over another element's content: coversImage, or at least FIGURE_OVER_TEXT_MIN_RUNS text runs. */
@@ -5344,6 +5356,15 @@ export class PdfStructureWriterService {
       const element = doc.context.lookup(pageArray.get(mcid));
       if (!(element instanceof PDFDict) || this.hasContentOnOtherPage(doc, element, pageRef)) return false;
     }
+    // Every MCID those elements hold on this page must have text placed: text
+    // the placements don't reach (inside a Form XObject) can't be shown to
+    // start inside the box.
+    const placedText = new Set(placements.filter((p) => p.kind === 'text' && p.mcid !== null).map((p) => p.mcid as number));
+    for (let mcid = 0; mcid < pageArray.size(); mcid++) {
+      if (own.has(mcid) || placedText.has(mcid)) continue;
+      const key = elementKey(mcid);
+      if (key !== null && elements.has(key)) return false;
+    }
     const slack = FIGURE_OVER_INSET_PT;
     for (const p of placements) {
       if (p.kind !== 'text' || p.artifact || p.mcid === null || own.has(p.mcid)) continue;
@@ -5360,12 +5381,16 @@ export class PdfStructureWriterService {
    * boxed by their /BBox), clipped to the page, in top-left page coordinates
    * like AuditIssue.boundingBox. For drafting from the whole Figure, not only
    * one of its MCIDs or its raster. Null when figureCoversOtherTaggedContent
-   * would have no verdict, or the region is empty once clipped.
+   * would have no verdict, or the region is empty once clipped. Also null on a
+   * rotated page, or one whose CropBox isn't its whole MediaBox from (0,0):
+   * the crop renderer works in the rotated, cropped viewport, which this
+   * flip doesn't produce, so the caller keeps its raster.
    */
   figureOwnRegion(doc: PDFDocument, elementId: string): { x: number; y: number; width: number; height: number; pageWidth: number; pageHeight: number } | null {
     const ownBox = this.readFigureOwnBox(doc, elementId);
     if (!ownBox) return null;
     const { width: pageWidth, height: pageHeight } = ownBox.page.getSize();
+    if (!pageIsPlainViewport(ownBox.page, pageWidth, pageHeight)) return null;
     const minX = Math.max(0, ownBox.box.minX);
     const maxX = Math.min(pageWidth, ownBox.box.maxX);
     const minY = Math.max(0, ownBox.box.minY);

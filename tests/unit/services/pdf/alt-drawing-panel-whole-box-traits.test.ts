@@ -3,20 +3,22 @@
  * - A real drawing (the path-only classifier's many-paths drawing) whose box
  *   lies only over its own panel's text is drafted, not declined. A drawing
  *   over another element's photo, a drawing over text that runs on past its
- *   box (on this page or onto the next), and a frame (a handful of paths)
+ *   box (on this page, inside a Form, or onto the next), and a frame (a handful of paths)
  *   over its panel's text are declined.
  * - A Figure whose labels and arrows reach well past its raster is drafted
- *   from its whole region; a photo with a credit line keeps its raster box.
+ *   from its whole region; a photo with a credit line, or a Figure on a
+ *   rotated or cropped page, keeps its raster box.
  *   When that crop fails and the raster alone is judged decorative, the
  *   result still goes to review.
- * - Judging an existing alt reads the caption and nearby page text; with none,
+ * - Judging an existing alt, one image or a multi-panel group, reads the caption
+ *   and nearby page text; drafting prompts with no page text name no trait. With none,
  *   a protected trait the alt states goes to review rather than a rewrite.
  * - Every prompt that describes or judges a picture says never to guess a
  *   person's protected traits unless the page states them.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { PDFDocument, PDFName, PDFDict, PDFNull, type PDFObject, type PDFRef } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFNull, degrees, type PDFObject, type PDFRef } from 'pdf-lib';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { classifyPathOnlyFigure } from '../../../../src/services/pdf/path-only-figure-classifier';
@@ -28,6 +30,7 @@ import {
   PARTIAL_REGION_DECORATIVE_GUIDANCE,
   PROTECTED_TRAITS_RULE,
   PROTECTED_TRAIT_UNCHECKED_GUIDANCE,
+  protectedTraitsDraftPrompt,
 } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
@@ -187,6 +190,20 @@ describe('a real drawing over its own panel\'s text is drafted; frames and other
     expect(analyze).not.toHaveBeenCalled();
   });
 
+  it('a drawing over panel text where one element goes on inside a Form XObject: declined', async () => {
+    // The second step's element also holds MCID 3, whose text sits in a Form below the drawing.
+    const FORM_TEXT = '/LBody <</MCID 3 >>BDC\n/Fm0 Do\nEMC\n';
+    const { doc } = await pageDoc(DRAWING + STEPS + FORM_TEXT + BODY, [STEP_ELS[0], { role: 'LBody', mcids: [2, 3] }, BODY_EL]);
+    const form = doc.context.stream('BT /F1 10 Tf 1 0 0 1 60 200 Tm (and then turn it over)Tj ET', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, PAGE_HEIGHT] });
+    doc.getPage(0).node.setXObject(PDFName.of('Fm0'), doc.context.register(form));
+    const overlap = pdfStructureWriterService.figureOverlap(doc, 'figure_p1_mc0');
+    expect(overlap?.covers).toBe(true);
+    expect(overlap?.textWhollyInside).toBe(false);
+    const analyze = vi.spyOn(svc, 'analyzeAltText');
+    expectDeclined(await run(doc));
+    expect(analyze).not.toHaveBeenCalled();
+  });
+
   it('a drawing over panel text where one element continues onto the next page: declined', async () => {
     const continued = [STEP_ELS[0], { ...STEP_ELS[1], nextPage: true }, BODY_EL];
     const { doc } = await pageDoc(DRAWING + STEPS + BODY, continued);
@@ -253,6 +270,19 @@ describe('a Figure drawn well past its raster is drafted from its whole region',
     expect(box.x + box.width).toBeGreaterThanOrEqual(480);
     expect(box.y).toBeLessThanOrEqual(PAGE_HEIGHT - 560);
     expect(box.y + box.height).toBeGreaterThanOrEqual(PAGE_HEIGHT - 310);
+  });
+
+  it('figureCropPlan: on a rotated page, or one cropped from its MediaBox, the raster box is kept', async () => {
+    const rotated = (await pageDoc(DIAGRAM, [], [0, 1, 2])).doc;
+    rotated.getPage(0).setRotation(degrees(90));
+    const cropped = (await pageDoc(DIAGRAM, [], [0, 1, 2])).doc;
+    cropped.getPage(0).setCropBox(20, 20, 560, 760);
+    for (const doc of [rotated, cropped]) {
+      expect(pdfStructureWriterService.figureOwnRegion(doc, 'figure_p1_mc0')).toBeNull();
+      const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+      expect(plan.region).toBeFalsy();
+      expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
+    }
   });
 
   it('figureCropPlan: a photo with a credit line keeps its raster box', async () => {
@@ -416,5 +446,54 @@ describe('judging an existing alt against the page text', () => {
     expect(res.applyMode).toBe('guidance-only');
     expect(res.requiresManualReview).toBe(true);
     expect(res.guidance).toBe(PROTECTED_TRAIT_UNCHECKED_GUIDANCE);
+  });
+
+  // Two panels sharing one alt: the left and right halves of the same box.
+  const panel = (label: string, x0: number, x1: number): ImageInfo =>
+    ({ ...raster(topLeft(x0, 300, x1, 600)), id: `img_${label}`, multiPanelGroup: { panelLabel: label, groupCaptionText: '' } });
+  const PANELS = [panel('A', 100, 250), panel('B', 250, 400)];
+  const askGroup = (doc: PDFDocument | undefined, altText: string) =>
+    svc.analyzeGroupAltTextImprovement(issue('ALT-TEXT-QUALITY', BOX), { ...PANELS[0], altText }, PANELS, undefined, doc);
+  const answerGroup = (data: Record<string, unknown>) =>
+    vi.spyOn(geminiService, 'analyzeImagesWithSchema').mockResolvedValue({ data: { confidence: 0.9, rationale: 'r', ...data }, usage: { promptTokens: 1, completionTokens: 1 } } as never);
+  const NEARBY_TRAIT = line('P', 2, 100, 270, 'Two Norwegian farmers mend the fences in the high pastures every spring');
+
+  it('a group whose nearby text names the trait: the prompt carries that text, and the shared alt is kept', async () => {
+    const spy = answerGroup({ keepExisting: true });
+    const { doc } = await pageDoc(PHOTO + NEARBY_TRAIT, [{ role: 'P', mcids: [2] }]);
+    const res = await askGroup(doc, 'Two Norwegian farmers mending a fence');
+    const prompt = spy.mock.calls[0][1] as string;
+    expect(prompt).toContain('Nearby text: Two Norwegian farmers mend the fences');
+    expect(prompt).toContain('is not accurate');
+    expect(res.value).toBeUndefined();
+    expect(res.requiresManualReview).toBe(false);
+    expect(res.guidance).toContain('was judged to describe the whole 2-panel figure already');
+  });
+
+  it('a group with no page text: a stated trait goes to review, not a rewrite', async () => {
+    const spy = answerGroup({ keepExisting: false, improvedAltText: 'Two farmers mending a fence', statesProtectedTrait: true });
+    const res = await askGroup(undefined, 'Two Norwegian farmers mending a fence');
+    const prompt = spy.mock.calls[0][1] as string;
+    expect(prompt).toContain('No page text is available');
+    expect(prompt).not.toContain('is not accurate');
+    expect(res.value).toBeUndefined();
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toBe(PROTECTED_TRAIT_UNCHECKED_GUIDANCE);
+  });
+});
+
+describe('drafting prompts state the traits rule against the page text they carry', () => {
+  it('with page text: the rule and its exception; with none: name no trait', () => {
+    expect(protectedTraitsDraftPrompt(true).trim()).toBe(PROTECTED_TRAITS_RULE);
+    expect(protectedTraitsDraftPrompt(false)).toContain(PROTECTED_TRAITS_RULE);
+    expect(protectedTraitsDraftPrompt(false)).toContain('No page text is given here, so name none of these traits.');
+  });
+
+  it('a long description, drafted with no page text, is told to name no trait', async () => {
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue(null);
+    const spy = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({ data: { longDescription: 'd', confidence: 0.9, rationale: 'r' }, usage: { promptTokens: 1, completionTokens: 1 } } as never);
+    await svc.draftLongDescriptionOnly(issue('ALT-TEXT-QUALITY'), raster(topLeft(100, 300, 400, 600)), 'A short alt', 'job-1');
+    expect(spy.mock.calls[0][2] as string).toContain('No page text is given here, so name none of these traits.');
   });
 });
