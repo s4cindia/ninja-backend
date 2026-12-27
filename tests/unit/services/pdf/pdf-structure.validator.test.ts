@@ -668,10 +668,10 @@ describe('PDFStructureValidator', () => {
       expect(result.issues.find(i => i.code === 'ARTIFACT-SWALLOWS-CONTENT')).toBeUndefined();
     });
 
-    describe('recurring art matched by shape, not bytes', () => {
-      // The same small mark drawn at (dx, dy), scaled by k: 20 straight lines and a curve, so 21 paints.
-      const mark = (dx: number, dy: number, k = 1, colour = '0 g 0 G'): string => {
-        const pt = (x: number, y: number) => `${dx + x * k} ${dy + y * k}`;
+    describe('recurring art: identical normalized content only', () => {
+      // A small mark drawn at (dx, dy): 20 straight lines and a curve, so 21 paints, in `colour`.
+      const mark = (dx: number, dy: number, colour = '0 g 0 G'): string => {
+        const pt = (x: number, y: number) => `${dx + x} ${dy + y}`;
         const lines = Array.from({ length: 10 }, () => `${pt(0, 0)} m\n${pt(100, 0)} l\nS\n`).join('');
         return `/Artifact BMC\n${colour}\n${lines}${pt(0, 0)} m\n${pt(10, 10)} ${pt(20, 20)} ${pt(30, 30)} c\nf\n${lines}EMC\n`;
       };
@@ -688,15 +688,27 @@ describe('PDFStructureValidator', () => {
         return result.issues.filter((i) => i.code === 'ARTIFACT-SWALLOWS-CONTENT-COMPLEX');
       };
 
-      it('does not report a small mark drawn at the same size at different positions on 3 pages', async () => {
-        expect(await complexIssues([mark(50, 100), mark(200, 400), mark(70, 650)])).toHaveLength(0);
+      it('reports the same mark drawn at different positions: its content differs, so it is not recurring', async () => {
+        expect(await complexIssues([mark(50, 100), mark(200, 400), mark(70, 650)])).toHaveLength(3);
+        expect(await complexIssues([mark(50, 100), mark(50, 100), mark(50, 100)])).toHaveLength(0);
       });
 
-      it('reports a small mark drawn at a different size on each page', async () => {
-        expect(await complexIssues([mark(50, 100), mark(200, 400, 2), mark(70, 650, 3)])).toHaveLength(3);
+      it('reports drawings with the same corner points but different connections', async () => {
+        // A square's corners, joined around its sides, across its diagonals, or as two bars: same points, other art.
+        const corners = { a: '100 100', b: '200 100', c: '200 200', d: '100 200' };
+        const drawing = (pairs: Array<[keyof typeof corners, keyof typeof corners]>): string => {
+          const strokes = Array.from({ length: 5 }, () => pairs.map(([p, q]) => `${corners[p]} m\n${corners[q]} l\nS\n`).join('')).join('');
+          return `/Artifact BMC\n0 g 0 G\n${strokes}100 100 m\n120 140 160 160 200 200 c\nf\nEMC\n`;
+        };
+        const pages = [
+          drawing([['a', 'b'], ['b', 'c'], ['c', 'd'], ['d', 'a']]),
+          drawing([['a', 'c'], ['b', 'd'], ['a', 'c'], ['b', 'd']]),
+          drawing([['a', 'b'], ['d', 'c'], ['a', 'b'], ['d', 'c']]),
+        ];
+        expect(await complexIssues(pages)).toHaveLength(3);
       });
 
-      it('reports three same-template line charts with different data: every count matches, the points do not', async () => {
+      it('reports three same-template line charts with different data', async () => {
         const chart = (data: number[], dx: number, dy: number): string => {
           let out = `/Artifact BMC\n0.9 g 0 G\n${dx} ${dy} 200 100 re\nf\n`;
           for (let i = 0; i < 20; i++) out += `${dx} ${dy + i * 5} m\n${dx + 200} ${dy + i * 5} l\nS\n`;
@@ -705,23 +717,18 @@ describe('PDFStructureValidator', () => {
           for (let i = 1; i < data.length; i++) out += `${pt(i - 1)} ${pt(i)} ${pt(i)} c\n`;
           return `${out}S\nEMC\n`;
         };
-        const pages = [
+        expect(await complexIssues([
           chart([0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8], 50, 100),
-          chart([0.7, 0.2, 0.6, 0.1, 0.4, 0.9, 0.3], 200, 400),
-          chart([0.4, 0.8, 0.1, 0.5, 0.95, 0.3, 0.6], 70, 600),
-        ];
-        expect(await complexIssues(pages)).toHaveLength(3);
-        // The same chart on three pages is recurring.
-        const same = [0.1, 0.5, 0.3, 0.9, 0.6, 0.2, 0.8];
-        expect(await complexIssues([chart(same, 50, 100), chart(same, 200, 400), chart(same, 70, 600)])).toHaveLength(0);
+          chart([0.7, 0.2, 0.6, 0.1, 0.4, 0.9, 0.3], 50, 100),
+          chart([0.4, 0.8, 0.1, 0.5, 0.95, 0.3, 0.6], 50, 100),
+        ])).toHaveLength(3);
       });
 
-      it('reports the same mark in a different colour on each page; the same colours still recur', async () => {
-        expect(await complexIssues([mark(50, 100, 1, '1 0 0 rg 0 G'), mark(200, 400, 1, '0 0 1 rg 0 G'), mark(70, 650, 1, '0 1 0 0 k 0 G')])).toHaveLength(3);
-        expect(await complexIssues([mark(50, 100, 1, '1 0 0 rg 0 G'), mark(200, 400, 1, '1 0 0 rg 0 G'), mark(70, 650, 1, '1 0 0 rg 0 G')])).toHaveLength(0);
+      it('reports identical content painted in a different colour on each page', async () => {
+        expect(await complexIssues([mark(50, 100, '1 0 0 rg 0 G'), mark(50, 100, '0 0 1 rg 0 G'), mark(50, 100, '0 1 0 0 k 0 G')])).toHaveLength(3);
       });
 
-      it('reports a mark whose colour is set outside its span (unknown here), even when it recurs', async () => {
+      it('reports identical content whose colour is set outside its span (unknown here)', async () => {
         const inherited = mark(50, 100).replace('0 g 0 G\n', '');
         expect(await complexIssues([inherited, inherited, inherited])).toHaveLength(3);
       });

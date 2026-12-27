@@ -552,107 +552,14 @@ function skipInlineImage(content: string, tokens: Token[], k: number): number {
   return k;
 }
 
-/**
- * An oversized Artifact span's art, for recognising the same art on other pages: its paint count (`opCount`), how many
- * of each operator it uses (operands left out, an inline image counted once), its path points normalised to their
- * own box (geometry), and its size when the caller measured it. The same art placed elsewhere on the page, or drawn
- * again at another size, keeps all of these but its size, so two copies differ in their bytes but not here.
- */
-export interface ArtifactSpanArt {
-  paints: number;
-  ops: ReadonlyMap<string, number>;
-  /** device-space width and height, or null when not measured. */
-  size?: readonly [number, number] | null;
-  /**
-   * The span's painted path points (m, l, c, v, y and re operands of paths it paints, through the span's own q/Q/cm;
-   * a clip-only path is left out), as x, y pairs normalised
-   * to the points' own box, x and y each to 0..1 on their own: the same art placed elsewhere or stretched to another
-   * width and height has the same points here.
-   */
-  geometry: Float64Array;
-  /**
-   * Per paint, in order, the fill and/or stroke colour it uses (colour space and operands, as set by g/G, rg/RG, k/K,
-   * cs/CS, sc/scn/SC/SCN inside the span, through q/Q). Null when a paint uses a colour the span does not set itself
-   * (inherited from outside it): such a span is never matched, since its colour on each page is unknown here.
-   */
-  colours: readonly string[] | null;
-}
-
-/** Operator counts may differ by this share of the larger count, or by SAME_ART_MIN_SLACK, for the same art. */
-export const SAME_ART_OP_SLACK = 0.01;
-/** Least slack on an operator count: art redrawn by another tool adds a path start or close here and there. */
-export const SAME_ART_MIN_SLACK = 2;
-/** Below this many paints the art must also be the same size (within SAME_ART_SIZE_PT): a small shape redrawn at another size is a different mark. */
-export const SAME_ART_SIZE_FREE_PAINTS = 100;
-/** Size tolerance, in points, for small art. */
-export const SAME_ART_SIZE_PT = 2;
-/** Two normalised points are the same point within this share of the art's box, on each axis. */
-export const SAME_ART_POINT_TOLERANCE = 0.02;
-
-type Ctm = [number, number, number, number, number, number];
-const ctmMul = (m: Ctm, n: Ctm): Ctm => [
-  m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
-  m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
-  m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
-];
-
-/** Path-painting operators: a path they end is drawn. A path ended by `n` (a clip only) paints nothing. */
+/** Path-painting operators. */
 const PAINT_OPS = new Set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
-
-/**
- * The painted path points of a span body through its own q/Q/cm, normalised to their box per axis (see
- * ArtifactSpanArt). A clipping path that paints nothing (`W n`) is left out: its rectangle often follows the page's
- * layout, not the art.
- */
-function spanGeometry(body: string, tokens: Token[]): Float64Array {
-  const pts: number[] = [];
-  let path: number[] = [];
-  let ctm: Ctm = [1, 0, 0, 1, 0, 0];
-  const stack: Ctm[] = [];
-  let nums: number[] = [];
-  const add = (x: number, y: number) => { path.push(ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]); };
-  for (let k = 0; k < tokens.length; k++) {
-    const tk = tokens[k];
-    if (tk.t === 'n') { nums.push(Number(tk.v)); continue; }
-    if (tk.t !== 'op') { nums = []; continue; }
-    const n = nums;
-    nums = [];
-    switch (tk.v) {
-      case 'q': stack.push(ctm); break;
-      case 'Q': ctm = stack.pop() ?? ctm; break;
-      case 'cm': if (n.length >= 6) ctm = ctmMul(n.slice(-6) as Ctm, ctm); break;
-      case 'm': case 'l': if (n.length >= 2) add(n[n.length - 2], n[n.length - 1]); break;
-      case 'c': if (n.length >= 6) for (let i = n.length - 6; i < n.length; i += 2) add(n[i], n[i + 1]); break;
-      case 'v': case 'y': if (n.length >= 4) for (let i = n.length - 4; i < n.length; i += 2) add(n[i], n[i + 1]); break;
-      case 're': {
-        if (n.length < 4) break;
-        const [x, y, w, h] = n.slice(-4);
-        add(x, y); add(x + w, y); add(x + w, y + h); add(x, y + h);
-        break;
-      }
-      case 'n': path = []; break;
-      case 'BI': k = skipInlineImage(body, tokens, k); break;
-      default:
-        if (PAINT_OPS.has(tk.v)) { for (const v of path) pts.push(v); path = []; }
-        break;
-    }
-  }
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (let i = 0; i < pts.length; i += 2) {
-    x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]); y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]);
-  }
-  const w = x1 - x0 > 1e-9 ? x1 - x0 : 1;
-  const h = y1 - y0 > 1e-9 ? y1 - y0 : 1;
-  const out = new Float64Array(pts.length);
-  for (let i = 0; i < pts.length; i += 2) { out[i] = (pts[i] - x0) / w; out[i + 1] = (pts[i + 1] - y0) / h; }
-  return out;
-}
 
 /** Paint operators that use the fill colour, the stroke colour, or both. */
 const FILL_PAINTS = new Set(['f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
 const STROKE_PAINTS = new Set(['S', 's', 'B', 'B*', 'b', 'b*']);
 
-/** The colours each paint of a span body uses (see ArtifactSpanArt.colours); null when one is inherited. */
+/** The colours each paint of a span body uses, in order; null when a paint uses a colour the body does not set. */
 function spanPaintColours(body: string, tokens: Token[]): string[] | null {
   interface Colour { space: string | null; value: string | null }
   interface State { fill: Colour; stroke: Colour }
@@ -699,80 +606,14 @@ function spanPaintColours(body: string, tokens: Token[]): string[] | null {
   return out;
 }
 
-/** How many of `a`'s points have no point of `b` within SAME_ART_POINT_TOLERANCE on both axes. */
-function unmatchedPoints(a: Float64Array, b: Float64Array): number {
-  const t = SAME_ART_POINT_TOLERANCE;
-  const cells = new Map<number, number[]>();
-  const cell = (v: number) => Math.floor(v / t);
-  const key = (cx: number, cy: number) => cx * 100003 + cy;
-  for (let i = 0; i < b.length; i += 2) {
-    const k = key(cell(b[i]), cell(b[i + 1]));
-    const list = cells.get(k);
-    if (list) list.push(i); else cells.set(k, [i]);
-  }
-  let missing = 0;
-  for (let i = 0; i < a.length; i += 2) {
-    const cx = cell(a[i]);
-    const cy = cell(a[i + 1]);
-    let found = false;
-    for (let dx = -1; dx <= 1 && !found; dx++) {
-      for (let dy = -1; dy <= 1 && !found; dy++) {
-        for (const j of cells.get(key(cx + dx, cy + dy)) ?? []) {
-          if (Math.abs(b[j] - a[i]) <= t && Math.abs(b[j + 1] - a[i + 1]) <= t) { found = true; break; }
-        }
-      }
-    }
-    if (!found) missing++;
-  }
-  return missing;
-}
-
 /**
- * Whether two spans' normalised geometries are the same drawing: each side's points nearly all lie within
- * SAME_ART_POINT_TOLERANCE of a point of the other (at most SAME_ART_MIN_SLACK, or SAME_ART_OP_SLACK of its points,
- * left over: a stroke added or dropped in a redrawn copy). Two charts of one template with different data share
- * their frame and axes but not their data points.
+ * Whether any paint in the span uses a fill or stroke colour the span does not set itself (g/G, rg/RG, k/K, cs/CS,
+ * sc/scn/SC/SCN inside it, through q/Q): its colour comes from outside the span, so two byte-identical copies on two
+ * pages can still differ in colour. The recurring-decoration check never counts such a span as recurring.
  */
-function sameGeometry(a: Float64Array, b: Float64Array): boolean {
-  if (a.length === 0 || b.length === 0) return false;
-  const slack = (n: number) => Math.max(SAME_ART_MIN_SLACK, SAME_ART_OP_SLACK * n);
-  return unmatchedPoints(a, b) <= slack(a.length / 2) && unmatchedPoints(b, a) <= slack(b.length / 2);
-}
-
-export function artifactSpanArt(content: string, span: OversizedArtifactSpan, size?: readonly [number, number] | null): ArtifactSpanArt {
+export function spanUsesInheritedColour(content: string, span: Pick<OversizedArtifactSpan, 'contentStart' | 'closeOpStart'>): boolean {
   const body = content.slice(span.contentStart, span.closeOpStart);
-  const tokens = tokenize(body);
-  const ops = new Map<string, number>();
-  for (let k = 0; k < tokens.length; k++) {
-    const tk = tokens[k];
-    if (tk.t !== 'op') continue;
-    ops.set(tk.v, (ops.get(tk.v) ?? 0) + 1);
-    if (tk.v === 'BI') k = skipInlineImage(body, tokens, k);
-  }
-  return { paints: span.opCount, ops, size, geometry: spanGeometry(body, tokens), colours: spanPaintColours(body, tokens) };
-}
-
-/**
- * Whether two spans hold the same art: the same paint count, the same colours paint by paint (ArtifactSpanArt.colours;
- * a span with an inherited colour never matches), nearly the same operator mix, the same drawing once
- * each is normalised to its own box (sameGeometry: x and y scaled separately, so a mark stretched to fit each
- * heading it circles still matches), and for small art (under SAME_ART_SIZE_FREE_PAINTS paints) the same size too.
- * Two charts of one template with different data can share every count, but not their points; a small icon matches
- * only at its own size.
- */
-export function sameArtifactArt(a: ArtifactSpanArt, b: ArtifactSpanArt): boolean {
-  if (a.paints !== b.paints) return false;
-  // Same colours, paint by paint (a colour the span inherits is unknown: never the same).
-  if (!a.colours || !b.colours || a.colours.length !== b.colours.length || a.colours.some((c, i) => c !== b.colours![i])) return false;
-  for (const op of new Set([...a.ops.keys(), ...b.ops.keys()])) {
-    const x = a.ops.get(op) ?? 0;
-    const y = b.ops.get(op) ?? 0;
-    if (Math.abs(x - y) > Math.max(SAME_ART_MIN_SLACK, SAME_ART_OP_SLACK * Math.max(x, y))) return false;
-  }
-  if (!sameGeometry(a.geometry, b.geometry)) return false;
-  if (a.paints >= SAME_ART_SIZE_FREE_PAINTS) return true;
-  if (!a.size || !b.size) return false;
-  return Math.abs(a.size[0] - b.size[0]) <= SAME_ART_SIZE_PT && Math.abs(a.size[1] - b.size[1]) <= SAME_ART_SIZE_PT;
+  return spanPaintColours(body, tokenize(body)) === null;
 }
 
 /**

@@ -18,8 +18,7 @@ import { decodePageContent, pageContentDecodeIncomplete } from '../pdf-content-s
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { markedContentBalance, imbalanceOf, MARKED_CONTENT_UNBALANCED_CODE } from '../marked-content-balance';
 import { paginationShowStarts } from '../artifact-pagination';
-import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, pageFormPaints, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid, artifactSpanArt, sameArtifactArt, artifactSpanKey, SAME_ART_SIZE_FREE_PAINTS, type ArtifactSpanArt } from '../pdf-artifact-tagger';
-import { locateByteRangeBoundingBox } from '../mcid-bounding-box';
+import { findUntaggedPathRuns, type UntaggedPathRun, findTaggedContentInsideArtifact, findOversizedArtifactSpans, pageFormPaints, findRealTextSegmentsInSpan, isPaginationOnlySpan, findPlacedPdfSpans, findArtifactWrappedActualTextSiblings, findActualTextRunsMissingMcid, artifactSpanKey, spanUsesInheritedColour } from '../pdf-artifact-tagger';
 import { logger } from '../../../lib/logger';
 import { findHiddenDrawings, hiddenDrawingKey, RECURRING_PAGES, type HiddenDrawing } from '../hidden-drawing';
 import { placedPdfSpanContent } from '../placed-pdf-content';
@@ -871,19 +870,19 @@ class PDFStructureValidator {
     }
 
     // First pass: decode + detect once per page (spans cached for reuse
-    // below), and collect each curve-containing, text-free complex span's
-    // art (artifactSpanArt) -- same two-pass shape as validateUntaggedContent
-    // above, applied here to the subset this check actually needs a
-    // geometric judgment call for (a complex span WITH real text already has
-    // an unambiguous, deterministic apply-to-pdf fix -- see
-    // ai-analysis.service.ts's ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES
-    // routing -- so it's left out here entirely, not just from the final
-    // "confirmed decorative" classification below). The same art recurs
-    // with different bytes: a panel's icon sits at a different place on
-    // each page, a hand-drawn circle is stretched to fit each heading, so
-    // spans are compared by their art (sameArtifactArt), not their bytes.
+    // below), and tally which pages each curve-containing, text-free
+    // complex span's own normalized content recurs on -- same two-pass
+    // shape as validateUntaggedContent above, applied here to the subset
+    // this check actually needs a geometric judgment call for (a complex
+    // span WITH real text already has an unambiguous, deterministic
+    // apply-to-pdf fix -- see ai-analysis.service.ts's
+    // ARTIFACT_SWALLOWS_CONTENT_COMPLEX_CODES routing -- so it's excluded
+    // from this signature tracking entirely, not just from the final
+    // "confirmed decorative" classification below). A span whose paints use
+    // a colour set outside it (spanUsesInheritedColour) is left out too:
+    // the same bytes can paint in another colour on another page.
     const perPage: Array<{ pageNumber: number; content: string; spans: ReturnType<typeof findOversizedArtifactSpans>; pagination: ReadonlySet<number> }> = [];
-    const candidates: Array<{ pageNumber: number; contentStart: number; art: ArtifactSpanArt }> = [];
+    const signaturePages = new Map<string, Set<number>>();
 
     for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
       let content: string | null;
@@ -903,24 +902,10 @@ class PDFStructureValidator {
       for (const span of spans) {
         if (!span.hasPathOps || !span.hasCurves) continue;
         if (findRealTextSegmentsInSpan(content, span, pagination).length > 0) continue;
-        // Small art must match in size too (sameArtifactArt); larger art is matched without measuring it.
-        let size: [number, number] | null = null;
-        if (span.opCount < SAME_ART_SIZE_FREE_PAINTS) {
-          const box = locateByteRangeBoundingBox(content, { start: span.contentStart, end: span.closeOpStart });
-          size = box ? [box.maxX - box.minX, box.maxY - box.minY] : null;
-        }
-        candidates.push({ pageNumber, contentStart: span.contentStart, art: artifactSpanArt(content, span, size) });
-      }
-    }
-
-    // The spans whose art recurs on RECURRING_SIGNATURE_THRESHOLD+ distinct pages, by `${page}:${contentStart}`.
-    const recurring = new Set<string>();
-    const byPaints = new Map<number, typeof candidates>();
-    for (const c of candidates) byPaints.set(c.art.paints, [...(byPaints.get(c.art.paints) ?? []), c]);
-    for (const group of byPaints.values()) {
-      for (const c of group) {
-        const pages = new Set(group.filter((d) => sameArtifactArt(c.art, d.art)).map((d) => d.pageNumber));
-        if (pages.size >= RECURRING_SIGNATURE_THRESHOLD) recurring.add(`${c.pageNumber}:${c.contentStart}`);
+        if (spanUsesInheritedColour(content, span)) continue;
+        const signature = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
+        if (!signaturePages.has(signature)) signaturePages.set(signature, new Set());
+        signaturePages.get(signature)!.add(pageNumber);
       }
     }
 
@@ -933,7 +918,7 @@ class PDFStructureValidator {
       // all (straight-line/rectangle geometry only, the exact same signal
       // already trusted elsewhere in this file for UNTAGGED-CONTENT's own
       // auto-apply gate -- see that method's own doc comment), OR when a
-      // curve it does contain is the same art (sameArtifactArt) on
+      // curve it does contain recurs identically across
       // RECURRING_SIGNATURE_THRESHOLD+ distinct pages (a confirmed
       // recurring template element, not a one-off diagram). A span that
       // fails both tests is the genuine residual this check exists to
@@ -947,7 +932,9 @@ class PDFStructureValidator {
         if (!span.hasPathOps) return paginationOnly; // not a complex span at all
         if (!paginationOnly && findRealTextSegmentsInSpan(content, span).length > 0) return false; // real content -- not this tier's concern
         if (!span.hasCurves) return true;
-        return recurring.has(`${pageNumber}:${span.contentStart}`);
+        const signature = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
+        const pages = signaturePages.get(signature);
+        return !!pages && pages.size >= RECURRING_SIGNATURE_THRESHOLD;
       };
 
       // A span that is a reported hidden drawing's art is that issue's, not this one's.
