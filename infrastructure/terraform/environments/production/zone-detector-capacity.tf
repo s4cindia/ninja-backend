@@ -49,10 +49,16 @@ resource "aws_launch_template" "zone_detector_gpu" {
   vpc_security_group_ids = [module.networking.ecs_security_group_id]
 
   # Standard ECS-optimized-AMI bootstrap: join this specific cluster, not
-  # whatever "default" the AMI would otherwise register with.
+  # whatever "default" the AMI would otherwise register with. GPU support
+  # must be enabled explicitly too (matches infrastructure/gpu/setup-gpu-
+  # infrastructure.sh's own bootstrap) -- without it the ECS agent never
+  # advertises a GPU resource at all, so the detector task's own
+  # resourceRequirements: [{type = "GPU", value = "1"}] could never be
+  # placed on this host.
   user_data = base64encode(<<-EOF
     #!/bin/bash
     echo "ECS_CLUSTER=${aws_ecs_cluster.this.name}" >> /etc/ecs/ecs.config
+    echo "ECS_ENABLE_GPU_SUPPORT=true" >> /etc/ecs/ecs.config
   EOF
   )
 
