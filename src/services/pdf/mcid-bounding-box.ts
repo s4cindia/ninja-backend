@@ -113,6 +113,50 @@ export function tokenizeSkippingInlineImageData(content: string): ContentTokens 
 
 const num = (t: Token | undefined): number => (t && t.t === 'n' ? parseFloat(t.v) : 0);
 
+/**
+ * The text line matrix and leading, for finding where a text-show op draws
+ * (PDF 32000-1:2008 section 9.4.2). A line move (Td, TD, T*, ' and ") is in
+ * text space, so it goes through the current line matrix: under `10 0 0 10
+ * x y Tm`, `0 -1.2 Td` moves down 12 points, not 1.2. Adding the operands
+ * raw squashed every line of a scaled text block onto its first line.
+ * Same rules as locateTaggedPlacements' own nextLine.
+ */
+type TextLineState = { a: number; b: number; c: number; d: number; e: number; f: number; leading: number };
+
+const newTextLineState = (): TextLineState => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, leading: 0 });
+
+/** Applies one text-positioning op (BT, Tm, TL, Td, TD, T*, ' or ") to `s`. */
+function applyTextLineOp(op: string, operands: readonly Token[], s: TextLineState): void {
+  const n = operands.length;
+  const move = (tx: number, ty: number): void => {
+    const e = tx * s.a + ty * s.c + s.e;
+    const f = tx * s.b + ty * s.d + s.f;
+    s.e = e;
+    s.f = f;
+  };
+  switch (op) {
+    case 'BT':
+      s.a = 1; s.b = 0; s.c = 0; s.d = 1; s.e = 0; s.f = 0;
+      break;
+    case 'Tm':
+      if (n < 6) break;
+      s.a = num(operands[n - 6]); s.b = num(operands[n - 5]);
+      s.c = num(operands[n - 4]); s.d = num(operands[n - 3]);
+      s.e = num(operands[n - 2]); s.f = num(operands[n - 1]);
+      break;
+    case 'TL': s.leading = num(operands[n - 1]); break;
+    case 'Td': move(num(operands[n - 2]), num(operands[n - 1])); break;
+    case 'TD': {
+      const ty = num(operands[n - 1]);
+      s.leading = -ty;
+      move(num(operands[n - 2]), ty);
+      break;
+    }
+    case 'T*': case "'": case '"': move(0, -s.leading); break;
+    default: break;
+  }
+}
+
 /** A resolved Form XObject's own geometry, as needed to transform its /BBox into device space. */
 export interface FormXObjectInfo {
   /** [llx, lly, urx, ury], in the form's own coordinate space, per PDF32000-1:2008 §8.10.2. */
@@ -192,8 +236,7 @@ export function locateMcidBoundingBoxes(
   let dictDepth = 0;
   let dictTokens: Token[] = [];
 
-  let tmE = 0;
-  let tmF = 0;
+  const text = newTextLineState();
 
   let curMinX = Infinity, curMinY = Infinity, curMaxX = -Infinity, curMaxY = -Infinity;
   const include = (x: number, y: number): void => {
@@ -358,16 +401,11 @@ export function locateMcidBoundingBoxes(
         break;
       }
 
-      case 'Td': case 'TD':
-        tmE += num(operands[operands.length - 2]);
-        tmF += num(operands[operands.length - 1]);
+      case 'BT': case 'Tm': case 'TL': case 'Td': case 'TD': case 'T*':
+        applyTextLineOp(op, operands, text);
         break;
-      case 'Tm':
-        tmE = num(operands[operands.length - 2]);
-        tmF = num(operands[operands.length - 1]);
-        break;
-      case 'BT': tmE = 0; tmF = 0; break;
-      case 'Tj': case "'": case '"': case 'TJ': include(tmE, tmF); break;
+      case "'": case '"': applyTextLineOp(op, operands, text); include(text.e, text.f); break;
+      case 'Tj': case 'TJ': include(text.e, text.f); break;
 
       default: break;
     }
@@ -430,12 +468,11 @@ export function locateMcidTextBaselines(
   let dictDepth = 0;
   let dictTokens: Token[] = [];
 
-  let tmE = 0;
-  let tmF = 0;
+  const text = newTextLineState();
 
   const recordBaseline = (): void => {
     if (activeMcid === null) return;
-    const Y = ctm.b * tmE + ctm.d * tmF + ctm.f;
+    const Y = ctm.b * text.e + ctm.d * text.f + ctm.f;
     const arr = results.get(activeMcid);
     if (arr) arr.push(Y); else results.set(activeMcid, [Y]);
   };
@@ -509,16 +546,11 @@ export function locateMcidTextBaselines(
         break;
       }
 
-      case 'Td': case 'TD':
-        tmE += num(operands[operands.length - 2]);
-        tmF += num(operands[operands.length - 1]);
+      case 'BT': case 'Tm': case 'TL': case 'Td': case 'TD': case 'T*':
+        applyTextLineOp(op, operands, text);
         break;
-      case 'Tm':
-        tmE = num(operands[operands.length - 2]);
-        tmF = num(operands[operands.length - 1]);
-        break;
-      case 'BT': tmE = 0; tmF = 0; break;
-      case 'Tj': case "'": case '"': case 'TJ': recordBaseline(); break;
+      case "'": case '"': applyTextLineOp(op, operands, text); recordBaseline(); break;
+      case 'Tj': case 'TJ': recordBaseline(); break;
 
       default: break;
     }
@@ -575,8 +607,7 @@ export function locateByteRangeBoundingBox(
   let ctm: Ctm = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
   const ctmStack: Ctm[] = [];
 
-  let tmE = 0;
-  let tmF = 0;
+  const text = newTextLineState();
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   let inRange = false;
@@ -669,16 +700,11 @@ export function locateByteRangeBoundingBox(
         break;
       }
 
-      case 'Td': case 'TD':
-        tmE += num(operands[operands.length - 2]);
-        tmF += num(operands[operands.length - 1]);
+      case 'BT': case 'Tm': case 'TL': case 'Td': case 'TD': case 'T*':
+        applyTextLineOp(op, operands, text);
         break;
-      case 'Tm':
-        tmE = num(operands[operands.length - 2]);
-        tmF = num(operands[operands.length - 1]);
-        break;
-      case 'BT': tmE = 0; tmF = 0; break;
-      case 'Tj': case "'": case '"': case 'TJ': include(tmE, tmF); break;
+      case "'": case '"': applyTextLineOp(op, operands, text); include(text.e, text.f); break;
+      case 'Tj': case 'TJ': include(text.e, text.f); break;
 
       default: break;
     }
