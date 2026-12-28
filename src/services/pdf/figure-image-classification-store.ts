@@ -197,20 +197,41 @@ export interface FigureAltDraft {
 export async function recordFigureAltDraft(
   jobId: string,
   imageId: string,
-  draft: { shortAlt?: string | null; longDescription?: string | null; longDescriptionNeeded?: boolean }
+  draft: {
+    shortAlt?: string | null;
+    longDescription?: string | null;
+    longDescriptionNeeded?: boolean;
+    /** Where the long description came from: the vision model, or the figure's own labels. Stored only with one. */
+    longDescriptionSource?: 'model' | 'labels';
+  }
 ): Promise<void> {
   const draftShortAlt = draft.shortAlt?.trim() || null;
   const draftLongDescription = draft.longDescription?.trim() || null;
   if (!draftShortAlt && !draftLongDescription) return;
   const flag = draft.longDescriptionNeeded === undefined ? {} : { longDescriptionNeeded: draft.longDescriptionNeeded };
+  const draftLongDescriptionSource = draftLongDescription ? draft.longDescriptionSource ?? 'model' : null;
   try {
     await prisma.figureImageClassification.upsert({
       where: { jobId_imageId: { jobId, imageId } },
-      create: { jobId, imageId, type: UNCLASSIFIED_TYPE, complexity: 'unknown', draftShortAlt, draftLongDescription, ...flag },
-      update: { draftShortAlt, draftLongDescription, ...flag },
+      create: { jobId, imageId, type: UNCLASSIFIED_TYPE, complexity: 'unknown', draftShortAlt, draftLongDescription, draftLongDescriptionSource, ...flag },
+      update: { draftShortAlt, draftLongDescription, draftLongDescriptionSource, ...flag },
     });
   } catch (err) {
     logger.warn(`[FigureClassification] job ${jobId}: could not store ${imageId}'s alt-text draft: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** One figure's stored image type (bar-chart, photo, ...), or null when none is stored or on any failure. */
+export async function loadFigureType(jobId: string, imageId: string): Promise<string | null> {
+  try {
+    const row = await prisma.figureImageClassification.findUnique({
+      where: { jobId_imageId: { jobId, imageId } },
+      select: { type: true },
+    });
+    return row && row.type !== UNCLASSIFIED_TYPE ? row.type : null;
+  } catch (err) {
+    logger.debug(`[FigureClassification] job ${jobId}: could not read ${imageId}'s type: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
   }
 }
 

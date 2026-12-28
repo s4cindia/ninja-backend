@@ -155,7 +155,7 @@ describe('the photo prompt carries the page context', () => {
   } as AuditIssue;
   const IMAGE = { id: 'img_p1_0_Im0', pageNumber: 1, index: 0, base64: 'ZmFrZQ==', mimeType: 'image/png' } as ImageInfo;
 
-  it('adds the heading and nearby text to a photo prompt, and not to a diagram prompt', async () => {
+  it('adds the heading and nearby text to a photo prompt, and to a diagram prompt too', async () => {
     const doc = await pageWithTags([
       { id: 'h', tag: 'H3', box: [60, 280, 120, 14], text: 'Rain Gauge' },
       { id: 'p', tag: 'P', box: [60, 300, 220, 80], text: 'A funnel collects rain into a narrow tube.' },
@@ -181,7 +181,8 @@ describe('the photo prompt carries the page context', () => {
       usage: { promptTokens: 1, completionTokens: 1 },
     } as never);
     await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
-    expect(spy.mock.calls[0][2] as string).not.toContain('<<<CONTEXT>>>');
+    // A diagram of one item on a page of several needs its item named too.
+    expect(spy.mock.calls[0][2] as string).toContain('Heading: Rain Gauge');
   });
 });
 

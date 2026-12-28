@@ -177,6 +177,9 @@ export const LONG_DESCRIPTION_MIN_LABELS = 3;
  * labels (the classifier's count), or more text of its own (the Figure's
  * tagged text, or text drawn over it) than SHORT_ALT_MAX_LENGTH characters.
  * Equations and circuits are excluded: they always go to an expert.
+ * A photo skips the label count: the classifier counts things it sees in a
+ * photo as labels (signs, a product's own print), which a long description
+ * would only repeat. Only its own text (`figureText`) decides for a photo.
  */
 export function wantsLongDescription(
   classification: { type: string; labelCount?: number } | null | undefined,
@@ -184,6 +187,6 @@ export function wantsLongDescription(
 ): boolean {
   if (classification && (classification.type === 'equation' || classification.type === 'circuit')) return false;
   if (classification && DIAGRAM_OR_CHART_TYPES.has(classification.type)) return true;
-  if ((classification?.labelCount ?? 0) >= LONG_DESCRIPTION_MIN_LABELS) return true;
+  if (classification?.type !== 'photo' && (classification?.labelCount ?? 0) >= LONG_DESCRIPTION_MIN_LABELS) return true;
   return figureText.replace(/\s+/g, ' ').trim().length > SHORT_ALT_MAX_LENGTH;
 }
