@@ -69,10 +69,8 @@
  *     content stream). A documented, accepted approximation: real samples
  *     show short (1-3 word/number) runs almost always already bracketed by
  *     a `re W n` clip rectangle covering their own real extent, so this
- *     rarely matters in practice. `T*`/`TL` leading-based line advances are
- *     NOT tracked (unobserved in every real sample, which all use explicit
- *     Td/Tm) -- a text run inside a target span that relies on `T*` alone
- *     would anchor its later lines at the wrong Y, a known, scoped-out gap.
+ *     rarely matters in practice. Line moves (Td, TD, T*, ' and ")
+ *     go through the text line matrix and leading (applyTextLineOp).
  *
  * Returns an empty map entry (nothing) for a target MCID whose span
  * produced no geometry at all (e.g., an empty nested marker with no real
@@ -237,6 +235,7 @@ export function locateMcidBoundingBoxes(
   let dictTokens: Token[] = [];
 
   const text = newTextLineState();
+  const leadingStack: number[] = [];
 
   let curMinX = Infinity, curMinY = Infinity, curMaxX = -Infinity, curMaxY = -Infinity;
   const include = (x: number, y: number): void => {
@@ -275,6 +274,7 @@ export function locateMcidBoundingBoxes(
 
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
+    if (tk.t === 'c') continue; // a comment is never an operand, even in caller-supplied tokens
 
     if (dictDepth > 0) {
       if (tk.t === '<<') dictDepth++;
@@ -303,8 +303,9 @@ export function locateMcidBoundingBoxes(
     const op = tk.v;
 
     switch (op) {
-      case 'q': ctmStack.push({ ...ctm }); break;
-      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      // Leading is graphics state (the line matrix is not): saved and restored with the CTM.
+      case 'q': ctmStack.push({ ...ctm }); leadingStack.push(text.leading); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; const l = leadingStack.pop(); if (l !== undefined) text.leading = l; break; }
       case 'cm': {
         const a = num(operands[operands.length - 6]);
         const b = num(operands[operands.length - 5]);
@@ -469,6 +470,7 @@ export function locateMcidTextBaselines(
   let dictTokens: Token[] = [];
 
   const text = newTextLineState();
+  const leadingStack: number[] = [];
 
   const recordBaseline = (): void => {
     if (activeMcid === null) return;
@@ -481,6 +483,7 @@ export function locateMcidTextBaselines(
 
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
+    if (tk.t === 'c') continue; // a comment is never an operand, even in caller-supplied tokens
 
     if (dictDepth > 0) {
       if (tk.t === '<<') dictDepth++;
@@ -509,8 +512,9 @@ export function locateMcidTextBaselines(
     const op = tk.v;
 
     switch (op) {
-      case 'q': ctmStack.push({ ...ctm }); break;
-      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      // Leading is graphics state (the line matrix is not): saved and restored with the CTM.
+      case 'q': ctmStack.push({ ...ctm }); leadingStack.push(text.leading); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; const l = leadingStack.pop(); if (l !== undefined) text.leading = l; break; }
       case 'cm': {
         const a = num(operands[operands.length - 6]);
         const b = num(operands[operands.length - 5]);
@@ -608,6 +612,7 @@ export function locateByteRangeBoundingBox(
   const ctmStack: Ctm[] = [];
 
   const text = newTextLineState();
+  const leadingStack: number[] = [];
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   let inRange = false;
@@ -625,6 +630,7 @@ export function locateByteRangeBoundingBox(
 
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
+    if (tk.t === 'c') continue; // a comment is never an operand, even in caller-supplied tokens
     if (tk.t !== 'op') { operands.push(tk); continue; }
     // CTM/Tm state (below) is tracked continuously regardless of range --
     // only whether a geometry op's OWN include() calls count toward the
@@ -634,8 +640,9 @@ export function locateByteRangeBoundingBox(
     const op = tk.v;
 
     switch (op) {
-      case 'q': ctmStack.push({ ...ctm }); break;
-      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; break; }
+      // Leading is graphics state (the line matrix is not): saved and restored with the CTM.
+      case 'q': ctmStack.push({ ...ctm }); leadingStack.push(text.leading); break;
+      case 'Q': { const p = ctmStack.pop(); if (p) ctm = p; const l = leadingStack.pop(); if (l !== undefined) text.leading = l; break; }
       case 'cm': {
         const a = num(operands[operands.length - 6]);
         const b = num(operands[operands.length - 5]);

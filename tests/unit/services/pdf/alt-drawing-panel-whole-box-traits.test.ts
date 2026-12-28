@@ -28,6 +28,7 @@ import {
   PATH_ONLY_FIGURE_GUIDANCE,
   PARTIAL_REGION_GUIDANCE,
   PARTIAL_REGION_DECORATIVE_GUIDANCE,
+  PARTIAL_REGION_SLIVER_GUIDANCE,
   PROTECTED_TRAITS_RULE,
   PROTECTED_TRAIT_UNCHECKED_GUIDANCE,
   PROTECTED_TRAIT_REWRITE_GUIDANCE,
@@ -302,6 +303,141 @@ describe('a Figure drawn well past its raster is drafted from its whole region',
     const box = plan.cropIssue.boundingBox!;
     expect(box.x).toBeLessThanOrEqual(60);
     expect(box.x + box.width).toBeGreaterThanOrEqual(500);
+  });
+
+  it('figureCropPlan: a raster Figure with another element\'s paragraph inside its region keeps the raster', async () => {
+    // Two lines of a body paragraph set inside the diagram's region, clear of the raster itself.
+    const para = '/P <</MCID 3 >>BDC\nBT /F1 10 Tf 1 0 0 1 70 520 Tm (A paragraph of the body set between the labels)Tj 0 -14 Td (and its second line, still inside the region)Tj ET\nEMC\n';
+    const { doc } = await pageDoc(DIAGRAM + para, [{ role: 'P', mcids: [3] }], [0, 1, 2]);
+    expect(pdfStructureWriterService.figureOverlap(doc, 'figure_p1_mc0')?.textRuns).toBeGreaterThan(0);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    // Not widened: any crop stays the raster's own box (the diagram's own labels
+    // still ask for one, figureHasOverlaidContent), never the region with the paragraph.
+    expect(plan.region).toBe(false);
+    expect(plan.placements).toBe(false);
+    expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
+  });
+
+  it('figureCropPlan: one line of another element inside the region is enough to keep the raster', async () => {
+    const { doc } = await pageDoc(DIAGRAM + line('P', 3, 70, 520, 'One line of another element'), [{ role: 'P', mcids: [3] }], [0, 1, 2]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
+  });
+
+  it('figureCropPlan: other text outside the region does not stop the whole-region crop', async () => {
+    const { doc } = await pageDoc(DIAGRAM + BODY, [BODY_EL], [0, 1, 2]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(true);
+  });
+
+  it('figureCropPlan: the Figure\'s own caption inside its region does not stop the whole-region crop', async () => {
+    const { doc } = await pageDoc(DIAGRAM + line('Caption', 3, 70, 540, 'Figure 1 The four points'), [{ role: 'Caption', mcids: [3] }], [0, 1, 2]);
+    expect(pdfStructureWriterService.figureOverlap(doc, 'figure_p1_mc0')?.textRuns).toBeGreaterThan(0);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(true);
+    expect(plan.rasterSliver).toBe(false);
+  });
+
+  it('figureCropPlan: its caption is excused, another element\'s line beside it is not', async () => {
+    const content = DIAGRAM + line('Caption', 3, 70, 540, 'Figure 1 The four points') + line('P', 4, 70, 520, 'One line of another element');
+    const { doc } = await pageDoc(content, [{ role: 'Caption', mcids: [3] }, { role: 'P', mcids: [4] }], [0, 1, 2]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
+  });
+
+  it('figureCropPlan: a caption set in two Caption elements (label and title) inside the region is excused', async () => {
+    const content = DIAGRAM + line('Caption', 3, 70, 540, 'Figure 1') + line('Caption', 4, 120, 540, 'The four points');
+    const { doc } = await pageDoc(content, [{ role: 'Caption', mcids: [3] }, { role: 'Caption', mcids: [4] }], [0, 1, 2]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(true);
+    expect(plan.regionRefused).toBe(false);
+  });
+
+  it('figureCropPlan: another Figure\'s caption inside the region still blocks the crop', async () => {
+    // A small drawn Figure (MCID 5) inside the region, with its own caption (MCID 6) just below it.
+    const other = '/Figure <</MCID 5 >>BDC\n380 500 m 440 530 l S\nEMC\n' + line('Caption', 6, 380, 490, 'Figure 2 Another figure');
+    const content = DIAGRAM + line('Caption', 3, 70, 540, 'Figure 1 The four points') + other;
+    const { doc } = await pageDoc(content, [{ role: 'Caption', mcids: [3] }, { role: 'Figure', mcids: [5] }, { role: 'Caption', mcids: [6] }], [0, 1, 2]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.regionRefused).toBe(true);
+  });
+
+  // A raster sliver of a Figure whose region crop is refused is not drafted from.
+  // The diagram's raster is 100 x 70 of a region about 420 x 260: under a quarter of it.
+  const SLIVER_PAGE = DIAGRAM + line('P', 3, 70, 520, 'One line of another element');
+  const SLIVER_ELS = [{ role: 'P', mcids: [3] }];
+
+  it('figureCropPlan: refused for other text, and the raster under a quarter of the region: a sliver', async () => {
+    const { doc } = await pageDoc(SLIVER_PAGE, SLIVER_ELS, [0, 1, 2]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.rasterSliver).toBe(true);
+  });
+
+  it('figureCropPlan: a raster with a side under 36 pt is a sliver even when it covers a fair share', async () => {
+    // A 200 x 30 strip with labels just around it: over a quarter of the region, but 30 pt tall.
+    const strip = '/Figure <</MCID 0 >>BDC\nq 200 0 0 30 200 400 cm /Im0 Do Q\nEMC\n' +
+      '/Figure <</MCID 1 >>BDC\nBT /F1 10 Tf 1 0 0 1 190 445 Tm (Top)Tj 1 0 0 1 390 385 Tm (End)Tj ET\nEMC\n';
+    const box = topLeft(200, 400, 400, 430);
+    const { doc } = await pageDoc(strip + line('P', 3, 300, 420, 'One line'), [{ role: 'P', mcids: [3] }], [0, 1]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', box), raster(box), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.rasterSliver).toBe(true);
+  });
+
+  it('figureCropPlan: refused, but the raster is most of the region: drafted from the raster as before', async () => {
+    // A 300 x 300 photo, labels just past its corners, a line of another element in the margin.
+    const photo = '/Figure <</MCID 0 >>BDC\nq 300 0 0 300 100 300 cm /Im0 Do Q\nEMC\n' +
+      '/Figure <</MCID 1 >>BDC\nBT /F1 10 Tf 1 0 0 1 40 640 Tm (North)Tj 1 0 0 1 500 280 Tm (South)Tj ET\nEMC\n';
+    const box = topLeft(100, 300, 400, 600);
+    const { doc } = await pageDoc(photo + line('P', 3, 45, 620, 'One line'), [{ role: 'P', mcids: [3] }], [0, 1]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', box), raster(box), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.rasterSliver).toBe(false);
+    expect(plan.cropIssue.boundingBox).toEqual(box);
+  });
+
+  it('drafting: a sliver gets a partial-region review item and no AI call', async () => {
+    const { crop, analyze } = draftingMocks();
+    const { doc } = await pageDoc(SLIVER_PAGE, SLIVER_ELS, [0, 1, 2]);
+    const res = await run(doc, 'MATTERHORN-13-001', new Map([['figure_p1_mc0', raster(RASTER_BOX)]]), RASTER_BOX);
+    expect(crop).not.toHaveBeenCalled();
+    expect(analyze).not.toHaveBeenCalled();
+    expect(res.value).toBeUndefined();
+    expect(res.applyMode).toBe('guidance-only');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toBe(PARTIAL_REGION_SLIVER_GUIDANCE);
+  });
+
+  it('drafting: refused, but not a sliver: drafted from the raster and put on the review list', async () => {
+    const { analyze } = draftingMocks();
+    const photo = '/Figure <</MCID 0 >>BDC\nq 300 0 0 300 100 300 cm /Im0 Do Q\nEMC\n' +
+      '/Figure <</MCID 1 >>BDC\nBT /F1 10 Tf 1 0 0 1 40 640 Tm (North)Tj 1 0 0 1 500 280 Tm (South)Tj ET\nEMC\n';
+    const box = topLeft(100, 300, 400, 600);
+    const { doc } = await pageDoc(photo + line('P', 3, 45, 620, 'One line'), [{ role: 'P', mcids: [3] }], [0, 1]);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', box), raster(box), new Map());
+    expect(plan.regionRefused).toBe(true);
+    expect(plan.rasterSliver).toBe(false);
+    const res = await run(doc, 'MATTERHORN-13-001', new Map([['figure_p1_mc0', raster(box)]]), box);
+    expect(analyze).toHaveBeenCalledTimes(1);
+    expect(res.value).toBe('A folding diagram');
+    expect(res.requiresManualReview).toBe(true);
+    expect(res.guidance).toContain(PARTIAL_REGION_GUIDANCE);
+  });
+
+  it('judging an existing alt: a sliver gets the same review item, and no AI call', async () => {
+    const crop = vi.spyOn(svc, 'figureImageFor');
+    const judge = vi.spyOn(svc, 'analyzeAltTextImprovement');
+    const { doc } = await pageDoc(SLIVER_PAGE, SLIVER_ELS, [0, 1, 2]);
+    const img = { ...raster(RASTER_BOX), altText: 'A diagram' };
+    const res = await run(doc, 'ALT-TEXT-QUALITY', new Map([['figure_p1_mc0', img]]), RASTER_BOX);
+    expect(crop).not.toHaveBeenCalled();
+    expect(judge).not.toHaveBeenCalled();
+    expect(res.suggestionType).toBe('alt-text-improvement');
+    expect(res.guidance).toBe(PARTIAL_REGION_SLIVER_GUIDANCE);
   });
 
   it('drafting: the crop sent to the model is the whole diagram, not the raster', async () => {

@@ -10,6 +10,7 @@ import {
   locateMcidTextBaselines,
   locateByteRangeBoundingBox,
   locateTaggedPlacements,
+  tokenizeContent,
 } from '../../../../src/services/pdf/mcid-bounding-box';
 
 const textYs = (content: string): number[] =>
@@ -119,6 +120,49 @@ describe('line moves under a scaled text matrix', () => {
     ys.forEach((y, i) => expect(y).toBeCloseTo(expected[i]));
     expect(box?.minY).toBeCloseTo(Math.min(...expected));
     expect(box?.maxY).toBeCloseTo(Math.max(...expected));
+  });
+
+  it('restores the leading on Q: a finished q/Q block does not move later lines', () => {
+    for (const leading of [12, 20]) {
+      const content = `q BT ${leading} TL ET Q <</MCID 1>>BDC BT 1 0 0 1 50 700 Tm (A)Tj T* (B)Tj ET EMC`;
+
+      expect(locateMcidTextBaselines(content, new Set([1])).get(1)).toEqual([700, 700]);
+      expect(locateMcidBoundingBoxes(content, new Set([1]), { allowSinglePointBoxes: true }).get(1)).toEqual({ minX: 50, minY: 700, maxX: 50, maxY: 700 });
+      const range = { start: content.indexOf('BT 1 0'), end: content.length };
+      expect(locateByteRangeBoundingBox(content, range)?.minY).toBeCloseTo(700);
+    }
+  });
+
+  it('keeps a leading set outside q/Q, and the line matrix across Q', () => {
+    const content = '<</MCID 1>>BDC BT 14 TL 1 0 0 1 50 700 Tm (A)Tj q Q T* (B)Tj ET EMC';
+
+    expect(locateMcidTextBaselines(content, new Set([1])).get(1)).toEqual([700, 686]);
+  });
+
+  it('skips comments among Tm operands', () => {
+    const content = '<</MCID 1>>BDC BT 1 0 0 1 % a comment\n50 700 Tm (A)Tj 0 -12 Td (B)Tj ET EMC';
+
+    expect(locateMcidTextBaselines(content, new Set([1])).get(1)).toEqual([700, 688]);
+    expect(locateMcidBoundingBoxes(content, new Set([1])).get(1)).toEqual({ minX: 50, minY: 688, maxX: 50, maxY: 700 });
+    const box = locateByteRangeBoundingBox(content, { start: 0, end: content.length });
+    expect(box?.minX).toBeCloseTo(50);
+    expect(box?.minY).toBeCloseTo(688);
+  });
+
+  it('skips a comment late in the operands, so the scaled move stays 12 points', () => {
+    const content = '<</MCID 1>>BDC BT 10 0 0 10 50 %n\n700 Tm (A)Tj 0 -1.2 Td (B)Tj ET EMC';
+
+    expect(locateMcidBoundingBoxes(content, new Set([1])).get(1)).toEqual({ minX: 50, minY: 688, maxX: 50, maxY: 700 });
+  });
+
+  it('skips comments in caller-supplied tokens too', () => {
+    const content = '<</MCID 1>>BDC BT 10 0 0 10 50 %n\n700 Tm (A)Tj 0 -1.2 Td (B)Tj ET EMC';
+    const tokens = tokenizeContent(content);
+    expect(tokens.some((t) => t.t === 'c')).toBe(true);
+
+    expect(locateMcidBoundingBoxes(content, new Set([1]), { tokens }).get(1)).toEqual({ minX: 50, minY: 688, maxX: 50, maxY: 700 });
+    const ys = locateMcidTextBaselines(content, new Set([1]), { tokens }).get(1) ?? [];
+    ys.forEach((y, i) => expect(y).toBeCloseTo([700, 688][i]));
   });
 
   it('is unchanged for an unscaled text matrix', () => {
