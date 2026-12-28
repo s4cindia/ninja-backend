@@ -5139,6 +5139,18 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * The leaf MCIDs of structure element `el`, in /K order, or null when any
+   * of its content sits on a page other than `pageNumber` (or the page is out
+   * of range): MCIDs are numbered per page, so an MCID it marks on another
+   * page could match a different element's marked content on this one.
+   */
+  pageOnlyLeafMcids(doc: PDFDocument, el: PDFDict, pageNumber: number): number[] | null {
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
+    if (this.hasContentOnOtherPage(doc, el, doc.getPage(pageNumber - 1).ref)) return null;
+    return this.collectLeafMcids(doc, el);
+  }
+
+  /**
    * The MCIDs of the Figure an element id names (figure_p{page}_mc{mcid},
    * figure_p{page}_{index} or img_p{page}_...), in /K order: the whole Figure,
    * not only the MCID its issue was raised on. Null when the Figure can't be

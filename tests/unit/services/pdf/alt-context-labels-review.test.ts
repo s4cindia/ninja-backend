@@ -123,10 +123,19 @@ describe('the crop guard', () => {
     doc.addPage([600, 800]);
     const region = { x: 90, y: 90, width: 400, height: 200, pageWidth: 600, pageHeight: 800 };
     vi.spyOn(pdfStructureWriterService, 'figureOwnRegion').mockReturnValue(region);
+    // No other element's text or image in the region, so only the other-raster check decides.
+    vi.spyOn(pdfStructureWriterService, 'figureOverlap').mockReturnValue({ covers: false, coversImage: false, textRuns: 0, textWhollyInside: false });
     const box = { x: 100, y: 100, width: 100, height: 100, pageWidth: 600, pageHeight: 800 };
+    const other = [{ x: 300, y: 100, width: 100, height: 100 }];
 
     expect(ai.figureDraftRegion(doc, 'img_p1_0_Im0', box, true)).toEqual(region);
-    expect(ai.figureDraftRegion(doc, 'img_p1_0_Im0', box, true, [{ x: 300, y: 100, width: 100, height: 100 }])).toBeNull();
+    expect(ai.figureDraftRegion(doc, 'img_p1_0_Im0', box, true, other)).toBeNull();
+    // With a raster the refusal is flagged; here the raster is an eighth of the region, so a sliver (sent to review, not drafted).
+    expect(ai.figureRegionChoice(doc, 'img_p1_0_Im0', box, true, other)).toEqual({ region: null, regionRefused: true, rasterSliver: true });
+    const bigBox = { ...box, width: 250, height: 150 };
+    expect(ai.figureRegionChoice(doc, 'img_p1_0_Im0', bigBox, true, other)).toEqual({ region: null, regionRefused: true, rasterSliver: false });
+    // With no raster the box is kept, as before.
+    expect(ai.figureRegionChoice(doc, 'img_p1_0_Im0', box, false, other)).toEqual({ region: null, regionRefused: false, rasterSliver: false });
   });
 });
 
@@ -199,6 +208,12 @@ describe('altReviewCauseFor', () => {
     expect(ai.altReviewCauseFor({ suggestionType: 'alt-text', requiresManualReview: true, guidance: `Note. ${ai.PARTIAL_REGION_GUIDANCE}` })).toBe('PARTIAL_REGION');
     expect(ai.altReviewCauseFor({ suggestionType: 'alt-text', requiresManualReview: true, guidance: ai.NO_LONG_DESCRIPTION_GUIDANCE })).toBe('LONG_DESCRIPTION_MISSING');
     expect(ai.altReviewCauseFor({ suggestionType: 'alt-text', requiresManualReview: true, guidance: 'Something else.' })).toBe('OTHER');
+  });
+
+  it('maps a raster-sliver review item to PARTIAL_REGION, for drafting, long descriptions and judging', () => {
+    for (const t of ['alt-text', 'alt-text-long-description', 'alt-text-improvement'] as const) {
+      expect(ai.altReviewCauseFor(ai.partialRegionSliverReview(t))).toBe('PARTIAL_REGION');
+    }
   });
 
   it('is null for a row not held, or not an alt-text row', () => {
