@@ -12,6 +12,24 @@ locals {
   zone_detector_namespace_name = "ninja.production.local"
   zone_detector_service_name   = "zone-detector"
   zone_detector_dns_name       = "${local.zone_detector_service_name}.${local.zone_detector_namespace_name}"
+
+  # Same value as environments/production/main.tf's own
+  # zone_detector_weights_ssm_param_path local (PR 1, a separate branch
+  # this one isn't stacked on) -- duplicated here for now rather than
+  # referenced, since that local doesn't exist in this branch's tree yet.
+  # Dedupe to a single reference once PR 1 merges and this branch is
+  # rebased onto updated main.
+  zone_detector_weights_ssm_param_path = "/ninja/production/zone-extractor/model-weights-path"
+
+  # Mutable :production tag, no ignore_changes (see the service's own
+  # comment on why) -- but Terraform only notices a NEW image behind the
+  # same tag if something else tells it to. A plain `terraform apply`
+  # with no other diff will NOT roll out a freshly-pushed :production
+  # image. Force it explicitly:
+  #   aws ecs update-service --cluster ninja-production-cluster \
+  #     --service ninja-production-zone-detector-service \
+  #     --force-new-deployment
+  zone_detector_ecr_image = "${var.aws_account_id}.dkr.ecr.${var.aws_region}.amazonaws.com/ninja-zone-detector:production"
 }
 
 resource "aws_cloudwatch_log_group" "zone_detector" {
@@ -61,6 +79,13 @@ resource "aws_service_discovery_service" "zone_detector" {
 # another task in this same group on any port. Without this rule, every
 # other piece here (capacity, service, Cloud Map DNS) would look healthy
 # while the worker's actual calls to it silently timed out.
+#
+# Intentionally opens 8083 to every task in this security group (web,
+# worker, ace, the smoke-test runner), not just the worker -- this SG
+# has no finer-grained way to say "only the worker" short of a second,
+# dedicated security group per service, which doesn't exist today for
+# any of the other services either. Accepted as consistent with the
+# existing single-shared-SG design, not an oversight.
 resource "aws_security_group_rule" "ecs_tasks_ingress_zone_detector" {
   type                     = "ingress"
   from_port                = 8083
@@ -83,7 +108,7 @@ resource "aws_ecs_task_definition" "zone_detector" {
   container_definitions = jsonencode([
     {
       name      = "ninja-zone-detector"
-      image     = "223643972423.dkr.ecr.ap-south-1.amazonaws.com/ninja-zone-detector:production"
+      image     = local.zone_detector_ecr_image
       essential = true
 
       portMappings = [
@@ -103,7 +128,7 @@ resource "aws_ecs_task_definition" "zone_detector" {
           { name = "MAX_EDGE", value = "1280" },
           { name = "IMGSZ", value = "1024" },
           { name = "CONF", value = "0.25" },
-          { name = "WEIGHTS_SSM_PARAM", value = "/ninja/production/zone-extractor/model-weights-path" },
+          { name = "WEIGHTS_SSM_PARAM", value = local.zone_detector_weights_ssm_param_path },
           { name = "AWS_REGION", value = var.aws_region },
         ],
         # Optional, unset by default -- see zone_detector_weights_s3_uri's
@@ -139,6 +164,15 @@ resource "aws_ecs_service" "zone_detector" {
   task_definition = aws_ecs_task_definition.zone_detector.arn
   desired_count   = var.zone_detector_desired_count
 
+  # Defaults (100/200) would start a second task, requesting a second
+  # GPU=1 slot, before stopping the first on every task-definition
+  # change -- the ASG normally holds exactly one g4dn.xlarge, so the new
+  # task would sit PENDING until the capacity provider scaled out (or
+  # forever, outside the scale-up window). Accept brief downtime on
+  # deploys instead: stop the old task before starting the new one.
+  deployment_minimum_healthy_percent = 0
+  deployment_maximum_percent         = 100
+
   # Deliberately NO lifecycle.ignore_changes = [task_definition] here,
   # unlike module "ecs_web"/"ecs_worker" (see the ecs-service module's own
   # comment on why they need it). Those exist because a separate,
@@ -163,6 +197,16 @@ resource "aws_ecs_service" "zone_detector" {
   service_registries {
     registry_arn = aws_service_discovery_service.zone_detector.arn
   }
+
+  # Application Auto Scaling (below) owns desired_count after the first
+  # apply. Without this, any later apply outside the S4 working-hours
+  # window would reset it to var.zone_detector_desired_count (1) while
+  # the ASG sits at 0 capacity -- a permanently PENDING task with
+  # nowhere to place it. task_definition is NOT in this list; Terraform
+  # still manages that, per the comment above.
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
 }
 
 # S4 working hours, matching staging's own YOLO_WARM_START_HOUR_IST=9 /
@@ -173,10 +217,23 @@ resource "aws_ecs_service" "zone_detector" {
 # desired_count to match, so there isn't a permanently-PENDING task
 # outside these hours when desired_count would otherwise stay at 1 with
 # nowhere to place it.
+#
+# Deliberately staggered, not both firing at :30 on the dot:
+#   - Scale-up: the ASG starts booting at 03:15, 15 minutes before the
+#     service asks for a task at 03:30. An EC2 host needs real time to
+#     launch and register with ECS before it can accept a placement, and
+#     the container's own startPeriod (120s) only covers the container,
+#     not the host -- without this lead time the detector isn't actually
+#     healthy by 09:00 IST, which is exactly when the worker's
+#     YOLO_WARM_START_HOUR_IST=9 starts expecting it.
+#   - Scale-down: the service stops asking for a task at 13:25, 5 minutes
+#     before the ASG terminates the host at 13:30, so the task drains on
+#     its own schedule rather than being cut out from under itself by an
+#     instance termination racing its own shutdown.
 resource "aws_autoscaling_schedule" "zone_detector_scale_up" {
   scheduled_action_name  = "zone-detector-scale-up"
   autoscaling_group_name = aws_autoscaling_group.zone_detector_gpu.name
-  recurrence             = "30 3 * * *"
+  recurrence             = "15 3 * * *"
   min_size               = 1
   max_size               = 2
   desired_capacity       = 1
@@ -196,7 +253,10 @@ resource "aws_appautoscaling_target" "zone_detector" {
   resource_id        = "service/${aws_ecs_cluster.this.name}/${aws_ecs_service.zone_detector.name}"
   scalable_dimension = "ecs:service:DesiredCount"
   min_capacity       = 0
-  max_capacity       = 1
+  # Matches the ASG's own max_size (2) above, not just its current
+  # desired_count of 1 -- so a future second GPU host doesn't also need
+  # a Terraform change here just to be usable by this service.
+  max_capacity = 2
 }
 
 resource "aws_appautoscaling_scheduled_action" "zone_detector_scale_up" {
@@ -217,7 +277,7 @@ resource "aws_appautoscaling_scheduled_action" "zone_detector_scale_down" {
   service_namespace  = aws_appautoscaling_target.zone_detector.service_namespace
   resource_id        = aws_appautoscaling_target.zone_detector.resource_id
   scalable_dimension = aws_appautoscaling_target.zone_detector.scalable_dimension
-  schedule           = "cron(30 13 * * ? *)"
+  schedule           = "cron(25 13 * * ? *)"
 
   scalable_target_action {
     min_capacity = 0
@@ -233,7 +293,7 @@ resource "aws_appautoscaling_scheduled_action" "zone_detector_scale_down" {
 #   aws ecs run-task --cluster ninja-production-cluster \
 #     --task-definition ninja-production-zone-detector-smoke-test \
 #     --launch-type FARGATE \
-#     --network-configuration "awsvpcConfiguration={subnets=[<private subnet ids>],securityGroups=[<ecs_tasks sg id>],assignPublicIp=DISABLED}"
+#     --network-configuration "awsvpcConfiguration={subnets=[subnet-0a211ad7462608f13,subnet-0743f4669db33f5ef],securityGroups=[sg-0ecb1221f8b746489],assignPublicIp=DISABLED}"
 # Then: aws ecs wait tasks-stopped ...; check the exit code and
 # /ecs/ninja-production-zone-detector-smoke-test log group the same way
 # the migration task below does. Checks /health reports status "healthy"
@@ -253,11 +313,15 @@ resource "aws_ecs_task_definition" "zone_detector_smoke_test" {
   container_definitions = jsonencode([
     {
       name      = "smoke-test"
-      image     = "223643972423.dkr.ecr.ap-south-1.amazonaws.com/ninja-backend:production"
+      image     = "${var.aws_account_id}.dkr.ecr.${var.aws_region}.amazonaws.com/ninja-backend:production"
       essential = true
+      # Tolerant of either compact or spaced JSON (FastAPI's default
+      # json.dumps emits "status": "healthy" with a space after the
+      # colon) -- a strict no-space match would fail against a
+      # genuinely healthy response.
       command = [
         "sh", "-c",
-        "set -e; echo Checking $ZONE_DETECTOR_URL/health...; RESP=$(curl -fsS \"$ZONE_DETECTOR_URL/health\"); echo \"$RESP\"; echo \"$RESP\" | grep -q '\"status\":\"healthy\"' || (echo 'not healthy' && exit 1); echo \"$RESP\" | grep -qE '\"model\":\"[^\"]+\"' || (echo 'no model loaded' && exit 1); echo OK"
+        "set -e; echo Checking $ZONE_DETECTOR_URL/health...; RESP=$(curl -fsS \"$ZONE_DETECTOR_URL/health\"); echo \"$RESP\"; echo \"$RESP\" | grep -qE '\"status\"[[:space:]]*:[[:space:]]*\"healthy\"' || (echo 'not healthy' && exit 1); echo \"$RESP\" | grep -qE '\"model\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' || (echo 'no model loaded' && exit 1); echo OK"
       ]
       environment = [
         { name = "ZONE_DETECTOR_URL", value = "http://${local.zone_detector_dns_name}:8083" }
