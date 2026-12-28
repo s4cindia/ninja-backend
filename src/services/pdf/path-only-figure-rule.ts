@@ -37,7 +37,11 @@
  *    text lying mostly inside a backdrop (the panel's own lines, a detector
  *    caption label beside the panel's icon) does not count; a caption lead
  *    word there still does, and a Caption mostly outside every backdrop (or
- *    with no backdrop at all) still counts;
+ *    with no backdrop at all) still counts. For a Figure of icons only, a
+ *    panel backdrop drawn elsewhere on the page (another element's, or an
+ *    Artifact) that holds the whole Figure counts as its backdrop here: the
+ *    icon was split from its panel, and the panel's lines are still the
+ *    panel's;
  *  - more than one backdrop-text cluster (several boxed texts read as a
  *    diagram).
  *
@@ -96,6 +100,12 @@ export interface PathOnlyFigureInput {
   imageFigureBoxes: Box[];
   /** The document's body text size in points. */
   bodySize: number;
+  /**
+   * Panel backdrops drawn anywhere on the page, this Figure's own paths or not, tagged or Artifact (pageBackdropBoxes).
+   * Only a Figure of icons only uses them, and only one that lies inside: see the Caption exception in the module
+   * comment.
+   */
+  pageBackdrops?: Box[];
 }
 
 export type PathOnlyFigureSignal = 'labels' | 'caption' | 'many-paths';
@@ -163,6 +173,14 @@ function panelBackdrops(paths: Box[], text: PathOnlyFigureText[], body: number):
     if (readsAsProse(text.filter((t) => mostlyIn(t.box, p)), body)) out.add(i);
   });
   return out;
+}
+
+/**
+ * The boxes of a page's panel backdrops (as panelBackdrops: a path holding a smaller path, with prose mostly inside),
+ * from every path the page paints and its tagged text. For classifyPathOnlyFigureGeometry's `pageBackdrops`.
+ */
+export function pageBackdropBoxes(paths: Box[], text: PathOnlyFigureText[], body: number): Box[] {
+  return [...panelBackdrops(paths, text, body)].map((i) => paths[i]);
 }
 
 /**
@@ -270,7 +288,12 @@ export function classifyPathOnlyFigureGeometry(input: PathOnlyFigureInput): Path
   // caption of theirs; a caption lead word still is. Only then: with no backdrop, or for a Caption mostly outside it
   // (a lone icon's real caption below it), the role still counts.
   const panelOnly = measured.length > 0 && measured.every(({ cluster }) => cluster.kind === 'icon' || cluster.kind === 'backdrop-text');
-  const backdrops = panelOnly ? measured.filter(({ cluster }) => cluster.kind === 'backdrop-text').map(({ cluster }) => cluster.box) : [];
+  const ownBackdrops = panelOnly ? measured.filter(({ cluster }) => cluster.kind === 'backdrop-text').map(({ cluster }) => cluster.box) : [];
+  // Icons only, split from their panel: a page backdrop holding the whole Figure is the panel's.
+  const iconsOnly = measured.length > 0 && measured.every(({ cluster }) => cluster.kind === 'icon');
+  const iconsBox = iconsOnly ? measured.map(({ cluster }) => cluster.box).reduce<Box | null>(grow, null) : null;
+  const hostBackdrops = iconsBox ? (input.pageBackdrops ?? []).filter((b) => within(iconsBox, b, CLUSTER_TOUCH_PT)) : [];
+  const backdrops = [...ownBackdrops, ...hostBackdrops];
   const panelLine = (t: PathOnlyFigureText): boolean => backdrops.some((b) => mostlyIn(t.box, b));
   const isCaption = (t: PathOnlyFigureText): boolean => !!t.captionWord || (!!t.caption && !panelLine(t));
   const clusters: PathOnlyFigureCluster[] = measured.map(({ cluster, labels }) => {
