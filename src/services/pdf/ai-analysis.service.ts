@@ -2833,8 +2833,9 @@ export function figureOwnCaptionMcids(
 
 /**
  * figureDraftRegion's choice. `regionRefused`: the region reached well past
- * the raster but was refused for other text inside it (or that can't be
- * read), so the raster is drafted from and the result goes to review.
+ * the raster but was refused for other text or another element's image
+ * inside it (or it can't be read), so the raster is drafted from and the
+ * result goes to review.
  * `rasterSliver`: refused, and the raster covers under
  * FIGURE_RASTER_SLIVER_MAX_SHARE of the region or has a side under
  * FIGURE_RASTER_SLIVER_MIN_SIDE_PT -- not drafted from at all.
@@ -2857,7 +2858,7 @@ export function figureRegionChoice(
       const pageNumber = Number(/_p(\d+)_/.exec(elementId)?.[1]);
       const captionMcids = pageNumber ? figureOwnCaptionMcids(doc, pageNumber, elementId, region) : undefined;
       const overlap = pdfStructureWriterService.figureOverlap(doc, elementId, captionMcids);
-      if (!overlap || overlap.textRuns > 0) {
+      if (!overlap || overlap.textRuns > 0 || overlap.coversImage) {
         const rasterSliver = !!overlap &&
           (1 / ratio < FIGURE_RASTER_SLIVER_MAX_SHARE || Math.min(box.width, box.height) < FIGURE_RASTER_SLIVER_MIN_SIDE_PT);
         return { region: null, regionRefused: true, rasterSliver };

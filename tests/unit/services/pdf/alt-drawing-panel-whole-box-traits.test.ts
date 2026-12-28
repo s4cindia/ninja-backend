@@ -370,6 +370,23 @@ describe('a Figure drawn well past its raster is drafted from its whole region',
     expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
   });
 
+  it('figureCropPlan: a region enlarged around a second Figure\'s raster is refused', async () => {
+    // A 100x70 target raster; its scaled labels widen the region to about 420x260, around a second
+    // Figure's raster (MCID 5) that has no caption.
+    const photo = '/Figure <</MCID 0 >>BDC\nq 100 0 0 70 250 400 cm /Im0 Do Q\nEMC\n';
+    const labels = '/Figure <</MCID 1 >>BDC\nBT /F1 1 Tf 10 0 0 10 60 600 Tm (North)Tj 42 0 Td (East)Tj 0 -26 Td (West)Tj ET\nEMC\n';
+    const second = '/Figure <</MCID 5 >>BDC\nq 80 0 0 60 100 420 cm /Im0 Do Q\nEMC\n';
+    const { doc } = await pageDoc(photo + labels + second, [{ role: 'Figure', mcids: [5] }], [0, 1]);
+    const region = pdfStructureWriterService.figureOwnRegion(doc, 'figure_p1_mc0')!;
+    expect(region.width).toBeGreaterThan(400);
+    expect(region.height).toBeGreaterThan(200);
+    expect(pdfStructureWriterService.figureOverlap(doc, 'figure_p1_mc0')?.coversImage).toBe(true);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.regionRefused).toBe(true);
+    expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
+  });
+
   it('figureCropPlan: another Figure\'s caption inside the region still blocks the crop', async () => {
     // A small drawn Figure (MCID 5) inside the region, with its own caption (MCID 6) just below it.
     const other = '/Figure <</MCID 5 >>BDC\n380 500 m 440 530 l S\nEMC\n' + line('Caption', 6, 380, 490, 'Figure 2 Another figure');
