@@ -55,7 +55,7 @@ import { findMcidPageMismatches } from './mcid-page-mismatch';
 import { findFloatInterruptions } from './reading-order-float';
 import { floatInsertionAnchor, staleFloatReason, type FloatInterruptionBatch } from './reading-order-float-batch';
 import { declaredPdfUaPart, retargetFootnotesToNote } from './footnote-note-target';
-import { findVaryingHeaderFooterCandidates, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
+import { findVaryingHeaderFooterCandidates, occurrenceWithinBand, type VaryingHeaderFooterCandidate } from './header-footer-varying-content';
 import { normalizeForComparison } from './validators/pdf-header-footer-content.validator';
 import { findStructureParentMismatches } from './structure-parent-mismatch';
 import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
@@ -5275,8 +5275,10 @@ export class PdfStructureWriterService {
    * on the page starting inside the box (steps, labels or a caption set inside
    * a drawing's panel), not text that flows on past the box (a column a frame
    * is drawn across). Null when figureCoversOtherTaggedContent has no verdict.
+   * Text in `ignoreTextMcids` (the Figure's own caption, for a caller that
+   * crops it in) is not counted as another element's.
    */
-  figureOverlap(doc: PDFDocument, elementId: string): FigureOverlap | null {
+  figureOverlap(doc: PDFDocument, elementId: string, ignoreTextMcids?: ReadonlySet<number>): FigureOverlap | null {
     const ownBox = this.readFigureOwnBox(doc, elementId);
     if (!ownBox) return null;
     const { pageNumber, page, box, content, tokens, own } = ownBox;
@@ -5314,6 +5316,7 @@ export class PdfStructureWriterService {
         const area = (p.maxX - p.minX) * (p.maxY - p.minY);
         if (w > 0 && h > 0 && area > 0 && (w * h) / area >= FIGURE_OVER_IMAGE_MIN_SHARE) coversImage = true;
       } else if (
+        !ignoreTextMcids?.has(p.mcid) &&
         p.minX > box.minX + inset && p.minX < box.maxX - inset &&
         p.minY > box.minY + inset && p.minY < box.maxY - inset
       ) {
@@ -5864,6 +5867,15 @@ export class PdfStructureWriterService {
       }
       if (!originalContent) {
         declines.push(`page ${pageNumber}: no content stream`);
+        continue;
+      }
+
+      // The whole element must be page furniture: every MCID inside the band,
+      // read now from the current page. Found by its first MCID's top alone, a
+      // body paragraph whose first line touches the band would otherwise lose
+      // all its text from the tree.
+      if (!occurrenceWithinBand(originalContent, candidate.mcids, region, doc.getPage(pageNumber - 1).getSize().height)) {
+        declines.push(`page ${pageNumber}: part of this element lies outside the ${region} band`);
         continue;
       }
 

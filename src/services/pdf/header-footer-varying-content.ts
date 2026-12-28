@@ -201,6 +201,30 @@ function resolvesToHeading(raw: string, roleMap: Map<string, string>): boolean {
 }
 
 /**
+ * Whether every one of an occurrence's MCIDs draws only inside its band, read
+ * from the page's current content: the whole element, not just its first
+ * MCID's top edge. Candidates are found by the first MCID's top alone, so a
+ * body paragraph whose first line touches the band can qualify; the writer
+ * checks this before it artifacts anything. False when any MCID has no box.
+ */
+export function occurrenceWithinBand(
+  content: string,
+  mcids: readonly number[],
+  region: 'header' | 'footer',
+  pageHeight: number,
+): boolean {
+  if (mcids.length === 0) return false;
+  const boxes = locateMcidBoundingBoxes(content, new Set(mcids), { allowSinglePointBoxes: true });
+  const headerBandStart = pageHeight - pageHeight * HEADER_HEIGHT_RATIO;
+  const footerBandEnd = pageHeight * FOOTER_HEIGHT_RATIO;
+  return mcids.every((mcid) => {
+    const box = boxes.get(mcid);
+    if (!box) return false;
+    return region === 'header' ? box.minY >= headerBandStart : box.maxY <= footerBandEnd;
+  });
+}
+
+/**
  * Real incident, 2026-11-28: T2 (377 pages) averaged ~38s per
  * header-footer-varying-artifact-fix apply call -- this function's own
  * struct-tree walk + per-page content-stream decode, run fresh on every
