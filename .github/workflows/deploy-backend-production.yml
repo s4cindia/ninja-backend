@@ -8,6 +8,12 @@ on:
         required: true
         type: string
 
+# Two runs triggered close together would otherwise race the migration
+# step -- same convention as deploy-frontend-staging.yml's own group.
+concurrency:
+  group: deploy-backend-production
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: ninja-backend
@@ -117,6 +123,18 @@ jobs:
             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
           ' migration-task-def.json > migration-task-def-updated.json
 
+          # If no container is named ninja-backend-web, the map above is a
+          # silent no-op and this would register and run migrations from
+          # the OLD image -- fail loudly instead.
+          ACTUAL_IMAGE=$(jq -r '.containerDefinitions[] | select(.name == "ninja-backend-web") | .image' migration-task-def-updated.json)
+          if [ "$ACTUAL_IMAGE" != "${{ steps.image-output.outputs.image }}" ]; then
+            echo "Expected container 'ninja-backend-web' with image ${{ steps.image-output.outputs.image }}, got '$ACTUAL_IMAGE' -- refusing to run migrations against an unconfirmed image."
+            exit 1
+          fi
+
+          LOG_GROUP=$(jq -r '.containerDefinitions[] | select(.name == "ninja-backend-web") | .logConfiguration.options["awslogs-group"]' migration-task-def-updated.json)
+          LOG_STREAM_PREFIX=$(jq -r '.containerDefinitions[] | select(.name == "ninja-backend-web") | .logConfiguration.options["awslogs-stream-prefix"]' migration-task-def-updated.json)
+
           MIGRATION_TASK_DEF_ARN=$(aws ecs register-task-definition \
             --cli-input-json file://migration-task-def-updated.json \
             --query 'taskDefinition.taskDefinitionArn' \
@@ -151,15 +169,20 @@ jobs:
 
           echo "Using network config from ${{ env.ECS_SERVICE }}: subnets=$SUBNETS securityGroups=$SECURITY_GROUPS"
 
+          # migrate status is informational only (|| true), not a gate:
+          # it exits 1 whenever there are unapplied migrations, which is
+          # the expected, normal state every time this step runs -- a
+          # hard "&&" chain here would abort before ever reaching
+          # migrate deploy on every release that adds a migration.
           TASK_ARN=$(aws ecs run-task \
-            --cluster ${{ env.ECS_CLUSTER }} \
-            --task-definition $MIGRATION_TASK_DEF_ARN \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --task-definition "$MIGRATION_TASK_DEF_ARN" \
             --launch-type FARGATE \
             --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUPS],assignPublicIp=DISABLED}" \
             --overrides '{
               "containerOverrides": [{
                 "name": "ninja-backend-web",
-                "command": ["sh", "-c", "echo Checking migration status... && npx prisma migrate status && echo Running migrations... && npx prisma migrate deploy"]
+                "command": ["sh", "-c", "echo Checking migration status...; npx prisma migrate status || true; echo Running migrations... && npx prisma migrate deploy"]
               }]
             }' \
             --query 'tasks[0].taskArn' \
@@ -167,24 +190,27 @@ jobs:
 
           echo "Migration task started: $TASK_ARN"
 
-          aws ecs wait tasks-stopped --cluster ${{ env.ECS_CLUSTER }} --tasks $TASK_ARN
+          aws ecs wait tasks-stopped --cluster "${{ env.ECS_CLUSTER }}" --tasks "$TASK_ARN"
 
-          EXIT_CODE=$(aws ecs describe-tasks \
-            --cluster ${{ env.ECS_CLUSTER }} \
-            --tasks $TASK_ARN \
-            --query 'tasks[0].containers[0].exitCode' \
-            --output text)
+          TASK_JSON=$(aws ecs describe-tasks \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0]')
+
+          EXIT_CODE=$(echo "$TASK_JSON" | jq -r '.containers[] | select(.name == "ninja-backend-web") | .exitCode // "null"')
+          STOPPED_REASON=$(echo "$TASK_JSON" | jq -r '.stoppedReason // "unknown"')
+          CONTAINER_REASON=$(echo "$TASK_JSON" | jq -r '.containers[] | select(.name == "ninja-backend-web") | .reason // "none"')
 
           if [ "$EXIT_CODE" != "0" ]; then
-            echo "Migration failed with exit code: $EXIT_CODE"
-            TASK_ID=$(echo $TASK_ARN | sed 's/.*task\///')
+            echo "Migration failed. exitCode=$EXIT_CODE stoppedReason=$STOPPED_REASON containerReason=$CONTAINER_REASON"
+            TASK_ID=$(echo "$TASK_ARN" | sed 's/.*task\///')
             echo "=== Fetching CloudWatch logs for debugging ==="
             aws logs get-log-events \
-              --log-group-name "/ecs/ninja-production-web" \
-              --log-stream-name "ecs/ninja-backend-web/$TASK_ID" \
+              --log-group-name "$LOG_GROUP" \
+              --log-stream-name "$LOG_STREAM_PREFIX/ninja-backend-web/$TASK_ID" \
               --limit 50 \
               --query 'events[*].message' \
-              --output text || echo "Could not fetch logs"
+              --output text || echo "Could not fetch logs (exitCode may be null if the task never started, e.g. an image pull or secrets failure -- stoppedReason/containerReason above are the more useful signal in that case)"
             exit 1
           fi
 
