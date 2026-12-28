@@ -223,6 +223,9 @@ module "iam" {
 
   environment   = "production"
   s3_bucket_arn = module.storage.bucket_arn
+  # Phase 8 -- own path, not staging's bare /ninja/zone-extractor/... one
+  # (see the iam module's own comment on this variable).
+  zone_detector_weights_ssm_param_arn = "arn:aws:ssm:${var.aws_region}:${var.aws_account_id}:parameter/ninja/production/zone-extractor/model-weights-path"
   secret_arns = [
     module.database.master_user_secret_arn,
     aws_secretsmanager_secret.redis_auth_token.arn,

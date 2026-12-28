@@ -67,3 +67,29 @@ resource "aws_iam_role_policy" "ecs_task_s3" {
   role   = aws_iam_role.ecs_task.id
   policy = data.aws_iam_policy_document.ecs_task_s3.json
 }
+
+# Zone Detection Cache (Phase 8) -- zone-detection-cache.service.ts reads the
+# detector's weights-location pointer from SSM and its cached object from S3.
+# Scoped to this environment's own SSM path and this module's own bucket
+# (not staging's) -- staging hand-applies its own copy of this same grant to
+# its own, differently-named, non-Terraform-managed role (see
+# infrastructure/iam/ninja-backend-task-role-zone-detection-cache-policy.json
+# and its README), so the two environments never share one SSM parameter.
+# Safe to land before the SSM parameter itself exists: a denied/missing read
+# here is caught non-fatally (see that service and seam-c-tag.service.ts).
+data "aws_iam_policy_document" "ecs_task_zone_detection_cache" {
+  statement {
+    actions   = ["ssm:GetParameter"]
+    resources = [var.zone_detector_weights_ssm_param_arn]
+  }
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["${var.s3_bucket_arn}/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_zone_detection_cache" {
+  name   = "zone-detection-cache-access"
+  role   = aws_iam_role.ecs_task.id
+  policy = data.aws_iam_policy_document.ecs_task_zone_detection_cache.json
+}
