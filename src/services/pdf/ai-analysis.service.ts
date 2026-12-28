@@ -2778,6 +2778,13 @@ export const FIGURE_RASTER_SLIVER_MAX_SHARE = 0.25;
 /** A raster with a side under this, in points, shows too little of a larger Figure to draft from. */
 export const FIGURE_RASTER_SLIVER_MIN_SIDE_PT = 36;
 
+/** The distance between two boxes' nearest edges, 0 when they touch or overlap. */
+function boxGap(a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }): number {
+  const dx = Math.max(0, Math.max(a.x, b.x) - Math.min(a.x + a.width, b.x + b.width));
+  const dy = Math.max(0, Math.max(a.y, b.y) - Math.min(a.y + a.height, b.y + b.height));
+  return Math.hypot(dx, dy);
+}
+
 /** Slack, in points, for a caption's box to count as wholly inside a Figure's region. */
 const CAPTION_INSIDE_SLACK_PT = 2;
 
@@ -2785,8 +2792,10 @@ const CAPTION_INSIDE_SLACK_PT = 2;
  * The MCIDs of the captions that belong to the Figure an element id names, so
  * cropping its region may show them: the caption findNearbyCaptionElement
  * links to the region, and every other 'Caption' element wholly inside the
- * region (a caption set in two parts, label and title) that the finder does
- * not link to a different Figure on the page.
+ * region (a caption set in two parts, label and title). Either way, a caption
+ * the finder links to a different Figure on the page, or that lies nearer to
+ * one than to this Figure's region, is that Figure's, not this one's: the
+ * finder only picks the first nearby caption, it doesn't prove ownership.
  */
 export function figureOwnCaptionMcids(
   doc: PDFDocument,
@@ -2802,18 +2811,21 @@ export function figureOwnCaptionMcids(
   };
   const own = new Set(pdfStructureWriterService.figureLeafMcids(doc, elementId, pageNumber) ?? []);
   const otherFigures = tags.filter((t) => t.tag === 'Figure' && !mcidsOf(t.elementId).some((m) => own.has(m)));
+  const linkedToOther = new Set(
+    otherFigures.map((f) => findNearbyCaptionElement(doc, pageNumber, f.bbox)?.elementId).filter((id): id is string => !!id),
+  );
   const linked = findNearbyCaptionElement(doc, pageNumber, region);
   const s = CAPTION_INSIDE_SLACK_PT;
   const out = new Set<number>();
   for (const c of tags) {
     if (c.tag !== 'Caption') continue;
-    if (linked?.elementId !== c.elementId) {
-      const b = c.bbox;
-      const inside = b.x >= region.x - s && b.x + b.width <= region.x + region.width + s &&
-        b.y >= region.y - s && b.y + b.height <= region.y + region.height + s;
-      if (!inside) continue;
-      if (otherFigures.some((f) => findNearbyCaptionElement(doc, pageNumber, f.bbox)?.elementId === c.elementId)) continue;
-    }
+    const b = c.bbox;
+    const inside = b.x >= region.x - s && b.x + b.width <= region.x + region.width + s &&
+      b.y >= region.y - s && b.y + b.height <= region.y + region.height + s;
+    if (linked?.elementId !== c.elementId && !inside) continue;
+    if (linkedToOther.has(c.elementId)) continue;
+    const own = boxGap(b, region);
+    if (otherFigures.some((f) => boxGap(b, f.bbox) < own)) continue;
     for (const m of mcidsOf(c.elementId)) out.add(m);
   }
   return out;
