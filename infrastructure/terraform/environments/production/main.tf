@@ -362,22 +362,32 @@ module "ecs_worker" {
   desired_count  = var.worker_desired_count
   s3_bucket_name = module.storage.bucket_name
   command        = local.app_command
-  # Deliberately NOT including staging's YOLO_SERVICE_URL/YOLO_WARM_*_HOUR_IST
-  # here -- that points at staging's own Cloud Map DNS name
-  # (ninja-zone-detector.ninja.local), which doesn't exist in production's
-  # separate VPC. Production has no zone-detector service yet (Phase 8).
-  # Leaving these unset matches the codebase's own established convention:
-  # Seam-C/YOLO features gate on their own env vars and degrade safely when
-  # unset, same as every other optional integration this session (axes4,
-  # docling, etc.).
   # NODE_OPTIONS max-old-space-size matches the worker's own memory bump
   # above (leaving ~2GB of the 16GB task limit for non-V8 memory -- Buffers,
   # native library allocations -- the same margin staging's task definition
   # uses) -- worker-only, so it's concat'd onto the shared plain-env list
   # here rather than added to local.app_plain_environment, which the web
   # service (module.ecs_web above) also uses and has no need for this.
+  #
+  # WEIGHTS_SSM_PARAM / YOLO_SERVICE_URL (Phase 8, zone-detector-service.tf):
+  # these two only change what zone-detection-cache.service.ts reads once
+  # this new task-definition revision is actually deployed, which does NOT
+  # happen on `terraform apply` -- module "ecs_worker"'s own aws_ecs_service
+  # (see the ecs-service module) has lifecycle.ignore_changes = [
+  # task_definition], deliberately, so Terraform registering a new revision
+  # here never redeploys the live worker out from under the manual
+  # deploy-backend-worker-production.yml pipeline. The running worker keeps
+  # whatever revision that workflow last deployed (still Oct 13's) until the
+  # next `workflow_dispatch` run -- its own describe-task-definition step
+  # picks up this revision (and its image swap) together, same apply as
+  # everywhere else in this file. Applying this PR alone is inert for the
+  # worker; it only takes effect on the next real deploy (2 January).
   extra_environment = concat(local.app_plain_environment, [
     { name = "NODE_OPTIONS", value = "--max-old-space-size=14336" },
+    { name = "WEIGHTS_SSM_PARAM", value = "/ninja/production/zone-extractor/model-weights-path" },
+    { name = "YOLO_SERVICE_URL", value = "http://${local.zone_detector_dns_name}:8083" },
+    { name = "YOLO_WARM_START_HOUR_IST", value = "9" },
+    { name = "YOLO_WARM_END_HOUR_IST", value = "19" },
   ])
   secrets = local.app_secrets
 }
