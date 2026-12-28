@@ -124,11 +124,38 @@ jobs:
 
           echo "Registered migration task definition: $MIGRATION_TASK_DEF_ARN"
 
+          # Read the real network config from the live service itself,
+          # at run time -- never vars.ECS_SUBNETS/vars.ECS_SECURITY_GROUPS.
+          # Those are repository-level variables; staging's workflow
+          # defines its own values for them, and production has no
+          # environment-scoped override, so from a job running with
+          # environment: production they'd silently resolve to STAGING's
+          # subnets/security group -- a different VPC entirely, where this
+          # task could place but RDS/Redis would never accept it. Asking
+          # the service directly removes the possibility of guessing
+          # wrong, and fails loudly instead of placing a task that can't
+          # reach the database at all.
+          NETWORK_CONFIG=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --query 'services[0].networkConfiguration.awsvpcConfiguration' \
+            --output json)
+
+          SUBNETS=$(echo "$NETWORK_CONFIG" | jq -r '(.subnets // []) | join(",")')
+          SECURITY_GROUPS=$(echo "$NETWORK_CONFIG" | jq -r '(.securityGroups // []) | join(",")')
+
+          if [ -z "$SUBNETS" ] || [ -z "$SECURITY_GROUPS" ]; then
+            echo "Could not read subnets/security groups from ${{ env.ECS_SERVICE }} in ${{ env.ECS_CLUSTER }} -- refusing to guess at network configuration."
+            exit 1
+          fi
+
+          echo "Using network config from ${{ env.ECS_SERVICE }}: subnets=$SUBNETS securityGroups=$SECURITY_GROUPS"
+
           TASK_ARN=$(aws ecs run-task \
             --cluster ${{ env.ECS_CLUSTER }} \
             --task-definition $MIGRATION_TASK_DEF_ARN \
             --launch-type FARGATE \
-            --network-configuration "awsvpcConfiguration={subnets=[${{ vars.ECS_SUBNETS }}],securityGroups=[${{ vars.ECS_SECURITY_GROUPS }}],assignPublicIp=DISABLED}" \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUPS],assignPublicIp=DISABLED}" \
             --overrides '{
               "containerOverrides": [{
                 "name": "ninja-backend-web",
