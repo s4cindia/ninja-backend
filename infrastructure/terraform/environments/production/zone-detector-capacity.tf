@@ -37,6 +37,15 @@ resource "aws_launch_template" "zone_detector_gpu" {
     name = data.aws_iam_instance_profile.ecs_instance_role.name
   }
 
+  # IMDSv2 only -- production hosts should not allow the unauthenticated
+  # v1 metadata path. Hop limit 2 (not the default 1) so a container,
+  # one network hop further from the host than the host itself, can still
+  # reach the metadata service through the bridge/awsvpc network.
+  metadata_options {
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
   vpc_security_group_ids = [module.networking.ecs_security_group_id]
 
   # Standard ECS-optimized-AMI bootstrap: join this specific cluster, not
@@ -85,6 +94,14 @@ resource "aws_autoscaling_group" "zone_detector_gpu" {
     key                 = "Name"
     value               = "ninja-production-zone-detector-gpu"
     propagate_at_launch = true
+  }
+
+  # Managed scaling (above) has ECS itself drive desired_capacity once
+  # this capacity provider is attached to a service -- without this, the
+  # next apply would see that as drift and reset it to 0, fighting PR 3's
+  # scheduled scale-up/down and potentially terminating an in-flight task.
+  lifecycle {
+    ignore_changes = [desired_capacity]
   }
 }
 
