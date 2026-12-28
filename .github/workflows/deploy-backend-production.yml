@@ -83,6 +83,86 @@ jobs:
         id: image-output
         run: echo "image=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}" >> $GITHUB_OUTPUT
 
+      # Mirrors deploy-backend-staging.yml's own "Run Prisma migrations"
+      # step. Must use THIS run's own just-built image (github.sha), not
+      # whatever's currently registered on TASK_DEFINITION_FAMILY --
+      # production's live image only has the migrations that existed back
+      # on 12-13 October; the new ones this release adds only exist in the
+      # image this job just pushed. Runs before the web/worker swap below,
+      # and fails the whole job (so neither service ever deploys the new
+      # image) if the migration task itself fails.
+      #
+      # No migrate-resolve-rolled-back calls here, unlike staging's step --
+      # checked staging's two (20260222100000_feat_style_validation,
+      # 20260319140000_add_tagged_pdf_path): both predate production's own
+      # current 12 October baseline by months, so if production is at a
+      # coherent Oct state at all, it already applied both cleanly: staging's
+      # resolve calls were recovering from a staging-only incident, not a
+      # property of the migrations themselves. Blindly marking an
+      # already-applied production migration "rolled back" would make the
+      # next `migrate deploy` try to re-run its DDL for no reason. If the 30
+      # December rehearsal (against a restored snapshot) finds production
+      # has its own stuck migration, add a resolve for that specific one
+      # then -- not a guess copied from staging's history.
+      - name: Run Prisma migrations
+        run: |
+          set -eo pipefail
+
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.TASK_DEFINITION_FAMILY }} \
+            --query taskDefinition > migration-task-def.json
+
+          jq --arg IMAGE "${{ steps.image-output.outputs.image }}" '
+            .containerDefinitions |= map(if .name == "ninja-backend-web" then .image = $IMAGE else . end) |
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+          ' migration-task-def.json > migration-task-def-updated.json
+
+          MIGRATION_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://migration-task-def-updated.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "Registered migration task definition: $MIGRATION_TASK_DEF_ARN"
+
+          TASK_ARN=$(aws ecs run-task \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --task-definition $MIGRATION_TASK_DEF_ARN \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[${{ vars.ECS_SUBNETS }}],securityGroups=[${{ vars.ECS_SECURITY_GROUPS }}],assignPublicIp=DISABLED}" \
+            --overrides '{
+              "containerOverrides": [{
+                "name": "ninja-backend-web",
+                "command": ["sh", "-c", "echo Checking migration status... && npx prisma migrate status && echo Running migrations... && npx prisma migrate deploy"]
+              }]
+            }' \
+            --query 'tasks[0].taskArn' \
+            --output text)
+
+          echo "Migration task started: $TASK_ARN"
+
+          aws ecs wait tasks-stopped --cluster ${{ env.ECS_CLUSTER }} --tasks $TASK_ARN
+
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --tasks $TASK_ARN \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "Migration failed with exit code: $EXIT_CODE"
+            TASK_ID=$(echo $TASK_ARN | sed 's/.*task\///')
+            echo "=== Fetching CloudWatch logs for debugging ==="
+            aws logs get-log-events \
+              --log-group-name "/ecs/ninja-production-web" \
+              --log-stream-name "ecs/ninja-backend-web/$TASK_ID" \
+              --limit 50 \
+              --query 'events[*].message' \
+              --output text || echo "Could not fetch logs"
+            exit 1
+          fi
+
+          echo "Migration task completed successfully"
+
       - name: Download current task definition
         run: |
           aws ecs describe-task-definition \
