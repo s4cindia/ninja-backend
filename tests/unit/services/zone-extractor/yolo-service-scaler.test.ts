@@ -27,6 +27,45 @@ vi.mock('../../../../src/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+// Fake Redis: a plain in-memory store, shared by every call in this test
+// file -- same role the real Redis instance plays across the 2 real worker
+// processes in production. isRedisConfiguredMock defaults to true (most
+// tests exercise the shared-state path); the "falls back" describe block
+// below flips it to false to exercise the no-Redis path instead.
+const { redisStore, redisMock, isRedisConfiguredMock } = vi.hoisted(() => {
+  const store = new Map<string, string>();
+  return {
+    redisStore: store,
+    redisMock: {
+      incr: vi.fn(async (key: string) => {
+        const next = (Number(store.get(key)) || 0) + 1;
+        store.set(key, String(next));
+        return next;
+      }),
+      decr: vi.fn(async (key: string) => {
+        const next = (Number(store.get(key)) || 0) - 1;
+        store.set(key, String(next));
+        return next;
+      }),
+      expire: vi.fn(async () => 1),
+      set: vi.fn(async (key: string, value: string) => {
+        store.set(key, value);
+        return 'OK';
+      }),
+      mget: vi.fn(async (...keys: string[]) => keys.map((k) => store.get(k) ?? null)),
+    },
+    isRedisConfiguredMock: vi.fn(() => true),
+  };
+});
+
+vi.mock('../../../../src/config/redis.config', () => ({
+  isRedisConfigured: isRedisConfiguredMock,
+}));
+
+vi.mock('../../../../src/lib/redis', () => ({
+  getRedisClient: () => redisMock,
+}));
+
 import { logger } from '../../../../src/lib/logger';
 import {
   ensureYoloServiceUp,
@@ -40,6 +79,10 @@ import {
 
 const IDLE_MS = 10 * 60 * 1000;
 const POLL_MS = 10_000;
+
+// Must match the scaler's own (unexported) key literals.
+const ACTIVE_COUNT_KEY = 'yolo:zone-detector:active-count';
+const LAST_ACTIVITY_KEY = 'yolo:zone-detector:last-activity';
 
 const updateCalls = () => sendMock.mock.calls.filter((c) => c[0].__type === 'UpdateService');
 
@@ -57,6 +100,14 @@ const mockAlreadyHealthy = () => {
 
 beforeEach(() => {
   sendMock.mockReset();
+  redisStore.clear();
+  isRedisConfiguredMock.mockReset();
+  isRedisConfiguredMock.mockReturnValue(true);
+  redisMock.incr.mockClear();
+  redisMock.decr.mockClear();
+  redisMock.expire.mockClear();
+  redisMock.set.mockClear();
+  redisMock.mget.mockClear();
 });
 afterEach(() => {
   __clearYoloIdleTimerForTest();
@@ -249,7 +300,15 @@ describe('active-request lease (concurrent worker jobs)', () => {
     expect(updateCalls()).toHaveLength(0);
 
     // Caller B finishes; nothing left active — now it's safe to scale down.
+    // touchYoloIdleTimer()'s shared-lease release is fire-and-forget, so
+    // flush it before backdating the last-activity stamp it just wrote:
+    // this test calls scaleYoloServiceDown() directly rather than waiting
+    // for the real idle timer, so the shared-state "last activity was at
+    // least IDLE_MS ago" check needs a hand here the way the real timer's
+    // own wait would otherwise provide.
     touchYoloIdleTimer();
+    await new Promise((r) => setTimeout(r, 0));
+    redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
     await scaleYoloServiceDown();
     const down = updateCalls();
     expect(down).toHaveLength(1);
@@ -273,6 +332,8 @@ describe('active-request lease (concurrent worker jobs)', () => {
     // a defensive/duplicate release) must not push the count negative and
     // permanently block future scale-downs.
     touchYoloIdleTimer();
+    await new Promise((r) => setTimeout(r, 0)); // flush the fire-and-forget shared-lease release
+    redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(1);
     expect(updateCalls()[0][0].input.desiredCount).toBe(0);
@@ -288,6 +349,111 @@ describe('scaleYoloServiceDown warm-window suppression', () => {
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(1);
     expect(updateCalls()[0][0].input.desiredCount).toBe(0);
+  });
+});
+
+describe('cross-process shared active-lease (two worker tasks)', () => {
+  it('worker A does not scale down while worker B -- a separate process A has no local visibility into -- still holds a lease', async () => {
+    // Simulates worker B's own ensureYoloServiceUp() having already run in a
+    // genuinely different Node process: only the shared Redis state reflects
+    // it, never worker A's local activeRequestCount, which (pre-#1170-review)
+    // was the ONLY thing scaleYoloServiceDown() checked -- exactly the gap
+    // Codex flagged (production runs 2 worker tasks).
+    redisStore.set(ACTIVE_COUNT_KEY, '1');
+    redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
+
+    // Worker A (this process) was never active at all -- its own local
+    // activeRequestCount is 0 -- so the pre-fix code would have scaled down
+    // immediately, right out from under worker B's in-flight detection.
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0);
+
+    // Worker B finishes and releases its own lease -- again, from worker A's
+    // point of view, only ever visible via shared state.
+    redisStore.set(ACTIVE_COUNT_KEY, '0');
+    redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
+
+    await scaleYoloServiceDown();
+    const down = updateCalls();
+    expect(down).toHaveLength(1);
+    expect(down[0][0].input.desiredCount).toBe(0);
+  });
+
+  it('does not scale down when the shared count is 0 but the last activity is too recent', async () => {
+    redisStore.set(ACTIVE_COUNT_KEY, '0');
+    redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - 1000)); // 1s ago, not IDLE_MS
+
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0);
+  });
+});
+
+describe('shared active-lease failure modes', () => {
+  it('fails closed (does not scale down) when the shared-state read itself fails', async () => {
+    redisMock.mget.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0);
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('assuming still active'),
+    );
+  });
+
+  it('does not throw when the shared-state write itself fails on acquire or release', async () => {
+    redisMock.incr.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    mockAlreadyHealthy();
+    await expect(ensureYoloServiceUp()).resolves.toBeUndefined();
+
+    redisMock.decr.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    expect(() => touchYoloIdleTimer()).not.toThrow();
+  });
+});
+
+describe('falls back to the local lease count when Redis is not configured', () => {
+  it('scales down based on the local count alone, never touching Redis', async () => {
+    isRedisConfiguredMock.mockReturnValue(false);
+    mockAlreadyHealthy();
+
+    await ensureYoloServiceUp();
+    touchYoloIdleTimer();
+    await scaleYoloServiceDown();
+
+    expect(updateCalls()).toHaveLength(1);
+    expect(redisMock.incr).not.toHaveBeenCalled();
+    expect(redisMock.mget).not.toHaveBeenCalled();
+  });
+
+  it('does not scale down while the local count is still above zero', async () => {
+    isRedisConfiguredMock.mockReturnValue(false);
+    mockAlreadyHealthy();
+
+    await ensureYoloServiceUp(); // caller A
+    await ensureYoloServiceUp(); // caller B
+    touchYoloIdleTimer(); // A releases; B still active
+
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0);
+  });
+});
+
+describe('shared lease bookkeeping', () => {
+  it('increments the shared count and stamps last-activity on acquire', async () => {
+    mockAlreadyHealthy();
+    await ensureYoloServiceUp();
+
+    expect(redisMock.incr).toHaveBeenCalledWith(ACTIVE_COUNT_KEY);
+    expect(redisMock.expire).toHaveBeenCalledWith(ACTIVE_COUNT_KEY, expect.any(Number));
+    expect(redisMock.set).toHaveBeenCalledWith(LAST_ACTIVITY_KEY, expect.any(String), 'EX', expect.any(Number));
+    expect(redisStore.get(ACTIVE_COUNT_KEY)).toBe('1');
+  });
+
+  it('decrements the shared count and re-stamps last-activity on release', async () => {
+    mockAlreadyHealthy();
+    await ensureYoloServiceUp();
+    touchYoloIdleTimer();
+
+    expect(redisMock.decr).toHaveBeenCalledWith(ACTIVE_COUNT_KEY);
+    expect(redisStore.get(ACTIVE_COUNT_KEY)).toBe('0');
   });
 });
 

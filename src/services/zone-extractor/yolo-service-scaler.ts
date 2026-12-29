@@ -6,6 +6,8 @@ import {
   DescribeTasksCommand,
 } from '@aws-sdk/client-ecs';
 import { logger } from '../../lib/logger';
+import { isRedisConfigured } from '../../config/redis.config';
+import { getRedisClient } from '../../lib/redis';
 
 // On-demand orchestration for the scale-to-zero YOLO zone-detector service.
 //
@@ -35,6 +37,22 @@ import { logger } from '../../lib/logger';
 // the scale-down if any caller is still active; that caller's own eventual
 // touchYoloIdleTimer() call re-arms a fresh countdown from ITS completion
 // time, so nothing needs to be manually rescheduled.
+//
+// Cross-process concurrency safety (2026-12-30, #1170 review): production
+// runs 2 worker tasks (var.worker_desired_count at go-live), each its own
+// Node process with its own module-level activeRequestCount -- worker A's
+// local count tells it nothing about worker B's in-flight detection. A's own
+// idle timer firing while B is mid-detection would scale the service to 0
+// out from under B, exactly the same failure the comment above describes,
+// just one layer up. isSafeToScaleDown() below adds a Redis-backed shared
+// active-count and last-activity timestamp, visible to every process, so
+// scaleYoloServiceDown() (and the startup resync) check real cross-process
+// state instead of only this process's own. Falls back to the local count
+// alone when Redis isn't configured (a genuine single-process deployment,
+// where that's already correct); when Redis IS configured but a read fails,
+// fails closed (treats it as "still active", skips) rather than open --
+// losing a bit of idle-cost savings is far cheaper than killing another
+// worker's in-flight detection on an unconfirmed reading.
 
 const region = process.env.AWS_REGION ?? 'ap-south-1';
 const ecs = new ECSClient({ region });
@@ -112,8 +130,77 @@ async function pollUntilHealthy(): Promise<boolean> {
 // with it (touchYoloIdleTimer, its required matching call — see callers'
 // try/finally blocks). scaleYoloServiceDown refuses to scale to 0 while this
 // is > 0, so a concurrent caller's own eventual touchYoloIdleTimer() call is
-// what re-arms the next countdown, from its own completion time.
+// what re-arms the next countdown, from its own completion time. Still the
+// sole source of truth when Redis isn't configured; see isSafeToScaleDown().
 let activeRequestCount = 0;
+
+// Shared (Redis) counterpart to activeRequestCount above, visible across every
+// worker process -- see the "Cross-process concurrency safety" comment at the
+// top of this file. LEASE_TTL_SECONDS is a crash-safety net, not a normal
+// expiry: refreshed on every increment/decrement, it only ever matters if a
+// process dies between the two (no matching release). Generous on purpose --
+// the worst-case *legitimate* single lease already spans ensureYoloServiceUp's
+// own scale-up wait (up to 2 * READY_TIMEOUT_MS, ~20 min with one retry) plus
+// the actual detection call (yolo-client.ts's MAX_POLL_TIME_MS, 30 min) -- a
+// shorter TTL risks expiring (and thus silently zeroing) a real in-flight
+// lease, not just a dead one.
+const ACTIVE_COUNT_KEY = 'yolo:zone-detector:active-count';
+const LAST_ACTIVITY_KEY = 'yolo:zone-detector:last-activity';
+const LEASE_TTL_SECONDS = 60 * 60;
+
+async function incrementSharedLease(): Promise<void> {
+  if (!isRedisConfigured()) return;
+  try {
+    const redis = getRedisClient();
+    await redis.incr(ACTIVE_COUNT_KEY);
+    await redis.expire(ACTIVE_COUNT_KEY, LEASE_TTL_SECONDS);
+    await redis.set(LAST_ACTIVITY_KEY, String(Date.now()), 'EX', LEASE_TTL_SECONDS);
+  } catch (e) {
+    // Best-effort: a caller that already has a healthy task to use shouldn't
+    // fail just because shared-state bookkeeping hiccuped -- the local
+    // activeRequestCount above still protects this one process regardless.
+    logger.warn(`[YoloScaler] failed to record shared active-lease increment: ${(e as Error).message}`);
+  }
+}
+
+async function decrementSharedLease(): Promise<void> {
+  if (!isRedisConfigured()) return;
+  try {
+    const redis = getRedisClient();
+    await redis.decr(ACTIVE_COUNT_KEY);
+    await redis.expire(ACTIVE_COUNT_KEY, LEASE_TTL_SECONDS);
+    await redis.set(LAST_ACTIVITY_KEY, String(Date.now()), 'EX', LEASE_TTL_SECONDS);
+  } catch (e) {
+    logger.warn(`[YoloScaler] failed to record shared active-lease release: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * Whether it's safe to scale the service to 0 right now: the shared active
+ * count is 0 (no caller, in any process, is between ensureYoloServiceUp() and
+ * touchYoloIdleTimer()) AND the shared last-activity stamp is at least
+ * IDLE_MS old. Falls back to the local activeRequestCount when Redis isn't
+ * configured -- the only coordination available (or needed) in that case.
+ * Fails closed on a Redis read error: reports "not safe" rather than risk a
+ * false scale-down of a service another process is actually using.
+ */
+async function isSafeToScaleDown(): Promise<boolean> {
+  if (!isRedisConfigured()) {
+    return activeRequestCount <= 0;
+  }
+  try {
+    const redis = getRedisClient();
+    const [rawCount, rawLastActivity] = await redis.mget(ACTIVE_COUNT_KEY, LAST_ACTIVITY_KEY);
+    const count = rawCount ? Number(rawCount) : 0;
+    if (count > 0) return false;
+    const lastActivity = rawLastActivity ? Number(rawLastActivity) : null;
+    if (lastActivity === null) return true; // no record at all -- nothing recent enough to matter
+    return Date.now() - lastActivity >= IDLE_MS;
+  } catch (e) {
+    logger.warn(`[YoloScaler] failed to read shared active-lease state, assuming still active: ${(e as Error).message}`);
+    return false;
+  }
+}
 
 /**
  * Ensure the yolo service is up with a HEALTHY task. Scales to 1 if needed and
@@ -124,6 +211,7 @@ let activeRequestCount = 0;
 export async function ensureYoloServiceUp(): Promise<void> {
   await waitForHealthyTask();
   activeRequestCount++;
+  await incrementSharedLease();
 }
 
 // Business-hours warm window (IST, Mon-Fri). During it the idle scale-down is
@@ -158,13 +246,14 @@ export async function scaleYoloServiceDown(): Promise<void> {
     armIdleTimer();
     return;
   }
-  if (activeRequestCount > 0) {
-    // A concurrent caller is still mid-detection (worker concurrency: 5 can run
-    // several at once). Skip the scale-down; that caller's own touchYoloIdleTimer()
-    // call, once it finishes, re-arms a fresh countdown from its completion time.
-    logger.info(
-      `[YoloScaler] ${activeRequestCount} request(s) still active — skipping scale-down`,
-    );
+  if (!(await isSafeToScaleDown())) {
+    // Either a caller (in this process or another) is still mid-detection, or
+    // the shared-state read itself failed and this is failing closed -- either
+    // way, re-arm rather than rely solely on some other caller's own eventual
+    // touchYoloIdleTimer() to do it: that's still true for the "active"
+    // case, but a failed Redis read has no such guarantee of a future call.
+    logger.info('[YoloScaler] still active (or shared state unconfirmed) — skipping scale-down, will recheck');
+    armIdleTimer();
     return;
   }
   logger.info('[YoloScaler] scaling zone-detector service to 0 (idle)');
@@ -200,6 +289,7 @@ function armIdleTimer(): void {
  */
 export function touchYoloIdleTimer(): void {
   activeRequestCount = Math.max(0, activeRequestCount - 1);
+  void decrementSharedLease(); // best-effort; already catches its own errors
   armIdleTimer();
 }
 
@@ -214,6 +304,10 @@ export function touchYoloIdleTimer(): void {
  * long wait outside business hours (or never, if none arrives) -- the GPU
  * would simply stay up. Checking desiredCount here and arming the idle timer
  * if it's already warm closes that gap without waiting for a real request.
+ * Arms under the same rule as every other timer: when it fires,
+ * scaleYoloServiceDown() decides using the shared (cross-process) active
+ * count and last-activity stamp, not anything local to this fresh process --
+ * this function's only job is to make sure *some* timer exists to ask.
  * Non-fatal: a failed check here must never block startup.
  */
 export async function resyncIdleTimerOnStartup(): Promise<void> {
