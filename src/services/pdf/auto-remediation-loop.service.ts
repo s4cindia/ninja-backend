@@ -2339,6 +2339,7 @@ class AutoRemediationLoopService {
       source: 'auto_loop',
       status: 'completed',
       costUsd: roundCostUsd,
+      reviewItemsJson: analysis.reviewItemsJson,
       triggeredBy: AUTO_MODE_ACTOR,
       startedAt: roundStartedAt,
       maxEventLoopLagMs: Number.isFinite(aiAnalysisMaxEventLoopLagMs) ? aiAnalysisMaxEventLoopLagMs : undefined,

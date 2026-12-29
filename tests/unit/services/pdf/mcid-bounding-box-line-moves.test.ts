@@ -161,8 +161,8 @@ describe('line moves under a scaled text matrix', () => {
     expect(tokens.some((t) => t.t === 'c')).toBe(true);
 
     expect(locateMcidBoundingBoxes(content, new Set([1]), { tokens }).get(1)).toEqual({ minX: 50, minY: 688, maxX: 50, maxY: 700 });
-    const ys = locateMcidTextBaselines(content, new Set([1]), { tokens }).get(1) ?? [];
-    ys.forEach((y, i) => expect(y).toBeCloseTo([700, 688][i]));
+    const ys = locateMcidTextBaselines(content, new Set([1]), { tokens }).get(1);
+    expect(ys).toEqual([700, 688]);
   });
 
   it('is unchanged for an unscaled text matrix', () => {

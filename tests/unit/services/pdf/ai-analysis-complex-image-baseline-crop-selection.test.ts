@@ -132,6 +132,7 @@ describe('dispatchIssue -> draftComplexImageBaseline: crop vs. raw image selecti
     ]);
     vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Ovary Fallopian tube)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
 
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE_BASE64);
@@ -158,6 +159,7 @@ describe('dispatchIssue -> draftComplexImageBaseline: crop vs. raw image selecti
     ]);
     vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha Beta)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
 
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE_BASE64);
