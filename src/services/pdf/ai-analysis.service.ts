@@ -36,7 +36,7 @@ import { classifyPathOnlyFigure, classifyPathOnlyContentRange, readPathOnlyPage,
 import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
-import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
+import { findDuplicateFigureTiles, readAltText, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
 import { createFloatInterruptionBatch, orderFloatSuggestionsByContent } from './reading-order-float-batch';
@@ -2036,8 +2036,11 @@ function boxLiesInside(
  * coordinates), for buildLabelLongDescription: each MCID of the Figure that
  * shows readable text, and each other element (not a Figure or Caption)
  * lying wholly inside the Figure's whole region (figureOwnRegion, else its
- * issue's box). Furniture (slugs, credits) is left out. Empty when anything
- * is unreadable.
+ * issue's box). Each MCID counts once: an element whose MCIDs are already
+ * read (the Figure's own, or a smaller element's, such as a Span inside a
+ * P) adds only its unread ones, so a parent never repeats its children's
+ * text as another label. Furniture (slugs, credits) is left out. Empty when
+ * anything is unreadable.
  */
 export function figureLabelPieces(
   doc: PDFDocument | undefined,
@@ -2051,6 +2054,7 @@ export function figureLabelPieces(
     const pieces: LabelPiece[] = [];
     const pageHeight = doc.getPage(page - 1).getSize().height;
     const own = pdfStructureWriterService.figureLeafMcids(doc, issue.element, page) ?? [];
+    const read = new Set<number>(own);
     if (own.length > 0) {
       const boxes = locateMcidBoundingBoxes(content, new Set(own), { allowSinglePointBoxes: true });
       for (const mcid of own) {
@@ -2061,19 +2065,46 @@ export function figureLabelPieces(
     }
     const region = pdfStructureWriterService.figureOwnRegion(doc, issue.element) ?? issue.boundingBox;
     if (region) {
+      const inside: Array<{ el: ReturnType<typeof extractStructureTagsForPage>[number]; mcids: number[] }> = [];
       for (const el of extractStructureTagsForPage(doc, page)) {
         if (el.tag === 'Figure' || el.tag === 'Caption' || !boxLiesInside(el.bbox, region)) continue;
         const ref = resolveElementRef(doc, el.elementId);
         const dict = ref ? doc.context.lookup(ref) : null;
         if (!(dict instanceof PDFDict)) continue;
-        const text = pdfStructureWriterService
-          .collectLeafMcids(doc, dict)
+        inside.push({ el, mcids: pdfStructureWriterService.collectLeafMcids(doc, dict) });
+      }
+      // Smallest first, so a Span's label is read before the P holding it;
+      // each element then keeps only MCIDs not read yet.
+      const unread = new Map<number, number[]>();
+      [...inside.keys()]
+        .sort((a, b) => inside[a].mcids.length - inside[b].mcids.length || a - b)
+        .forEach((i) => {
+          const fresh = inside[i].mcids.filter((mcid) => !read.has(mcid));
+          fresh.forEach((mcid) => read.add(mcid));
+          if (fresh.length > 0) unread.set(i, fresh);
+        });
+      inside.forEach(({ el, mcids }, i) => {
+        const fresh = unread.get(i);
+        if (!fresh) return;
+        const text = fresh
           .map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid))
           .join(' ')
           .replace(/\s+/g, ' ')
           .trim();
-        if (text) pieces.push({ text, x: el.bbox.x, y: el.bbox.y, width: el.bbox.width, height: el.bbox.height });
-      }
+        if (!text) return;
+        if (fresh.length === mcids.length) {
+          pieces.push({ text, x: el.bbox.x, y: el.bbox.y, width: el.bbox.width, height: el.bbox.height });
+          return;
+        }
+        // Part of it was read through a smaller element: place the rest by its own MCIDs.
+        const boxes = [...locateMcidBoundingBoxes(content, new Set(fresh), { allowSinglePointBoxes: true }).values()];
+        if (boxes.length === 0) return;
+        const minX = Math.min(...boxes.map((b) => b.minX));
+        const maxX = Math.max(...boxes.map((b) => b.maxX));
+        const minY = Math.min(...boxes.map((b) => b.minY));
+        const maxY = Math.max(...boxes.map((b) => b.maxY));
+        pieces.push({ text, x: minX, y: pageHeight - maxY, width: maxX - minX, height: maxY - minY });
+      });
     }
     return pieces.filter((p) => !isAltFurniture(p.text));
   } catch (err) {
@@ -3849,6 +3880,67 @@ export function altReviewCauseFor(
   const guidance = suggestion.guidance ?? '';
   for (const [text, cause] of REVIEW_CAUSE_BY_GUIDANCE) if (guidance.includes(text)) return cause;
   return 'OTHER';
+}
+
+/**
+ * A struct-tree-only drawn Figure (no extracted image) whose long
+ * description is missing: no long description is drafted for one, so a
+ * person writes it.
+ */
+export const DRAWN_FIGURE_LONG_DESCRIPTION_GUIDANCE =
+  'This drawn figure needs a long description, and none is drafted for a figure with no extracted image. ' +
+  'Write its long description in the Figures panel, or mark this issue reviewed once it is written. Its alt text is kept as it is.';
+
+/** The /Alt of the struct-tree-only Figure an element id names (figure_p{page}_mc{mcid}), or null. */
+function structTreeFigureAlt(doc: PDFDocument | undefined, elementId: string | undefined): string | null {
+  if (!doc || !elementId || !/^figure_p\d+_mc\d+$/.test(elementId)) return null;
+  try {
+    const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
+    return figure ? readAltText(figure) : null;
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: alt unreadable: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/**
+ * LONG_DESCRIPTION_MISSING_CODE for a drawn Figure with no extracted image:
+ * a guidance-only row held for a person, with the stored draft (one built
+ * from its labels) when there is one. `value` is its existing alt, so /Alt
+ * is never replaced. Null when its alt can't be read.
+ */
+async function drawnFigureLongDescriptionReview(
+  jobId: string,
+  doc: PDFDocument | undefined,
+  elementId: string | undefined,
+): Promise<AiSuggestionResult | null> {
+  const alt = structTreeFigureAlt(doc, elementId);
+  if (!alt || !elementId) return null;
+  const storedDraft = await loadFigureLongDescriptionDraft(jobId, elementId);
+  if (storedDraft) {
+    return {
+      suggestionType: 'alt-text-long-description',
+      value: alt,
+      extendedAlt: storedDraft,
+      guidance: 'A drafted long description is waiting in the Figures panel -- review it and apply it there. Its alt text is kept as it is.',
+      confidence: 1,
+      rationale: 'The long description drafted earlier for this drawn figure, not yet accepted into its alt text',
+      model: 'rule-based',
+      applyMode: 'guidance-only',
+      requiresManualReview: true,
+    };
+  }
+  return {
+    suggestionType: 'alt-text-long-description',
+    value: alt,
+    guidance: DRAWN_FIGURE_LONG_DESCRIPTION_GUIDANCE,
+    confidence: 1,
+    rationale: 'A drawn figure with no extracted image: no long description is drafted for it',
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+    reviewCause: 'LONG_DESCRIPTION_MISSING',
+  };
 }
 
 /** Appended when the long description was built from the figure's own labels. */
@@ -6098,7 +6190,8 @@ class AiAnalysisService {
 
     if (code === LONG_DESCRIPTION_MISSING_CODE) {
       const img = issue.element ? imageById.get(issue.element) : undefined;
-      if (!img?.altText?.trim()) return null;
+      if (!img) return drawnFigureLongDescriptionReview(jobId, parsed.parsedPdf?.pdfLibDoc, issue.element);
+      if (!img.altText?.trim()) return null;
       // Drafted in an earlier round and not yet accepted: keep the issue
       // open on that draft, with no new AI call.
       const storedDraft = await loadFigureLongDescriptionDraft(jobId, img.id);
