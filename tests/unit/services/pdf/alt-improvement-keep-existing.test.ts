@@ -209,6 +209,7 @@ describe('(3) a figure with text drawn over its image', () => {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([{ elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never]);
     vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha Beta Gamma)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE);
     const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
@@ -226,6 +227,7 @@ describe('(3) a figure with text drawn over its image', () => {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([{ elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never]);
     vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE);
     const ai = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({
@@ -243,6 +245,7 @@ describe('(3) a figure with text drawn over its image', () => {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([{ elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never]);
     vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha Beta Gamma)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
     vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue(WHOLE_PAGE);
     vi.spyOn(svc as any, 'renderClippedRegionToBase64').mockResolvedValue(null);

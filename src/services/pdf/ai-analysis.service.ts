@@ -1841,7 +1841,7 @@ export function figureHasOverlaidContent(
     const ref = resolveElementRef(doc, ownFigure.elementId);
     const dict = ref ? doc.context.lookup(ref) : null;
     if (dict instanceof PDFDict) {
-      const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+      const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
       if (mcids.length > 0) {
         const content = decodePageContent(doc, pageNumber);
         if (content && mcids.some((mcid) => pdfStructureWriterService.hasReadableTextInSpan(content, mcid))) {
@@ -1882,7 +1882,7 @@ export function findNearbyCaptionText(
   const dict = ref ? doc.context.lookup(ref) : null;
   if (!(dict instanceof PDFDict)) return null;
 
-  const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+  const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
   if (mcids.length === 0) return null;
   const content = decodePageContent(doc, pageNumber);
   if (!content) return null;
@@ -1988,7 +1988,7 @@ export function extractFigureOverlaidLabels(
     const ref = resolveElementRef(doc, elementId);
     const dict = ref ? doc.context.lookup(ref) : null;
     if (!(dict instanceof PDFDict)) return '';
-    const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+    const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
     return mcids.map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid)).join(' ').trim();
   };
 
@@ -2039,8 +2039,9 @@ function boxLiesInside(
  * issue's box). Each MCID counts once: an element whose MCIDs are already
  * read (the Figure's own, or a smaller element's, such as a Span inside a
  * P) adds only its unread ones, so a parent never repeats its children's
- * text as another label. Furniture (slugs, credits) is left out. Empty when
- * anything is unreadable.
+ * text as another label. An element with content on another page is left
+ * out (MCIDs are numbered per page). Furniture (slugs, credits) is left out.
+ * Empty when anything is unreadable.
  */
 export function figureLabelPieces(
   doc: PDFDocument | undefined,
@@ -2071,7 +2072,11 @@ export function figureLabelPieces(
         const ref = resolveElementRef(doc, el.elementId);
         const dict = ref ? doc.context.lookup(ref) : null;
         if (!(dict instanceof PDFDict)) continue;
-        inside.push({ el, mcids: pdfStructureWriterService.collectLeafMcids(doc, dict) });
+        // MCIDs are numbered per page: an element with content on another
+        // page would read that page's MCIDs here as this page's text.
+        const mcids = pdfStructureWriterService.pageOnlyLeafMcids(doc, dict, page);
+        if (!mcids) continue;
+        inside.push({ el, mcids });
       }
       // Smallest first, so a Span's label is read before the P holding it;
       // each element then keeps only MCIDs not read yet.
@@ -2174,7 +2179,7 @@ function readElementText(doc: PDFDocument, pageNumber: number, elementId: string
   const ref = resolveElementRef(doc, elementId);
   const dict = ref ? doc.context.lookup(ref) : null;
   if (!(dict instanceof PDFDict)) return null;
-  const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+  const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
   if (mcids.length === 0) return null;
   const content = decodePageContent(doc, pageNumber);
   if (!content) return null;
@@ -2282,7 +2287,7 @@ function buildDocumentReadingOrder(doc: PDFDocument): ReadingOrderElement[] {
  * real document: a single word), not the paragraph it's part of. Walks up
  * `order`'s parent chain from `candidate` to the nearest NON-Span
  * ancestor -- reading THAT element aggregates every descendant leaf MCID
- * (readElementText's own collectLeafMcids call already does this), giving
+ * on this page (readElementText's own leafMcidsOnPage call does this), giving
  * the real, full paragraph text -- falling back to the Span itself only
  * if no such ancestor exists on the same page.
  */
@@ -2991,7 +2996,8 @@ export function figureOwnCaptionMcids(
   const mcidsOf = (id: string): number[] => {
     const ref = resolveElementRef(doc, id);
     const dict = ref ? doc.context.lookup(ref) : null;
-    return dict instanceof PDFDict ? pdfStructureWriterService.collectLeafMcids(doc, dict) : [];
+    // Only this page's references: MCIDs are numbered per page.
+    return dict instanceof PDFDict ? pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber) : [];
   };
   const own = new Set(pdfStructureWriterService.figureLeafMcids(doc, elementId, pageNumber) ?? []);
   const otherFigures = tags.filter((t) => t.tag === 'Figure' && !mcidsOf(t.elementId).some((m) => own.has(m)));
@@ -3383,7 +3389,7 @@ export function findFigurePageContext(
     const dict = ref ? doc.context.lookup(ref) : null;
     if (!(dict instanceof PDFDict)) return '';
     return pdfStructureWriterService
-      .collectLeafMcids(doc, dict)
+      .leafMcidsOnPage(doc, dict, pageNumber)
       .map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid))
       .join(' ')
       .replace(/\s+/g, ' ')

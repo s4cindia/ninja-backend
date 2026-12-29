@@ -88,7 +88,8 @@ function readCaptionText(doc: PDFDocument, pageNumber: number, elementId: string
   const dict = ref ? doc.context.lookup(ref) : null;
   if (!(dict instanceof PDFDict)) return '';
 
-  const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+  // Only this page's references: MCIDs are numbered per page.
+  const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
   if (mcids.length === 0) return '';
   const content = decodePageContent(doc, pageNumber);
   if (!content) return '';

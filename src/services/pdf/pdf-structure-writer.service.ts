@@ -5151,6 +5151,47 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * The leaf MCIDs of `el` that mark content on page `pageNumber`, in /K
+   * order. A reference naming another page (a /Pg on it, or on an element
+   * above it within `el`) is dropped: MCIDs are numbered per page, so reading
+   * it in this page's content would read another element's text. Content
+   * without a /Pg is on its element's page, and `el` with none counts as on
+   * this page, as hasContentOnOtherPage reads it. Empty when the page is out
+   * of range.
+   */
+  leafMcidsOnPage(doc: PDFDocument, el: PDFDict, pageNumber: number): number[] {
+    if (pageNumber < 1 || pageNumber > doc.getPageCount()) return [];
+    const pageRef = doc.getPage(pageNumber - 1).ref.toString();
+    const pageOf = (dict: PDFDict, inherited: string | undefined): string | undefined => {
+      const pg = dict.get(PDFName.of('Pg'));
+      return pg instanceof PDFRef ? pg.toString() : inherited;
+    };
+    const onPage = (page: string | undefined): boolean => page === undefined || page === pageRef;
+    const out: number[] = [];
+    const walk = (node: PDFDict, page: string | undefined, depth: number): void => {
+      if (depth <= 0) return;
+      const k = node.get(PDFName.of('K'));
+      const items: PDFObject[] = k instanceof PDFArray ? k.asArray() : k ? [k as PDFObject] : [];
+      for (const item of items) {
+        const resolved = item instanceof PDFRef ? doc.context.lookup(item) : item;
+        if (resolved instanceof PDFNumber) {
+          if (onPage(page)) out.push(resolved.asNumber());
+        } else if (resolved instanceof PDFDict) {
+          const childPage = pageOf(resolved, page);
+          const mcid = resolved.get(PDFName.of('MCID'));
+          if (mcid instanceof PDFNumber) {
+            if (onPage(childPage)) out.push(mcid.asNumber());
+          } else {
+            walk(resolved, childPage, depth - 1);
+          }
+        }
+      }
+    };
+    walk(el, pageOf(el, undefined), 8);
+    return out;
+  }
+
+  /**
    * The MCIDs of the Figure an element id names (figure_p{page}_mc{mcid},
    * figure_p{page}_{index} or img_p{page}_...), in /K order: the whole Figure,
    * not only the MCID its issue was raised on. Null when the Figure can't be
