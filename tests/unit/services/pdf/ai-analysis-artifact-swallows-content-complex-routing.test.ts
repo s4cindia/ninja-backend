@@ -52,6 +52,9 @@ const PATH_FILLER = Array.from({ length: 17 }, () => GRID_LINE).join(''); // 17 
 const GRID_LINE_V = '0 0 m\n0 20 l\nS\n';
 const PATH_FILLER_2D = Array.from({ length: 9 }, () => GRID_LINE + GRID_LINE_V).join(''); // 18 path-paint ops, non-zero width AND height
 
+/** What the mocked own-paints render returns: a picture that shows something (not near-uniform). */
+const OWN = { base64: 'ZmFrZQ==', nearUniform: false };
+
 function complexArtifactIssue(): AuditIssue {
   return {
     id: 'pdf-structure-1',
@@ -98,7 +101,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
   it('Tier 2: routes a purely decorative complex span (AI vision says "no") to guidance-only manual review, enriched with the model\'s own reasoning', async () => {
     const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n`;
     const parsed = await buildParsed(content);
-    vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+    vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
     vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
       text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
     } as never);
@@ -117,7 +120,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
   it('Tier 2: retags as a real /Figure when AI vision confirms a meaningful diagram', async () => {
     const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n`;
     const parsed = await buildParsed(content);
-    vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+    vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
     vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
       text: '{"isMeaningfulDiagram": true, "description": "a labeled bar chart", "confidence": 0.8}',
     } as never);
@@ -137,7 +140,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
   it('Tier 2: falls back to guidance-only (not a rejected promise) when the vision call itself fails', async () => {
     const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n`;
     const parsed = await buildParsed(content);
-    vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+    vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
     vi.spyOn(geminiService, 'analyzeImage').mockRejectedValue(new Error('429 rate limit'));
 
     const res = await svc.dispatchIssue(listedIssue(content), parsed, CONFIG, new Map(), new Map(), new Map());
@@ -167,7 +170,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     const curved = `/Artifact BMC\n${PATH_FILLER_2D}${CURVE}EMC\n`;
     const straight = `/Artifact BMC\n${PATH_FILLER_2D.replace(/0 20 l/g, '0 30 l')}EMC\n`;
     const confirm = () => {
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       return vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": true, "description": "a diagram", "confidence": 0.8}',
       } as never);
@@ -209,7 +212,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
 
     it('reports a failed render apart from a decorative answer, and records only the answer', async () => {
       const parsed = await buildParsed(content);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValueOnce('ZmFrZQ==').mockResolvedValueOnce(null);
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValueOnce(OWN).mockResolvedValueOnce(null);
       const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
       } as never);
@@ -226,7 +229,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
 
     it('records nothing when every call failed', async () => {
       const parsed = await buildParsed(content);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       vi.spyOn(geminiService, 'analyzeImage').mockRejectedValue(new Error('429 rate limit'));
 
       const res = await svc.dispatchIssue(listedIssue(content), parsed, CONFIG, new Map(), new Map(), new Map());
@@ -239,7 +242,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
 
     it('does not record a decorative answer below the carry threshold', async () => {
       const parsed = await buildParsed(`/Artifact BMC\n${PATH_FILLER_2D}EMC\n`);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "unclear", "confidence": 0.6}',
       } as never);
@@ -256,7 +259,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n`;
     const priorRound = async (): Promise<ComplexSpanVisionVerdict[]> => {
       const parsed = await buildParsed(content);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
       } as never);
@@ -292,7 +295,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     ])('asks vision again when %s', async (_label, next) => {
       const prior = await priorRound();
       const parsed = await buildParsed(next);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('ZmFrZQ==');
       const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
@@ -309,7 +312,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       ['under an ExtGState', `/GS0 gs\n${content}`],
     ])('%s: vision is asked as usual, and its decorative answer is not recorded', async (_label, clippedContent) => {
       const parsed = await buildParsed(clippedContent);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('ZmFrZQ==');
       vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
@@ -325,7 +328,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     it('never matches a verdict from another page', async () => {
       const prior = (await priorRound()).map((v) => ({ ...v, page: 2 }));
       const parsed = await buildParsed(content);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
       } as never);
@@ -345,7 +348,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     it('a matching verdict from an earlier round is ignored: the span gets a fresh vision call, and nothing is recorded', async () => {
       vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', 'true');
       let parsed = await buildParsed(content);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       decorativeAnswer();
       const prior = (await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, [])).visionVerdicts;
       expect(prior).toHaveLength(1);
@@ -353,7 +356,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       vi.restoreAllMocks();
 
       parsed = await buildParsed(content);
-      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       const vision = decorativeAnswer();
       const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, prior);
 
@@ -372,7 +375,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
         const doc = parsed.parsedPdf!.pdfLibDoc;
         doc.catalog.set(PDFName.of('OCProperties'), doc.context.obj({ OCGs: [], D: { OFF: [] } }));
       }
-      const ownPaints = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('b3du');
+      const ownPaints = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue({ base64: 'b3du', nearUniform: false });
       const regionRender = vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('cGFnZQ==');
       const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
@@ -406,13 +409,47 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
 
     it('when the normal region render fails too, the span is reported as not judged, with no vision call', async () => {
       const parsed = await buildParsed(`/GS0 gs\n${content}`);
-      const ownPaints = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('b3du');
+      const ownPaints = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue({ base64: 'b3du', nearUniform: false });
       vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue(null);
       const vision = vi.spyOn(geminiService, 'analyzeImage');
       const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(`/GS0 gs\n${content}`), parsed.parsedPdf, []);
       expect(ownPaints).not.toHaveBeenCalled();
       expect(vision).not.toHaveBeenCalled();
       expect(res.guidance).toContain('could not be rendered to an image');
+    });
+  });
+
+  describe('a blank or near-uniform own-paints picture falls back to the normal render', () => {
+    // The span's art sits at (200, 300) with 3 pt strokes, so the real render has something to show.
+    const span = (colour: string) => `q 1 0 0 1 200 300 cm 3 w\n/Artifact BMC\n${colour}\n${PATH_FILLER_2D}EMC\nQ\n`;
+    const judge = async (pageContent: string) => {
+      const parsed = await buildParsed(pageContent);
+      const ownPaints = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64'); // the real render
+      const regionRender = vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('cGFnZQ==');
+      const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+        text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
+      } as never);
+      const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(pageContent), parsed.parsedPdf, []);
+      return { res, ownPaints, regionRender, vision };
+    };
+
+    it('white strokes over a black background outside the span: the region render and its prompt are used', async () => {
+      const { ownPaints, regionRender, vision } = await judge(`0 0 0 rg 0 0 612 792 re f\n${span('1 1 1 RG')}`);
+      expect(ownPaints).toHaveBeenCalledTimes(1);
+      expect(await ownPaints.mock.results[0].value).toMatchObject({ nearUniform: true });
+      expect(regionRender).toHaveBeenCalledTimes(1);
+      expect(vision).toHaveBeenCalledTimes(1);
+      expect(vision.mock.calls[0][0]).toBe('cGFnZQ==');
+      expect(String(vision.mock.calls[0][2])).toContain('cropped from a PDF page');
+    });
+
+    it('a plain span whose strokes show: its own-paints picture and prompt, no region render', async () => {
+      const { ownPaints, regionRender, vision } = await judge(span('0 0 0 RG'));
+      const own = await ownPaints.mock.results[0].value;
+      expect(own).toMatchObject({ nearUniform: false });
+      expect(regionRender).not.toHaveBeenCalled();
+      expect(vision.mock.calls[0][0]).toBe(own.base64);
+      expect(String(vision.mock.calls[0][2])).toContain('drawn on its own');
     });
   });
 });

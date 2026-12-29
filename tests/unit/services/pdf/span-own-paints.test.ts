@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName } from 'pdf-lib';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { ownPaintsContent, pageUsesOptionalContent, renderSpanOwnPaints } from '../../../../src/services/pdf/span-own-paints';
+import { isNearUniform, ownPaintsContent, pageUsesOptionalContent, renderSpanOwnPaints } from '../../../../src/services/pdf/span-own-paints';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { findOversizedArtifactSpans, spanPaintColourHash } from '../../../../src/services/pdf/pdf-artifact-tagger';
 
@@ -89,10 +89,12 @@ describe('renderSpanOwnPaints', () => {
     page.node.set(PDFName.of('Annots'), doc.context.obj([stamp]));
 
     const start = content.indexOf('/Artifact BMC') + '/Artifact BMC'.length;
-    const base64 = await renderSpanOwnPaints(doc, 1, { start, end: content.indexOf('EMC') }, { x: 50, y: 50, width: 100, height: 100 }, { scale: 1 });
+    const rendered = await renderSpanOwnPaints(doc, 1, { start, end: content.indexOf('EMC') }, { x: 50, y: 50, width: 100, height: 100 }, { scale: 1 });
 
-    expect(base64).not.toBeNull();
-    const image = await loadImage(Buffer.from(base64!, 'base64'));
+    expect(rendered).not.toBeNull();
+    // Nothing of the span shows, so the picture is flagged for the caller's fallback.
+    expect(rendered!.nearUniform).toBe(true);
+    const image = await loadImage(Buffer.from(rendered!.base64, 'base64'));
     const canvas = createCanvas(image.width, image.height);
     const ctx = canvas.getContext('2d');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -100,6 +102,21 @@ describe('renderSpanOwnPaints', () => {
     expect(Array.from(ctx.getImageData(Math.floor(image.width / 2), Math.floor(image.height / 2), 1, 1).data.slice(0, 3))).toEqual([255, 255, 255]);
     // The source page still has its annotation: only the isolated copy drops it.
     expect(page.node.get(PDFName.of('Annots'))).toBeDefined();
+  });
+});
+
+describe('isNearUniform', () => {
+  const pixels = (n: number, dark: number) => {
+    const data = new Uint8ClampedArray(n * 4).fill(255);
+    for (let i = 0; i < dark; i++) data.set([0, 0, 0, 255], i * 4);
+    return data;
+  };
+  it('over 99% of pixels near white is near-uniform; 1% or more drawn is not', () => {
+    expect(isNearUniform(pixels(1000, 0))).toBe(true);
+    expect(isNearUniform(pixels(1000, 9))).toBe(true);
+    expect(isNearUniform(pixels(1000, 10))).toBe(false);
+    expect(isNearUniform(new Uint8ClampedArray(1000 * 4).fill(245))).toBe(true);
+    expect(isNearUniform(new Uint8ClampedArray(1000 * 4).fill(200))).toBe(false);
   });
 });
 

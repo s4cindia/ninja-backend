@@ -10844,7 +10844,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
       // with it on, nothing is carried either way for a span under a clip or one whose isolated render is not faithful.
       // The isolated render is used only when it is faithful (no clipping text, no ExtGState, no optional content);
       // otherwise the span is judged from a crop of the normal page render, never from an unfaithful picture.
-      const ownPaints = !isolatedRenderUnfaithful(content, range) && !pageUsesOptionalContent(parsedPdf.pdfLibDoc, content);
+      let ownPaints = !isolatedRenderUnfaithful(content, range) && !pageUsesOptionalContent(parsedPdf.pdfLibDoc, content);
       const uncarried = !complexVisionCarryOverEnabled() || !ownPaints || clipInEffectAt(content, span.contentStart);
       const earlier = uncarried ? null : matchCarriedVerdict(priorVerdicts, identity);
       if (earlier) {
@@ -10869,10 +10869,15 @@ markdown code fences. Your response must start with "{" and contain nothing else
 
       // The span's own paints alone, on white (span-own-paints.ts): a crop of the page render would show whatever
       // else lies in the span's box, and the model would judge that instead. When that render is not faithful, the
-      // crop of the normal page render it replaced, with that render's own prompt.
-      const base64 = ownPaints
-        ? await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region)
-        : await this.renderRegionToBase64(parsedPdf, pageNumber, region);
+      // crop of the normal page render it replaced, with that render's own prompt. The same when the own-paints picture
+      // comes out blank or near-uniform (light art whose backdrop lay outside the span): vision never judges a blank.
+      let base64: string | null = null;
+      if (ownPaints) {
+        const own = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region);
+        if (own?.nearUniform) ownPaints = false;
+        else base64 = own?.base64 ?? null;
+      }
+      if (!ownPaints) base64 = await this.renderRegionToBase64(parsedPdf, pageNumber, region);
       if (!base64) {
         failures.push('one span could not be rendered to an image');
         continue;
@@ -10931,7 +10936,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         lowestConfidence = Math.min(lowestConfidence, confidence);
       } else {
         visionNotes.push(data.description ?? 'appears to be decorative, not a meaningful diagram');
-        const verdict = uncarried ? null : decorativeVerdict(identity, confidence, 'gemini-flash', new Date());
+        const verdict = uncarried || !ownPaints ? null : decorativeVerdict(identity, confidence, 'gemini-flash', new Date());
         if (verdict) verdicts.push(verdict);
       }
     }
@@ -10972,13 +10977,13 @@ markdown code fences. Your response must start with "{" and contain nothing else
     };
   }
 
-  /** renderSpanOwnPaints under this service's render timeout; null on any failure or timeout. */
+  /** renderSpanOwnPaints under this service's render timeout: the picture and whether it is near-uniform; null on any failure or timeout. */
   private async renderSpanOwnPaintsToBase64(
     parsedPdf: ParsedPDF,
     pageNumber: number,
     range: { start: number; end: number },
     region: { x: number; y: number; width: number; height: number },
-  ): Promise<string | null> {
+  ): Promise<{ base64: string; nearUniform: boolean } | null> {
     try {
       return await this.withRenderTimeout(pageNumber, (registerCancel) =>
         renderSpanOwnPaints(parsedPdf.pdfLibDoc, pageNumber, range, region, { registerCancel }));

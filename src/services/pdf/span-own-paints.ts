@@ -9,6 +9,8 @@
  * painting operator becomes `n` (the path still sets any clip it was built for), and text shows, XObjects, shadings
  * and inline images are dropped. The page is copied into a one-page document with that stream and rendered on white,
  * with its annotations removed and annotation rendering off, so no annotation appearance is drawn over the span.
+ * A picture that comes out blank or near-uniform (nearUniform: light art whose dark backdrop lay outside the span,
+ * say) is flagged, so the caller judges the normal render instead.
  */
 
 import { PDFDocument, PDFName } from 'pdf-lib';
@@ -89,11 +91,29 @@ export function pageUsesOptionalContent(doc: PDFDocument, content: string): bool
   return /\/OC(?![^\s()<>[\]{}/%])/.test(content);
 }
 
+/** Per channel, how far from the white background a pixel may be and still count as background. */
+export const NEAR_UNIFORM_TOLERANCE = 16;
+/** Over this share of background pixels, the picture is near-uniform: nothing of the span shows. */
+export const NEAR_UNIFORM_SHARE = 0.99;
+
+/** Whether over NEAR_UNIFORM_SHARE of the RGBA pixels in `data` are within NEAR_UNIFORM_TOLERANCE of white. */
+export function isNearUniform(data: Uint8Array | Uint8ClampedArray): boolean {
+  const pixels = Math.floor(data.length / 4);
+  if (pixels === 0) return true;
+  let background = 0;
+  const min = 255 - NEAR_UNIFORM_TOLERANCE;
+  for (let i = 0; i < pixels * 4; i += 4) {
+    if (data[i] >= min && data[i + 1] >= min && data[i + 2] >= min) background++;
+  }
+  return background / pixels > NEAR_UNIFORM_SHARE;
+}
+
 const PDFJS_LOAD_OPTIONS = { useSystemFonts: true, isEvalSupported: false, ...SOFT_MASK_LOAD_OPTIONS };
 
 /**
  * A PNG (base64) of `range`'s own paints on page `pageNumber`, cropped to `region` (top-left PDF points, as
- * AuditIssue.boundingBox) with a small pad, on white. Null when the page can't be decoded or rendered. Never throws.
+ * AuditIssue.boundingBox) with a small pad, on white, and whether it is near-uniform (isNearUniform). Null when the
+ * page can't be decoded or rendered. Never throws.
  * `registerCancel` receives a function that cancels the render, for a caller's timeout.
  */
 export async function renderSpanOwnPaints(
@@ -102,7 +122,7 @@ export async function renderSpanOwnPaints(
   range: { start: number; end: number },
   region: { x: number; y: number; width: number; height: number },
   options: { scale?: number; registerCancel?: (cancel: () => void) => void } = {},
-): Promise<string | null> {
+): Promise<{ base64: string; nearUniform: boolean } | null> {
   const scale = options.scale ?? 2;
   let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
@@ -136,9 +156,11 @@ export async function renderSpanOwnPaints(
       const sh = Math.min(full.height - sy, Math.round(region.height * scale + pad * 2));
       if (sw <= 0 || sh <= 0) return null;
       const crop = createCanvas(sw, sh);
+      const cctx = crop.getContext('2d');
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      crop.getContext('2d').drawImage(full as any, sx, sy, sw, sh, 0, 0, sw, sh);
-      return crop.toBuffer('image/png').toString('base64');
+      cctx.drawImage(full as any, sx, sy, sw, sh, 0, 0, sw, sh);
+      const nearUniform = isNearUniform(cctx.getImageData(0, 0, sw, sh).data);
+      return { base64: crop.toBuffer('image/png').toString('base64'), nearUniform };
     } finally {
       page.cleanup();
     }
