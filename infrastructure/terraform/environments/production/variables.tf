@@ -28,21 +28,21 @@ variable "zone_detector_desired_count" {
 }
 
 variable "zone_detector_task_cpu" {
-  description = "Zone-detector task cpu units. NOT confirmed against staging's real ninja-zone-detector:3 task definition -- this is a conservative default (half of the g4dn.xlarge host's 4096 total, leaving headroom for the ECS agent and OS) pending that confirmation."
+  description = "Zone-detector task cpu units. Confirmed against staging's real ninja-zone-detector:3 task definition (describe-task-definition, 2026-12-29): the g4dn.xlarge host's full 4096 vCPU units -- not the conservative half-host default this carried before that confirmation."
   type        = number
-  default     = 2048
+  default     = 4096
 }
 
 variable "zone_detector_task_memory" {
-  description = "Zone-detector task memory (MiB). NOT confirmed against staging's real ninja-zone-detector:3 task definition -- see zone_detector_task_cpu."
+  description = "Zone-detector task memory (MiB). Confirmed against staging's real ninja-zone-detector:3 task definition (describe-task-definition, 2026-12-29) -- see zone_detector_task_cpu."
   type        = number
-  default     = 8192
+  default     = 15360
 }
 
 variable "zone_detector_weights_s3_uri" {
-  description = "Optional direct s3://bucket/key to the zone-detector's YOLO weights. When set, passed to the detector as MODEL_WEIGHTS_S3, which the service's own code prefers over an SSM lookup (lower-latency, and avoids any SSM-reachability assumption). Left unset by default: production's private subnets do have NAT (unlike staging's GPU subnet), so the WEIGHTS_SSM_PARAM fallback already works; set this later as a pure optimization once the real S3 key is known, no new PR needed."
+  description = "Direct s3://bucket/key to the zone-detector's YOLO weights, passed to the detector as MODEL_WEIGHTS_S3, which the service's own code prefers over an SSM lookup (lower-latency, no cold-start SSM round-trip -- see zone-detector-service/main.py's own _resolve_weights_uri()). Production's private subnets do have NAT (unlike staging's GPU subnet), so WEIGHTS_SSM_PARAM alone would work too, but setting both matches staging's own pattern and doesn't depend on that NAT path at all. Set to the real promoted baseline-v7 weights object, 2026-12-29."
   type        = string
-  default     = null
+  default     = "s3://ninja-epub-production/ml/zone-detector/baseline-v7/best.pt"
 }
 
 variable "aws_account_id" {
