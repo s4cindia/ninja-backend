@@ -816,6 +816,33 @@ describe('a Figure a drawing fragment joined is drafted from its whole render', 
     expect(res.value).toBe(drafted.value);
   });
 
+  describe('a multi-panel group with a joined member goes to manual review', () => {
+    const member = (id: string, x0: number, x1: number, altText?: string): ImageInfo =>
+      ({ ...raster(topLeft(x0, 300, x1, 600)), id, altText, figureGroupKey: 'g', multiPanelGroup: { panelLabel: id, groupCaptionText: '' } } as ImageInfo);
+    const dispatchGroup = async (code: string, members: ImageInfo[]) => {
+      const doc = await joinedDoc();
+      // The issue names the first member, which is not the joined Figure: only another member is.
+      const groupIssue = { ...issue(code, PHOTO_BOX), element: members[0].id };
+      const parsed = { parsedPdf: { pdfLibDoc: doc }, pages: [{}] } as unknown as PdfParseResult;
+      return svc.dispatchIssue(groupIssue, parsed, CONFIG, new Map([[members[0].id, members[0]]]), new Map(), new Map(), new Map(),
+        'job-1', 'tenant-1', 'original.pdf', async () => undefined, new Map([['1:g', members]]));
+    };
+
+    it('drafting: the joined panel is not the representative, and nothing is drafted from the panels\' images', async () => {
+      const vision = vi.spyOn(geminiService, 'analyzeImagesWithSchema');
+      const res = await dispatchGroup('MATTERHORN-13-001', [member('img_A', 100, 250), member('figure_p1_mc0', 250, 400)]);
+      expect(vision).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+    });
+
+    it('judging the shared alt: the group goes to manual review too', async () => {
+      const vision = vi.spyOn(geminiService, 'analyzeImagesWithSchema');
+      const res = await dispatchGroup('ALT-TEXT-QUALITY', [member('img_A', 100, 250, 'Two panels'), member('figure_p1_mc0', 250, 400, 'Two panels')]);
+      expect(vision).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text-improvement', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+    });
+  });
+
   it('joinedRenderMissing: only a joined plan, and only with no render, no region, or the image back', () => {
     const img = raster(PHOTO_BOX);
     const render = { ...img, id: 'page_render_p1' };

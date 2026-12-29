@@ -333,6 +333,15 @@ describe('fixComplexArtifactAsFigure', () => {
       expect(hostDeclinesFragmentJoin(fig({ A: doc.context.obj({ O: PDFName.of('Layout'), Placement: PDFName.of('Artifact') }) }))).toBe(true);
     });
 
+    it('hostDeclinesFragmentJoin: an indirect empty /Alt declines, after a save and reload, as a direct one does', async () => {
+      const doc = await PDFDocument.create();
+      const figRef = doc.context.register(doc.context.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Figure'), Alt: doc.context.register(PDFString.of('')) }));
+      const reloaded = await PDFDocument.load(await doc.save());
+      const fig = reloaded.context.lookup(figRef, PDFDict);
+      expect(fig.get(PDFName.of('Alt'))).toBeInstanceOf(PDFRef);
+      expect(hostDeclinesFragmentJoin(fig)).toBe(true);
+    });
+
     it('sends the host back to alt review on a join, keeping its old /Alt aside', async () => {
       const { doc, content, figRef } = await withImageFigure(lines(120, 420, 150), image, 'An old description');
       expect(apply(doc, content).success).toBe(true);

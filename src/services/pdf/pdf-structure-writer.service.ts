@@ -350,7 +350,8 @@ export function hostDeclinesFragmentJoin(figure: PDFDict): boolean {
   const info = imageExtractorService['extractFigureInfo'](figure);
   if (info.isDecorative) return true;
   if (info.altText !== undefined && info.altText.trim() === '') return true;
-  const alt = figure.get(PDFName.of('Alt'));
+  // lookup, not get: an indirect empty /Alt is as deliberate as a direct one.
+  const alt = figure.lookup(PDFName.of('Alt'));
   if ((alt instanceof PDFString || alt instanceof PDFHexString) && alt.decodeText().trim() === '') return true;
   return figure.get(PDFName.of('ActualText')) !== undefined;
 }

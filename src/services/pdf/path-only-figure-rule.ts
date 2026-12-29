@@ -292,7 +292,13 @@ export function classifyPathOnlyFigureGeometry(input: PathOnlyFigureInput): Path
   // Icons only, split from their panel: a page backdrop holding the whole Figure is the panel's.
   const iconsOnly = measured.length > 0 && measured.every(({ cluster }) => cluster.kind === 'icon');
   const iconsBox = iconsOnly ? measured.map(({ cluster }) => cluster.box).reduce<Box | null>(grow, null) : null;
-  const hostBackdrops = iconsBox ? (input.pageBackdrops ?? []).filter((b) => within(iconsBox, b, CLUSTER_TOUCH_PT)) : [];
+  // Only the icons' local panel: the innermost enclosing backdrop, never one holding another backdrop (a page-sized
+  // background), which would let a Caption outside the panel read as the panel's own text.
+  const pageBackdrops = input.pageBackdrops ?? [];
+  const holdsAnother = (b: Box): boolean => pageBackdrops.some((o) => o !== b && area(o) < area(b) && within(o, b, CLUSTER_TOUCH_PT));
+  const hostBackdrops = iconsBox
+    ? pageBackdrops.filter((b) => within(iconsBox, b, CLUSTER_TOUCH_PT) && !holdsAnother(b)).sort((a, b) => area(a) - area(b)).slice(0, 1)
+    : [];
   const backdrops = [...ownBackdrops, ...hostBackdrops];
   const panelLine = (t: PathOnlyFigureText): boolean => backdrops.some((b) => mostlyIn(t.box, b));
   const isCaption = (t: PathOnlyFigureText): boolean => !!t.captionWord || (!!t.caption && !panelLine(t));

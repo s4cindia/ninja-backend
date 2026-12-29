@@ -2926,6 +2926,14 @@ function figureJoinedByFragment(doc: PDFDocument | undefined, elementId: string 
   }
 }
 
+/**
+ * Whether the issue's Figure, or any member of its multi-panel group, was joined by a drawing fragment. The group paths
+ * draft and judge from the panels' own images, which leave the joined drawing out, so such a group goes to manual review.
+ */
+function groupHasJoinedMember(doc: PDFDocument | undefined, element: string | undefined, members: readonly ImageInfo[]): boolean {
+  return figureJoinedByFragment(doc, element) || members.some((m) => figureJoinedByFragment(doc, m.id));
+}
+
 /** A joined Figure's whole region (figureOwnRegion), with no size threshold; null when it can't be read. */
 function joinedFigureRegion(doc: PDFDocument, elementId: string): AuditIssue['boundingBox'] | null {
   try {
@@ -5586,6 +5594,8 @@ class AiAnalysisService {
       // never falls through to the single-image path below.
       if (img?.multiPanelGroup && img.pageNumber != null && img.figureGroupKey != null) {
         const groupImages = imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? [img];
+        // The group is drafted from its panels' own images: a joined drawing on any panel would be left out.
+        if (groupHasJoinedMember(parsed.parsedPdf?.pdfLibDoc, issue.element, groupImages)) return joinedFigureRenderFailed('alt-text');
         const groupSuggestion = await this.generateWithLanguageEnforcement(
           targetLanguage,
           (forceStrong) => this.analyzeMultiPanelGroupAltText(
@@ -5749,10 +5759,13 @@ class AiAnalysisService {
       const img = issue.element ? imageById.get(issue.element) : undefined;
       // A multi-panel figure's shared alt describes the group: judge it
       // against every panel, never one (#1092).
-      const panels = img?.multiPanelGroup && img.figureGroupKey != null
-        ? (imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? []).filter((p) => !!p.base64)
+      const groupMembers = img?.multiPanelGroup && img.figureGroupKey != null
+        ? imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? []
         : [];
+      const panels = groupMembers.filter((p) => !!p.base64);
       if (img && panels.length > 1) {
+        // Judged against the panels' own images, which leave out a joined drawing on any panel.
+        if (groupHasJoinedMember(parsed.parsedPdf?.pdfLibDoc, issue.element, groupMembers)) return joinedFigureRenderFailed('alt-text-improvement');
         const groupLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
         return this.analyzeGroupAltTextImprovement(issue, img, panels, groupLanguage, parsed.parsedPdf?.pdfLibDoc);
       }

@@ -163,6 +163,15 @@ describe('classifyPathOnlyFigureGeometry', () => {
         expect(v.decorative).toBe(false);
       });
 
+      it('a page-sized background holding the panel is not the icon\'s host: a Caption outside the panel still vetoes it', () => {
+        const background: Box = [0, 0, 600, 800];
+        const v = onPage([head(), ...prose, text([0, 592, 45, 604], { caption: true, glyphs: 8 })], [background, backdrop]);
+        expect(v.vetoes).toContain('caption');
+        expect(v.decorative).toBe(false);
+        // The panel itself is still the host: its own Caption-tagged lines do not veto it.
+        expect(onPage([head(), ...tagged], [background, backdrop])).toMatchObject({ decorative: true, kind: 'icon' });
+      });
+
       it('a caption lead word inside the backdrop still vetoes the icon', () => {
         const v = onPage([head(), { ...prose[0], caption: true, captionWord: true }, ...prose.slice(1)], [backdrop]);
         expect(v.vetoes).toContain('caption');
