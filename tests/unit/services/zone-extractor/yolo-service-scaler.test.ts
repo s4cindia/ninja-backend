@@ -254,7 +254,7 @@ describe('touchYoloIdleTimer', () => {
   it('scales to 0 after the idle window elapses', async () => {
     vi.useFakeTimers();
     sendMock.mockResolvedValue({});
-    touchYoloIdleTimer();
+    touchYoloIdleTimer(null);
     await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
     const down = updateCalls();
     expect(down).toHaveLength(1);
@@ -264,9 +264,9 @@ describe('touchYoloIdleTimer', () => {
   it('debounces — a second touch resets the countdown (only one scale-down)', async () => {
     vi.useFakeTimers();
     sendMock.mockResolvedValue({});
-    touchYoloIdleTimer();
+    touchYoloIdleTimer(null);
     await vi.advanceTimersByTimeAsync(IDLE_MS / 2);
-    touchYoloIdleTimer(); // reset
+    touchYoloIdleTimer(null); // reset
     await vi.advanceTimersByTimeAsync(IDLE_MS / 2); // half-way from the reset — not yet
     expect(updateCalls()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(IDLE_MS / 2 + 100); // now past the reset window
@@ -310,11 +310,11 @@ describe('active-request lease (concurrent worker jobs)', () => {
     mockAlreadyHealthy();
 
     // Two concurrent callers each acquire the service (worker concurrency: 5).
-    await ensureYoloServiceUp(); // caller A
-    await ensureYoloServiceUp(); // caller B
+    const leaseA = await ensureYoloServiceUp(); // caller A
+    const leaseB = await ensureYoloServiceUp(); // caller B
 
     // Caller A finishes; B is still active — must not scale to 0.
-    touchYoloIdleTimer();
+    touchYoloIdleTimer(leaseA);
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(0);
 
@@ -325,7 +325,7 @@ describe('active-request lease (concurrent worker jobs)', () => {
     // for the real idle timer, so the shared-state "last activity was at
     // least IDLE_MS ago" check needs a hand here the way the real timer's
     // own wait would otherwise provide.
-    touchYoloIdleTimer();
+    touchYoloIdleTimer(leaseB);
     await new Promise((r) => setTimeout(r, 0));
     redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
     await scaleYoloServiceDown();
@@ -338,9 +338,9 @@ describe('active-request lease (concurrent worker jobs)', () => {
     vi.useFakeTimers();
     mockAlreadyHealthy();
 
-    await ensureYoloServiceUp(); // caller A
+    const leaseA = await ensureYoloServiceUp(); // caller A
     await ensureYoloServiceUp(); // caller B — stays active for the rest of this test
-    touchYoloIdleTimer(); // A finishes: releases its lease, arms the countdown
+    touchYoloIdleTimer(leaseA); // A finishes: releases its lease, arms the countdown
     await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
 
     expect(updateCalls()).toHaveLength(0); // B still holds a lease
@@ -350,7 +350,7 @@ describe('active-request lease (concurrent worker jobs)', () => {
     // touchYoloIdleTimer() called without a prior ensureYoloServiceUp() (e.g.
     // a defensive/duplicate release) must not push the count negative and
     // permanently block future scale-downs.
-    touchYoloIdleTimer();
+    touchYoloIdleTimer(null);
     await new Promise((r) => setTimeout(r, 0)); // flush the fire-and-forget shared-lease release
     redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
     await scaleYoloServiceDown();
@@ -425,6 +425,40 @@ describe('cross-process shared active-lease (two worker tasks)', () => {
     expect(down).toHaveLength(1);
     expect(down[0][0].input.desiredCount).toBe(0);
   });
+
+  it('releasing a failed acquire never removes a different caller\'s own lease (regression: lease ids are per-caller, never pooled)', async () => {
+    mockAlreadyHealthy();
+    // Caller A's shared acquire fails outright -- it gets no lease id.
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    const leaseA = await ensureYoloServiceUp();
+    expect(leaseA).toBeNull();
+
+    // Caller B's shared acquire succeeds normally and gets a real lease id.
+    const leaseB = await ensureYoloServiceUp();
+    expect(leaseB).not.toBeNull();
+    expect(zsetStore.size).toBe(1);
+
+    // A finishes first and releases -- its own (null) lease, never B's. A
+    // pooled/FIFO release (the bug this fixes) would instead remove
+    // whichever lease happened to be first in a shared list, which here
+    // would be B's, even though A never held one.
+    touchYoloIdleTimer(leaseA);
+    await new Promise((r) => setTimeout(r, 0)); // flush the fire-and-forget release
+
+    expect(zsetStore.size).toBe(1); // B's lease must still be exactly where it was
+    expect(zsetStore.has(leaseB as string)).toBe(true);
+
+    // B is still genuinely active -- scale-down must still be refused.
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0);
+
+    // B finishes too -- only now is it actually safe.
+    touchYoloIdleTimer(leaseB);
+    await new Promise((r) => setTimeout(r, 0));
+    redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(1);
+  });
 });
 
 describe('shared active-lease failure modes', () => {
@@ -452,11 +486,12 @@ describe('shared active-lease failure modes', () => {
   it('does not throw when the shared-state write itself fails on acquire or release', async () => {
     redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     mockAlreadyHealthy();
-    await expect(ensureYoloServiceUp()).resolves.toBeUndefined();
+    const leaseId = await ensureYoloServiceUp();
+    expect(leaseId).toBeNull(); // the failed acquire returns no lease id at all
 
-    // The failed acquire above never pushed a lease id locally, so release
-    // must not try to remove one that was never tracked (nothing to zrem).
-    expect(() => touchYoloIdleTimer()).not.toThrow();
+    // Nothing to remove for a lease that was never acquired -- confirmed by
+    // zrem never being called, not by a pooled guess at what to remove.
+    expect(() => touchYoloIdleTimer(leaseId)).not.toThrow();
     await new Promise((r) => setTimeout(r, 0));
     expect(redisMock.zrem).not.toHaveBeenCalled();
   });
@@ -467,8 +502,9 @@ describe('falls back to the local lease count when Redis is not configured', () 
     isRedisConfiguredMock.mockReturnValue(false);
     mockAlreadyHealthy();
 
-    await ensureYoloServiceUp();
-    touchYoloIdleTimer();
+    const lease = await ensureYoloServiceUp();
+    expect(lease).toBeNull(); // no Redis configured -- nothing to register
+    touchYoloIdleTimer(lease);
     await scaleYoloServiceDown();
 
     expect(updateCalls()).toHaveLength(1);
@@ -480,9 +516,9 @@ describe('falls back to the local lease count when Redis is not configured', () 
     isRedisConfiguredMock.mockReturnValue(false);
     mockAlreadyHealthy();
 
-    await ensureYoloServiceUp(); // caller A
+    const leaseA = await ensureYoloServiceUp(); // caller A
     await ensureYoloServiceUp(); // caller B
-    touchYoloIdleTimer(); // A releases; B still active
+    touchYoloIdleTimer(leaseA); // A releases; B still active
 
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(0);
@@ -501,8 +537,8 @@ describe('shared lease bookkeeping', () => {
 
   it('removes its own lease member and re-stamps last-activity on release', async () => {
     mockAlreadyHealthy();
-    await ensureYoloServiceUp();
-    touchYoloIdleTimer();
+    const lease = await ensureYoloServiceUp();
+    touchYoloIdleTimer(lease);
     await new Promise((r) => setTimeout(r, 0)); // flush the fire-and-forget release
 
     expect(redisMock.zrem).toHaveBeenCalledWith(ACTIVE_LEASES_KEY, expect.any(String));
@@ -561,8 +597,9 @@ describe('scale-down re-checks after every await (#1170 review part 3)', () => {
     // own re-check running right after -- isSafeToScaleDown() must notice
     // and bail rather than finish the rest of its checks on a now-stale
     // "nothing active" snapshot.
+    let concurrentLease: string | null = null;
     redisMock.zremrangebyscore.mockImplementationOnce(async (_key: string, min: string | number, max: string | number) => {
-      await ensureYoloServiceUp();
+      concurrentLease = await ensureYoloServiceUp();
       const lo = min === '-inf' ? -Infinity : Number(min);
       const hi = max === '+inf' ? Infinity : Number(max);
       let removed = 0;
@@ -575,7 +612,7 @@ describe('scale-down re-checks after every await (#1170 review part 3)', () => {
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(0);
 
-    touchYoloIdleTimer(); // release the lease ensureYoloServiceUp() registered above
+    touchYoloIdleTimer(concurrentLease); // release the lease ensureYoloServiceUp() registered above
   });
 
   it('does not scale down while a cold start is still pending alongside the startup-armed idle timer', async () => {
@@ -611,7 +648,7 @@ describe('scale-down re-checks after every await (#1170 review part 3)', () => {
 
     // Let the pending call resolve cleanly so nothing's left dangling.
     resolveFirstListTasks({ taskArns: ['t1'] });
-    await pending;
-    touchYoloIdleTimer();
+    const lease = await pending;
+    touchYoloIdleTimer(lease);
   });
 });

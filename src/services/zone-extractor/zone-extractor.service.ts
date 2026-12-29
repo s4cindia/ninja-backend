@@ -35,8 +35,9 @@ export async function detectZones(
   );
 
   // The yolo service is scale-to-zero — bring it up on demand before calling it.
+  let yoloLeaseId: string | null = null;
   if (mode === 'yolo') {
-    await ensureYoloServiceUp();
+    yoloLeaseId = await ensureYoloServiceUp();
   }
 
   let detected: Array<{
@@ -84,7 +85,7 @@ export async function detectZones(
     // (taken by ensureYoloServiceUp above) never releases, and the yolo
     // scaler can never scale back down (see yolo-service-scaler.ts).
     if (mode === 'yolo') {
-      touchYoloIdleTimer();
+      touchYoloIdleTimer(yoloLeaseId);
     }
   }
 

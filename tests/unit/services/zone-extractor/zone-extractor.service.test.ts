@@ -45,7 +45,7 @@ beforeEach(() => {
   });
   mockUpdate.mockResolvedValue({});
   mockCreateMany.mockResolvedValue({ count: 0 });
-  mockedEnsureUp.mockResolvedValue(undefined);
+  mockedEnsureUp.mockResolvedValue('mock-lease-id');
 });
 
 describe('detectZones', () => {
