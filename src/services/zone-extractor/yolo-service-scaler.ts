@@ -5,6 +5,7 @@ import {
   ListTasksCommand,
   DescribeTasksCommand,
 } from '@aws-sdk/client-ecs';
+import { randomUUID } from 'crypto';
 import { logger } from '../../lib/logger';
 import { isRedisConfigured } from '../../config/redis.config';
 import { getRedisClient } from '../../lib/redis';
@@ -45,14 +46,18 @@ import { getRedisClient } from '../../lib/redis';
 // idle timer firing while B is mid-detection would scale the service to 0
 // out from under B, exactly the same failure the comment above describes,
 // just one layer up. isSafeToScaleDown() below adds a Redis-backed shared
-// active-count and last-activity timestamp, visible to every process, so
-// scaleYoloServiceDown() (and the startup resync) check real cross-process
-// state instead of only this process's own. Falls back to the local count
-// alone when Redis isn't configured (a genuine single-process deployment,
-// where that's already correct); when Redis IS configured but a read fails,
-// fails closed (treats it as "still active", skips) rather than open --
-// losing a bit of idle-cost savings is far cheaper than killing another
-// worker's in-flight detection on an unconfirmed reading.
+// active-leases sorted set and last-activity timestamp, visible to every
+// process, so scaleYoloServiceDown() (and the startup resync) check real
+// cross-process state instead of only this process's own -- in ADDITION to,
+// never instead of, the local activeRequestCount check: a failed shared
+// acquire (incrementSharedLease()) must still leave a real in-flight request
+// in THIS process protected, which only the local count can do. Falls back
+// to the local count alone when Redis isn't configured (a genuine
+// single-process deployment, where that's already correct); when Redis IS
+// configured but a read fails, fails closed (treats it as "still active",
+// skips) rather than open -- losing a bit of idle-cost savings is far
+// cheaper than killing another worker's in-flight detection on an
+// unconfirmed reading.
 
 const region = process.env.AWS_REGION ?? 'ap-south-1';
 const ecs = new ECSClient({ region });
@@ -129,70 +134,90 @@ async function pollUntilHealthy(): Promise<boolean> {
 // to use (ensureYoloServiceUp resolved), decremented once that caller is done
 // with it (touchYoloIdleTimer, its required matching call — see callers'
 // try/finally blocks). scaleYoloServiceDown refuses to scale to 0 while this
-// is > 0, so a concurrent caller's own eventual touchYoloIdleTimer() call is
-// what re-arms the next countdown, from its own completion time. Still the
-// sole source of truth when Redis isn't configured; see isSafeToScaleDown().
+// is > 0 -- true regardless of Redis, not just a no-Redis fallback (see
+// isSafeToScaleDown(): a failed shared-lease acquire below must not leave a
+// real in-flight request with nothing protecting it).
 let activeRequestCount = 0;
 
 // Shared (Redis) counterpart to activeRequestCount above, visible across every
 // worker process -- see the "Cross-process concurrency safety" comment at the
-// top of this file. LEASE_TTL_SECONDS is a crash-safety net, not a normal
-// expiry: refreshed on every increment/decrement, it only ever matters if a
-// process dies between the two (no matching release). Generous on purpose --
-// the worst-case *legitimate* single lease already spans ensureYoloServiceUp's
-// own scale-up wait (up to 2 * READY_TIMEOUT_MS, ~20 min with one retry) plus
-// the actual detection call (yolo-client.ts's MAX_POLL_TIME_MS, 30 min) -- a
-// shorter TTL risks expiring (and thus silently zeroing) a real in-flight
-// lease, not just a dead one.
-const ACTIVE_COUNT_KEY = 'yolo:zone-detector:active-count';
+// top of this file. A sorted set, not a plain counter: each lease is its own
+// member, scored by its own expiry (now + LEASE_TTL_SECONDS), so a crashed
+// worker's never-released lease expires on its own schedule regardless of
+// how much *other* workers' real activity keeps happening -- a single
+// shared counter with one whole-key TTL refreshed on every touch does NOT
+// have this property (any live worker's own touches keep refreshing that
+// TTL forever, masking a dead worker's stale entry indefinitely). Generous
+// on purpose -- the worst-case *legitimate* single lease already spans
+// ensureYoloServiceUp's own scale-up wait (up to 2 * READY_TIMEOUT_MS, ~20
+// min with one retry) plus the actual detection call (yolo-client.ts's
+// MAX_POLL_TIME_MS, 30 min) -- a shorter TTL risks expiring (and thus
+// ignoring) a real in-flight lease, not just a dead one.
+const ACTIVE_LEASES_KEY = 'yolo:zone-detector:active-leases';
 const LAST_ACTIVITY_KEY = 'yolo:zone-detector:last-activity';
 const LEASE_TTL_SECONDS = 60 * 60;
 
+// Lease ids this process has successfully added to the shared sorted set and
+// not yet removed. Local-only (per process) -- only tracks what THIS process
+// itself acquired, so touchYoloIdleTimer() never removes a shared-set member
+// on behalf of a lease that either never existed (acquire failed) or belongs
+// to a different process. One list serves every concurrent caller in this
+// process (worker concurrency: 5 jobs at once, see the top comment) --
+// FIFO order doesn't matter, every entry is an equally-valid "this process
+// has one fewer active lease than it did" signal.
+const localPendingLeaseIds: string[] = [];
+
 async function incrementSharedLease(): Promise<void> {
   if (!isRedisConfigured()) return;
+  const leaseId = `${process.pid}:${randomUUID()}`;
   try {
     const redis = getRedisClient();
-    await redis.incr(ACTIVE_COUNT_KEY);
-    await redis.expire(ACTIVE_COUNT_KEY, LEASE_TTL_SECONDS);
+    await redis.zadd(ACTIVE_LEASES_KEY, Date.now() + LEASE_TTL_SECONDS * 1000, leaseId);
     await redis.set(LAST_ACTIVITY_KEY, String(Date.now()), 'EX', LEASE_TTL_SECONDS);
+    localPendingLeaseIds.push(leaseId); // only once the add actually succeeded
   } catch (e) {
     // Best-effort: a caller that already has a healthy task to use shouldn't
     // fail just because shared-state bookkeeping hiccuped -- the local
-    // activeRequestCount above still protects this one process regardless.
-    logger.warn(`[YoloScaler] failed to record shared active-lease increment: ${(e as Error).message}`);
+    // activeRequestCount above still protects this one process regardless,
+    // and nothing is pushed to localPendingLeaseIds, so the matching release
+    // below correctly has nothing of this lease's to remove.
+    logger.warn(`[YoloScaler] failed to record shared active-lease: ${(e as Error).message}`);
   }
 }
 
 async function decrementSharedLease(): Promise<void> {
   if (!isRedisConfigured()) return;
+  const leaseId = localPendingLeaseIds.shift();
+  if (leaseId === undefined) return; // never acquired (or already released) -- nothing to remove
   try {
     const redis = getRedisClient();
-    await redis.decr(ACTIVE_COUNT_KEY);
-    await redis.expire(ACTIVE_COUNT_KEY, LEASE_TTL_SECONDS);
+    await redis.zrem(ACTIVE_LEASES_KEY, leaseId);
     await redis.set(LAST_ACTIVITY_KEY, String(Date.now()), 'EX', LEASE_TTL_SECONDS);
   } catch (e) {
-    logger.warn(`[YoloScaler] failed to record shared active-lease release: ${(e as Error).message}`);
+    logger.warn(`[YoloScaler] failed to remove shared active-lease: ${(e as Error).message}`);
   }
 }
 
 /**
- * Whether it's safe to scale the service to 0 right now: the shared active
- * count is 0 (no caller, in any process, is between ensureYoloServiceUp() and
- * touchYoloIdleTimer()) AND the shared last-activity stamp is at least
- * IDLE_MS old. Falls back to the local activeRequestCount when Redis isn't
- * configured -- the only coordination available (or needed) in that case.
- * Fails closed on a Redis read error: reports "not safe" rather than risk a
- * false scale-down of a service another process is actually using.
+ * Whether it's safe to scale the service to 0 right now. Two independent
+ * gates, both required: the LOCAL active count must be 0 (true regardless
+ * of Redis -- a failed shared-lease acquire above must not leave a real
+ * in-flight request in this process unprotected), and -- when Redis is
+ * configured -- the shared active-leases set must have no unexpired member
+ * (pruning expired ones first, so a crashed worker's lease doesn't block
+ * this forever) AND the shared last-activity stamp must be at least IDLE_MS
+ * old. Fails closed on a Redis read error: reports "not safe" rather than
+ * risk a false scale-down of a service another process is actually using.
  */
 async function isSafeToScaleDown(): Promise<boolean> {
-  if (!isRedisConfigured()) {
-    return activeRequestCount <= 0;
-  }
+  if (activeRequestCount > 0) return false;
+  if (!isRedisConfigured()) return true;
   try {
     const redis = getRedisClient();
-    const [rawCount, rawLastActivity] = await redis.mget(ACTIVE_COUNT_KEY, LAST_ACTIVITY_KEY);
-    const count = rawCount ? Number(rawCount) : 0;
+    await redis.zremrangebyscore(ACTIVE_LEASES_KEY, '-inf', Date.now());
+    const count = await redis.zcard(ACTIVE_LEASES_KEY);
     if (count > 0) return false;
+    const rawLastActivity = await redis.get(LAST_ACTIVITY_KEY);
     const lastActivity = rawLastActivity ? Number(rawLastActivity) : null;
     if (lastActivity === null) return true; // no record at all -- nothing recent enough to matter
     return Date.now() - lastActivity >= IDLE_MS;
@@ -329,4 +354,5 @@ export function __clearYoloIdleTimerForTest(): void {
 /** Exported for tests — reset the active-request lease count to 0. */
 export function __resetYoloActiveRequestCountForTest(): void {
   activeRequestCount = 0;
+  localPendingLeaseIds.length = 0;
 }

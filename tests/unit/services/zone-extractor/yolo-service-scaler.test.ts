@@ -27,32 +27,48 @@ vi.mock('../../../../src/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-// Fake Redis: a plain in-memory store, shared by every call in this test
-// file -- same role the real Redis instance plays across the 2 real worker
-// processes in production. isRedisConfiguredMock defaults to true (most
-// tests exercise the shared-state path); the "falls back" describe block
-// below flips it to false to exercise the no-Redis path instead.
-const { redisStore, redisMock, isRedisConfiguredMock } = vi.hoisted(() => {
+// Fake Redis: a plain in-memory store (last-activity) plus a single sorted
+// set (active leases) -- same role the real Redis instance plays across the
+// 2 real worker processes in production. isRedisConfiguredMock defaults to
+// true (most tests exercise the shared-state path); the "falls back"
+// describe block below flips it to false to exercise the no-Redis path.
+const { redisStore, zsetStore, redisMock, isRedisConfiguredMock } = vi.hoisted(() => {
   const store = new Map<string, string>();
+  const zset = new Map<string, number>(); // member (lease id) -> score (expiry ms)
+
+  const bound = (b: string | number): number => {
+    if (b === '-inf') return -Infinity;
+    if (b === '+inf') return Infinity;
+    return Number(b);
+  };
+
   return {
     redisStore: store,
+    zsetStore: zset,
     redisMock: {
-      incr: vi.fn(async (key: string) => {
-        const next = (Number(store.get(key)) || 0) + 1;
-        store.set(key, String(next));
-        return next;
-      }),
-      decr: vi.fn(async (key: string) => {
-        const next = (Number(store.get(key)) || 0) - 1;
-        store.set(key, String(next));
-        return next;
-      }),
-      expire: vi.fn(async () => 1),
       set: vi.fn(async (key: string, value: string) => {
         store.set(key, value);
         return 'OK';
       }),
-      mget: vi.fn(async (...keys: string[]) => keys.map((k) => store.get(k) ?? null)),
+      get: vi.fn(async (key: string) => store.get(key) ?? null),
+      zadd: vi.fn(async (_key: string, score: number, member: string) => {
+        zset.set(member, score);
+        return 1;
+      }),
+      zrem: vi.fn(async (_key: string, member: string) => (zset.delete(member) ? 1 : 0)),
+      zremrangebyscore: vi.fn(async (_key: string, min: string | number, max: string | number) => {
+        const lo = bound(min);
+        const hi = bound(max);
+        let removed = 0;
+        for (const [member, score] of zset) {
+          if (score >= lo && score <= hi) {
+            zset.delete(member);
+            removed++;
+          }
+        }
+        return removed;
+      }),
+      zcard: vi.fn(async (_key: string) => zset.size),
     },
     isRedisConfiguredMock: vi.fn(() => true),
   };
@@ -79,9 +95,10 @@ import {
 
 const IDLE_MS = 10 * 60 * 1000;
 const POLL_MS = 10_000;
+const LEASE_TTL_MS = 60 * 60 * 1000;
 
 // Must match the scaler's own (unexported) key literals.
-const ACTIVE_COUNT_KEY = 'yolo:zone-detector:active-count';
+const ACTIVE_LEASES_KEY = 'yolo:zone-detector:active-leases';
 const LAST_ACTIVITY_KEY = 'yolo:zone-detector:last-activity';
 
 const updateCalls = () => sendMock.mock.calls.filter((c) => c[0].__type === 'UpdateService');
@@ -101,13 +118,15 @@ const mockAlreadyHealthy = () => {
 beforeEach(() => {
   sendMock.mockReset();
   redisStore.clear();
+  zsetStore.clear();
   isRedisConfiguredMock.mockReset();
   isRedisConfiguredMock.mockReturnValue(true);
-  redisMock.incr.mockClear();
-  redisMock.decr.mockClear();
-  redisMock.expire.mockClear();
   redisMock.set.mockClear();
-  redisMock.mget.mockClear();
+  redisMock.get.mockClear();
+  redisMock.zadd.mockClear();
+  redisMock.zrem.mockClear();
+  redisMock.zremrangebyscore.mockClear();
+  redisMock.zcard.mockClear();
 });
 afterEach(() => {
   __clearYoloIdleTimerForTest();
@@ -355,11 +374,11 @@ describe('scaleYoloServiceDown warm-window suppression', () => {
 describe('cross-process shared active-lease (two worker tasks)', () => {
   it('worker A does not scale down while worker B -- a separate process A has no local visibility into -- still holds a lease', async () => {
     // Simulates worker B's own ensureYoloServiceUp() having already run in a
-    // genuinely different Node process: only the shared Redis state reflects
-    // it, never worker A's local activeRequestCount, which (pre-#1170-review)
-    // was the ONLY thing scaleYoloServiceDown() checked -- exactly the gap
-    // Codex flagged (production runs 2 worker tasks).
-    redisStore.set(ACTIVE_COUNT_KEY, '1');
+    // genuinely different Node process: only the shared Redis sorted set
+    // reflects it, never worker A's local activeRequestCount, which
+    // (pre-#1170-review) was the ONLY thing scaleYoloServiceDown() checked
+    // -- exactly the gap Codex flagged (production runs 2 worker tasks).
+    await redisMock.zadd(ACTIVE_LEASES_KEY, Date.now() + LEASE_TTL_MS, 'worker-b-lease');
     redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
 
     // Worker A (this process) was never active at all -- its own local
@@ -369,8 +388,8 @@ describe('cross-process shared active-lease (two worker tasks)', () => {
     expect(updateCalls()).toHaveLength(0);
 
     // Worker B finishes and releases its own lease -- again, from worker A's
-    // point of view, only ever visible via shared state.
-    redisStore.set(ACTIVE_COUNT_KEY, '0');
+    // point of view, only ever visible via the shared sorted set.
+    await redisMock.zrem(ACTIVE_LEASES_KEY, 'worker-b-lease');
     redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
 
     await scaleYoloServiceDown();
@@ -379,18 +398,49 @@ describe('cross-process shared active-lease (two worker tasks)', () => {
     expect(down[0][0].input.desiredCount).toBe(0);
   });
 
-  it('does not scale down when the shared count is 0 but the last activity is too recent', async () => {
-    redisStore.set(ACTIVE_COUNT_KEY, '0');
+  it('does not scale down when the shared leases are empty but the last activity is too recent', async () => {
     redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - 1000)); // 1s ago, not IDLE_MS
 
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(0);
   });
+
+  it('prunes a crashed worker\'s expired lease on its own, but still blocks on another worker\'s unexpired one', async () => {
+    // Crashed worker: acquired long ago, never released -- its score (an
+    // absolute expiry timestamp) is already in the past.
+    await redisMock.zadd(ACTIVE_LEASES_KEY, Date.now() - 1000, 'crashed-worker-lease');
+    // A different, live worker: genuinely still active, expiry still ahead.
+    await redisMock.zadd(ACTIVE_LEASES_KEY, Date.now() + LEASE_TTL_MS, 'live-worker-lease');
+    redisStore.set(LAST_ACTIVITY_KEY, String(Date.now() - IDLE_MS - 1000));
+
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0); // crashed lease pruned away, live one still blocks
+    expect(zsetStore.has('crashed-worker-lease')).toBe(false); // confirms it was actually pruned
+    expect(zsetStore.has('live-worker-lease')).toBe(true);
+
+    // The live worker finishes too.
+    await redisMock.zrem(ACTIVE_LEASES_KEY, 'live-worker-lease');
+    await scaleYoloServiceDown();
+    const down = updateCalls();
+    expect(down).toHaveLength(1);
+    expect(down[0][0].input.desiredCount).toBe(0);
+  });
 });
 
 describe('shared active-lease failure modes', () => {
+  it('does not scale down when the shared-lease acquire itself failed, since the request is still in-flight', async () => {
+    // The local activeRequestCount is the only thing protecting this request
+    // now -- the shared sorted set never got a member for it at all.
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    mockAlreadyHealthy();
+    await ensureYoloServiceUp();
+
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0);
+  });
+
   it('fails closed (does not scale down) when the shared-state read itself fails', async () => {
-    redisMock.mget.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    redisMock.zcard.mockRejectedValueOnce(new Error('ECONNREFUSED'));
 
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(0);
@@ -400,12 +450,15 @@ describe('shared active-lease failure modes', () => {
   });
 
   it('does not throw when the shared-state write itself fails on acquire or release', async () => {
-    redisMock.incr.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     mockAlreadyHealthy();
     await expect(ensureYoloServiceUp()).resolves.toBeUndefined();
 
-    redisMock.decr.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    // The failed acquire above never pushed a lease id locally, so release
+    // must not try to remove one that was never tracked (nothing to zrem).
     expect(() => touchYoloIdleTimer()).not.toThrow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(redisMock.zrem).not.toHaveBeenCalled();
   });
 });
 
@@ -419,8 +472,8 @@ describe('falls back to the local lease count when Redis is not configured', () 
     await scaleYoloServiceDown();
 
     expect(updateCalls()).toHaveLength(1);
-    expect(redisMock.incr).not.toHaveBeenCalled();
-    expect(redisMock.mget).not.toHaveBeenCalled();
+    expect(redisMock.zadd).not.toHaveBeenCalled();
+    expect(redisMock.zcard).not.toHaveBeenCalled();
   });
 
   it('does not scale down while the local count is still above zero', async () => {
@@ -437,23 +490,23 @@ describe('falls back to the local lease count when Redis is not configured', () 
 });
 
 describe('shared lease bookkeeping', () => {
-  it('increments the shared count and stamps last-activity on acquire', async () => {
+  it('adds a scored lease member and stamps last-activity on acquire', async () => {
     mockAlreadyHealthy();
     await ensureYoloServiceUp();
 
-    expect(redisMock.incr).toHaveBeenCalledWith(ACTIVE_COUNT_KEY);
-    expect(redisMock.expire).toHaveBeenCalledWith(ACTIVE_COUNT_KEY, expect.any(Number));
+    expect(redisMock.zadd).toHaveBeenCalledWith(ACTIVE_LEASES_KEY, expect.any(Number), expect.any(String));
     expect(redisMock.set).toHaveBeenCalledWith(LAST_ACTIVITY_KEY, expect.any(String), 'EX', expect.any(Number));
-    expect(redisStore.get(ACTIVE_COUNT_KEY)).toBe('1');
+    expect(zsetStore.size).toBe(1);
   });
 
-  it('decrements the shared count and re-stamps last-activity on release', async () => {
+  it('removes its own lease member and re-stamps last-activity on release', async () => {
     mockAlreadyHealthy();
     await ensureYoloServiceUp();
     touchYoloIdleTimer();
+    await new Promise((r) => setTimeout(r, 0)); // flush the fire-and-forget release
 
-    expect(redisMock.decr).toHaveBeenCalledWith(ACTIVE_COUNT_KEY);
-    expect(redisStore.get(ACTIVE_COUNT_KEY)).toBe('0');
+    expect(redisMock.zrem).toHaveBeenCalledWith(ACTIVE_LEASES_KEY, expect.any(String));
+    expect(zsetStore.size).toBe(0);
   });
 });
 
