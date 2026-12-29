@@ -90,6 +90,7 @@ describe('the draft-only long description: which image it sees', () => {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([{ elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never]);
     vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha Beta Gamma)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
 
     const { classified, drafted } = await seen();
@@ -104,6 +105,7 @@ describe('the draft-only long description: which image it sees', () => {
     vi.mocked(extractStructureTagsForPage).mockReturnValue([{ elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: BBOX } as never]);
     vi.mocked(resolveElementRef).mockReturnValue({ toString: () => '5-0' } as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue('/Figure <</MCID 3 >>BDC\nBT\n(Alpha Beta Gamma)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n');
     vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null); // neither crop route
     vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null); // can produce a crop

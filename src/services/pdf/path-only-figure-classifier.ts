@@ -28,6 +28,7 @@ import { readRoleMap, resolveStructureRole } from './structure-role';
 import { pagePropertyMcids } from './table-content-tagger';
 import {
   classifyPathOnlyFigureGeometry,
+  pageBackdropBoxes,
   leadingTextByMcid,
   type Box,
   type PathOnlyFigureText,
@@ -121,6 +122,21 @@ function contextText(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean)
   return out;
 }
 
+const backdropsByPage = new WeakMap<PathOnlyPage, Box[]>();
+
+/**
+ * The page's panel backdrops (pageBackdropBoxes) over every path it paints, tagged or Artifact, and all its tagged
+ * text; read once per page.
+ */
+function pageBackdrops(page: PathOnlyPage): Box[] {
+  let known = backdropsByPage.get(page);
+  if (known) return known;
+  const paths = page.items.filter((it) => it.kind === 'path' && (it.painted ?? it.box)).map((it) => (it.painted ?? it.box) as Box);
+  known = pageBackdropBoxes(paths, contextText(page, () => false), page.bodySize);
+  backdropsByPage.set(page, known);
+  return known;
+}
+
 /** Boxes of images (and forms holding more than paths) in the page's Figures outside `own`. */
 function otherFigureImages(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean): Box[] {
   return page.items
@@ -149,7 +165,13 @@ function classifyOwn(page: PathOnlyPage, own: (it: PathOnlyPageItem) => boolean,
     .filter((it) => (it.kind === 'path' || it.kind === 'form') && it.box)
     .flatMap((it) => Array.from({ length: it.kind === 'form' ? Math.max(1, it.paths ?? 1) : 1 }, () => ((it.kind === 'path' ? it.painted : null) ?? it.box) as Box));
   if (paths.length === 0) return null;
-  return classifyPathOnlyFigureGeometry({ paths, text: contextText(page, own), imageFigureBoxes: otherFigureImages(page, own), bodySize: page.bodySize });
+  const input = { paths, text: contextText(page, own), imageFigureBoxes: otherFigureImages(page, own), bodySize: page.bodySize };
+  const verdict = classifyPathOnlyFigureGeometry(input);
+  // The page's backdrops matter only to a Figure of icons only that a caption alone keeps (the Caption exception):
+  // read them, and judge again, only then.
+  const captionOnly = !verdict.decorative && verdict.clusters.every((c) => c.kind === 'icon')
+    && [...verdict.vetoes, ...verdict.clusters.flatMap((c) => c.signals)].every((r) => r === 'caption');
+  return captionOnly ? classifyPathOnlyFigureGeometry({ ...input, pageBackdrops: pageBackdrops(page) }) : verdict;
 }
 
 /**

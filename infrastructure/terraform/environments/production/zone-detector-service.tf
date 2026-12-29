@@ -1,6 +1,7 @@
 # Phase 8 PR 3 of 3: the zone-detector ECS service itself, service
-# discovery, health check, and the S4-working-hours scale schedule. Rides
-# on PR 2's capacity provider (aws_ecs_capacity_provider.zone_detector_gpu)
+# discovery, and health check. On-demand scaling (not a Terraform-level
+# schedule -- see the on-demand comment further down) rides on PR 2's
+# capacity provider (aws_ecs_capacity_provider.zone_detector_gpu)
 # and PR 1's IAM grant (module.iam.task_role_arn already has
 # ssm:GetParameter + s3:GetObject for the weights). Reuses that same task
 # role and the execution role (module.iam.execution_role_arn) rather than
@@ -12,14 +13,6 @@ locals {
   zone_detector_namespace_name = "ninja.production.local"
   zone_detector_service_name   = "zone-detector"
   zone_detector_dns_name       = "${local.zone_detector_service_name}.${local.zone_detector_namespace_name}"
-
-  # Same value as environments/production/main.tf's own
-  # zone_detector_weights_ssm_param_path local (PR 1, a separate branch
-  # this one isn't stacked on) -- duplicated here for now rather than
-  # referenced, since that local doesn't exist in this branch's tree yet.
-  # Dedupe to a single reference once PR 1 merges and this branch is
-  # rebased onto updated main.
-  zone_detector_weights_ssm_param_path = "/ninja/production/zone-extractor/model-weights-path"
 
   # Mutable :production tag, no ignore_changes (see the service's own
   # comment on why) -- but Terraform only notices a NEW image behind the
@@ -159,7 +152,12 @@ resource "aws_ecs_task_definition" "zone_detector" {
 }
 
 resource "aws_ecs_service" "zone_detector" {
-  name            = "ninja-production-zone-detector-service"
+  # Kept in sync with main.tf's own local of the same literal
+  # (zone_detector_ecs_service_name), which module "iam" and the
+  # worker's YOLO_ECS_SERVICE env var both also reference -- see that
+  # local's own comment for why it can't just read this resource's name
+  # back (dependency cycle through module.iam).
+  name            = local.zone_detector_ecs_service_name
   cluster         = aws_ecs_cluster.this.id
   task_definition = aws_ecs_task_definition.zone_detector.arn
   desired_count   = var.zone_detector_desired_count
@@ -198,98 +196,56 @@ resource "aws_ecs_service" "zone_detector" {
     registry_arn = aws_service_discovery_service.zone_detector.arn
   }
 
-  # Application Auto Scaling (below) owns desired_count after the first
-  # apply. Without this, any later apply outside the S4 working-hours
-  # window would reset it to var.zone_detector_desired_count (1) while
-  # the ASG sits at 0 capacity -- a permanently PENDING task with
-  # nowhere to place it. task_definition is NOT in this list; Terraform
-  # still manages that, per the comment above.
+  # The worker's own on-demand scaler (yolo-service-scaler.ts,
+  # ensureYoloServiceUp/scaleYoloServiceDown) owns desired_count now,
+  # calling ecs:UpdateService directly -- no Application Auto Scaling
+  # target or scheduled action exists for this service (removed; see
+  # below). Without this ignore_changes, a later `apply` would see the
+  # scaler's own change as drift and reset desired_count back to
+  # var.zone_detector_desired_count, fighting the scaler.
   lifecycle {
     ignore_changes = [desired_count]
   }
 }
 
-# S4 working hours, matching staging's own YOLO_WARM_START_HOUR_IST=9 /
-# YOLO_WARM_END_HOUR_IST=19 (now also set on the worker above) --
-# 09:00-19:00 IST == 03:30-13:30 UTC (IST has no DST). Two layers, both
-# needed: the ASG schedule brings up/tears down the EC2 host itself
-# (capacity); the service schedule brings the ECS service's own
-# desired_count to match, so there isn't a permanently-PENDING task
-# outside these hours when desired_count would otherwise stay at 1 with
-# nowhere to place it.
-#
-# Deliberately staggered, not both firing at :30 on the dot:
-#   - Scale-up: the ASG starts booting at 03:15, 15 minutes before the
-#     service asks for a task at 03:30. An EC2 host needs real time to
-#     launch and register with ECS before it can accept a placement, and
-#     the container's own startPeriod (120s) only covers the container,
-#     not the host -- without this lead time the detector isn't actually
-#     healthy by 09:00 IST, which is exactly when the worker's
-#     YOLO_WARM_START_HOUR_IST=9 starts expecting it.
-#   - Scale-down: the service stops asking for a task at 13:25, 5 minutes
-#     before the ASG terminates the host at 13:30, so the task drains on
-#     its own schedule rather than being cut out from under itself by an
-#     instance termination racing its own shutdown.
-resource "aws_autoscaling_schedule" "zone_detector_scale_up" {
-  scheduled_action_name  = "zone-detector-scale-up"
-  autoscaling_group_name = aws_autoscaling_group.zone_detector_gpu.name
-  recurrence             = "15 3 * * *"
-  min_size               = 1
-  max_size               = 2
-  desired_capacity       = 1
-}
-
-resource "aws_autoscaling_schedule" "zone_detector_scale_down" {
-  scheduled_action_name  = "zone-detector-scale-down"
-  autoscaling_group_name = aws_autoscaling_group.zone_detector_gpu.name
-  recurrence             = "30 13 * * *"
-  min_size               = 0
-  max_size               = 2
-  desired_capacity       = 0
-}
-
-resource "aws_appautoscaling_target" "zone_detector" {
-  service_namespace  = "ecs"
-  resource_id        = "service/${aws_ecs_cluster.this.name}/${aws_ecs_service.zone_detector.name}"
-  scalable_dimension = "ecs:service:DesiredCount"
-  min_capacity       = 0
-  # Matches the ASG's own max_size (2) above, not just its current
-  # desired_count of 1 -- so a future second GPU host doesn't also need
-  # a Terraform change here just to be usable by this service.
-  max_capacity = 2
-}
-
-resource "aws_appautoscaling_scheduled_action" "zone_detector_scale_up" {
-  name               = "zone-detector-scale-up"
-  service_namespace  = aws_appautoscaling_target.zone_detector.service_namespace
-  resource_id        = aws_appautoscaling_target.zone_detector.resource_id
-  scalable_dimension = aws_appautoscaling_target.zone_detector.scalable_dimension
-  schedule           = "cron(30 3 * * ? *)"
-
-  scalable_target_action {
-    min_capacity = 1
-    max_capacity = 1
-  }
-}
-
-resource "aws_appautoscaling_scheduled_action" "zone_detector_scale_down" {
-  name               = "zone-detector-scale-down"
-  service_namespace  = aws_appautoscaling_target.zone_detector.service_namespace
-  resource_id        = aws_appautoscaling_target.zone_detector.resource_id
-  scalable_dimension = aws_appautoscaling_target.zone_detector.scalable_dimension
-  schedule           = "cron(25 13 * * ? *)"
-
-  scalable_target_action {
-    min_capacity = 0
-    max_capacity = 0
-  }
-}
+# On-demand, not scheduled: yolo-service-scaler.ts (the worker's own
+# task role, granted in module "iam") calls ecs:UpdateService directly
+# to scale this service to 1 before a detection and back to 0 once
+# idle, with its own business-hours warm-window suppression
+# (YOLO_WARM_START_HOUR_IST=9 / YOLO_WARM_END_HOUR_IST=19, weekday-aware
+# -- see isWithinWarmWindow()) that keeps it warm 9am-7pm IST without a
+# Terraform-level schedule duplicating that same window one layer down.
+# This PR removed the aws_autoscaling_schedule / aws_appautoscaling_*
+# resources that used to drive this on a fixed UTC cron: they were a
+# second, independent scheduler for the exact same window the app
+# already owns, and (unlike isWithinWarmWindow()) weren't even
+# weekday-aware. The GPU capacity provider's managed scaling
+# (zone-detector-capacity.tf, target_capacity = 100, status = ENABLED)
+# reacts to the scaler's desired_count changes on its own -- when
+# desired_count rises above 0 with no capacity, it drives the ASG's own
+# desired_capacity up (the ASG's min_size stays 0; see that resource's
+# own comment), the same multi-minute cold start
+# yolo-service-scaler.ts's 10-minute poll + one retry already budgets
+# for. There's just no scheduled pre-warm anymore, so the first request
+# after an idle period always pays that cold start.
 
 # Standalone smoke test (31 December), no app involvement: the zone
 # detector has no public ingress, so this is a one-off FARGATE task in the
 # same VPC, reusing the already-proven-reachable ninja-backend image
 # (it already has curl) rather than pulling an untested public image
-# through a NAT path that may not even be needed for ECR. Run with:
+# through a NAT path that may not even be needed for ECR.
+#
+# zone_detector_desired_count defaults to 0 now (no scheduled scale-up
+# exists anymore -- see that variable's own comment), so the actual
+# zone-detector service isn't running at all until scaled up by hand.
+# This smoke test calls it over its service-discovery DNS name, so the
+# service itself -- not just this one-off task -- has to be up first:
+#   aws ecs update-service --cluster ninja-production-cluster \
+#     --service ninja-production-zone-detector-service --desired-count 1
+#   aws ecs wait services-stable --cluster ninja-production-cluster \
+#     --services ninja-production-zone-detector-service
+#
+# Then run the smoke test task itself:
 #   aws ecs run-task --cluster ninja-production-cluster \
 #     --task-definition ninja-production-zone-detector-smoke-test \
 #     --launch-type FARGATE \
@@ -302,6 +258,11 @@ resource "aws_appautoscaling_scheduled_action" "zone_detector_scale_down" {
 # needs a real rendered page image, which is app test data, not
 # something this Terraform-only PR fabricates; do that by hand once this
 # passes, with a real fixture.
+#
+# Scale back down once done -- nothing else will, with no schedule and no
+# real detection job to trigger the worker's own idle scale-down:
+#   aws ecs update-service --cluster ninja-production-cluster \
+#     --service ninja-production-zone-detector-service --desired-count 0
 resource "aws_ecs_task_definition" "zone_detector_smoke_test" {
   family                   = "ninja-production-zone-detector-smoke-test"
   requires_compatibilities = ["FARGATE"]

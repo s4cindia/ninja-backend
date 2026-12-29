@@ -122,6 +122,15 @@ export const LONG_DESCRIPTION_MISSING_SUGGESTION =
   'This figure shows more than its alt text can carry. A long description will be drafted for review in the Figures panel; ' +
   'its alt text is kept as it is.';
 
+/**
+ * LONG_DESCRIPTION_MISSING_CODE's suggestion for a drawn Figure (no
+ * extracted image): no long description is drafted for one, so this asks a
+ * person to write it rather than promising a draft.
+ */
+export const LONG_DESCRIPTION_DRAWN_MISSING_SUGGESTION =
+  'This drawn figure shows more than its alt text can carry, and no long description is drafted for it. ' +
+  'Write its long description in the Figures panel, or mark this issue reviewed once it is written. Its alt text is kept as it is.';
+
 export const LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION =
   'A drafted long description is waiting in the Figures panel. Review it and apply it there, ' +
   'or mark this issue reviewed once a long description is written.';

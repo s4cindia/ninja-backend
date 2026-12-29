@@ -119,7 +119,7 @@ import {
   LONG_DESCRIPTION_NEEDED_CODE,
   LONG_DESCRIPTION_NEEDED_SUGGESTION,
   LONG_DESCRIPTION_MISSING_CODE,
-  LONG_DESCRIPTION_MISSING_SUGGESTION,
+  LONG_DESCRIPTION_DRAWN_MISSING_SUGGESTION,
   LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION,
   longDescriptionDraftedFor,
   longDescriptionMissing,
@@ -239,9 +239,10 @@ class PdfFigureStructTreeValidator {
                 pendingBoxLookup.push({ issue, pageNumber: content.pageInfo.pageNumber, mcid: content.mcid });
               } else if (longDescriptionMissing(figureAltContext, [element], altText, undefined)) {
                 // No long description in /Alt, and one is drafted (from its
-                // labels, say) or its stored type calls for one: the same
-                // MISSING issue the image path raises, so a drawn Figure's
-                // draft waits for a person too.
+                // labels, say) or its stored type calls for one: the MISSING
+                // issue the image path raises, so a drawn Figure's draft
+                // waits for a person too. With no draft, none will be drafted
+                // (there is no extracted image), so a person writes it.
                 const drafted = longDescriptionDraftedFor(figureAltContext, [element]);
                 const issue = this.buildLongDescriptionMissingIssue(content.pageInfo.pageNumber, element, altText!, drafted);
                 issues.push(issue);
@@ -433,7 +434,7 @@ class PdfFigureStructTreeValidator {
         : `The Figure "${element}" on page ${pageNumber} has no long description`,
       wcagCriteria: ['1.1.1'],
       location: `Page ${pageNumber}`,
-      suggestion: drafted ? LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION : LONG_DESCRIPTION_MISSING_SUGGESTION,
+      suggestion: drafted ? LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION : LONG_DESCRIPTION_DRAWN_MISSING_SUGGESTION,
       category: 'alt-text',
       element,
       context: `Current alt text: "${altText}"`,

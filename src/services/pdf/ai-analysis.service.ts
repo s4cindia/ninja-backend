@@ -33,10 +33,10 @@ import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { classifyPathOnlyFigure, classifyPathOnlyContentRange, readPathOnlyPage, addPathOnlyKindCounts, type PathOnlyFigureKind, type PathOnlyFigureVerdict } from './path-only-figure-classifier';
-import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
+import { pdfStructureWriterService, type FixResult, figureHasJoinedFragment, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
-import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
+import { findDuplicateFigureTiles, readAltText, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
 import { findTablesInParagraphs } from './table-in-paragraph';
 import { findHeadingsInParagraphs } from './heading-in-paragraph';
 import { createFloatInterruptionBatch, orderFloatSuggestionsByContent } from './reading-order-float-batch';
@@ -1846,7 +1846,7 @@ export function figureHasOverlaidContent(
     const ref = resolveElementRef(doc, ownFigure.elementId);
     const dict = ref ? doc.context.lookup(ref) : null;
     if (dict instanceof PDFDict) {
-      const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+      const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
       if (mcids.length > 0) {
         const content = decodePageContent(doc, pageNumber);
         if (content && mcids.some((mcid) => pdfStructureWriterService.hasReadableTextInSpan(content, mcid))) {
@@ -1887,7 +1887,7 @@ export function findNearbyCaptionText(
   const dict = ref ? doc.context.lookup(ref) : null;
   if (!(dict instanceof PDFDict)) return null;
 
-  const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+  const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
   if (mcids.length === 0) return null;
   const content = decodePageContent(doc, pageNumber);
   if (!content) return null;
@@ -1993,7 +1993,7 @@ export function extractFigureOverlaidLabels(
     const ref = resolveElementRef(doc, elementId);
     const dict = ref ? doc.context.lookup(ref) : null;
     if (!(dict instanceof PDFDict)) return '';
-    const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+    const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
     return mcids.map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid)).join(' ').trim();
   };
 
@@ -2041,8 +2041,12 @@ function boxLiesInside(
  * coordinates), for buildLabelLongDescription: each MCID of the Figure that
  * shows readable text, and each other element (not a Figure or Caption)
  * lying wholly inside the Figure's whole region (figureOwnRegion, else its
- * issue's box). Furniture (slugs, credits) is left out. Empty when anything
- * is unreadable.
+ * issue's box). Each MCID counts once: an element whose MCIDs are already
+ * read (the Figure's own, or a smaller element's, such as a Span inside a
+ * P) adds only its unread ones, so a parent never repeats its children's
+ * text as another label. An element with content on another page is left
+ * out (MCIDs are numbered per page). Furniture (slugs, credits) is left out.
+ * Empty when anything is unreadable.
  */
 export function figureLabelPieces(
   doc: PDFDocument | undefined,
@@ -2056,6 +2060,7 @@ export function figureLabelPieces(
     const pieces: LabelPiece[] = [];
     const pageHeight = doc.getPage(page - 1).getSize().height;
     const own = pdfStructureWriterService.figureLeafMcids(doc, issue.element, page) ?? [];
+    const read = new Set<number>(own);
     if (own.length > 0) {
       const boxes = locateMcidBoundingBoxes(content, new Set(own), { allowSinglePointBoxes: true });
       for (const mcid of own) {
@@ -2066,19 +2071,50 @@ export function figureLabelPieces(
     }
     const region = pdfStructureWriterService.figureOwnRegion(doc, issue.element) ?? issue.boundingBox;
     if (region) {
+      const inside: Array<{ el: ReturnType<typeof extractStructureTagsForPage>[number]; mcids: number[] }> = [];
       for (const el of extractStructureTagsForPage(doc, page)) {
         if (el.tag === 'Figure' || el.tag === 'Caption' || !boxLiesInside(el.bbox, region)) continue;
         const ref = resolveElementRef(doc, el.elementId);
         const dict = ref ? doc.context.lookup(ref) : null;
         if (!(dict instanceof PDFDict)) continue;
-        const text = pdfStructureWriterService
-          .collectLeafMcids(doc, dict)
+        // MCIDs are numbered per page: an element with content on another
+        // page would read that page's MCIDs here as this page's text.
+        const mcids = pdfStructureWriterService.pageOnlyLeafMcids(doc, dict, page);
+        if (!mcids) continue;
+        inside.push({ el, mcids });
+      }
+      // Smallest first, so a Span's label is read before the P holding it;
+      // each element then keeps only MCIDs not read yet.
+      const unread = new Map<number, number[]>();
+      [...inside.keys()]
+        .sort((a, b) => inside[a].mcids.length - inside[b].mcids.length || a - b)
+        .forEach((i) => {
+          const fresh = inside[i].mcids.filter((mcid) => !read.has(mcid));
+          fresh.forEach((mcid) => read.add(mcid));
+          if (fresh.length > 0) unread.set(i, fresh);
+        });
+      inside.forEach(({ el, mcids }, i) => {
+        const fresh = unread.get(i);
+        if (!fresh) return;
+        const text = fresh
           .map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid))
           .join(' ')
           .replace(/\s+/g, ' ')
           .trim();
-        if (text) pieces.push({ text, x: el.bbox.x, y: el.bbox.y, width: el.bbox.width, height: el.bbox.height });
-      }
+        if (!text) return;
+        if (fresh.length === mcids.length) {
+          pieces.push({ text, x: el.bbox.x, y: el.bbox.y, width: el.bbox.width, height: el.bbox.height });
+          return;
+        }
+        // Part of it was read through a smaller element: place the rest by its own MCIDs.
+        const boxes = [...locateMcidBoundingBoxes(content, new Set(fresh), { allowSinglePointBoxes: true }).values()];
+        if (boxes.length === 0) return;
+        const minX = Math.min(...boxes.map((b) => b.minX));
+        const maxX = Math.max(...boxes.map((b) => b.maxX));
+        const minY = Math.min(...boxes.map((b) => b.minY));
+        const maxY = Math.max(...boxes.map((b) => b.maxY));
+        pieces.push({ text, x: minX, y: pageHeight - maxY, width: maxX - minX, height: maxY - minY });
+      });
     }
     return pieces.filter((p) => !isAltFurniture(p.text));
   } catch (err) {
@@ -2148,7 +2184,7 @@ function readElementText(doc: PDFDocument, pageNumber: number, elementId: string
   const ref = resolveElementRef(doc, elementId);
   const dict = ref ? doc.context.lookup(ref) : null;
   if (!(dict instanceof PDFDict)) return null;
-  const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+  const mcids = pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber);
   if (mcids.length === 0) return null;
   const content = decodePageContent(doc, pageNumber);
   if (!content) return null;
@@ -2256,7 +2292,7 @@ function buildDocumentReadingOrder(doc: PDFDocument): ReadingOrderElement[] {
  * real document: a single word), not the paragraph it's part of. Walks up
  * `order`'s parent chain from `candidate` to the nearest NON-Span
  * ancestor -- reading THAT element aggregates every descendant leaf MCID
- * (readElementText's own collectLeafMcids call already does this), giving
+ * on this page (readElementText's own leafMcidsOnPage call does this), giving
  * the real, full paragraph text -- falling back to the Span itself only
  * if no such ancestor exists on the same page.
  */
@@ -2965,7 +3001,8 @@ export function figureOwnCaptionMcids(
   const mcidsOf = (id: string): number[] => {
     const ref = resolveElementRef(doc, id);
     const dict = ref ? doc.context.lookup(ref) : null;
-    return dict instanceof PDFDict ? pdfStructureWriterService.collectLeafMcids(doc, dict) : [];
+    // Only this page's references: MCIDs are numbered per page.
+    return dict instanceof PDFDict ? pdfStructureWriterService.leafMcidsOnPage(doc, dict, pageNumber) : [];
   };
   const own = new Set(pdfStructureWriterService.figureLeafMcids(doc, elementId, pageNumber) ?? []);
   const otherFigures = tags.filter((t) => t.tag === 'Figure' && !mcidsOf(t.elementId).some((m) => own.has(m)));
@@ -3050,6 +3087,16 @@ export function figureRegionChoice(
  * over its raster (figureHasOverlaidContent). `placements` and `region` say
  * which widened the box, for flagging a draft whose crop failed.
  * `regionRefused` and `rasterSliver`: see figureRegionChoice.
+ *
+ * A Figure a drawing fragment joined (figureHasJoinedFragment) is always
+ * cropped to its whole region, however little the fragment adds to its box
+ * (it can lie wholly over the image), unless that region covers another
+ * element's image (figureOverlap's coversImage, the guard figureRegionChoice
+ * applies; the Figure's own image, and the joined fragment, are its own
+ * content and never count). `joined` tells the caller to send it to manual
+ * review, never to draft from the image alone, when that crop can't be made
+ * (no region, a refused region, or the image came back): the plan then
+ * carries no box, so joinedRenderMissing holds.
  */
 export function figureCropPlan(
   doc: PDFDocument | undefined,
@@ -3057,7 +3104,12 @@ export function figureCropPlan(
   img: ImageInfo | undefined,
   imagesByGroupKey: Map<string, ImageInfo[]>,
   imageById?: ReadonlyMap<string, ImageInfo>,
-): { cropIssue: AuditIssue; preferCrop: boolean; placements: boolean; region: boolean; regionRefused: boolean; rasterSliver: boolean } {
+): { cropIssue: AuditIssue; preferCrop: boolean; placements: boolean; region: boolean; regionRefused: boolean; rasterSliver: boolean; joined: boolean } {
+  if (figureJoinedByFragment(doc, issue.element)) {
+    const region = joinedFigureRegion(doc!, issue.element!);
+    const box = region && !joinedRegionCoversOtherImage(doc!, issue.element!) ? region : undefined;
+    return { cropIssue: { ...issue, boundingBox: box }, preferCrop: true, placements: false, region: false, regionRefused: false, rasterSliver: false, joined: true };
+  }
   const wholeFigureBox = wholeFigureRegion(img, imagesByGroupKey, issue.boundingBox);
   const choice = figureRegionChoice(
     doc, issue.element, wholeFigureBox ?? issue.boundingBox, !!img?.base64, otherFigureRasters(issue, img, imageById),
@@ -3070,7 +3122,78 @@ export function figureCropPlan(
       !!issue.boundingBox &&
       !!doc &&
       figureHasOverlaidContent(doc, issue.pageNumber!, issue.boundingBox));
-  return { cropIssue: box ? { ...issue, boundingBox: box } : issue, preferCrop, placements: !!wholeFigureBox, region: !!ownRegion, regionRefused: choice.regionRefused, rasterSliver: choice.rasterSliver };
+  return { cropIssue: box ? { ...issue, boundingBox: box } : issue, preferCrop, placements: !!wholeFigureBox, region: !!ownRegion, regionRefused: choice.regionRefused, rasterSliver: choice.rasterSliver, joined: false };
+}
+
+/** Whether the Figure an element id names was joined by a drawing fragment (figureHasJoinedFragment). Never throws. */
+function figureJoinedByFragment(doc: PDFDocument | undefined, elementId: string | undefined): boolean {
+  if (!doc || !elementId) return false;
+  try {
+    const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
+    return !!figure && figureHasJoinedFragment(figure);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the issue's Figure, or any member of its multi-panel group, was joined by a drawing fragment. The group paths
+ * draft and judge from the panels' own images, which leave the joined drawing out, so such a group goes to manual review.
+ */
+function groupHasJoinedMember(doc: PDFDocument | undefined, element: string | undefined, members: readonly ImageInfo[]): boolean {
+  return figureJoinedByFragment(doc, element) || members.some((m) => figureJoinedByFragment(doc, m.id));
+}
+
+/** A joined Figure's whole region (figureOwnRegion), with no size threshold; null when it can't be read. */
+function joinedFigureRegion(doc: PDFDocument, elementId: string): AuditIssue['boundingBox'] | null {
+  try {
+    return pdfStructureWriterService.figureOwnRegion(doc, elementId);
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: joined Figure region unreadable: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/**
+ * Whether a joined Figure's own box lies over another element's image
+ * (figureOverlap's coversImage). Unreadable counts as covering: the Figure
+ * then goes to manual review rather than a crop that may show another image.
+ */
+function joinedRegionCoversOtherImage(doc: PDFDocument, elementId: string): boolean {
+  try {
+    const overlap = pdfStructureWriterService.figureOverlap(doc, elementId);
+    return !overlap || overlap.coversImage;
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: joined Figure overlap unreadable: ${err instanceof Error ? err.message : String(err)}`);
+    return true;
+  }
+}
+
+/** Guidance for a Figure a drawing fragment joined whose whole-Figure render could not be made. */
+export const JOINED_FIGURE_RENDER_FAILED_GUIDANCE =
+  'A piece of drawing was joined to this figure, and a picture of the whole figure could not be made, so nothing was drafted from its image alone -- ' +
+  'write alt text for the whole figure, including the joined drawing, in the Figures panel.';
+
+/**
+ * The review item a joined Figure (figureCropPlan's `joined`) gets when its whole-Figure render failed: never applied,
+ * never drafted from the image alone, which would describe the Figure without the drawing joined to it.
+ */
+export function joinedFigureRenderFailed(suggestionType: string): AiSuggestionResult {
+  return {
+    suggestionType,
+    guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE,
+    confidence: 0,
+    rationale: 'A drawing fragment joined this Figure; only a render of the whole Figure shows it, and that render could not be made',
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+  };
+}
+
+/** Whether a joined Figure's draft image is not its whole-Figure render: no crop region, or the crop failed and the image came back. */
+export function joinedRenderMissing(plan: { joined: boolean; cropIssue: AuditIssue }, img: ImageInfo | undefined, rendered: ImageInfo | null): boolean {
+  if (!plan.joined) return false;
+  return !rendered || !plan.cropIssue.boundingBox || rendered === img;
 }
 
 /**
@@ -3357,7 +3480,7 @@ export function findFigurePageContext(
     const dict = ref ? doc.context.lookup(ref) : null;
     if (!(dict instanceof PDFDict)) return '';
     return pdfStructureWriterService
-      .collectLeafMcids(doc, dict)
+      .leafMcidsOnPage(doc, dict, pageNumber)
       .map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid))
       .join(' ')
       .replace(/\s+/g, ' ')
@@ -3856,6 +3979,67 @@ export function altReviewCauseFor(
   return 'OTHER';
 }
 
+/**
+ * A struct-tree-only drawn Figure (no extracted image) whose long
+ * description is missing: no long description is drafted for one, so a
+ * person writes it.
+ */
+export const DRAWN_FIGURE_LONG_DESCRIPTION_GUIDANCE =
+  'This drawn figure needs a long description, and none is drafted for a figure with no extracted image. ' +
+  'Write its long description in the Figures panel, or mark this issue reviewed once it is written. Its alt text is kept as it is.';
+
+/** The /Alt of the struct-tree-only Figure an element id names (figure_p{page}_mc{mcid}), or null. */
+function structTreeFigureAlt(doc: PDFDocument | undefined, elementId: string | undefined): string | null {
+  if (!doc || !elementId || !/^figure_p\d+_mc\d+$/.test(elementId)) return null;
+  try {
+    const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
+    return figure ? readAltText(figure) : null;
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: alt unreadable: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/**
+ * LONG_DESCRIPTION_MISSING_CODE for a drawn Figure with no extracted image:
+ * a guidance-only row held for a person, with the stored draft (one built
+ * from its labels) when there is one. `value` is its existing alt, so /Alt
+ * is never replaced. Null when its alt can't be read.
+ */
+async function drawnFigureLongDescriptionReview(
+  jobId: string,
+  doc: PDFDocument | undefined,
+  elementId: string | undefined,
+): Promise<AiSuggestionResult | null> {
+  const alt = structTreeFigureAlt(doc, elementId);
+  if (!alt || !elementId) return null;
+  const storedDraft = await loadFigureLongDescriptionDraft(jobId, elementId);
+  if (storedDraft) {
+    return {
+      suggestionType: 'alt-text-long-description',
+      value: alt,
+      extendedAlt: storedDraft,
+      guidance: 'A drafted long description is waiting in the Figures panel -- review it and apply it there. Its alt text is kept as it is.',
+      confidence: 1,
+      rationale: 'The long description drafted earlier for this drawn figure, not yet accepted into its alt text',
+      model: 'rule-based',
+      applyMode: 'guidance-only',
+      requiresManualReview: true,
+    };
+  }
+  return {
+    suggestionType: 'alt-text-long-description',
+    value: alt,
+    guidance: DRAWN_FIGURE_LONG_DESCRIPTION_GUIDANCE,
+    confidence: 1,
+    rationale: 'A drawn figure with no extracted image: no long description is drafted for it',
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+    reviewCause: 'LONG_DESCRIPTION_MISSING',
+  };
+}
+
 /** Appended when the long description was built from the figure's own labels. */
 export const LABEL_LONG_DESCRIPTION_GUIDANCE =
   "A long description was built from this figure's own labels, laid out the way the figure reads -- check it in the Figures panel, then accept or edit it.";
@@ -3875,15 +4059,21 @@ const NO_LABEL_LONG_DESCRIPTION_TYPES = new Set(['alt-text-formula-transcript', 
  * (requiresManualReview, longDescriptionSource 'labels'); the audit keeps
  * ALT-TEXT-LONG-DESCRIPTION-MISSING open for it until one is applied. Not
  * for a photo (`figureType`): its own text is a credit or a caption, not
- * labels. Unchanged with fewer than three labels.
+ * labels. Unchanged with fewer than three labels, and when the figure's
+ * language (`documentLanguage`, as its drafting resolved it) is not English:
+ * the layout's wording ("Labels, top to bottom", "Centre") is English, so
+ * the figure is left to its normal path or review. None resolved reads as
+ * English, as languageInstruction reads it.
  */
 export function withLabelLongDescription<T extends AiSuggestionResult | null>(
   suggestion: T,
   doc: PDFDocument | undefined,
   issue: Pick<AuditIssue, 'element' | 'pageNumber' | 'boundingBox'>,
   figureType: string | null | undefined,
+  documentLanguage: string | undefined,
 ): T {
   if (!suggestion || suggestion.extendedAlt || !suggestion.value) return suggestion;
+  if (documentLanguage?.trim() && !/^en([-_]|$)/i.test(documentLanguage.trim())) return suggestion;
   if (!ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(suggestion.suggestionType)) return suggestion;
   if (NO_LABEL_LONG_DESCRIPTION_TYPES.has(suggestion.suggestionType)) return suggestion;
   if (figureType === 'photo' || figureType === 'equation' || figureType === 'circuit') return suggestion;
@@ -5245,7 +5435,8 @@ class AiAnalysisService {
               // build one from the figure's own labels, for a person to accept.
               if (!drafted || drafted.extendedAlt || !issue.element || !ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(drafted.suggestionType)) return drafted;
               const figureType = await loadFigureType(jobId, issue.element);
-              return withLabelLongDescription(drafted, parsedDoc.parsedPdf?.pdfLibDoc, issue, figureType);
+              const figureLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsedDoc, getDocumentLanguageResolution);
+              return withLabelLongDescription(drafted, parsedDoc.parsedPdf?.pdfLibDoc, issue, figureType, figureLanguage);
             });
             suggestionCache.set(cacheKey, suggestionPromise);
           }
@@ -5990,6 +6181,8 @@ class AiAnalysisService {
       // never falls through to the single-image path below.
       if (img?.multiPanelGroup && img.pageNumber != null && img.figureGroupKey != null) {
         const groupImages = imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? [img];
+        // The group is drafted from its panels' own images: a joined drawing on any panel would be left out.
+        if (groupHasJoinedMember(parsed.parsedPdf?.pdfLibDoc, issue.element, groupImages)) return joinedFigureRenderFailed('alt-text');
         const groupSuggestion = await this.generateWithLanguageEnforcement(
           targetLanguage,
           (forceStrong) => this.analyzeMultiPanelGroupAltText(
@@ -6017,7 +6210,9 @@ class AiAnalysisService {
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey, imageById);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text');
       const draftIssue = plan.cropIssue;
-      const imgWithBase64 = await this.figureImageFor(img, draftIssue, plan.preferCrop, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, draftIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
+      // A joined Figure is drafted only from its whole render.
+      if (joinedRenderMissing(plan, img, imgWithBase64)) return joinedFigureRenderFailed('alt-text');
       if (!imgWithBase64) return null;
       // Several placements, yet their own image came back: the combined crop failed.
       const partialFigure = plan.placements && imgWithBase64 === img;
@@ -6110,7 +6305,8 @@ class AiAnalysisService {
 
     if (code === LONG_DESCRIPTION_MISSING_CODE) {
       const img = issue.element ? imageById.get(issue.element) : undefined;
-      if (!img?.altText?.trim()) return null;
+      if (!img) return drawnFigureLongDescriptionReview(jobId, parsed.parsedPdf?.pdfLibDoc, issue.element);
+      if (!img.altText?.trim()) return null;
       // Drafted in an earlier round and not yet accepted: keep the issue
       // open on that draft, with no new AI call.
       const storedDraft = await loadFigureLongDescriptionDraft(jobId, img.id);
@@ -6132,7 +6328,8 @@ class AiAnalysisService {
       // raster alone would hide the labels a long description needs).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey, imageById);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text-long-description');
-      const imgWithBase64 = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
+      if (joinedRenderMissing(plan, img, imgWithBase64)) return joinedFigureRenderFailed('alt-text-long-description');
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const longDraft = await this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
@@ -6153,10 +6350,13 @@ class AiAnalysisService {
       const img = issue.element ? imageById.get(issue.element) : undefined;
       // A multi-panel figure's shared alt describes the group: judge it
       // against every panel, never one (#1092).
-      const panels = img?.multiPanelGroup && img.figureGroupKey != null
-        ? (imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? []).filter((p) => !!p.base64)
+      const groupMembers = img?.multiPanelGroup && img.figureGroupKey != null
+        ? imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? []
         : [];
+      const panels = groupMembers.filter((p) => !!p.base64);
       if (img && panels.length > 1) {
+        // Judged against the panels' own images, which leave out a joined drawing on any panel.
+        if (groupHasJoinedMember(parsed.parsedPdf?.pdfLibDoc, issue.element, groupMembers)) return joinedFigureRenderFailed('alt-text-improvement');
         const groupLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
         return this.analyzeGroupAltTextImprovement(issue, img, panels, groupLanguage, parsed.parsedPdf?.pdfLibDoc);
       }
@@ -6167,7 +6367,8 @@ class AiAnalysisService {
       // alt reads as wrong (#1092).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey, imageById);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text-improvement');
-      const rendered = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
+      const rendered = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
+      if (joinedRenderMissing(plan, img, rendered)) return joinedFigureRenderFailed('alt-text-improvement');
       if (!rendered) return null;
       // A page render carries no alt text; keep the image's own, which the
       // prompt judges (the issue-context fallback stops at a quote mark).
@@ -10161,17 +10362,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * own never falls back to the whole page: when no crop can be made it is
    * seen through that image, since a whole page would set the alt against
    * everything else on it. A figure with no image of its own still gets the
-   * page render, as before.
+   * page render, as before -- unless requireCrop (a joined Figure, which only
+   * a crop of its whole region shows): then a failed crop is null, never the
+   * whole page.
    */
   private async figureImageFor(
     img: ImageInfo | undefined,
     cropIssue: AuditIssue,
     preferCrop: boolean,
     parsed: PdfParseResult,
-    pageRenderCache: Map<number, Promise<string | null>>
+    pageRenderCache: Map<number, Promise<string | null>>,
+    requireCrop = false
   ): Promise<ImageInfo | null> {
     if (img?.base64 && !preferCrop) return img;
-    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 });
+    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 || requireCrop });
     return rendered ?? (img?.base64 ? img : null);
   }
 
