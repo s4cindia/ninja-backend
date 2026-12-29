@@ -11,7 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { ALT_TEXT_REVIEW_PENDING_CODE, recordFigureReviewDecision } from '../services/pdf/figure-image-classification-store';
+import { ALT_TEXT_REVIEW_PENDING_CODE, recordFigureReviewDecision, type FigureReviewDecision } from '../services/pdf/figure-image-classification-store';
 import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON, canReviewIssue, buildIssueFingerprint, AI_DISPATCH_UNCOVERED_CODES } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
@@ -108,6 +108,45 @@ export async function resolveReviewerNames(userIds: Array<string | null | undefi
     map.set(u.id, name || u.email);
   }
   return map;
+}
+
+/**
+ * The current audit's finding an AiAnalysis row was made for: the one at its
+ * issue id when the fingerprint matches (ids are a per-audit counter), else
+ * the one with its fingerprint. Undefined when the report holds neither.
+ */
+function auditIssueForRow(
+  output: unknown,
+  row: { issueId: string; issueFingerprint: string | null },
+): AuditIssue | undefined {
+  const auditReport = ((output ?? {}) as Record<string, unknown>).auditReport as Record<string, unknown> | undefined;
+  const issues = (auditReport?.issues ?? []) as AuditIssue[];
+  const byId = issues.find((i) => i.id === row.issueId);
+  if (byId && (!row.issueFingerprint || buildIssueFingerprint(byId) === row.issueFingerprint)) return byId;
+  return row.issueFingerprint ? issues.find((i) => buildIssueFingerprint(i) === row.issueFingerprint) : undefined;
+}
+
+/**
+ * A completed review of a held alt-text row also decides the figure's
+ * persistent review, so both audits stop raising ALT-TEXT-REVIEW-PENDING
+ * and the Figures panel shows it decided. Only for a row held with a review
+ * cause (the rows that open one). Best effort: it runs after the row (and,
+ * on apply, the PDF) is saved, so a failure is logged and leaves the review
+ * open; the request still succeeds.
+ */
+async function decideFigureReviewForRow(
+  jobId: string,
+  row: { altReviewCause: string | null },
+  element: string | undefined,
+  decision: FigureReviewDecision,
+  userId: string,
+): Promise<void> {
+  if (!row.altReviewCause || !element) return;
+  try {
+    await recordFigureReviewDecision(jobId, element, decision, userId);
+  } catch (err) {
+    logger.warn(`[AI Analysis] job ${jobId}: could not record the '${decision}' review decision for ${element}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 // ─── Controller ──────────────────────────────────────────────────────────────
@@ -343,6 +382,12 @@ export class PdfAiAnalysisController {
           updatedAt: new Date(),
         },
       });
+
+      // Rejecting a held alt-text draft leaves the PDF's alt as it is: the
+      // figure's review is decided 'kept'.
+      if (parsed.data.status === 'rejected' && existing.requiresManualReview) {
+        await decideFigureReviewForRow(jobId, existing, auditIssueForRow(req.job!.output, existing)?.element, 'kept', req.user.id);
+      }
 
       res.json({ success: true, data: updated });
     } catch (error) {
@@ -1096,6 +1141,15 @@ export class PdfAiAnalysisController {
         },
       });
 
+      // "Approve & apply" of a held draft decides the figure's review:
+      // 'applied' when the stored draft was written as is, 'edited' when the
+      // person changed it.
+      if (manualReviewCompleted) {
+        const bodyValue = (req.body as { value?: string }).value;
+        const edited = bodyValue !== undefined && bodyValue.trim() !== (analysis.value ?? '').trim();
+        await decideFigureReviewForRow(jobId, analysis, originalIssue.element, edited ? 'edited' : 'applied', req.user.id);
+      }
+
       logger.info(`[AI Analysis] Applied ${suggestionType} for issue ${issueId} in job ${jobId}`);
 
       res.json({
@@ -1151,6 +1205,9 @@ export class PdfAiAnalysisController {
         where: { jobId_issueId: { jobId, issueId } },
         data: { manualReviewCompletedAt: new Date(), updatedAt: new Date() },
       });
+
+      // The short alt in the PDF stays: the figure's review is decided 'kept'.
+      await decideFigureReviewForRow(jobId, existing, auditIssueForRow(req.job!.output, existing)?.element, 'kept', req.user.id);
 
       res.json({ success: true, data: updated });
     } catch (error) {

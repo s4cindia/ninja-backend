@@ -402,7 +402,15 @@ class PdfFiguresController {
       if (openReview) {
         const wroteDraft = altTrimmed === before?.draftShortAlt?.trim() &&
           (!longDescriptionTrimmed || longDescriptionTrimmed === before?.longDescription?.trim());
-        await recordFigureReviewDecision(jobId, openReview.imageId, wroteDraft ? 'applied' : 'edited', req.user.id);
+        // Best effort: the PDF, the job and the edit history are already
+        // saved, so a failure is logged and leaves the review open, rather
+        // than reporting a saved edit as failed (and inviting a retry that
+        // appends a duplicate edit).
+        try {
+          await recordFigureReviewDecision(jobId, openReview.imageId, wroteDraft ? 'applied' : 'edited', req.user.id);
+        } catch (err) {
+          logger.warn(`[PdfFigures] job ${jobId}: alt edit of ${ref} saved, but its review decision could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
 
       logger.info(`[PdfFigures] Updated alt text for ${ref} in job ${jobId}`);

@@ -67,6 +67,11 @@ vi.mock('../../../src/services/pdf/ai-analysis.service', () => ({
   isLinkAutoSwitchOffDecline: () => false,
 }));
 
+vi.mock('../../../src/services/pdf/figure-image-classification-store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/services/pdf/figure-image-classification-store')>()),
+  recordFigureReviewDecision: vi.fn().mockResolvedValue(true),
+}));
+
 vi.mock('../../../src/services/pdf/table-struct-check', () => ({
   applyTableStructHeaders: vi.fn(),
   applyTableStructSummary: vi.fn().mockReturnValue({ success: true, before: 'None', after: 'reviewed summary' }),
@@ -78,6 +83,7 @@ import { pdfStructureWriterService } from '../../../src/services/pdf/pdf-structu
 import { pdfModifierService } from '../../../src/services/pdf/pdf-modifier.service';
 import { pdfAiAnalysisController } from '../../../src/controllers/pdf-ai-analysis.controller';
 import { applyTableStructSummary } from '../../../src/services/pdf/table-struct-check';
+import { recordFigureReviewDecision } from '../../../src/services/pdf/figure-image-classification-store';
 
 function makeRes(): Response {
   const res: any = {};
@@ -204,6 +210,80 @@ describe('PdfAiAnalysisController.applySuggestion -- manualReviewCompleted (Them
 
     const call = vi.mocked(prisma.aiAnalysis.update).mock.calls[0][0];
     expect(call.data).not.toHaveProperty('manualReviewCompletedAt');
+  });
+});
+
+// D7: "Approve & apply" of a held alt-text draft also decides the figure's
+// persistent review, so ALT-TEXT-REVIEW-PENDING clears at the next audit.
+describe('PdfAiAnalysisController.applySuggestion -- decides the figure review (D7)', () => {
+  let next: NextFunction;
+  const heldRow = {
+    jobId: 'job-1',
+    issueId: 'issue-1',
+    suggestionType: 'alt-text',
+    applyMode: 'apply-to-pdf',
+    status: 'pending',
+    failedAttempts: 0,
+    value: 'Synthetic held draft of two shapes',
+    requiresManualReview: true,
+    altReviewCause: 'PARTIAL_REGION',
+    issueFingerprint: null,
+  };
+  const reqWithFigure = (body: Record<string, unknown>) => {
+    const req = makeReq(body) as any;
+    req.job.output = { auditReport: { issues: [{ id: 'issue-1', code: 'ALT-TEXT-QUALITY', element: 'img_p3_1', pageNumber: 3 }] } };
+    return req as Request;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    next = vi.fn();
+    vi.mocked(pdfModifierService.setAltText).mockResolvedValue({ success: true, description: 'applied' } as any);
+    vi.mocked(prisma.aiAnalysis.update).mockResolvedValue({ status: 'applied' } as any);
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
+    vi.mocked(recordFigureReviewDecision).mockResolvedValue(true);
+  });
+
+  it("records 'applied' when the held draft is applied as is", async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(heldRow as any);
+    const res = makeRes();
+
+    await pdfAiAnalysisController.applySuggestion(reqWithFigure({ manualReviewCompleted: true }), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'img_p3_1', 'applied', 'user-1');
+    expect(res.json).toHaveBeenCalled();
+  });
+
+  it("records 'edited' when the person changed the draft", async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(heldRow as any);
+
+    await pdfAiAnalysisController.applySuggestion(
+      reqWithFigure({ value: 'Synthetic edited description of two shapes', manualReviewCompleted: true }),
+      makeRes(),
+      next,
+    );
+
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'img_p3_1', 'edited', 'user-1');
+  });
+
+  it('records nothing on an ordinary apply, without manualReviewCompleted', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(heldRow as any);
+
+    await pdfAiAnalysisController.applySuggestion(reqWithFigure({}), makeRes(), next);
+
+    expect(recordFigureReviewDecision).not.toHaveBeenCalled();
+  });
+
+  it('still returns the applied row when the decision cannot be recorded', async () => {
+    vi.mocked(prisma.aiAnalysis.findUnique).mockResolvedValue(heldRow as any);
+    vi.mocked(recordFigureReviewDecision).mockRejectedValue(new Error('DB hiccup'));
+    const res = makeRes();
+
+    await pdfAiAnalysisController.applySuggestion(reqWithFigure({ manualReviewCompleted: true }), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 });
 

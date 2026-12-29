@@ -58,6 +58,7 @@ vi.mock('../../../src/services/pdf/figure-image-classification-store', async (im
 }));
 
 import prisma from '../../../src/lib/prisma';
+import { logger } from '../../../src/lib/logger';
 import { assertNotLocked } from '../../../src/services/pdf/remediation-cycle-lock.service';
 import { listFiguresInDoc, writeFigureAlt } from '../../../src/services/pdf/figure-review.service';
 import {
@@ -210,6 +211,18 @@ describe('PUT /pdf/:jobId/figures/:ref/alt on a figure with an open review', () 
     await pdfFiguresController.updateFigureAlt(makeReq({ body: { alt: 'A small square to the left of a circle.' } }), makeRes(), next);
 
     expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'edited', 'user-1');
+  });
+
+  it('still reports the saved edit as a success when its decision cannot be recorded', async () => {
+    vi.mocked(recordFigureReviewDecision).mockRejectedValueOnce(new Error('DB hiccup'));
+    const res = makeRes();
+
+    await pdfFiguresController.updateFigureAlt(makeReq({ body: { alt: 'A square beside a circle.' } }), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+    expect(prisma.figureAltEdit.create).toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('review decision could not be recorded'));
   });
 
   it('records no decision for a figure with no open review', async () => {
