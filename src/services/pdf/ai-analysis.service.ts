@@ -5623,7 +5623,7 @@ class AiAnalysisService {
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text');
       const draftIssue = plan.cropIssue;
-      const imgWithBase64 = await this.figureImageFor(img, draftIssue, plan.preferCrop, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, draftIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
       // A joined Figure is drafted only from its whole render.
       if (joinedRenderMissing(plan, img, imgWithBase64)) return joinedFigureRenderFailed('alt-text');
       if (!imgWithBase64) return null;
@@ -5737,7 +5737,7 @@ class AiAnalysisService {
       // raster alone would hide the labels a long description needs).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text-long-description');
-      const imgWithBase64 = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
       if (joinedRenderMissing(plan, img, imgWithBase64)) return joinedFigureRenderFailed('alt-text-long-description');
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
@@ -5776,7 +5776,7 @@ class AiAnalysisService {
       // alt reads as wrong (#1092).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text-improvement');
-      const rendered = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
+      const rendered = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
       if (joinedRenderMissing(plan, img, rendered)) return joinedFigureRenderFailed('alt-text-improvement');
       if (!rendered) return null;
       // A page render carries no alt text; keep the image's own, which the
@@ -9769,17 +9769,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * own never falls back to the whole page: when no crop can be made it is
    * seen through that image, since a whole page would set the alt against
    * everything else on it. A figure with no image of its own still gets the
-   * page render, as before.
+   * page render, as before -- unless requireCrop (a joined Figure, which only
+   * a crop of its whole region shows): then a failed crop is null, never the
+   * whole page.
    */
   private async figureImageFor(
     img: ImageInfo | undefined,
     cropIssue: AuditIssue,
     preferCrop: boolean,
     parsed: PdfParseResult,
-    pageRenderCache: Map<number, Promise<string | null>>
+    pageRenderCache: Map<number, Promise<string | null>>,
+    requireCrop = false
   ): Promise<ImageInfo | null> {
     if (img?.base64 && !preferCrop) return img;
-    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 });
+    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 || requireCrop });
     return rendered ?? (img?.base64 ? img : null);
   }
 

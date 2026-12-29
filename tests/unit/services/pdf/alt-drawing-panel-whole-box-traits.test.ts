@@ -816,6 +816,41 @@ describe('a Figure a drawing fragment joined is drafted from its whole render', 
     expect(res.value).toBe(drafted.value);
   });
 
+  describe('no raster data and a failed crop: the whole page is never used in place of the crop', () => {
+    // An image the extractor could not decode (no base64), and a whole-region crop that fails: the page renders, the crop does not.
+    const noData = (altText?: string): ImageInfo => ({ ...raster(PHOTO_BOX), base64: undefined, altText } as ImageInfo);
+    const failedCrop = () => {
+      vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null);
+      vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue('cGFnZQ==');
+      vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null);
+    };
+
+    it('figureImageFor: a required crop that fails gives no image, while an unjoined Figure still gets the page', async () => {
+      failedCrop();
+      const parsed = { parsedPdf: { pdfLibDoc: await joinedDoc() }, pages: [{}] } as unknown as PdfParseResult;
+      const cropIssue = issue('MATTERHORN-13-001', PHOTO_BOX);
+      expect(await svc.figureImageFor(noData(), cropIssue, true, parsed, new Map(), true)).toBeNull();
+      expect(await svc.figureImageFor(noData(), cropIssue, true, parsed, new Map())).toMatchObject({ base64: 'cGFnZQ==' });
+    });
+
+    it('drafting: nothing is drafted and the Figure goes to manual review', async () => {
+      failedCrop();
+      const analyze = vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(drafted);
+      const res = await run(await joinedDoc(), 'MATTERHORN-13-001', new Map([['figure_p1_mc0', noData()]]), PHOTO_BOX);
+      expect(analyze).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text', applyMode: 'guidance-only', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+      expect(res.value).toBeUndefined();
+    });
+
+    it('judging an existing alt: not judged against the page, and the Figure goes to manual review', async () => {
+      failedCrop();
+      const improve = vi.spyOn(svc, 'analyzeAltTextImprovement');
+      const res = await run(await joinedDoc(), 'ALT-TEXT-QUALITY', new Map([['figure_p1_mc0', noData('An old description of the photo')]]), PHOTO_BOX);
+      expect(improve).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text-improvement', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+    });
+  });
+
   describe('a multi-panel group with a joined member goes to manual review', () => {
     const member = (id: string, x0: number, x1: number, altText?: string): ImageInfo =>
       ({ ...raster(topLeft(x0, 300, x1, 600)), id, altText, figureGroupKey: 'g', multiPanelGroup: { panelLabel: id, groupCaptionText: '' } } as ImageInfo);
