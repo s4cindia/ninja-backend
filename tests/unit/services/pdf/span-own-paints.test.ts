@@ -50,6 +50,13 @@ describe('ownPaintsContent', () => {
     expect(o).not.toContain('/W 1');
     expect(o).toContain('BI /W 2 /H 2 ID y EI');
   });
+
+  it('drops a comment between operands and their operator, so the operator is kept, inside the span and out', () => {
+    const c = '0 0 % a note\nm 9 9 l n\n/Artifact BMC 1 % a note\n0 0 RG 5 5 % a note\nm 60 60 l S EMC';
+    const o = ownPaintsContent(c, between(c, '/Artifact BMC'));
+    expect(o).not.toContain('%');
+    expect(o.split('\n')).toEqual(expect.arrayContaining(['0 0 m', '1 0 0 RG', '5 5 m', 'S']));
+  });
 });
 
 describe('spanPaintColourHash', () => {

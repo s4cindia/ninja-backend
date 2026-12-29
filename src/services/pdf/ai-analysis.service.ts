@@ -97,7 +97,7 @@ import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT,
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
 import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys, spanPaintColourHash } from './pdf-artifact-tagger';
 import { renderSpanOwnPaints } from './span-own-paints';
-import { decorativeVerdict, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
+import { clipInEffectAt, decorativeVerdict, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
 import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox } from './mcid-bounding-box';
 import { photoAltGenerator } from '../alt-text/photo-alt-generator.service';
@@ -10161,8 +10161,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
         box: [box.minX, box.minY, box.maxX, box.maxY],
       };
       // Judged decorative by vision in an earlier round, and nothing about the span has changed since: no repeat
-      // call. The issue still goes to manual review below.
-      const earlier = matchCarriedVerdict(priorVerdicts, identity);
+      // call. The issue still goes to manual review below. Under a clip set before the span, which the identity
+      // does not hold, nothing is carried either way: vision is asked again, and its answer is not recorded.
+      const clipped = clipInEffectAt(content, span.contentStart);
+      const earlier = clipped ? null : matchCarriedVerdict(priorVerdicts, identity);
       if (earlier) {
         verdicts.push(earlier);
         carried++;
@@ -10237,7 +10239,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         lowestConfidence = Math.min(lowestConfidence, confidence);
       } else {
         visionNotes.push(data.description ?? 'appears to be decorative, not a meaningful diagram');
-        const verdict = decorativeVerdict(identity, confidence, 'gemini-flash', new Date());
+        const verdict = clipped ? null : decorativeVerdict(identity, confidence, 'gemini-flash', new Date());
         if (verdict) verdicts.push(verdict);
       }
     }

@@ -281,6 +281,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       ['its content changed', content.replace('0 20 l', '0 21 l')],
       ['an inherited colour changed', `1 0 0 RG\n${content}`],
       ['it moved', `q 1 0 0 1 5 0 cm\n${content}Q\n`],
+      ['a clip set before it is in effect, though nothing the identity holds changed', `q 0 0 40 40 re W n\n${content}Q\n`],
     ])('asks vision again when %s', async (_label, next) => {
       const prior = await priorRound();
       const parsed = await buildParsed(next);
@@ -292,6 +293,20 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       await svc.analyzeComplexArtifactAsFigure(listedIssue(next), parsed.parsedPdf, prior);
 
       expect(vision).toHaveBeenCalledTimes(1);
+    });
+
+    it('under a clip set before the span: a decorative answer is not recorded', async () => {
+      const clippedContent = `q 0 0 40 40 re W n\n${content}Q\n`;
+      const parsed = await buildParsed(clippedContent);
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+        text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
+      } as never);
+
+      const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(clippedContent), parsed.parsedPdf, []);
+
+      expect(res.requiresManualReview).toBe(true);
+      expect(res.visionVerdicts).toEqual([]);
     });
 
     it('never matches a verdict from another page', async () => {

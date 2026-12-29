@@ -14,9 +14,13 @@
  *    (spanPaintColourHash: a colour inherited from outside the span counts), the same paint count, and the same box
  *    within CARRY_BOX_TOLERANCE_PT on every side. Any difference -- a fix that touched the page included -- means a
  *    fresh vision call. Nothing is matched across pages.
+ *  - never for a span drawn under a clipping path set before it (clipInEffectAt): the identity does not hold the
+ *    clip, so a changed clip could show more of the drawing with nothing above changed. Such a span is always sent
+ *    to vision, and its answer is not recorded.
  */
 
 import { createHash } from 'crypto';
+import { tokenizeSkippingInlineImageData } from './mcid-bounding-box';
 
 /** One span vision judged decorative. */
 export interface ComplexSpanVisionVerdict {
@@ -77,6 +81,22 @@ export function matchCarriedVerdict(prior: readonly ComplexSpanVisionVerdict[], 
     && v.paints === span.paints
     && v.box.every((n, i) => Math.abs(n - span.box[i]) <= CARRY_BOX_TOLERANCE_PT),
   ) ?? null;
+}
+
+/**
+ * Whether a clipping path (`W` or `W*`) set before `offset` in `content` is still in effect there: set at the same
+ * q/Q depth or an outer one, and not yet undone by the `Q` that closes its level.
+ */
+export function clipInEffectAt(content: string, offset: number): boolean {
+  const clipped: boolean[] = [false];
+  for (const tk of tokenizeSkippingInlineImageData(content)) {
+    if (tk.start >= offset) break;
+    if (tk.t !== 'op') continue;
+    if (tk.v === 'q') clipped.push(clipped[clipped.length - 1]);
+    else if (tk.v === 'Q') { if (clipped.length > 1) clipped.pop(); }
+    else if (tk.v === 'W' || tk.v === 'W*') clipped[clipped.length - 1] = true;
+  }
+  return clipped[clipped.length - 1];
 }
 
 /** A verdict to record for a vision answer of "decorative", or null when its confidence is too low to carry. */

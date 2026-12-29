@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   CARRY_BOX_TOLERANCE_PT,
+  clipInEffectAt,
   CARRY_MIN_CONFIDENCE,
   decorativeVerdict,
   matchCarriedVerdict,
@@ -50,6 +51,19 @@ describe('matchCarriedVerdict', () => {
     ['another paint count', { paints: 19 }],
   ])('does not match %s', (_label, change) => {
     expect(matchCarriedVerdict([recorded], { ...SPAN, ...change })).toBeNull();
+  });
+});
+
+describe('clipInEffectAt', () => {
+  const at = (c: string) => clipInEffectAt(c, c.indexOf('/Artifact'));
+  it('is set by W or W* before the span, at its level or an outer one', () => {
+    expect(at('0 0 9 9 re W n /Artifact BMC EMC')).toBe(true);
+    expect(at('q 0 0 9 9 re W* n q /Artifact BMC EMC Q Q')).toBe(true);
+  });
+  it('is not set with no clip, after the Q that closes the clip\'s level, or by a clip after the span', () => {
+    expect(at('q 1 0 0 1 5 5 cm /Artifact BMC EMC Q')).toBe(false);
+    expect(at('q 0 0 9 9 re W n Q /Artifact BMC EMC')).toBe(false);
+    expect(at('/Artifact BMC EMC 0 0 9 9 re W n')).toBe(false);
   });
 });
 

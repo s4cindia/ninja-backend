@@ -33,16 +33,29 @@ export function ownPaintsContent(content: string, range: { start: number; end: n
   const tokens = tokenizeSkippingInlineImageData(content);
   const out: string[] = [];
   const inside = (at: number): boolean => at >= range.start && at < range.end;
-  let operandStart: number | null = null;
+  // An operator's operands, as the source text of their runs between comments: a comment is dropped, never copied,
+  // since copied without the newline that ends it, it would swallow the operator rebuilt after it.
+  const operandRuns: string[] = [];
+  let runStart: number | null = null;
+  let runEnd = 0;
+  const closeRun = (): void => {
+    if (runStart !== null) operandRuns.push(content.slice(runStart, runEnd));
+    runStart = null;
+  };
   for (let i = 0; i < tokens.length; i++) {
     const tk = tokens[i];
-    if (tk.t === 'c') continue; // a comment paints nothing
-    if (tk.t !== 'op') {
-      if (operandStart === null) operandStart = tk.start;
+    if (tk.t === 'c') {
+      closeRun(); // a comment paints nothing
       continue;
     }
-    const operands = operandStart === null ? '' : content.slice(operandStart, tk.start).trim();
-    operandStart = null;
+    if (tk.t !== 'op') {
+      if (runStart === null) runStart = tk.start;
+      runEnd = tk.end;
+      continue;
+    }
+    closeRun();
+    const operands = operandRuns.join(' ').trim();
+    operandRuns.length = 0;
     const op = tk.v;
     if (op === 'BI') {
       // An inline image runs to its EI (its data is blanked in `tokens`, so no data byte reads as an operator).
