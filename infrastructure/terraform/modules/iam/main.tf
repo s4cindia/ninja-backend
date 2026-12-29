@@ -67,3 +67,31 @@ resource "aws_iam_role_policy" "ecs_task_s3" {
   role   = aws_iam_role.ecs_task.id
   policy = data.aws_iam_policy_document.ecs_task_s3.json
 }
+
+# Zone Detection Cache (Phase 8) -- zone-detection-cache.service.ts reads the
+# detector's weights-location pointer from SSM and its cached object from S3.
+# Scoped to this environment's own SSM path (not staging's) -- staging hand-
+# applies its own copy of this same SSM grant to its own, differently-named,
+# non-Terraform-managed role (see
+# infrastructure/iam/ninja-backend-task-role-zone-detection-cache-policy.json
+# and its README), so the two environments never share one SSM parameter.
+# No S3 statement here: ecs_task_s3 above already grants s3:GetObject on
+# this same ${var.s3_bucket_arn}/* for this role, so a second grant on the
+# same resource would be redundant.
+# Safe to land before the SSM parameter itself exists: a denied/missing read
+# here is caught non-fatally (see that service and seam-c-tag.service.ts).
+# No KMS statement: staging's own real policy (the JSON file referenced
+# above) has none either for the same ssm:GetParameter action, confirming
+# this parameter is a plain String, not a KMS-encrypted SecureString.
+data "aws_iam_policy_document" "ecs_task_zone_detection_cache" {
+  statement {
+    actions   = ["ssm:GetParameter"]
+    resources = [var.zone_detector_weights_ssm_param_arn]
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_zone_detection_cache" {
+  name   = "zone-detection-cache-access"
+  role   = aws_iam_role.ecs_task.id
+  policy = data.aws_iam_policy_document.ecs_task_zone_detection_cache.json
+}

@@ -218,11 +218,22 @@ module "storage" {
   environment = "production"
 }
 
+# Phase 8 -- own path, not staging's bare /ninja/zone-extractor/... one
+# (see the iam module's own comment on the variable this feeds). One
+# canonical definition so the IAM grant below and the detector worker's
+# own WEIGHTS_SSM_PARAM env var (added in a later, stacked PR) can't
+# drift apart -- a path-only mismatch between the two would be swallowed
+# non-fatally by zone-detection-cache.service.ts's own error handling.
+locals {
+  zone_detector_weights_ssm_param_path = "/ninja/production/zone-extractor/model-weights-path"
+}
+
 module "iam" {
   source = "../../modules/iam"
 
-  environment   = "production"
-  s3_bucket_arn = module.storage.bucket_arn
+  environment                         = "production"
+  s3_bucket_arn                       = module.storage.bucket_arn
+  zone_detector_weights_ssm_param_arn = "arn:aws:ssm:${var.aws_region}:${var.aws_account_id}:parameter${local.zone_detector_weights_ssm_param_path}"
   secret_arns = [
     module.database.master_user_secret_arn,
     aws_secretsmanager_secret.redis_auth_token.arn,
