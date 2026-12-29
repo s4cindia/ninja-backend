@@ -282,6 +282,8 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       ['an inherited colour changed', `1 0 0 RG\n${content}`],
       ['it moved', `q 1 0 0 1 5 0 cm\n${content}Q\n`],
       ['a clip set before it is in effect, though nothing the identity holds changed', `q 0 0 40 40 re W n\n${content}Q\n`],
+      ['text before it is in a clipping render mode, though nothing the identity holds changed', `BT 7 Tr /F1 10 Tf 0 0 Td (I) Tj ET\n${content}`],
+      ['an ExtGState is in effect at it, though nothing the identity holds changed', `/GS0 gs\n${content}`],
     ])('asks vision again when %s', async (_label, next) => {
       const prior = await priorRound();
       const parsed = await buildParsed(next);
@@ -295,8 +297,11 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       expect(vision).toHaveBeenCalledTimes(1);
     });
 
-    it('under a clip set before the span: a decorative answer is not recorded', async () => {
-      const clippedContent = `q 0 0 40 40 re W n\n${content}Q\n`;
+    it.each([
+      ['under a clip set before the span', `q 0 0 40 40 re W n\n${content}Q\n`],
+      ['after text in a clipping render mode', `BT 7 Tr /F1 10 Tf 0 0 Td (I) Tj ET\n${content}`],
+      ['under an ExtGState', `/GS0 gs\n${content}`],
+    ])('%s: vision is asked as usual, and its decorative answer is not recorded', async (_label, clippedContent) => {
       const parsed = await buildParsed(clippedContent);
       vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
       vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
@@ -305,6 +310,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
 
       const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(clippedContent), parsed.parsedPdf, []);
 
+      expect(geminiService.analyzeImage).toHaveBeenCalledTimes(1);
       expect(res.requiresManualReview).toBe(true);
       expect(res.visionVerdicts).toEqual([]);
     });

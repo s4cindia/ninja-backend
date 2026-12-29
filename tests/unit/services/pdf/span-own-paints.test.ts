@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { ownPaintsContent } from '../../../../src/services/pdf/span-own-paints';
+import { PDFDocument, PDFName } from 'pdf-lib';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { ownPaintsContent, renderSpanOwnPaints } from '../../../../src/services/pdf/span-own-paints';
+import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { findOversizedArtifactSpans, spanPaintColourHash } from '../../../../src/services/pdf/pdf-artifact-tagger';
 
 const between = (content: string, open: string, close = 'EMC') => {
@@ -56,6 +59,35 @@ describe('ownPaintsContent', () => {
     const o = ownPaintsContent(c, between(c, '/Artifact BMC'));
     expect(o).not.toContain('%');
     expect(o.split('\n')).toEqual(expect.arrayContaining(['0 0 m', '1 0 0 RG', '5 5 m', 'S']));
+  });
+});
+
+describe('renderSpanOwnPaints', () => {
+  it('draws no annotation: an empty span under a red stamp renders white', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([200, 200]);
+    const content = '/Artifact BMC 0 0 1 RG EMC\n';
+    writePageContent(doc, 1, content);
+    const appearance = doc.context.register(doc.context.stream('1 0 0 rg 0 0 200 200 re f', {
+      Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 200, 200],
+    }));
+    const stamp = doc.context.register(doc.context.obj({
+      Type: 'Annot', Subtype: 'Stamp', Rect: [0, 0, 200, 200], F: 4, AP: doc.context.obj({ N: appearance }),
+    }));
+    page.node.set(PDFName.of('Annots'), doc.context.obj([stamp]));
+
+    const start = content.indexOf('/Artifact BMC') + '/Artifact BMC'.length;
+    const base64 = await renderSpanOwnPaints(doc, 1, { start, end: content.indexOf('EMC') }, { x: 50, y: 50, width: 100, height: 100 }, { scale: 1 });
+
+    expect(base64).not.toBeNull();
+    const image = await loadImage(Buffer.from(base64!, 'base64'));
+    const canvas = createCanvas(image.width, image.height);
+    const ctx = canvas.getContext('2d');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ctx.drawImage(image as any, 0, 0);
+    expect(Array.from(ctx.getImageData(Math.floor(image.width / 2), Math.floor(image.height / 2), 1, 1).data.slice(0, 3))).toEqual([255, 255, 255]);
+    // The source page still has its annotation: only the isolated copy drops it.
+    expect(page.node.get(PDFName.of('Annots'))).toBeDefined();
   });
 });
 

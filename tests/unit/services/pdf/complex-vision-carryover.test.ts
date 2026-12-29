@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   CARRY_BOX_TOLERANCE_PT,
   clipInEffectAt,
+  isolatedRenderUnfaithful,
   CARRY_MIN_CONFIDENCE,
   decorativeVerdict,
   matchCarriedVerdict,
@@ -64,6 +65,28 @@ describe('clipInEffectAt', () => {
     expect(at('q 1 0 0 1 5 5 cm /Artifact BMC EMC Q')).toBe(false);
     expect(at('q 0 0 9 9 re W n Q /Artifact BMC EMC')).toBe(false);
     expect(at('/Artifact BMC EMC 0 0 9 9 re W n')).toBe(false);
+  });
+});
+
+describe('isolatedRenderUnfaithful', () => {
+  const span = (c: string) => {
+    const start = c.indexOf('/Artifact BMC') + '/Artifact BMC'.length;
+    return isolatedRenderUnfaithful(c, { start, end: c.indexOf('EMC', start) });
+  };
+  it('text before the span in a clipping render mode (4-7)', () => {
+    expect(span('BT 7 Tr /F1 10 Tf (I) Tj ET /Artifact BMC 0 0 9 9 re f EMC')).toBe(true);
+    expect(span('BT 4 Tr /F1 10 Tf (I) Tj ET q Q /Artifact BMC 0 0 9 9 re f EMC')).toBe(true);
+    expect(span('BT 3 Tr /F1 10 Tf (I) Tj ET /Artifact BMC 0 0 9 9 re f EMC')).toBe(false);
+  });
+  it('an ExtGState in effect at the span, or set inside it', () => {
+    expect(span('/GS0 gs /Artifact BMC 0 0 9 9 re f EMC')).toBe(true);
+    expect(span('q /GS0 gs q /Artifact BMC 0 0 9 9 re f EMC Q Q')).toBe(true);
+    expect(span('/Artifact BMC /GS0 gs 0 0 9 9 re f EMC')).toBe(true);
+    expect(span('q /GS0 gs Q /Artifact BMC 0 0 9 9 re f EMC')).toBe(false);
+  });
+  it('a clip in effect at the span, and nothing for plain state', () => {
+    expect(span('0 0 9 9 re W n /Artifact BMC 0 0 9 9 re f EMC')).toBe(true);
+    expect(span('q 1 0 0 RG 1 0 0 1 5 5 cm /Artifact BMC 7 Tr 0 0 9 9 re f EMC Q')).toBe(false);
   });
 });
 

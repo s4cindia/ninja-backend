@@ -14,9 +14,10 @@
  *    (spanPaintColourHash: a colour inherited from outside the span counts), the same paint count, and the same box
  *    within CARRY_BOX_TOLERANCE_PT on every side. Any difference -- a fix that touched the page included -- means a
  *    fresh vision call. Nothing is matched across pages.
- *  - never for a span drawn under a clipping path set before it (clipInEffectAt): the identity does not hold the
- *    clip, so a changed clip could show more of the drawing with nothing above changed. Such a span is always sent
- *    to vision, and its answer is not recorded.
+ *  - never for a span whose isolated render may not be faithful, or whose look depends on state the identity does not
+ *    hold (isolatedRenderUnfaithful): a clipping path set before it, text before it in a clipping render mode (4-7,
+ *    whose clip the isolated render drops with the text), or an ExtGState (gs) in effect at it or set inside it. Such
+ *    a span is always sent to vision as usual, and its answer is neither recorded nor reused.
  */
 
 import { createHash } from 'crypto';
@@ -97,6 +98,37 @@ export function clipInEffectAt(content: string, offset: number): boolean {
     else if (tk.v === 'W' || tk.v === 'W*') clipped[clipped.length - 1] = true;
   }
   return clipped[clipped.length - 1];
+}
+
+/**
+ * Whether the span at `range` in `content` may not render faithfully on its own, or may change look with nothing in its
+ * identity changing: a clip in effect at it (clipInEffectAt); a text render mode of 4-7 (text that adds to the clip) set
+ * anywhere before it, whose glyphs the isolated render drops and with them their clip; or an ExtGState in effect at it
+ * (a `gs` before it at its q/Q level or an outer one) or set inside it, whose values (alpha, blend, soft mask) the
+ * identity does not hold.
+ */
+export function isolatedRenderUnfaithful(content: string, range: { start: number; end: number }): boolean {
+  if (clipInEffectAt(content, range.start)) return true;
+  const withGs: boolean[] = [false];
+  let lastNumber: number | null = null;
+  for (const tk of tokenizeSkippingInlineImageData(content)) {
+    if (tk.start >= range.end) break;
+    if (tk.t === 'n') {
+      lastNumber = parseFloat(tk.v);
+      continue;
+    }
+    if (tk.t !== 'op') continue;
+    const before = tk.start < range.start;
+    if (tk.v === 'gs' && !before) return true;
+    if (before) {
+      if (tk.v === 'Tr' && lastNumber !== null && lastNumber >= 4 && lastNumber <= 7) return true;
+      if (tk.v === 'q') withGs.push(withGs[withGs.length - 1]);
+      else if (tk.v === 'Q') { if (withGs.length > 1) withGs.pop(); }
+      else if (tk.v === 'gs') withGs[withGs.length - 1] = true;
+    }
+    lastNumber = null;
+  }
+  return withGs[withGs.length - 1];
 }
 
 /** A verdict to record for a vision answer of "decorative", or null when its confidence is too low to carry. */

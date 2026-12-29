@@ -7,10 +7,11 @@
  * ownPaintsContent keeps the whole stream's graphics state (q/Q, cm, colours, line styles, clipping, text state,
  * marked content) so the span paints exactly as it does on the page, but outside the span it paints nothing: a path
  * painting operator becomes `n` (the path still sets any clip it was built for), and text shows, XObjects, shadings
- * and inline images are dropped. The page is copied into a one-page document with that stream and rendered on white.
+ * and inline images are dropped. The page is copied into a one-page document with that stream and rendered on white,
+ * with its annotations removed and annotation rendering off, so no annotation appearance is drawn over the span.
  */
 
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFName } from 'pdf-lib';
 import { createCanvas } from '@napi-rs/canvas';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
@@ -100,6 +101,8 @@ export async function renderSpanOwnPaints(
     if (content === null) return null;
     const single = await PDFDocument.create();
     const [copied] = await single.copyPages(doc, [pageNumber - 1]);
+    // An annotation's appearance is not the span's: without this, a stamp over the span's box filled the picture.
+    copied.node.delete(PDFName.of('Annots'));
     single.addPage(copied);
     writePageContent(single, 1, ownPaintsContent(content, range));
     const bytes = await single.save({ useObjectStreams: false });
@@ -113,7 +116,7 @@ export async function renderSpanOwnPaints(
       fctx.fillStyle = '#ffffff';
       fctx.fillRect(0, 0, full.width, full.height);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const task = page.render({ canvas: full as any, canvasContext: fctx as any, viewport });
+      const task = page.render({ canvas: full as any, canvasContext: fctx as any, viewport, annotationMode: pdfjsLib.AnnotationMode.DISABLE });
       options.registerCancel?.(() => task.cancel());
       await task.promise;
 
