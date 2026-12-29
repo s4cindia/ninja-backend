@@ -29,11 +29,11 @@ async function buildDoc(content: string, els: Array<{ role: string; mcid: number
   return doc;
 }
 
-/** 18 small curved shapes touching each other in a 20 x 20 square at (x, y): one icon-sized cluster. */
+/** 18 small curved shapes, in three overlapping rows, filling a 19 x 13 box at (x, y): one icon-sized cluster. */
 const curvedIcon = (x: number, y: number): string =>
   Array.from({ length: 18 }, (_, i) => {
     const cx = x + (i % 6) * 3;
-    const cy = y + Math.floor(i / 6) * 6;
+    const cy = y + Math.floor(i / 6) * 2;
     return `${cx} ${cy} m ${cx + 1} ${cy + 3} ${cx + 3} ${cy + 3} ${cx + 4} ${cy} c f`;
   }).join('\n');
 
