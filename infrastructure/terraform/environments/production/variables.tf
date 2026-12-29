@@ -22,9 +22,9 @@ variable "zone_detector_instance_type" {
 }
 
 variable "zone_detector_desired_count" {
-  description = "Zone-detector ECS service task count. Starts at 1 (not 0) so applying this PR brings the service up on its own for the 31 December standalone smoke test, ahead of the 2 January app release. The S4-working-hours scheduled actions (zone-detector-service.tf) take over day-to-day afterwards."
+  description = "Zone-detector ECS service task count. Starts at 0 -- there is no scheduled or automatic scale-up anymore (the S4-working-hours scheduled actions this used to reference were removed; the worker's own on-demand scaler, yolo-service-scaler.ts, owns desired_count from here via direct ecs:UpdateService calls, via lifecycle.ignore_changes on the service). The 31 December standalone smoke test scales this to 1 by hand first, then back to 0 afterwards -- see the smoke-test task definition's own comment for the exact commands."
   type        = number
-  default     = 1
+  default     = 0
 }
 
 variable "zone_detector_task_cpu" {

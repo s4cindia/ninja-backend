@@ -1,6 +1,7 @@
 # Phase 8 PR 3 of 3: the zone-detector ECS service itself, service
-# discovery, health check, and the S4-working-hours scale schedule. Rides
-# on PR 2's capacity provider (aws_ecs_capacity_provider.zone_detector_gpu)
+# discovery, and health check. On-demand scaling (not a Terraform-level
+# schedule -- see the on-demand comment further down) rides on PR 2's
+# capacity provider (aws_ecs_capacity_provider.zone_detector_gpu)
 # and PR 1's IAM grant (module.iam.task_role_arn already has
 # ssm:GetParameter + s3:GetObject for the weights). Reuses that same task
 # role and the execution role (module.iam.execution_role_arn) rather than
@@ -232,7 +233,19 @@ resource "aws_ecs_service" "zone_detector" {
 # detector has no public ingress, so this is a one-off FARGATE task in the
 # same VPC, reusing the already-proven-reachable ninja-backend image
 # (it already has curl) rather than pulling an untested public image
-# through a NAT path that may not even be needed for ECR. Run with:
+# through a NAT path that may not even be needed for ECR.
+#
+# zone_detector_desired_count defaults to 0 now (no scheduled scale-up
+# exists anymore -- see that variable's own comment), so the actual
+# zone-detector service isn't running at all until scaled up by hand.
+# This smoke test calls it over its service-discovery DNS name, so the
+# service itself -- not just this one-off task -- has to be up first:
+#   aws ecs update-service --cluster ninja-production-cluster \
+#     --service ninja-production-zone-detector-service --desired-count 1
+#   aws ecs wait services-stable --cluster ninja-production-cluster \
+#     --services ninja-production-zone-detector-service
+#
+# Then run the smoke test task itself:
 #   aws ecs run-task --cluster ninja-production-cluster \
 #     --task-definition ninja-production-zone-detector-smoke-test \
 #     --launch-type FARGATE \
@@ -245,6 +258,11 @@ resource "aws_ecs_service" "zone_detector" {
 # needs a real rendered page image, which is app test data, not
 # something this Terraform-only PR fabricates; do that by hand once this
 # passes, with a real fixture.
+#
+# Scale back down once done -- nothing else will, with no schedule and no
+# real detection job to trigger the worker's own idle scale-down:
+#   aws ecs update-service --cluster ninja-production-cluster \
+#     --service ninja-production-zone-detector-service --desired-count 0
 resource "aws_ecs_task_definition" "zone_detector_smoke_test" {
   family                   = "ninja-production-zone-detector-smoke-test"
   requires_compatibilities = ["FARGATE"]
