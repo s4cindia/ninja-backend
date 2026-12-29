@@ -1835,6 +1835,28 @@ export function findNearbyCaptionText(
   pageNumber: number,
   figureBbox: { x: number; y: number; width: number; height: number } | undefined
 ): string | null {
+  const nearby = findNearbyCaptionElement(doc, pageNumber, figureBbox);
+  if (!nearby) return null;
+
+  const ref = resolveElementRef(doc, nearby.elementId);
+  const dict = ref ? doc.context.lookup(ref) : null;
+  if (!(dict instanceof PDFDict)) return null;
+
+  const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
+  if (mcids.length === 0) return null;
+  const content = decodePageContent(doc, pageNumber);
+  if (!content) return null;
+
+  const text = mcids.map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid)).join(' ').trim();
+  return text.length > 0 ? text : null;
+}
+
+/** The 'Caption' element findNearbyCaptionText reads for a Figure's box, or null. */
+export function findNearbyCaptionElement(
+  doc: PDFDocument,
+  pageNumber: number,
+  figureBbox: { x: number; y: number; width: number; height: number } | undefined
+): ReturnType<typeof extractStructureTagsForPage>[number] | null {
   if (!figureBbox) return null;
 
   // A caption typically sits directly below/above a figure (not
@@ -1855,19 +1877,7 @@ export function findNearbyCaptionText(
     const verticalGap = Math.max(figureBbox.y, c.bbox.y) - Math.min(figureBbox.y + figureBbox.height, c.bbox.y + c.bbox.height);
     return verticalGap <= MAX_VERTICAL_GAP_PT;
   });
-  if (!nearby) return null;
-
-  const ref = resolveElementRef(doc, nearby.elementId);
-  const dict = ref ? doc.context.lookup(ref) : null;
-  if (!(dict instanceof PDFDict)) return null;
-
-  const mcids = pdfStructureWriterService.collectLeafMcids(doc, dict);
-  if (mcids.length === 0) return null;
-  const content = decodePageContent(doc, pageNumber);
-  if (!content) return null;
-
-  const text = mcids.map((mcid) => pdfStructureWriterService.extractReadableTextInSpan(content, mcid)).join(' ').trim();
-  return text.length > 0 ? text : null;
+  return nearby ?? null;
 }
 
 /**
@@ -2755,6 +2765,11 @@ const FIGURE_REGION_OVER_BOX_MIN = 1.05;
  * raster (`box` is the raster's), and larger at all
  * (FIGURE_REGION_OVER_BOX_MIN) when it has none (`box` is one of its MCIDs').
  * Null to keep `box`: no region, not that much larger, or anything unreadable.
+ * A Figure with a raster also keeps it when another element's text starts
+ * inside the region (figureOverlap's textRuns), or that can't be read: the
+ * crop is a rectangle of the rendered page, so it would show that text to
+ * the model as if it were the Figure's. Its own captions
+ * (figureOwnCaptionMcids) are not another element's.
  */
 export function figureDraftRegion(
   doc: PDFDocument | undefined,
@@ -2762,16 +2777,104 @@ export function figureDraftRegion(
   box: AuditIssue['boundingBox'] | null | undefined,
   hasRaster: boolean,
 ): AuditIssue['boundingBox'] | null {
-  if (!doc || !elementId) return null;
+  return figureRegionChoice(doc, elementId, box, hasRaster).region;
+}
+
+/** Under this share of its region's area, a raster shows too little of the Figure to draft from. */
+export const FIGURE_RASTER_SLIVER_MAX_SHARE = 0.25;
+/** A raster with a side under this, in points, shows too little of a larger Figure to draft from. */
+export const FIGURE_RASTER_SLIVER_MIN_SIDE_PT = 36;
+
+/** The distance between two boxes' nearest edges, 0 when they touch or overlap. */
+function boxGap(a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }): number {
+  const dx = Math.max(0, Math.max(a.x, b.x) - Math.min(a.x + a.width, b.x + b.width));
+  const dy = Math.max(0, Math.max(a.y, b.y) - Math.min(a.y + a.height, b.y + b.height));
+  return Math.hypot(dx, dy);
+}
+
+/** Slack, in points, for a caption's box to count as wholly inside a Figure's region. */
+const CAPTION_INSIDE_SLACK_PT = 2;
+
+/**
+ * The MCIDs of the captions that belong to the Figure an element id names, so
+ * cropping its region may show them: the caption findNearbyCaptionElement
+ * links to the region, and every other 'Caption' element wholly inside the
+ * region (a caption set in two parts, label and title). Either way, a caption
+ * the finder links to a different Figure on the page, or that lies nearer to
+ * one than to this Figure's region, is that Figure's, not this one's: the
+ * finder only picks the first nearby caption, it doesn't prove ownership.
+ */
+export function figureOwnCaptionMcids(
+  doc: PDFDocument,
+  pageNumber: number,
+  elementId: string,
+  region: { x: number; y: number; width: number; height: number },
+): Set<number> {
+  const tags = extractStructureTagsForPage(doc, pageNumber);
+  const mcidsOf = (id: string): number[] => {
+    const ref = resolveElementRef(doc, id);
+    const dict = ref ? doc.context.lookup(ref) : null;
+    return dict instanceof PDFDict ? pdfStructureWriterService.collectLeafMcids(doc, dict) : [];
+  };
+  const own = new Set(pdfStructureWriterService.figureLeafMcids(doc, elementId, pageNumber) ?? []);
+  const otherFigures = tags.filter((t) => t.tag === 'Figure' && !mcidsOf(t.elementId).some((m) => own.has(m)));
+  const linkedToOther = new Set(
+    otherFigures.map((f) => findNearbyCaptionElement(doc, pageNumber, f.bbox)?.elementId).filter((id): id is string => !!id),
+  );
+  const linked = findNearbyCaptionElement(doc, pageNumber, region);
+  const s = CAPTION_INSIDE_SLACK_PT;
+  const out = new Set<number>();
+  for (const c of tags) {
+    if (c.tag !== 'Caption') continue;
+    const b = c.bbox;
+    const inside = b.x >= region.x - s && b.x + b.width <= region.x + region.width + s &&
+      b.y >= region.y - s && b.y + b.height <= region.y + region.height + s;
+    if (linked?.elementId !== c.elementId && !inside) continue;
+    if (linkedToOther.has(c.elementId)) continue;
+    const own = boxGap(b, region);
+    if (otherFigures.some((f) => boxGap(b, f.bbox) < own)) continue;
+    for (const m of mcidsOf(c.elementId)) out.add(m);
+  }
+  return out;
+}
+
+/**
+ * figureDraftRegion's choice. `regionRefused`: the region reached well past
+ * the raster but was refused for other text or another element's image
+ * inside it (or it can't be read), so the raster is drafted from and the
+ * result goes to review.
+ * `rasterSliver`: refused, and the raster covers under
+ * FIGURE_RASTER_SLIVER_MAX_SHARE of the region or has a side under
+ * FIGURE_RASTER_SLIVER_MIN_SIDE_PT -- not drafted from at all.
+ */
+export function figureRegionChoice(
+  doc: PDFDocument | undefined,
+  elementId: string | undefined,
+  box: AuditIssue['boundingBox'] | null | undefined,
+  hasRaster: boolean,
+): { region: AuditIssue['boundingBox'] | null; regionRefused: boolean; rasterSliver: boolean } {
+  const none = { region: null, regionRefused: false, rasterSliver: false };
+  if (!doc || !elementId) return none;
   try {
     const region = pdfStructureWriterService.figureOwnRegion(doc, elementId);
-    if (!region) return null;
-    if (!box || !(box.width > 0) || !(box.height > 0)) return hasRaster ? null : region;
+    if (!region) return none;
+    if (!box || !(box.width > 0) || !(box.height > 0)) return hasRaster ? none : { region, regionRefused: false, rasterSliver: false };
     const ratio = (region.width * region.height) / (box.width * box.height);
-    return ratio >= (hasRaster ? FIGURE_REGION_OVER_RASTER_MIN : FIGURE_REGION_OVER_BOX_MIN) ? region : null;
+    if (ratio < (hasRaster ? FIGURE_REGION_OVER_RASTER_MIN : FIGURE_REGION_OVER_BOX_MIN)) return none;
+    if (hasRaster) {
+      const pageNumber = Number(/_p(\d+)_/.exec(elementId)?.[1]);
+      const captionMcids = pageNumber ? figureOwnCaptionMcids(doc, pageNumber, elementId, region) : undefined;
+      const overlap = pdfStructureWriterService.figureOverlap(doc, elementId, captionMcids);
+      if (!overlap || overlap.textRuns > 0 || overlap.coversImage) {
+        const rasterSliver = !!overlap &&
+          (1 / ratio < FIGURE_RASTER_SLIVER_MAX_SHARE || Math.min(box.width, box.height) < FIGURE_RASTER_SLIVER_MIN_SIDE_PT);
+        return { region: null, regionRefused: true, rasterSliver };
+      }
+    }
+    return { region, regionRefused: false, rasterSliver: false };
   } catch (err) {
     logger.debug(`[AiAnalysis] ${elementId}: Figure region unreadable, drafted from its box: ${err instanceof Error ? err.message : String(err)}`);
-    return null;
+    return none;
   }
 }
 
@@ -2783,15 +2886,17 @@ export function figureDraftRegion(
  * either is cropped. Otherwise its box, cropped only when other content sits
  * over its raster (figureHasOverlaidContent). `placements` and `region` say
  * which widened the box, for flagging a draft whose crop failed.
+ * `regionRefused` and `rasterSliver`: see figureRegionChoice.
  */
 export function figureCropPlan(
   doc: PDFDocument | undefined,
   issue: AuditIssue,
   img: ImageInfo | undefined,
   imagesByGroupKey: Map<string, ImageInfo[]>,
-): { cropIssue: AuditIssue; preferCrop: boolean; placements: boolean; region: boolean } {
+): { cropIssue: AuditIssue; preferCrop: boolean; placements: boolean; region: boolean; regionRefused: boolean; rasterSliver: boolean } {
   const wholeFigureBox = wholeFigureRegion(img, imagesByGroupKey, issue.boundingBox);
-  const ownRegion = figureDraftRegion(doc, issue.element, wholeFigureBox ?? issue.boundingBox, !!img?.base64);
+  const choice = figureRegionChoice(doc, issue.element, wholeFigureBox ?? issue.boundingBox, !!img?.base64);
+  const ownRegion = choice.region;
   const box = ownRegion ?? wholeFigureBox;
   const preferCrop =
     !!box ||
@@ -2799,7 +2904,7 @@ export function figureCropPlan(
       !!issue.boundingBox &&
       !!doc &&
       figureHasOverlaidContent(doc, issue.pageNumber!, issue.boundingBox));
-  return { cropIssue: box ? { ...issue, boundingBox: box } : issue, preferCrop, placements: !!wholeFigureBox, region: !!ownRegion };
+  return { cropIssue: box ? { ...issue, boundingBox: box } : issue, preferCrop, placements: !!wholeFigureBox, region: !!ownRegion, regionRefused: choice.regionRefused, rasterSliver: choice.rasterSliver };
 }
 
 /**
@@ -3354,6 +3459,24 @@ export function flagPartialFigure<T extends AiSuggestionResult | null>(result: T
 export const PARTIAL_REGION_GUIDANCE =
   'This figure has labels or drawing around its image, and a crop of the whole figure could not be made, so it was drafted from the image alone -- ' +
   'the alt text may leave out its labels. Check it against the whole figure.';
+
+/** For a Figure whose region crop would show other content and whose raster is only a small part of it (figureRegionChoice). */
+export const PARTIAL_REGION_SLIVER_GUIDANCE =
+  'This figure has labels or drawing around a small image, and a crop of the whole figure would also show other text on the page, ' +
+  'so nothing was drafted from the image alone -- describe the whole figure yourself.';
+
+/** The review item for a raster sliver (figureCropPlan's rasterSliver): no AI call, never applied. */
+export function partialRegionSliverReview(suggestionType: 'alt-text' | 'alt-text-improvement' | 'alt-text-long-description'): AiSuggestionResult {
+  return {
+    suggestionType,
+    guidance: PARTIAL_REGION_SLIVER_GUIDANCE,
+    confidence: 0,
+    rationale: "The Figure's image is a small part of what it draws, and a crop of the whole Figure would include another element's text",
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+  };
+}
 
 /** Appended to a figure's drafted short alt when a wanted long description could not be drafted. */
 export const NO_LONG_DESCRIPTION_GUIDANCE =
@@ -5439,13 +5562,15 @@ class AiAnalysisService {
       // diagram) is cropped to its whole region: the raster alone shows only
       // part of it.
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey);
+      if (plan.rasterSliver) return partialRegionSliverReview('alt-text');
       const draftIssue = plan.cropIssue;
       const imgWithBase64 = await this.figureImageFor(img, draftIssue, plan.preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       // Several placements, yet their own image came back: the combined crop failed.
       const partialFigure = plan.placements && imgWithBase64 === img;
-      // Drawn past its raster, yet the raster came back: the region crop failed.
-      const partialRegion = !partialFigure && plan.region && !!img?.base64 && imgWithBase64 === img;
+      // Drawn past its raster, yet the raster came back: the region crop failed,
+      // or was refused for another element's text in it.
+      const partialRegion = !partialFigure && ((plan.region && !!img?.base64 && imgWithBase64 === img) || plan.regionRefused);
       const drafted = await this.generateWithLanguageEnforcement(
         targetLanguage,
         (forceStrong) => this.analyzeAltText(
@@ -5550,13 +5675,14 @@ class AiAnalysisService {
       // and the page render when text or drawing sits over the image (the
       // raster alone would hide the labels a long description needs).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey);
+      if (plan.rasterSliver) return partialRegionSliverReview('alt-text-long-description');
       const imgWithBase64 = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const longDraft = await this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
       // Several placements, or drawn past its raster, yet their own image came back: the wider crop failed.
       if (plan.placements && imgWithBase64 === img) return flagPartialFigure(longDraft);
-      return plan.region && !!img.base64 && imgWithBase64 === img ? flagPartialFigure(longDraft, PARTIAL_REGION_GUIDANCE) : longDraft;
+      return (plan.region && !!img.base64 && imgWithBase64 === img) || plan.regionRefused ? flagPartialFigure(longDraft, PARTIAL_REGION_GUIDANCE) : longDraft;
     }
 
     if (ALT_TEXT_IMPROVE_CODES.has(code)) {
@@ -5584,6 +5710,7 @@ class AiAnalysisService {
       // existing alt may rightly mention, and judged without them a correct
       // alt reads as wrong (#1092).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey);
+      if (plan.rasterSliver) return partialRegionSliverReview('alt-text-improvement');
       const rendered = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
       if (!rendered) return null;
       // A page render carries no alt text; keep the image's own, which the
@@ -5597,7 +5724,7 @@ class AiAnalysisService {
       );
       // Several placements, or drawn past its raster, yet their own image came back: the wider crop failed.
       if (plan.placements && rendered === img) return flagPartialFigure(improvement);
-      return plan.region && !!img?.base64 && rendered === img ? flagPartialFigure(improvement, PARTIAL_REGION_GUIDANCE) : improvement;
+      return (plan.region && !!img?.base64 && rendered === img) || plan.regionRefused ? flagPartialFigure(improvement, PARTIAL_REGION_GUIDANCE) : improvement;
     }
 
     if (ALT_TEXT_REDUNDANT_PREFIX_CODES.has(code)) {
