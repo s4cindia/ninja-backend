@@ -67,7 +67,7 @@ export interface LogCycleEventInput {
    * were declines. See the job's remediation-history endpoint, which
    * exposes this directly since it returns raw RemediationCycleEvent rows. */
   declinedIssuesJson?: {
-    issues: Array<{ issueId: string; suggestionType: string; reason: string }>;
+    issues: Array<{ issueId: string; suggestionType: string; reason: string; page?: number }>;
     totalDeclined: number;
     truncated: boolean;
   };
@@ -77,8 +77,20 @@ export interface LogCycleEventInput {
    * explain about a success). Only ever populated on 'apply_fixes', and
    * only when applied > 0. */
   appliedIssuesJson?: {
-    issues: Array<{ issueId: string; suggestionType: string }>;
+    issues: Array<{ issueId: string; suggestionType: string; page?: number }>;
     totalApplied: number;
+    truncated: boolean;
+  };
+  /** The alt-text items an analysis held for a person ({ issueId, code,
+   * page, element, suggestionType, reviewCause, applied }), capped like
+   * declinedIssuesJson. Only ever populated on 'ai_analysis', and only when
+   * something was held. Column added by migration 20261228010000 (PR M). */
+  reviewItemsJson?: {
+    items: Array<{
+      issueId: string; code: string; page?: number; element?: string;
+      suggestionType: string; reviewCause: string; applied: boolean;
+    }>;
+    totalItems: number;
     truncated: boolean;
   };
   /** Per-issue-code counts behind resolvedCount/regressionCount -- the

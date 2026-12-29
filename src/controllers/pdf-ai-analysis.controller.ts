@@ -156,7 +156,7 @@ export class PdfAiAnalysisController {
       // Fire-and-forget — client polls GET endpoint for results
       aiAnalysisService
         .analyzeJob(job.id, tenantId, overrides)
-        .then(async ({ analyzed, skipped }) => {
+        .then(async ({ analyzed, skipped, reviewItemsJson }) => {
           logger.info(`[AI Analysis] Job ${job.id} complete: ${analyzed} analyzed, ${skipped} skipped`);
           await remediationCycleHistoryService.logEvent({
             jobId: job.id,
@@ -166,6 +166,7 @@ export class PdfAiAnalysisController {
             status: 'completed',
             appliedCount: analyzed,
             failedCount: skipped,
+            reviewItemsJson,
             triggeredBy: req.user!.id,
             startedAt: cycleStartedAt,
           });

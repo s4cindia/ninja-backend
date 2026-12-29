@@ -28,6 +28,7 @@ import { classifyPathOnlyFigure } from '../../../../src/services/pdf/path-only-f
 import {
   aiAnalysisService,
   figureCropPlan,
+  figureOwnCaptionMcids,
   joinedRenderMissing,
   JOINED_FIGURE_RENDER_FAILED_GUIDANCE,
   PATH_ONLY_FIGURE_GUIDANCE,
@@ -56,9 +57,10 @@ const PAGE_HEIGHT = 800;
  * One 600 x 800 page with an Image XObject Im0 and `content` as its stream: a
  * Figure over `figureMcids`, and `elements` (each a role over its MCIDs) under
  * the Document, all reachable through the page's ParentTree. An element with
- * `nextPage` also holds MCID 0 of a second page, as text continued there.
+ * `nextPage` also holds an MCID of a second page (0, or the number given), as
+ * text continued there.
  */
-async function pageDoc(content: string, elements: Array<{ role: string; mcids: number[]; nextPage?: boolean }> = [], figureMcids: number[] = [0]) {
+async function pageDoc(content: string, elements: Array<{ role: string; mcids: number[]; nextPage?: boolean | number }> = [], figureMcids: number[] = [0]) {
   const doc = await PDFDocument.create();
   const page = doc.addPage([600, PAGE_HEIGHT]);
   page.node.setXObject(PDFName.of('Im0'), doc.context.register(doc.context.flateStream(new Uint8Array(100), { Type: 'XObject', Subtype: 'Image', Width: 10, Height: 10, ColorSpace: 'DeviceGray', BitsPerComponent: 8 })));
@@ -76,9 +78,9 @@ async function pageDoc(content: string, elements: Array<{ role: string; mcids: n
   let nextPage: ReturnType<PDFDocument['addPage']> | undefined;
   for (const el of elements) {
     const elKids: PDFObject[] = el.mcids.map((m) => doc.context.obj(m));
-    if (el.nextPage) {
+    if (el.nextPage !== undefined && el.nextPage !== false) {
       nextPage ??= doc.addPage([600, PAGE_HEIGHT]);
-      elKids.push(doc.context.obj({ Type: PDFName.of('MCR'), Pg: nextPage.ref, MCID: 0 }));
+      elKids.push(doc.context.obj({ Type: PDFName.of('MCR'), Pg: nextPage.ref, MCID: el.nextPage === true ? 0 : el.nextPage }));
     }
     const ref = doc.context.register(doc.context.obj({ S: PDFName.of(el.role), K: elKids, Pg: page.ref, P: documentRef }));
     for (const m of el.mcids) put(m, ref);
@@ -349,6 +351,17 @@ describe('a Figure drawn well past its raster is drafted from its whole region',
     const { doc } = await pageDoc(content, [{ role: 'Caption', mcids: [3] }, { role: 'P', mcids: [4] }], [0, 1, 2]);
     const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
     expect(plan.region).toBe(false);
+    expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
+  });
+
+  it('figureCropPlan: a caption with content on another page is not excused, so its MCID there cannot excuse this page\'s text', async () => {
+    // The Caption holds MCID 3 here and MCID 4 on page 2; this page's MCID 4 is another element's line inside the region.
+    const content = DIAGRAM + line('Caption', 3, 70, 540, 'Figure 1 The four points') + line('P', 4, 70, 520, 'One line of another element');
+    const { doc } = await pageDoc(content, [{ role: 'Caption', mcids: [3], nextPage: 4 }, { role: 'P', mcids: [4] }], [0, 1, 2]);
+    expect(figureOwnCaptionMcids(doc, 1, 'figure_p1_mc0', pdfStructureWriterService.figureOwnRegion(doc, 'figure_p1_mc0')!).has(4)).toBe(false);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', RASTER_BOX), raster(RASTER_BOX), new Map());
+    expect(plan.region).toBe(false);
+    expect(plan.regionRefused).toBe(true);
     expect(plan.cropIssue.boundingBox).toEqual(RASTER_BOX);
   });
 

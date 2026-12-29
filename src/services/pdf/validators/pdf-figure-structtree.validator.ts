@@ -118,6 +118,11 @@ import {
   EMPTY_FIGURE_ALT_CONTEXT,
   LONG_DESCRIPTION_NEEDED_CODE,
   LONG_DESCRIPTION_NEEDED_SUGGESTION,
+  LONG_DESCRIPTION_MISSING_CODE,
+  LONG_DESCRIPTION_DRAWN_MISSING_SUGGESTION,
+  LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION,
+  longDescriptionDraftedFor,
+  longDescriptionMissing,
   longDescriptionStillNeeded,
   type FigureAltContext,
 } from '../figure-image-classification-store';
@@ -214,6 +219,16 @@ class PdfFigureStructTreeValidator {
               const altText = alt instanceof PDFString || alt instanceof PDFHexString ? alt.decodeText() : undefined;
               if (longDescriptionStillNeeded(figureAltContext, [element], altText)) {
                 const issue = this.buildLongDescriptionNeededIssue(content.pageInfo.pageNumber, element, altText!);
+                issues.push(issue);
+                pendingBoxLookup.push({ issue, pageNumber: content.pageInfo.pageNumber, mcid: content.mcid });
+              } else if (longDescriptionMissing(figureAltContext, [element], altText, undefined)) {
+                // No long description in /Alt, and one is drafted (from its
+                // labels, say) or its stored type calls for one: the MISSING
+                // issue the image path raises, so a drawn Figure's draft
+                // waits for a person too. With no draft, none will be drafted
+                // (there is no extracted image), so a person writes it.
+                const drafted = longDescriptionDraftedFor(figureAltContext, [element]);
+                const issue = this.buildLongDescriptionMissingIssue(content.pageInfo.pageNumber, element, altText!, drafted);
                 issues.push(issue);
                 pendingBoxLookup.push({ issue, pageNumber: content.pageInfo.pageNumber, mcid: content.mcid });
               }
@@ -372,6 +387,26 @@ class PdfFigureStructTreeValidator {
       if (v instanceof PDFString || v instanceof PDFHexString) return true;
     }
     return false;
+  }
+
+  private buildLongDescriptionMissingIssue(pageNumber: number, element: string, altText: string, drafted: boolean): AuditIssue {
+    return {
+      id: `pdf-figure-structtree-${++this.issueCounter}`,
+      source: 'pdf-figure-structtree',
+      severity: 'minor',
+      code: LONG_DESCRIPTION_MISSING_CODE,
+      // The element id keeps the message distinct per Figure, as for NEEDED below.
+      message: drafted
+        ? `The Figure "${element}" on page ${pageNumber} has no long description; a drafted long description is waiting in the Figures panel`
+        : `The Figure "${element}" on page ${pageNumber} has no long description`,
+      wcagCriteria: ['1.1.1'],
+      location: `Page ${pageNumber}`,
+      suggestion: drafted ? LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION : LONG_DESCRIPTION_DRAWN_MISSING_SUGGESTION,
+      category: 'alt-text',
+      element,
+      context: `Current alt text: "${altText}"`,
+      pageNumber,
+    };
   }
 
   private buildLongDescriptionNeededIssue(pageNumber: number, element: string, altText: string): AuditIssue {
