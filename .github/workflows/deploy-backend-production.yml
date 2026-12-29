@@ -8,6 +8,12 @@ on:
         required: true
         type: string
 
+# Two runs triggered close together would otherwise race the migration
+# step -- same convention as deploy-frontend-staging.yml's own group.
+concurrency:
+  group: deploy-backend-production
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: ninja-backend
@@ -82,6 +88,133 @@ jobs:
       - name: Set image output
         id: image-output
         run: echo "image=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      # Mirrors deploy-backend-staging.yml's own "Run Prisma migrations"
+      # step. Must use THIS run's own just-built image (github.sha), not
+      # whatever's currently registered on TASK_DEFINITION_FAMILY --
+      # production's live image only has the migrations that existed back
+      # on 12-13 October; the new ones this release adds only exist in the
+      # image this job just pushed. Runs before the web/worker swap below,
+      # and fails the whole job (so neither service ever deploys the new
+      # image) if the migration task itself fails.
+      #
+      # No migrate-resolve-rolled-back calls here, unlike staging's step --
+      # checked staging's two (20260222100000_feat_style_validation,
+      # 20260319140000_add_tagged_pdf_path): both predate production's own
+      # current 12 October baseline by months, so if production is at a
+      # coherent Oct state at all, it already applied both cleanly: staging's
+      # resolve calls were recovering from a staging-only incident, not a
+      # property of the migrations themselves. Blindly marking an
+      # already-applied production migration "rolled back" would make the
+      # next `migrate deploy` try to re-run its DDL for no reason. If the 30
+      # December rehearsal (against a restored snapshot) finds production
+      # has its own stuck migration, add a resolve for that specific one
+      # then -- not a guess copied from staging's history.
+      - name: Run Prisma migrations
+        run: |
+          set -eo pipefail
+
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.TASK_DEFINITION_FAMILY }} \
+            --query taskDefinition > migration-task-def.json
+
+          jq --arg IMAGE "${{ steps.image-output.outputs.image }}" '
+            .containerDefinitions |= map(if .name == "ninja-backend-web" then .image = $IMAGE else . end) |
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+          ' migration-task-def.json > migration-task-def-updated.json
+
+          # If no container is named ninja-backend-web, the map above is a
+          # silent no-op and this would register and run migrations from
+          # the OLD image -- fail loudly instead.
+          ACTUAL_IMAGE=$(jq -r '.containerDefinitions[] | select(.name == "ninja-backend-web") | .image' migration-task-def-updated.json)
+          if [ "$ACTUAL_IMAGE" != "${{ steps.image-output.outputs.image }}" ]; then
+            echo "Expected container 'ninja-backend-web' with image ${{ steps.image-output.outputs.image }}, got '$ACTUAL_IMAGE' -- refusing to run migrations against an unconfirmed image."
+            exit 1
+          fi
+
+          LOG_GROUP=$(jq -r '.containerDefinitions[] | select(.name == "ninja-backend-web") | .logConfiguration.options["awslogs-group"]' migration-task-def-updated.json)
+          LOG_STREAM_PREFIX=$(jq -r '.containerDefinitions[] | select(.name == "ninja-backend-web") | .logConfiguration.options["awslogs-stream-prefix"]' migration-task-def-updated.json)
+
+          MIGRATION_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://migration-task-def-updated.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "Registered migration task definition: $MIGRATION_TASK_DEF_ARN"
+
+          # Read the real network config from the live service itself,
+          # at run time -- never vars.ECS_SUBNETS/vars.ECS_SECURITY_GROUPS.
+          # Those are repository-level variables; staging's workflow
+          # defines its own values for them, and production has no
+          # environment-scoped override, so from a job running with
+          # environment: production they'd silently resolve to STAGING's
+          # subnets/security group -- a different VPC entirely, where this
+          # task could place but RDS/Redis would never accept it. Asking
+          # the service directly removes the possibility of guessing
+          # wrong, and fails loudly instead of placing a task that can't
+          # reach the database at all.
+          NETWORK_CONFIG=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --query 'services[0].networkConfiguration.awsvpcConfiguration' \
+            --output json)
+
+          SUBNETS=$(echo "$NETWORK_CONFIG" | jq -r '(.subnets // []) | join(",")')
+          SECURITY_GROUPS=$(echo "$NETWORK_CONFIG" | jq -r '(.securityGroups // []) | join(",")')
+
+          if [ -z "$SUBNETS" ] || [ -z "$SECURITY_GROUPS" ]; then
+            echo "Could not read subnets/security groups from ${{ env.ECS_SERVICE }} in ${{ env.ECS_CLUSTER }} -- refusing to guess at network configuration."
+            exit 1
+          fi
+
+          echo "Using network config from ${{ env.ECS_SERVICE }}: subnets=$SUBNETS securityGroups=$SECURITY_GROUPS"
+
+          # migrate status is informational only (|| true), not a gate:
+          # it exits 1 whenever there are unapplied migrations, which is
+          # the expected, normal state every time this step runs -- a
+          # hard "&&" chain here would abort before ever reaching
+          # migrate deploy on every release that adds a migration.
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --task-definition "$MIGRATION_TASK_DEF_ARN" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUPS],assignPublicIp=DISABLED}" \
+            --overrides '{
+              "containerOverrides": [{
+                "name": "ninja-backend-web",
+                "command": ["sh", "-c", "echo Checking migration status...; npx prisma migrate status || true; echo Running migrations... && npx prisma migrate deploy"]
+              }]
+            }' \
+            --query 'tasks[0].taskArn' \
+            --output text)
+
+          echo "Migration task started: $TASK_ARN"
+
+          aws ecs wait tasks-stopped --cluster "${{ env.ECS_CLUSTER }}" --tasks "$TASK_ARN"
+
+          TASK_JSON=$(aws ecs describe-tasks \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0]')
+
+          EXIT_CODE=$(echo "$TASK_JSON" | jq -r '.containers[] | select(.name == "ninja-backend-web") | .exitCode // "null"')
+          STOPPED_REASON=$(echo "$TASK_JSON" | jq -r '.stoppedReason // "unknown"')
+          CONTAINER_REASON=$(echo "$TASK_JSON" | jq -r '.containers[] | select(.name == "ninja-backend-web") | .reason // "none"')
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "Migration failed. exitCode=$EXIT_CODE stoppedReason=$STOPPED_REASON containerReason=$CONTAINER_REASON"
+            TASK_ID=$(echo "$TASK_ARN" | sed 's/.*task\///')
+            echo "=== Fetching CloudWatch logs for debugging ==="
+            aws logs get-log-events \
+              --log-group-name "$LOG_GROUP" \
+              --log-stream-name "$LOG_STREAM_PREFIX/ninja-backend-web/$TASK_ID" \
+              --limit 50 \
+              --query 'events[*].message' \
+              --output text || echo "Could not fetch logs (exitCode may be null if the task never started, e.g. an image pull or secrets failure -- stoppedReason/containerReason above are the more useful signal in that case)"
+            exit 1
+          fi
+
+          echo "Migration task completed successfully"
 
       - name: Download current task definition
         run: |
