@@ -3300,6 +3300,19 @@ model FigureImageClassification {
   /// draft, or for a draft stored before this column. Column added by
   /// migration 20261228010000 (PR M), merged ahead of this code.
   draftLongDescriptionSource String?
+  /// The figure's alt-text review (D7): why an item for it was held for a
+  /// person, when that review opened, and the person's decision -- kept per
+  /// figure so it outlives the AiAnalysis row, and carried forward once
+  /// decided (recordFigureReviewOpened). While reviewCause is set and
+  /// reviewDecision is null, both alt-text audits raise
+  /// ALT-TEXT-REVIEW-PENDING. Columns added by migration 20261228010000 (PR M).
+  reviewCause     AltTextReviewCause?
+  reviewOpenedAt  DateTime?
+  /// 'kept' | 'applied' | 'edited' | 'dismissed' (FIGURE_REVIEW_DECISIONS).
+  reviewDecision  String?
+  reviewDecidedAt DateTime?
+  /// The user id who decided; resolved to a name at read time, never stored.
+  reviewDecidedBy String?
 
   @@unique([jobId, imageId])
 }
