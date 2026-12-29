@@ -13,14 +13,6 @@ locals {
   zone_detector_service_name   = "zone-detector"
   zone_detector_dns_name       = "${local.zone_detector_service_name}.${local.zone_detector_namespace_name}"
 
-  # Same value as environments/production/main.tf's own
-  # zone_detector_weights_ssm_param_path local (PR 1, a separate branch
-  # this one isn't stacked on) -- duplicated here for now rather than
-  # referenced, since that local doesn't exist in this branch's tree yet.
-  # Dedupe to a single reference once PR 1 merges and this branch is
-  # rebased onto updated main.
-  zone_detector_weights_ssm_param_path = "/ninja/production/zone-extractor/model-weights-path"
-
   # Mutable :production tag, no ignore_changes (see the service's own
   # comment on why) -- but Terraform only notices a NEW image behind the
   # same tag if something else tells it to. A plain `terraform apply`
