@@ -224,8 +224,24 @@ module "storage" {
 # own WEIGHTS_SSM_PARAM env var (added in a later, stacked PR) can't
 # drift apart -- a path-only mismatch between the two would be swallowed
 # non-fatally by zone-detection-cache.service.ts's own error handling.
+#
+# zone_detector_ecs_service_name/cluster_arn/service_arn feed module
+# "iam" below, for yolo-service-scaler.ts's on-demand-scaling grant
+# (ecs:UpdateService/DescribeServices/ListTasks/DescribeTasks, called
+# from the worker's own task role). Built from aws_ecs_cluster.this's
+# own name (that resource has no dependency on module.iam, so
+# referencing it here is safe) and a plain literal for the service name
+# -- deliberately NOT aws_ecs_service.zone_detector.name
+# (zone-detector-service.tf): that resource's task definition takes its
+# task_role_arn/execution_role_arn from module.iam, so referencing it
+# back from inside module.iam's own block would be a dependency cycle.
+# zone-detector-service.tf's own aws_ecs_service.zone_detector.name is
+# set to this same local instead, so the two can never drift apart.
 locals {
   zone_detector_weights_ssm_param_path = "/ninja/production/zone-extractor/model-weights-path"
+  zone_detector_ecs_service_name       = "ninja-production-zone-detector-service"
+  zone_detector_cluster_arn            = "arn:aws:ecs:${var.aws_region}:${var.aws_account_id}:cluster/${aws_ecs_cluster.this.name}"
+  zone_detector_service_arn            = "arn:aws:ecs:${var.aws_region}:${var.aws_account_id}:service/${aws_ecs_cluster.this.name}/${local.zone_detector_ecs_service_name}"
 }
 
 module "iam" {
@@ -234,6 +250,8 @@ module "iam" {
   environment                         = "production"
   s3_bucket_arn                       = module.storage.bucket_arn
   zone_detector_weights_ssm_param_arn = "arn:aws:ssm:${var.aws_region}:${var.aws_account_id}:parameter${local.zone_detector_weights_ssm_param_path}"
+  zone_detector_cluster_arn           = local.zone_detector_cluster_arn
+  zone_detector_service_arn           = local.zone_detector_service_arn
   secret_arns = [
     module.database.master_user_secret_arn,
     aws_secretsmanager_secret.redis_auth_token.arn,
@@ -399,6 +417,14 @@ module "ecs_worker" {
     { name = "YOLO_SERVICE_URL", value = "http://${local.zone_detector_dns_name}:8083" },
     { name = "YOLO_WARM_START_HOUR_IST", value = "9" },
     { name = "YOLO_WARM_END_HOUR_IST", value = "19" },
+    # yolo-service-scaler.ts defaults to staging's own cluster/service
+    # names (ninja-cluster / ninja-zone-detector-service) when these are
+    # unset -- without them, the worker's on-demand scale-up/down would
+    # target the wrong cluster entirely (or just AccessDenied, since the
+    # task role's new grant below is scoped to production's real ARNs,
+    # not staging's).
+    { name = "YOLO_ECS_CLUSTER", value = aws_ecs_cluster.this.name },
+    { name = "YOLO_ECS_SERVICE", value = local.zone_detector_ecs_service_name },
   ])
   secrets = local.app_secrets
 }

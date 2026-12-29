@@ -95,3 +95,34 @@ resource "aws_iam_role_policy" "ecs_task_zone_detection_cache" {
   role   = aws_iam_role.ecs_task.id
   policy = data.aws_iam_policy_document.ecs_task_zone_detection_cache.json
 }
+
+# Zone Detector On-Demand Scaling (Phase 8) -- yolo-service-scaler.ts scales
+# the zone-detector service up/down on demand, from the worker's own task
+# role (ensureYoloServiceUp/scaleYoloServiceDown). Exactly the four ECS SDK
+# calls that file makes, no more: UpdateService + DescribeServices scoped
+# to that one service; ListTasks + DescribeTasks scoped to the cluster via
+# the ecs:cluster condition key, since neither action supports a specific-
+# task-ARN resource scope (task IDs aren't known ahead of a ListTasks
+# call) -- the same condition-key pattern already used for
+# ninja-production-deploy-policy's RunMigrationTask statement.
+data "aws_iam_policy_document" "ecs_task_zone_detector_scaling" {
+  statement {
+    actions   = ["ecs:UpdateService", "ecs:DescribeServices"]
+    resources = [var.zone_detector_service_arn]
+  }
+  statement {
+    actions   = ["ecs:ListTasks", "ecs:DescribeTasks"]
+    resources = ["*"]
+    condition {
+      test     = "ArnEquals"
+      variable = "ecs:cluster"
+      values   = [var.zone_detector_cluster_arn]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_zone_detector_scaling" {
+  name   = "zone-detector-scaling"
+  role   = aws_iam_role.ecs_task.id
+  policy = data.aws_iam_policy_document.ecs_task_zone_detector_scaling.json
+}
