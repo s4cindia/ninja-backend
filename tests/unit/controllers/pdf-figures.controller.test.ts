@@ -127,12 +127,12 @@ describe('PdfFiguresController.listFigures', () => {
     const { figures } = (res.json as any).mock.calls[0][0].data;
 
     const missing = figures.find((f: any) => f.ref === '10-0');
-    expect(missing.flags).toEqual({ missing: true, generic: false, short: false, onManualReviewList: true });
+    expect(missing.flags).toEqual({ missing: true, generic: false, short: false, onManualReviewList: true, reviewPending: false });
     expect(missing.hasLongDescription).toBe(true);
     expect(missing.longDescription).toBe('A fuller drafted description');
 
     const generic = figures.find((f: any) => f.ref === '11-0');
-    expect(generic.flags).toEqual({ missing: false, generic: true, short: false, onManualReviewList: false });
+    expect(generic.flags).toEqual({ missing: false, generic: true, short: false, onManualReviewList: false, reviewPending: false });
 
     const edited = figures.find((f: any) => f.ref === '12-0');
     expect(edited.flags.short).toBe(true); // 'ok'.length === 2 < MIN_ALT_TEXT_LENGTH (3)

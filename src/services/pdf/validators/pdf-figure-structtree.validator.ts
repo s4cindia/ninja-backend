@@ -124,6 +124,9 @@ import {
   longDescriptionDraftedFor,
   longDescriptionMissing,
   longDescriptionStillNeeded,
+  ALT_TEXT_REVIEW_PENDING_CODE,
+  ALT_TEXT_REVIEW_PENDING_SUGGESTION,
+  reviewPendingFor,
   type FigureAltContext,
 } from '../figure-image-classification-store';
 
@@ -206,6 +209,19 @@ class PdfFigureStructTreeValidator {
       // Resolved through /RoleMap: a custom tag mapped to /Figure is a Figure.
       if (elementRole(node, resolveRole) === 'Figure') {
         totalFigures++;
+        // A held alt-text item nobody has decided yet: raised with or
+        // without alt text, for a drawn Figure (the image path raises its own).
+        if (!coveredFigures.has(node) && figureAltContext.reviewPending.size > 0) {
+          const content = this.resolveContentRef(node, ownPage, doc, pageInfoFor);
+          if (content.mcid !== undefined && content.pageInfo) {
+            const element = figureElementId(content.pageInfo.pageNumber, content.mcid);
+            if (reviewPendingFor(figureAltContext, [element])) {
+              const issue = this.buildReviewPendingIssue(content.pageInfo.pageNumber, element);
+              issues.push(issue);
+              pendingBoxLookup.push({ issue, pageNumber: content.pageInfo.pageNumber, mcid: content.mcid });
+            }
+          }
+        }
         if (this.hasAlternate(node)) {
           withAlternate++;
           // A drawn Figure (the image path decides the rest) whose short alt
@@ -386,6 +402,23 @@ class PdfFigureStructTreeValidator {
       if (v instanceof PDFString || v instanceof PDFHexString) return true;
     }
     return false;
+  }
+
+  private buildReviewPendingIssue(pageNumber: number, element: string): AuditIssue {
+    return {
+      id: `pdf-figure-structtree-${++this.issueCounter}`,
+      source: 'pdf-figure-structtree',
+      severity: 'minor',
+      code: ALT_TEXT_REVIEW_PENDING_CODE,
+      // The element id keeps the message distinct per Figure, as for NEEDED below.
+      message: `An alt-text item for the Figure "${element}" on page ${pageNumber} is waiting for a review decision`,
+      wcagCriteria: ['1.1.1'],
+      location: `Page ${pageNumber}`,
+      suggestion: ALT_TEXT_REVIEW_PENDING_SUGGESTION,
+      category: 'alt-text',
+      element,
+      pageNumber,
+    };
   }
 
   private buildLongDescriptionMissingIssue(pageNumber: number, element: string, altText: string, drafted: boolean): AuditIssue {

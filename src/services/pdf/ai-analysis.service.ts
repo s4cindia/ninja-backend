@@ -63,6 +63,8 @@ import {
   recordFigureAltDraft,
   loadFigureLongDescriptionDraft,
   loadFigureType,
+  recordFigureReviewOpened,
+  ALT_TEXT_REVIEW_PENDING_CODE,
   LONG_DESCRIPTION_NEEDED_CODE,
   LONG_DESCRIPTION_MISSING_CODE,
 } from './figure-image-classification-store';
@@ -1572,6 +1574,9 @@ export const AI_DISPATCH_UNCOVERED_CODES = new Set([
   // pdf-alttext.validator.ts / pdf-figure-structtree.validator.ts: a long
   // description still to be written by a person (figure-image-classification-store.ts)
   LONG_DESCRIPTION_NEEDED_CODE,
+  // Both alt-text audits: a held alt-text item waiting for a person's
+  // decision in the Figures panel -- no row, no call, never applied.
+  ALT_TEXT_REVIEW_PENDING_CODE,
 ]);
 
 export function isIssueCodeOutsideAiCoverage(code: string): boolean {
@@ -5462,6 +5467,13 @@ class AiAnalysisService {
           // what they approved, not a fresh draft.
           if (!reviewCompleted) await recordAltTextDrafts(jobId, issue, suggestion);
           if (rowFields.altReviewCause) {
+            // Kept per figure, so the review outlives this row (pruned once
+            // its issue clears) and both audits keep it open until decided.
+            if (!reviewCompleted && issue.element) {
+              for (const id of new Set([issue.element, ...(suggestion.groupElementIds ?? [])])) {
+                await recordFigureReviewOpened(jobId, id, rowFields.altReviewCause);
+              }
+            }
             reviewItems.push({
               issueId: issue.id,
               code: issue.code,

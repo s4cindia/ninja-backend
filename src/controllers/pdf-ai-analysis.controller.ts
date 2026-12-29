@@ -11,6 +11,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
+import { ALT_TEXT_REVIEW_PENDING_CODE, recordFigureReviewDecision } from '../services/pdf/figure-image-classification-store';
 import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON, canReviewIssue, buildIssueFingerprint, AI_DISPATCH_UNCOVERED_CODES } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
@@ -1225,6 +1226,14 @@ export class PdfAiAnalysisController {
       }
 
       await assertNotLocked(jobId);
+
+      // Mark reviewed on a held alt-text item's pending issue is the
+      // Figures panel's "keep": the figure's review is decided 'kept' (who,
+      // when), so both audits stop raising it. Recorded first, so a failure
+      // here leaves nothing half done.
+      if (originalIssue.code === ALT_TEXT_REVIEW_PENDING_CODE && originalIssue.element) {
+        await recordFigureReviewDecision(jobId, originalIssue.element, 'kept', req.user.id);
+      }
 
       const reanalyzedConflict = () =>
         AppError.conflict('This issue was just reanalyzed; refresh and try again.');

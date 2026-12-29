@@ -10,7 +10,7 @@ import { authenticate } from '../middleware/auth.middleware';
 import { authorizeJob, authorizeJobForReview } from '../middleware/authorize-job.middleware';
 import { validate } from '../middleware/validate.middleware';
 import { pdfFiguresController } from '../controllers/pdf-figures.controller';
-import { getFiguresSchema, updateFigureAltSchema, updateFigureShortAltSchema } from '../schemas/pdf-figures.schemas';
+import { getFiguresSchema, updateFigureAltSchema, updateFigureShortAltSchema, figureReviewDecisionSchema } from '../schemas/pdf-figures.schemas';
 
 const router = Router();
 
@@ -59,6 +59,22 @@ router.put(
   authorizeJob,
   validate(updateFigureShortAltSchema),
   (req, res, next) => pdfFiguresController.updateFigureShortAlt(req, res, next)
+);
+
+/**
+ * PUT /api/v1/pdf/:jobId/figure-reviews/:imageId/decision
+ * Records a person's decision on a figure's open alt-text review (D7),
+ * database only: 'kept' for a figure in the PDF, 'dismissed' for an
+ * orphaned review. Closes ALT-TEXT-REVIEW-PENDING at the next audit.
+ *
+ * @body decision - 'kept' | 'dismissed'
+ */
+router.put(
+  '/:jobId/figure-reviews/:imageId/decision',
+  authenticate,
+  authorizeJob,
+  validate(figureReviewDecisionSchema),
+  (req, res, next) => pdfFiguresController.decideFigureReview(req, res, next)
 );
 
 export default router;
