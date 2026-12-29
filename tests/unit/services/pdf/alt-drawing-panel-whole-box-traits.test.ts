@@ -10,6 +10,9 @@
  *   rotated or cropped page, keeps its raster box.
  *   When that crop fails and the raster alone is judged decorative, the
  *   result still goes to review.
+ * - A Figure a drawing fragment joined is drafted from a render of the whole
+ *   Figure even when the fragment lies wholly over its image; when that
+ *   render fails it goes to manual review, never drafted from the image.
  * - Judging an existing alt, one image or a multi-panel group, reads the caption
  *   and nearby page text; drafting prompts with no page text name no trait. With none,
  *   a protected trait the alt states goes to review rather than a rewrite.
@@ -18,14 +21,16 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { PDFDocument, PDFName, PDFDict, PDFNull, degrees, type PDFObject, type PDFRef } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFNull, PDFBool, degrees, type PDFObject, type PDFRef } from 'pdf-lib';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
-import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
+import { pdfStructureWriterService, NINJA_FRAGMENT_JOINED } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { classifyPathOnlyFigure } from '../../../../src/services/pdf/path-only-figure-classifier';
 import {
   aiAnalysisService,
   figureCropPlan,
   figureOwnCaptionMcids,
+  joinedRenderMissing,
+  JOINED_FIGURE_RENDER_FAILED_GUIDANCE,
   PATH_ONLY_FIGURE_GUIDANCE,
   PARTIAL_REGION_GUIDANCE,
   PARTIAL_REGION_DECORATIVE_GUIDANCE,
@@ -730,5 +735,170 @@ describe('drafting prompts state the traits rule against the page text they carr
     const spy = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockResolvedValue({ data: { longDescription: 'd', confidence: 0.9, rationale: 'r' }, usage: { promptTokens: 1, completionTokens: 1 } } as never);
     await svc.draftLongDescriptionOnly(issue('ALT-TEXT-QUALITY'), raster(topLeft(100, 300, 400, 600)), 'A short alt', 'job-1');
     expect(spy.mock.calls[0][2] as string).toContain('No page text is given here, so name none of these traits.');
+  });
+});
+
+describe('a Figure a drawing fragment joined is drafted from its whole render', () => {
+  // A 300 x 300 photo (MCID 0) and a fragment of drawing joined to the same Figure (MCID 1), lying wholly over it.
+  const PHOTO_BOX = topLeft(100, 300, 400, 600);
+  const PHOTO_AND_FRAGMENT = '/Figure <</MCID 0 >>BDC\nq 300 0 0 300 100 300 cm /Im0 Do Q\nEMC\n' +
+    '/Figure <</MCID 1 >>BDC\n150 350 m 350 550 l S\n150 550 m 350 350 l S\nEMC\n';
+  const joinedDoc = async (marked = true) => {
+    const { doc, figureRef } = await pageDoc(PHOTO_AND_FRAGMENT, [], [0, 1]);
+    if (marked) (doc.context.lookup(figureRef) as PDFDict).set(NINJA_FRAGMENT_JOINED, PDFBool.True);
+    return doc;
+  };
+
+  it('figureCropPlan: the joined Figure is cropped to its whole region, though that is no larger than its image', async () => {
+    const unmarked = figureCropPlan(await joinedDoc(false), issue('MATTERHORN-13-001', PHOTO_BOX), raster(PHOTO_BOX), new Map());
+    expect(unmarked).toMatchObject({ joined: false, preferCrop: false, region: false });
+
+    const plan = figureCropPlan(await joinedDoc(), issue('MATTERHORN-13-001', PHOTO_BOX), raster(PHOTO_BOX), new Map());
+    expect(plan.joined).toBe(true);
+    expect(plan.preferCrop).toBe(true);
+    const box = plan.cropIssue.boundingBox!;
+    expect(box.x).toBeLessThanOrEqual(PHOTO_BOX.x);
+    expect(box.x + box.width).toBeGreaterThanOrEqual(PHOTO_BOX.x + PHOTO_BOX.width);
+  });
+
+  it('drafting: the joined Figure is drafted from the render', async () => {
+    const { crop, analyze } = draftingMocks();
+    const res = await run(await joinedDoc(), 'MATTERHORN-13-001', new Map([['figure_p1_mc0', raster(PHOTO_BOX)]]), PHOTO_BOX);
+    expect(crop.mock.calls[0][2]).toBe(true);
+    expect(analyze).toHaveBeenCalledTimes(1);
+    expect((analyze.mock.calls[0] as unknown[])[1]).toMatchObject({ id: 'page_render_p1' });
+    expect(res.value).toBe(drafted.value);
+  });
+
+  it('drafting: when the render fails and the image comes back, nothing is drafted and the Figure goes to manual review', async () => {
+    const img = raster(PHOTO_BOX);
+    vi.spyOn(svc, 'figureImageFor').mockResolvedValue(img);
+    const analyze = vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(drafted);
+    const res = await run(await joinedDoc(), 'MATTERHORN-13-001', new Map([['figure_p1_mc0', img]]), PHOTO_BOX);
+    expect(analyze).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+    expect(res.value).toBeUndefined();
+  });
+
+  it('judging an existing alt on a joined Figure whose render fails goes to manual review too', async () => {
+    const img = { ...raster(PHOTO_BOX), altText: 'An old description of the photo' };
+    vi.spyOn(svc, 'figureImageFor').mockResolvedValue(img);
+    const improve = vi.spyOn(svc, 'analyzeAltTextImprovement');
+    const res = await run(await joinedDoc(), 'ALT-TEXT-QUALITY', new Map([['figure_p1_mc0', img]]), PHOTO_BOX);
+    expect(improve).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ suggestionType: 'alt-text-improvement', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+  });
+
+  /** The joined Figure, with another element's image (MCID 5) placed at `at` (x, y of its lower left, 150 x 150). */
+  const joinedWithOtherImage = async (x: number, y: number) => {
+    const other = `/Figure <</MCID 5 >>BDC\nq 150 0 0 150 ${x} ${y} cm /Im0 Do Q\nEMC\n`;
+    const { doc, figureRef } = await pageDoc(PHOTO_AND_FRAGMENT + other, [{ role: 'Figure', mcids: [5] }], [0, 1]);
+    (doc.context.lookup(figureRef) as PDFDict).set(NINJA_FRAGMENT_JOINED, PDFBool.True);
+    return doc;
+  };
+
+  it('a joined region over its own image still renders: its own image, and another element\'s image away from it, never refuse it', async () => {
+    const plan = figureCropPlan(await joinedWithOtherImage(420, 50), issue('MATTERHORN-13-001', PHOTO_BOX), raster(PHOTO_BOX), new Map());
+    expect(plan).toMatchObject({ joined: true, preferCrop: true, regionRefused: false, rasterSliver: false });
+    expect(plan.cropIssue.boundingBox).toBeDefined();
+  });
+
+  it('a joined region over another element\'s image is refused: no box, and the Figure goes to manual review', async () => {
+    const doc = await joinedWithOtherImage(150, 350);
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', PHOTO_BOX), raster(PHOTO_BOX), new Map());
+    expect(plan.joined).toBe(true);
+    expect(plan.cropIssue.boundingBox).toBeUndefined();
+
+    // Even with a render to hand, nothing is drafted: a crop would show the other image.
+    const { analyze } = draftingMocks();
+    const res = await run(doc, 'MATTERHORN-13-001', new Map([['figure_p1_mc0', raster(PHOTO_BOX)]]), PHOTO_BOX);
+    expect(analyze).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+  });
+
+  it('a joined Figure with no image of its own still renders and is drafted from that render', async () => {
+    const doc = await joinedDoc();
+    const plan = figureCropPlan(doc, issue('MATTERHORN-13-001', PHOTO_BOX), undefined, new Map());
+    expect(plan).toMatchObject({ joined: true, preferCrop: true });
+    expect(plan.cropIssue.boundingBox).toBeDefined();
+
+    const { analyze } = draftingMocks();
+    const res = await run(doc, 'MATTERHORN-13-001', new Map(), PHOTO_BOX);
+    expect(analyze).toHaveBeenCalledTimes(1);
+    expect((analyze.mock.calls[0] as unknown[])[1]).toMatchObject({ id: 'page_render_p1' });
+    expect(res.value).toBe(drafted.value);
+  });
+
+  describe('no raster data and a failed crop: the whole page is never used in place of the crop', () => {
+    // An image the extractor could not decode (no base64), and a whole-region crop that fails: the page renders, the crop does not.
+    const noData = (altText?: string): ImageInfo => ({ ...raster(PHOTO_BOX), base64: undefined, altText } as ImageInfo);
+    const failedCrop = () => {
+      vi.spyOn(svc, 'renderClippedRegionToBase64').mockResolvedValue(null);
+      vi.spyOn(svc, 'renderPageToBase64').mockResolvedValue('cGFnZQ==');
+      vi.spyOn(svc, 'cropBase64Region').mockResolvedValue(null);
+    };
+
+    it('figureImageFor: a required crop that fails gives no image, while an unjoined Figure still gets the page', async () => {
+      failedCrop();
+      const parsed = { parsedPdf: { pdfLibDoc: await joinedDoc() }, pages: [{}] } as unknown as PdfParseResult;
+      const cropIssue = issue('MATTERHORN-13-001', PHOTO_BOX);
+      expect(await svc.figureImageFor(noData(), cropIssue, true, parsed, new Map(), true)).toBeNull();
+      expect(await svc.figureImageFor(noData(), cropIssue, true, parsed, new Map())).toMatchObject({ base64: 'cGFnZQ==' });
+    });
+
+    it('drafting: nothing is drafted and the Figure goes to manual review', async () => {
+      failedCrop();
+      const analyze = vi.spyOn(svc, 'analyzeAltText').mockResolvedValue(drafted);
+      const res = await run(await joinedDoc(), 'MATTERHORN-13-001', new Map([['figure_p1_mc0', noData()]]), PHOTO_BOX);
+      expect(analyze).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text', applyMode: 'guidance-only', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+      expect(res.value).toBeUndefined();
+    });
+
+    it('judging an existing alt: not judged against the page, and the Figure goes to manual review', async () => {
+      failedCrop();
+      const improve = vi.spyOn(svc, 'analyzeAltTextImprovement');
+      const res = await run(await joinedDoc(), 'ALT-TEXT-QUALITY', new Map([['figure_p1_mc0', noData('An old description of the photo')]]), PHOTO_BOX);
+      expect(improve).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text-improvement', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+    });
+  });
+
+  describe('a multi-panel group with a joined member goes to manual review', () => {
+    const member = (id: string, x0: number, x1: number, altText?: string): ImageInfo =>
+      ({ ...raster(topLeft(x0, 300, x1, 600)), id, altText, figureGroupKey: 'g', multiPanelGroup: { panelLabel: id, groupCaptionText: '' } } as ImageInfo);
+    const dispatchGroup = async (code: string, members: ImageInfo[]) => {
+      const doc = await joinedDoc();
+      // The issue names the first member, which is not the joined Figure: only another member is.
+      const groupIssue = { ...issue(code, PHOTO_BOX), element: members[0].id };
+      const parsed = { parsedPdf: { pdfLibDoc: doc }, pages: [{}] } as unknown as PdfParseResult;
+      return svc.dispatchIssue(groupIssue, parsed, CONFIG, new Map([[members[0].id, members[0]]]), new Map(), new Map(), new Map(),
+        'job-1', 'tenant-1', 'original.pdf', async () => undefined, new Map([['1:g', members]]));
+    };
+
+    it('drafting: the joined panel is not the representative, and nothing is drafted from the panels\' images', async () => {
+      const vision = vi.spyOn(geminiService, 'analyzeImagesWithSchema');
+      const res = await dispatchGroup('MATTERHORN-13-001', [member('img_A', 100, 250), member('figure_p1_mc0', 250, 400)]);
+      expect(vision).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+    });
+
+    it('judging the shared alt: the group goes to manual review too', async () => {
+      const vision = vi.spyOn(geminiService, 'analyzeImagesWithSchema');
+      const res = await dispatchGroup('ALT-TEXT-QUALITY', [member('img_A', 100, 250, 'Two panels'), member('figure_p1_mc0', 250, 400, 'Two panels')]);
+      expect(vision).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ suggestionType: 'alt-text-improvement', requiresManualReview: true, guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE });
+    });
+  });
+
+  it('joinedRenderMissing: only a joined plan, and only with no render, no region, or the image back', () => {
+    const img = raster(PHOTO_BOX);
+    const render = { ...img, id: 'page_render_p1' };
+    const withBox = { joined: true, cropIssue: issue('MATTERHORN-13-001', PHOTO_BOX) };
+    expect(joinedRenderMissing({ ...withBox, joined: false }, img, img)).toBe(false);
+    expect(joinedRenderMissing(withBox, img, render)).toBe(false);
+    expect(joinedRenderMissing(withBox, img, img)).toBe(true);
+    expect(joinedRenderMissing(withBox, img, null)).toBe(true);
+    expect(joinedRenderMissing({ joined: true, cropIssue: issue('MATTERHORN-13-001') }, img, render)).toBe(true);
   });
 });

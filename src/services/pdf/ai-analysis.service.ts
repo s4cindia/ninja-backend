@@ -33,7 +33,7 @@ import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { classifyPathOnlyFigure, classifyPathOnlyContentRange, readPathOnlyPage, addPathOnlyKindCounts, type PathOnlyFigureKind, type PathOnlyFigureVerdict } from './path-only-figure-classifier';
-import { pdfStructureWriterService, type FixResult, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
+import { pdfStructureWriterService, type FixResult, figureHasJoinedFragment, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
 import { isNoDataCellsDecline } from './table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
 import { findDuplicateFigureTiles, readAltText, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -3082,6 +3082,16 @@ export function figureRegionChoice(
  * over its raster (figureHasOverlaidContent). `placements` and `region` say
  * which widened the box, for flagging a draft whose crop failed.
  * `regionRefused` and `rasterSliver`: see figureRegionChoice.
+ *
+ * A Figure a drawing fragment joined (figureHasJoinedFragment) is always
+ * cropped to its whole region, however little the fragment adds to its box
+ * (it can lie wholly over the image), unless that region covers another
+ * element's image (figureOverlap's coversImage, the guard figureRegionChoice
+ * applies; the Figure's own image, and the joined fragment, are its own
+ * content and never count). `joined` tells the caller to send it to manual
+ * review, never to draft from the image alone, when that crop can't be made
+ * (no region, a refused region, or the image came back): the plan then
+ * carries no box, so joinedRenderMissing holds.
  */
 export function figureCropPlan(
   doc: PDFDocument | undefined,
@@ -3089,7 +3099,12 @@ export function figureCropPlan(
   img: ImageInfo | undefined,
   imagesByGroupKey: Map<string, ImageInfo[]>,
   imageById?: ReadonlyMap<string, ImageInfo>,
-): { cropIssue: AuditIssue; preferCrop: boolean; placements: boolean; region: boolean; regionRefused: boolean; rasterSliver: boolean } {
+): { cropIssue: AuditIssue; preferCrop: boolean; placements: boolean; region: boolean; regionRefused: boolean; rasterSliver: boolean; joined: boolean } {
+  if (figureJoinedByFragment(doc, issue.element)) {
+    const region = joinedFigureRegion(doc!, issue.element!);
+    const box = region && !joinedRegionCoversOtherImage(doc!, issue.element!) ? region : undefined;
+    return { cropIssue: { ...issue, boundingBox: box }, preferCrop: true, placements: false, region: false, regionRefused: false, rasterSliver: false, joined: true };
+  }
   const wholeFigureBox = wholeFigureRegion(img, imagesByGroupKey, issue.boundingBox);
   const choice = figureRegionChoice(
     doc, issue.element, wholeFigureBox ?? issue.boundingBox, !!img?.base64, otherFigureRasters(issue, img, imageById),
@@ -3102,7 +3117,78 @@ export function figureCropPlan(
       !!issue.boundingBox &&
       !!doc &&
       figureHasOverlaidContent(doc, issue.pageNumber!, issue.boundingBox));
-  return { cropIssue: box ? { ...issue, boundingBox: box } : issue, preferCrop, placements: !!wholeFigureBox, region: !!ownRegion, regionRefused: choice.regionRefused, rasterSliver: choice.rasterSliver };
+  return { cropIssue: box ? { ...issue, boundingBox: box } : issue, preferCrop, placements: !!wholeFigureBox, region: !!ownRegion, regionRefused: choice.regionRefused, rasterSliver: choice.rasterSliver, joined: false };
+}
+
+/** Whether the Figure an element id names was joined by a drawing fragment (figureHasJoinedFragment). Never throws. */
+function figureJoinedByFragment(doc: PDFDocument | undefined, elementId: string | undefined): boolean {
+  if (!doc || !elementId) return false;
+  try {
+    const figure = pdfModifierService.resolveFigureForImage(doc, elementId);
+    return !!figure && figureHasJoinedFragment(figure);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the issue's Figure, or any member of its multi-panel group, was joined by a drawing fragment. The group paths
+ * draft and judge from the panels' own images, which leave the joined drawing out, so such a group goes to manual review.
+ */
+function groupHasJoinedMember(doc: PDFDocument | undefined, element: string | undefined, members: readonly ImageInfo[]): boolean {
+  return figureJoinedByFragment(doc, element) || members.some((m) => figureJoinedByFragment(doc, m.id));
+}
+
+/** A joined Figure's whole region (figureOwnRegion), with no size threshold; null when it can't be read. */
+function joinedFigureRegion(doc: PDFDocument, elementId: string): AuditIssue['boundingBox'] | null {
+  try {
+    return pdfStructureWriterService.figureOwnRegion(doc, elementId);
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: joined Figure region unreadable: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/**
+ * Whether a joined Figure's own box lies over another element's image
+ * (figureOverlap's coversImage). Unreadable counts as covering: the Figure
+ * then goes to manual review rather than a crop that may show another image.
+ */
+function joinedRegionCoversOtherImage(doc: PDFDocument, elementId: string): boolean {
+  try {
+    const overlap = pdfStructureWriterService.figureOverlap(doc, elementId);
+    return !overlap || overlap.coversImage;
+  } catch (err) {
+    logger.debug(`[AiAnalysis] ${elementId}: joined Figure overlap unreadable: ${err instanceof Error ? err.message : String(err)}`);
+    return true;
+  }
+}
+
+/** Guidance for a Figure a drawing fragment joined whose whole-Figure render could not be made. */
+export const JOINED_FIGURE_RENDER_FAILED_GUIDANCE =
+  'A piece of drawing was joined to this figure, and a picture of the whole figure could not be made, so nothing was drafted from its image alone -- ' +
+  'write alt text for the whole figure, including the joined drawing, in the Figures panel.';
+
+/**
+ * The review item a joined Figure (figureCropPlan's `joined`) gets when its whole-Figure render failed: never applied,
+ * never drafted from the image alone, which would describe the Figure without the drawing joined to it.
+ */
+export function joinedFigureRenderFailed(suggestionType: string): AiSuggestionResult {
+  return {
+    suggestionType,
+    guidance: JOINED_FIGURE_RENDER_FAILED_GUIDANCE,
+    confidence: 0,
+    rationale: 'A drawing fragment joined this Figure; only a render of the whole Figure shows it, and that render could not be made',
+    model: 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+  };
+}
+
+/** Whether a joined Figure's draft image is not its whole-Figure render: no crop region, or the crop failed and the image came back. */
+export function joinedRenderMissing(plan: { joined: boolean; cropIssue: AuditIssue }, img: ImageInfo | undefined, rendered: ImageInfo | null): boolean {
+  if (!plan.joined) return false;
+  return !rendered || !plan.cropIssue.boundingBox || rendered === img;
 }
 
 /**
@@ -6083,6 +6169,8 @@ class AiAnalysisService {
       // never falls through to the single-image path below.
       if (img?.multiPanelGroup && img.pageNumber != null && img.figureGroupKey != null) {
         const groupImages = imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? [img];
+        // The group is drafted from its panels' own images: a joined drawing on any panel would be left out.
+        if (groupHasJoinedMember(parsed.parsedPdf?.pdfLibDoc, issue.element, groupImages)) return joinedFigureRenderFailed('alt-text');
         const groupSuggestion = await this.generateWithLanguageEnforcement(
           targetLanguage,
           (forceStrong) => this.analyzeMultiPanelGroupAltText(
@@ -6110,7 +6198,9 @@ class AiAnalysisService {
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey, imageById);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text');
       const draftIssue = plan.cropIssue;
-      const imgWithBase64 = await this.figureImageFor(img, draftIssue, plan.preferCrop, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, draftIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
+      // A joined Figure is drafted only from its whole render.
+      if (joinedRenderMissing(plan, img, imgWithBase64)) return joinedFigureRenderFailed('alt-text');
       if (!imgWithBase64) return null;
       // Several placements, yet their own image came back: the combined crop failed.
       const partialFigure = plan.placements && imgWithBase64 === img;
@@ -6226,7 +6316,8 @@ class AiAnalysisService {
       // raster alone would hide the labels a long description needs).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey, imageById);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text-long-description');
-      const imgWithBase64 = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
+      const imgWithBase64 = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
+      if (joinedRenderMissing(plan, img, imgWithBase64)) return joinedFigureRenderFailed('alt-text-long-description');
       if (!imgWithBase64) return null;
       const effectiveLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
       const longDraft = await this.draftLongDescriptionOnly(issue, imgWithBase64, img.altText.trim(), jobId, parsed.parsedPdf?.pdfLibDoc, effectiveLanguage);
@@ -6247,10 +6338,13 @@ class AiAnalysisService {
       const img = issue.element ? imageById.get(issue.element) : undefined;
       // A multi-panel figure's shared alt describes the group: judge it
       // against every panel, never one (#1092).
-      const panels = img?.multiPanelGroup && img.figureGroupKey != null
-        ? (imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? []).filter((p) => !!p.base64)
+      const groupMembers = img?.multiPanelGroup && img.figureGroupKey != null
+        ? imagesByGroupKey.get(`${img.pageNumber}:${img.figureGroupKey}`) ?? []
         : [];
+      const panels = groupMembers.filter((p) => !!p.base64);
       if (img && panels.length > 1) {
+        // Judged against the panels' own images, which leave out a joined drawing on any panel.
+        if (groupHasJoinedMember(parsed.parsedPdf?.pdfLibDoc, issue.element, groupMembers)) return joinedFigureRenderFailed('alt-text-improvement');
         const groupLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsed, getDocumentLanguageResolution);
         return this.analyzeGroupAltTextImprovement(issue, img, panels, groupLanguage, parsed.parsedPdf?.pdfLibDoc);
       }
@@ -6261,7 +6355,8 @@ class AiAnalysisService {
       // alt reads as wrong (#1092).
       const plan = figureCropPlan(parsed.parsedPdf?.pdfLibDoc, issue, img, imagesByGroupKey, imageById);
       if (plan.rasterSliver) return partialRegionSliverReview('alt-text-improvement');
-      const rendered = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache);
+      const rendered = await this.figureImageFor(img, plan.cropIssue, plan.preferCrop, parsed, pageRenderCache, plan.joined);
+      if (joinedRenderMissing(plan, img, rendered)) return joinedFigureRenderFailed('alt-text-improvement');
       if (!rendered) return null;
       // A page render carries no alt text; keep the image's own, which the
       // prompt judges (the issue-context fallback stops at a quote mark).
@@ -10255,17 +10350,20 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * own never falls back to the whole page: when no crop can be made it is
    * seen through that image, since a whole page would set the alt against
    * everything else on it. A figure with no image of its own still gets the
-   * page render, as before.
+   * page render, as before -- unless requireCrop (a joined Figure, which only
+   * a crop of its whole region shows): then a failed crop is null, never the
+   * whole page.
    */
   private async figureImageFor(
     img: ImageInfo | undefined,
     cropIssue: AuditIssue,
     preferCrop: boolean,
     parsed: PdfParseResult,
-    pageRenderCache: Map<number, Promise<string | null>>
+    pageRenderCache: Map<number, Promise<string | null>>,
+    requireCrop = false
   ): Promise<ImageInfo | null> {
     if (img?.base64 && !preferCrop) return img;
-    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 });
+    const rendered = await this.fallbackToPageRender(img, cropIssue, parsed, pageRenderCache, { cropOnly: !!img?.base64 || requireCrop });
     return rendered ?? (img?.base64 ? img : null);
   }
 
