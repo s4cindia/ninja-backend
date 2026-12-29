@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName } from 'pdf-lib';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { ownPaintsContent, renderSpanOwnPaints } from '../../../../src/services/pdf/span-own-paints';
+import { ownPaintsContent, pageUsesOptionalContent, renderSpanOwnPaints } from '../../../../src/services/pdf/span-own-paints';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
 import { findOversizedArtifactSpans, spanPaintColourHash } from '../../../../src/services/pdf/pdf-artifact-tagger';
 
@@ -59,6 +59,18 @@ describe('ownPaintsContent', () => {
     const o = ownPaintsContent(c, between(c, '/Artifact BMC'));
     expect(o).not.toContain('%');
     expect(o.split('\n')).toEqual(expect.arrayContaining(['0 0 m', '1 0 0 RG', '5 5 m', 'S']));
+  });
+});
+
+describe('pageUsesOptionalContent', () => {
+  it('the document has /OCProperties, or the stream names /OC', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([100, 100]);
+    expect(pageUsesOptionalContent(doc, '/Artifact BMC 0 0 9 9 re f EMC')).toBe(false);
+    expect(pageUsesOptionalContent(doc, '/OC /MC0 BDC 0 0 9 9 re f EMC')).toBe(true);
+    expect(pageUsesOptionalContent(doc, '/OCX BMC EMC /OCs BMC EMC')).toBe(false);
+    doc.catalog.set(PDFName.of('OCProperties'), doc.context.obj({ OCGs: [] }));
+    expect(pageUsesOptionalContent(doc, '/Artifact BMC 0 0 9 9 re f EMC')).toBe(true);
   });
 });
 

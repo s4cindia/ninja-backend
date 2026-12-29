@@ -96,8 +96,8 @@ import { pagePropertyMcids } from './table-content-tagger';
 import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
 import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys, spanPaintColourHash } from './pdf-artifact-tagger';
-import { renderSpanOwnPaints } from './span-own-paints';
-import { decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
+import { pageUsesOptionalContent, renderSpanOwnPaints } from './span-own-paints';
+import { clipInEffectAt, complexVisionCarryOverEnabled, decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
 import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox } from './mcid-bounding-box';
 import { photoAltGenerator } from '../alt-text/photo-alt-generator.service';
@@ -10161,10 +10161,12 @@ markdown code fences. Your response must start with "{" and contain nothing else
         box: [box.minX, box.minY, box.maxX, box.maxY],
       };
       // Judged decorative by vision in an earlier round, and nothing about the span has changed since: no repeat
-      // call. The issue still goes to manual review below. When the isolated render may not be faithful, or the span's
-      // look depends on state the identity does not hold (a clip, clipping text, an ExtGState), nothing is carried
-      // either way: vision is asked as usual, and its answer is not recorded.
-      const uncarried = isolatedRenderUnfaithful(content, range);
+      // call. The issue still goes to manual review below. Carry-over is off by default (complexVisionCarryOverEnabled);
+      // with it on, nothing is carried either way for a span under a clip or one whose isolated render is not faithful.
+      // The isolated render is used only when it is faithful (no clipping text, no ExtGState, no optional content);
+      // otherwise the span is judged from a crop of the normal page render, never from an unfaithful picture.
+      const ownPaints = !isolatedRenderUnfaithful(content, range) && !pageUsesOptionalContent(parsedPdf.pdfLibDoc, content);
+      const uncarried = !complexVisionCarryOverEnabled() || !ownPaints || clipInEffectAt(content, span.contentStart);
       const earlier = uncarried ? null : matchCarriedVerdict(priorVerdicts, identity);
       if (earlier) {
         verdicts.push(earlier);
@@ -10187,21 +10189,31 @@ markdown code fences. Your response must start with "{" and contain nothing else
       }
 
       // The span's own paints alone, on white (span-own-paints.ts): a crop of the page render would show whatever
-      // else lies in the span's box, and the model would judge that instead.
-      const base64 = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region);
+      // else lies in the span's box, and the model would judge that instead. When that render is not faithful, the
+      // crop of the normal page render it replaced, with that render's own prompt.
+      const base64 = ownPaints
+        ? await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region)
+        : await this.renderRegionToBase64(parsedPdf, pageNumber, region);
       if (!base64) {
         failures.push('one span could not be rendered to an image');
         continue;
       }
 
-      const prompt =
-        'This image shows one region of a PDF page drawn on its own: only the vector graphics the document\'s ' +
-        'producer marked as decorative ("Artifact") are drawn, on white, with the rest of the page removed. The ' +
-        'region is oversized enough that it may actually be swallowing real, informative content.\n\n' +
-        'Does it show a MEANINGFUL chart, diagram, map, or illustration that conveys information a reader ' +
-        'would need (e.g. a bar chart, a flowchart, a labeled diagram) -- or is it genuinely decorative (a grid of ' +
-        'ruling lines, a background shape, a plain border or divider, an ornament or emphasis mark)?\n\n' +
-        'Respond ONLY with JSON: {"isMeaningfulDiagram": true|false, "description": "brief, 1 sentence", "confidence": 0.0-1.0}';
+      const prompt = ownPaints
+        ? 'This image shows one region of a PDF page drawn on its own: only the vector graphics the document\'s ' +
+          'producer marked as decorative ("Artifact") are drawn, on white, with the rest of the page removed. The ' +
+          'region is oversized enough that it may actually be swallowing real, informative content.\n\n' +
+          'Does it show a MEANINGFUL chart, diagram, map, or illustration that conveys information a reader ' +
+          'would need (e.g. a bar chart, a flowchart, a labeled diagram) -- or is it genuinely decorative (a grid of ' +
+          'ruling lines, a background shape, a plain border or divider, an ornament or emphasis mark)?\n\n' +
+          'Respond ONLY with JSON: {"isMeaningfulDiagram": true|false, "description": "brief, 1 sentence", "confidence": 0.0-1.0}'
+        : 'This image is a region cropped from a PDF page -- a vector-graphics region the document\'s own producer ' +
+          'marked as decorative ("Artifact"), oversized enough that it may actually be swallowing real, informative ' +
+          'content instead.\n\n' +
+          'Does this image show a MEANINGFUL chart, diagram, map, or illustration that conveys information a reader ' +
+          'would need (e.g. a bar chart, a flowchart, a labeled diagram) -- or is it genuinely decorative (a grid of ' +
+          'ruling lines, a background shape, a plain border or divider)?\n\n' +
+          'Respond ONLY with JSON: {"isMeaningfulDiagram": true|false, "description": "brief, 1 sentence", "confidence": 0.0-1.0}';
 
       let data: { isMeaningfulDiagram: boolean; description?: string; confidence: number };
       let usage: { promptTokens: number; completionTokens: number } | undefined;

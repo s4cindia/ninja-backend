@@ -80,6 +80,15 @@ export function ownPaintsContent(content: string, range: { start: number; end: n
   return out.join('\n');
 }
 
+/**
+ * Whether the page may use optional content: the document has /OCProperties, or the page's stream names /OC. The
+ * one-page copy keeps no /OCProperties, so a hidden layer would render as shown: the isolated render is not used.
+ */
+export function pageUsesOptionalContent(doc: PDFDocument, content: string): boolean {
+  if (doc.catalog.has(PDFName.of('OCProperties'))) return true;
+  return /\/OC(?![^\s()<>[\]{}/%])/.test(content);
+}
+
 const PDFJS_LOAD_OPTIONS = { useSystemFonts: true, isEvalSupported: false, ...SOFT_MASK_LOAD_OPTIONS };
 
 /**

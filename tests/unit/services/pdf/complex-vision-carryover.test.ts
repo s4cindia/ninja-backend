@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   CARRY_BOX_TOLERANCE_PT,
   clipInEffectAt,
+  complexVisionCarryOverEnabled,
   isolatedRenderUnfaithful,
   CARRY_MIN_CONFIDENCE,
   decorativeVerdict,
@@ -84,9 +85,21 @@ describe('isolatedRenderUnfaithful', () => {
     expect(span('/Artifact BMC /GS0 gs 0 0 9 9 re f EMC')).toBe(true);
     expect(span('q /GS0 gs Q /Artifact BMC 0 0 9 9 re f EMC')).toBe(false);
   });
-  it('a clip in effect at the span, and nothing for plain state', () => {
-    expect(span('0 0 9 9 re W n /Artifact BMC 0 0 9 9 re f EMC')).toBe(true);
+  it('not for a plain clip (the isolated render keeps it), nor for plain state', () => {
+    expect(span('0 0 9 9 re W n /Artifact BMC 0 0 9 9 re f EMC')).toBe(false);
     expect(span('q 1 0 0 RG 1 0 0 1 5 5 cm /Artifact BMC 7 Tr 0 0 9 9 re f EMC Q')).toBe(false);
+  });
+});
+
+describe('complexVisionCarryOverEnabled', () => {
+  afterEach(() => vi.unstubAllEnvs());
+  it('is off by default, and on only for COMPLEX_VISION_CARRYOVER_ENABLED=true', () => {
+    vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', '');
+    expect(complexVisionCarryOverEnabled()).toBe(false);
+    vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', '1');
+    expect(complexVisionCarryOverEnabled()).toBe(false);
+    vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', 'true');
+    expect(complexVisionCarryOverEnabled()).toBe(true);
   });
 });
 

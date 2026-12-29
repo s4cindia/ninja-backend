@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { PDFDocument, PDFName } from 'pdf-lib';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
 import { geminiService } from '../../../../src/services/ai/gemini.service';
@@ -202,6 +202,9 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     });
   });
   describe('a span that could not be judged is not reported as judged', () => {
+    // These record verdicts, so carry-over (off by default) is switched on for them.
+    beforeEach(() => vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', 'true'));
+    afterEach(() => vi.unstubAllEnvs());
     const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n/Artifact BMC\n${PATH_FILLER_2D.replace(/100 0 l/g, '120 0 l')}EMC\n`;
 
     it('reports a failed render apart from a decorative answer, and records only the answer', async () => {
@@ -247,7 +250,9 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     });
   });
 
-  describe('carrying a decorative verdict to a later round', () => {
+  describe('carrying a decorative verdict to a later round (flag on)', () => {
+    beforeEach(() => vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', 'true'));
+    afterEach(() => vi.unstubAllEnvs());
     const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n`;
     const priorRound = async (): Promise<ComplexSpanVisionVerdict[]> => {
       const parsed = await buildParsed(content);
@@ -288,6 +293,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       const prior = await priorRound();
       const parsed = await buildParsed(next);
       vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('ZmFrZQ==');
       const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
       } as never);
@@ -304,6 +310,7 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     ])('%s: vision is asked as usual, and its decorative answer is not recorded', async (_label, clippedContent) => {
       const parsed = await buildParsed(clippedContent);
       vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('ZmFrZQ==');
       vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
         text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
       } as never);
@@ -326,6 +333,86 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, prior);
 
       expect(vision).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('carry-over is off by default', () => {
+    const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n`;
+    const decorativeAnswer = () => vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+      text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
+    } as never);
+
+    it('a matching verdict from an earlier round is ignored: the span gets a fresh vision call, and nothing is recorded', async () => {
+      vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', 'true');
+      let parsed = await buildParsed(content);
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      decorativeAnswer();
+      const prior = (await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, [])).visionVerdicts;
+      expect(prior).toHaveLength(1);
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+
+      parsed = await buildParsed(content);
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('ZmFrZQ==');
+      const vision = decorativeAnswer();
+      const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, prior);
+
+      expect(vision).toHaveBeenCalledTimes(1);
+      expect(res.guidance).not.toContain('earlier round');
+      expect(res.requiresManualReview).toBe(true);
+      expect(res.visionVerdicts).toEqual([]);
+    });
+  });
+
+  describe('the span\'s own-paints render is used only when it is faithful', () => {
+    const content = `/Artifact BMC\n${PATH_FILLER_2D}EMC\n`;
+    const judge = async (pageContent: string, withOcProperties = false) => {
+      const parsed = await buildParsed(pageContent);
+      if (withOcProperties) {
+        const doc = parsed.parsedPdf!.pdfLibDoc;
+        doc.catalog.set(PDFName.of('OCProperties'), doc.context.obj({ OCGs: [], D: { OFF: [] } }));
+      }
+      const ownPaints = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('b3du');
+      const regionRender = vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue('cGFnZQ==');
+      const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+        text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
+      } as never);
+      const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(pageContent), parsed.parsedPdf, []);
+      return { res, ownPaints, regionRender, vision };
+    };
+
+    it('a plain span: its own paints, with the own-paints prompt', async () => {
+      const { ownPaints, regionRender, vision } = await judge(content);
+      expect(ownPaints).toHaveBeenCalledTimes(1);
+      expect(regionRender).not.toHaveBeenCalled();
+      expect(vision.mock.calls[0][0]).toBe('b3du');
+      expect(String(vision.mock.calls[0][2])).toContain('drawn on its own');
+    });
+
+    it.each([
+      ['text before it in a clipping render mode', `BT 7 Tr /F1 10 Tf 0 0 Td (I) Tj ET\n${content}`, false],
+      ['an ExtGState in effect at it', `/GS0 gs\n${content}`, false],
+      ['optional content named in the page stream', `/OC /MC0 BDC EMC\n${content}`, false],
+      ['optional content in the document', content, true],
+    ])('%s: the normal region render, with its own prompt, never the own-paints picture', async (_label, pageContent, oc) => {
+      const { res, ownPaints, regionRender, vision } = await judge(pageContent, oc);
+      expect(ownPaints).not.toHaveBeenCalled();
+      expect(regionRender).toHaveBeenCalledTimes(1);
+      expect(vision).toHaveBeenCalledTimes(1);
+      expect(vision.mock.calls[0][0]).toBe('cGFnZQ==');
+      expect(String(vision.mock.calls[0][2])).toContain('cropped from a PDF page');
+      expect(res.requiresManualReview).toBe(true);
+    });
+
+    it('when the normal region render fails too, the span is reported as not judged, with no vision call', async () => {
+      const parsed = await buildParsed(`/GS0 gs\n${content}`);
+      const ownPaints = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue('b3du');
+      vi.spyOn(svc, 'renderRegionToBase64').mockResolvedValue(null);
+      const vision = vi.spyOn(geminiService, 'analyzeImage');
+      const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(`/GS0 gs\n${content}`), parsed.parsedPdf, []);
+      expect(ownPaints).not.toHaveBeenCalled();
+      expect(vision).not.toHaveBeenCalled();
+      expect(res.guidance).toContain('could not be rendered to an image');
     });
   });
 });
