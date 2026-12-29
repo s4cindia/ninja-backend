@@ -91,6 +91,25 @@ model Team {
   @@index([tenantId])
 }
 
+/// Why an alt-text suggestion was held for a person instead of applied.
+/// Type added by migration 20261228010000 (PR M), merged ahead of this code.
+enum AltTextReviewCause {
+  PARTIAL_REGION
+  PARTIAL_FIGURE
+  TRAIT_UNCHECKED
+  TRAIT_REWRITE
+  DECORATIVE_REDRAFT
+  LONG_DESCRIPTION_CUT
+  LONG_DESCRIPTION_MISSING
+  LONG_DESCRIPTION_FROM_LABELS
+  LABEL_MISMATCH
+  SIBLING_LABEL
+  CREDIT_ONLY
+  PATH_ONLY
+  NESTED_ARTIFACT_DRAWING
+  OTHER
+}
+
 enum TeamRole {
   EXECUTIVE
   TEAM_LEADER
@@ -2579,6 +2598,17 @@ model AiAnalysis {
   /// accepted as-is/no further action) -- see reviewSchema in
   /// pdf-ai-analysis.controller.ts for the exact allowed set.
   reviewDecision       String?
+  /// Why this alt-text suggestion was held for review (altReviewCauseFor in
+  /// ai-analysis.service.ts). Null when it was not held, or for any other
+  /// suggestion type. Not the operator's free-text reviewReason above.
+  /// Column added by migration 20261228010000 (PR M).
+  altReviewCause       AltTextReviewCause?
+  /// ARTIFACT-SWALLOWS-CONTENT-COMPLEX Tier 2 vision verdicts, one entry per judged
+  /// span, carried across a job's rounds so a span already judged decorative isn't
+  /// sent to vision again (the issue stays on the manual list). Array of
+  /// {page, spanKey, contentHash, inheritedColours, paints, box, decorative,
+  /// confidence, model, round, judgedAt}. Null on every other row.
+  visionVerdicts       Json?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 
@@ -3265,6 +3295,24 @@ model FigureImageClassification {
   /// ALT-TEXT-LONG-DESCRIPTION-NEEDED open until /Alt holds a stored long
   /// description, or a reviewer marks the issue reviewed. Null = false.
   longDescriptionNeeded Boolean?
+  /// Where draftLongDescription came from: 'model' (the vision model) or
+  /// 'labels' (built from the figure's own printed labels). Null with no
+  /// draft, or for a draft stored before this column. Column added by
+  /// migration 20261228010000 (PR M), merged ahead of this code.
+  draftLongDescriptionSource String?
+  /// The figure's alt-text review (D7): why an item for it was held for a
+  /// person, when that review opened, and the person's decision -- kept per
+  /// figure so it outlives the AiAnalysis row, and carried forward once
+  /// decided (recordFigureReviewOpened). While reviewCause is set and
+  /// reviewDecision is null, both alt-text audits raise
+  /// ALT-TEXT-REVIEW-PENDING. Columns added by migration 20261228010000 (PR M).
+  reviewCause     AltTextReviewCause?
+  reviewOpenedAt  DateTime?
+  /// 'kept' | 'applied' | 'edited' | 'dismissed' (FIGURE_REVIEW_DECISIONS).
+  reviewDecision  String?
+  reviewDecidedAt DateTime?
+  /// The user id who decided; resolved to a name at read time, never stored.
+  reviewDecidedBy String?
 
   @@unique([jobId, imageId])
 }
@@ -3504,6 +3552,12 @@ model RemediationCycleEvent {
   /// to explain about a success). Only ever populated on 'apply_fixes', and
   /// only when applied > 0. Column added by migration 20261222020000.
   appliedIssuesJson         Json?
+  /// Capped alt-text review items ({ items: [{ issueId, code, page, element,
+  /// suggestionType, reviewCause, applied }], totalItems, truncated }) --
+  /// the items this analysis held for a person, same cap/shape convention
+  /// as declinedIssuesJson. Only ever populated on 'ai_analysis', and only
+  /// when something was held. Column added by migration 20261228010000 (PR M).
+  reviewItemsJson           Json?
 
   @@index([jobId, cycleNumber])
 }
