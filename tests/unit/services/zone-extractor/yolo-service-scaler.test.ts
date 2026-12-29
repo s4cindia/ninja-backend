@@ -552,3 +552,66 @@ describe('resyncIdleTimerOnStartup', () => {
     await expect(resyncIdleTimerOnStartup()).rejects.toThrow('boom');
   });
 });
+
+describe('scale-down re-checks after every await (#1170 review part 3)', () => {
+  it('does not scale down when a new request registers while the shared-state check is still awaiting Redis', async () => {
+    mockAlreadyHealthy();
+    // Simulates a concurrent caller's ensureYoloServiceUp() landing in the
+    // gap between isSafeToScaleDown()'s first Redis await starting and its
+    // own re-check running right after -- isSafeToScaleDown() must notice
+    // and bail rather than finish the rest of its checks on a now-stale
+    // "nothing active" snapshot.
+    redisMock.zremrangebyscore.mockImplementationOnce(async (_key: string, min: string | number, max: string | number) => {
+      await ensureYoloServiceUp();
+      const lo = min === '-inf' ? -Infinity : Number(min);
+      const hi = max === '+inf' ? Infinity : Number(max);
+      let removed = 0;
+      for (const [member, score] of zsetStore) {
+        if (score >= lo && score <= hi) { zsetStore.delete(member); removed++; }
+      }
+      return removed;
+    });
+
+    await scaleYoloServiceDown();
+    expect(updateCalls()).toHaveLength(0);
+
+    touchYoloIdleTimer(); // release the lease ensureYoloServiceUp() registered above
+  });
+
+  it('does not scale down while a cold start is still pending alongside the startup-armed idle timer', async () => {
+    vi.useFakeTimers();
+    let resolveFirstListTasks!: (v: { taskArns: string[] }) => void;
+    const firstListTasks = new Promise<{ taskArns: string[] }>((resolve) => { resolveFirstListTasks = resolve; });
+    let listTasksCallCount = 0;
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: 1 }] });
+      if (cmd.__type === 'ListTasks') {
+        listTasksCallCount++;
+        return listTasksCallCount === 1 ? firstListTasks : Promise.resolve({ taskArns: ['t1'] });
+      }
+      if (cmd.__type === 'DescribeTasks') {
+        return Promise.resolve({ tasks: [{ lastStatus: 'RUNNING', healthStatus: 'HEALTHY' }] });
+      }
+      return Promise.resolve({});
+    });
+
+    // Startup: the service was already warm from a previous process, so
+    // resyncIdleTimerOnStartup() arms the idle timer.
+    await resyncIdleTimerOnStartup();
+
+    // A real caller's own cold start begins concurrently and is stuck on its
+    // very first health check -- under the #1170-part-2 fix (register before
+    // waiting), activeRequestCount is already incremented at this point, so
+    // it's "pending" exactly as described: registered, but not yet healthy.
+    const pending = ensureYoloServiceUp();
+    await Promise.resolve(); // let its registration awaits settle before the timer fires
+
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
+    expect(updateCalls()).toHaveLength(0); // the pending cold start's local count protects it
+
+    // Let the pending call resolve cleanly so nothing's left dangling.
+    resolveFirstListTasks({ taskArns: ['t1'] });
+    await pending;
+    touchYoloIdleTimer();
+  });
+});

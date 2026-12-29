@@ -14,8 +14,9 @@ import { getRedisClient } from '../../lib/redis';
 //
 //   ensureYoloServiceUp()   scale the service to 1 (if down) and wait until a
 //                           task is RUNNING + HEALTHY. Idempotent — a no-op when
-//                           already warm. Call before a yolo detection; on
-//                           success it registers an active-request lease.
+//                           already warm. Call before a yolo detection; it
+//                           registers an active-request lease up front, before
+//                           the wait, and releases it again if the wait fails.
 //   touchYoloIdleTimer()    releases that lease and (re)arms an idle countdown;
 //                           when it elapses with no further use, scale the
 //                           service back to 0. REQUIRED pair for every
@@ -208,6 +209,15 @@ async function decrementSharedLease(): Promise<void> {
  * this forever) AND the shared last-activity stamp must be at least IDLE_MS
  * old. Fails closed on a Redis read error: reports "not safe" rather than
  * risk a false scale-down of a service another process is actually using.
+ *
+ * Re-checks the local count after every one of its own awaits (2026-12-30,
+ * #1170 review part 3): a new caller's ensureYoloServiceUp() can register
+ * itself between any two of these awaits (each a real round trip to Redis),
+ * which makes the snapshot this function started with stale the instant
+ * that happens. Bailing out as soon as that's noticed narrows the window as
+ * far as a single-process check can -- finishing every remaining await on a
+ * picture that's already wrong and only noticing at the very end would
+ * widen it for no reason.
  */
 async function isSafeToScaleDown(): Promise<boolean> {
   if (activeRequestCount > 0) return false;
@@ -215,9 +225,12 @@ async function isSafeToScaleDown(): Promise<boolean> {
   try {
     const redis = getRedisClient();
     await redis.zremrangebyscore(ACTIVE_LEASES_KEY, '-inf', Date.now());
+    if (activeRequestCount > 0) return false;
     const count = await redis.zcard(ACTIVE_LEASES_KEY);
     if (count > 0) return false;
+    if (activeRequestCount > 0) return false;
     const rawLastActivity = await redis.get(LAST_ACTIVITY_KEY);
+    if (activeRequestCount > 0) return false;
     const lastActivity = rawLastActivity ? Number(rawLastActivity) : null;
     if (lastActivity === null) return true; // no record at all -- nothing recent enough to matter
     return Date.now() - lastActivity >= IDLE_MS;
@@ -230,13 +243,30 @@ async function isSafeToScaleDown(): Promise<boolean> {
 /**
  * Ensure the yolo service is up with a HEALTHY task. Scales to 1 if needed and
  * polls until ready (or throws YOLO_SCALE_TIMEOUT). No-op when already warm.
- * On success, registers this caller as an active user of the service — pair
- * with a `finally`-guaranteed touchYoloIdleTimer() once done (see callers).
+ * Registers this caller as an active user of the service BEFORE scaling up
+ * and waiting for readiness (2026-12-30, #1170 review part 2) -- not after
+ * waitForHealthyTask() resolves. That wait can take up to ~20 minutes (two
+ * READY_TIMEOUT_MS rounds); registering only once it's done left that whole
+ * window with no record anywhere of this caller's intent to use the
+ * service, so a DIFFERENT caller's idle timer firing mid-wait saw nothing
+ * active and could scale the very task this caller is waiting on down to 0
+ * out from under it. On failure (timeout or an ECS error), releases what it
+ * just registered -- callers call this from outside their own try/finally
+ * (see callers' finally blocks, which wrap only the work AFTER this resolves),
+ * so nothing else will ever release this lease if it throws. Pair a
+ * successful resolve with a `finally`-guaranteed touchYoloIdleTimer() once
+ * done (see callers).
  */
 export async function ensureYoloServiceUp(): Promise<void> {
-  await waitForHealthyTask();
   activeRequestCount++;
   await incrementSharedLease();
+  try {
+    await waitForHealthyTask();
+  } catch (e) {
+    activeRequestCount = Math.max(0, activeRequestCount - 1);
+    await decrementSharedLease();
+    throw e;
+  }
 }
 
 // Business-hours warm window (IST, Mon-Fri). During it the idle scale-down is
@@ -278,6 +308,26 @@ export async function scaleYoloServiceDown(): Promise<void> {
     // touchYoloIdleTimer() to do it: that's still true for the "active"
     // case, but a failed Redis read has no such guarantee of a future call.
     logger.info('[YoloScaler] still active (or shared state unconfirmed) — skipping scale-down, will recheck');
+    armIdleTimer();
+    return;
+  }
+  // Re-check immediately before the UpdateService call itself (2026-12-30,
+  // #1170 review part 3): isSafeToScaleDown() above already bails as soon as
+  // any of ITS OWN awaits reveals a new caller, but a caller can still
+  // register in the gap between that call resolving "safe" and this
+  // function running again -- the boundary between two separate async calls
+  // is itself just as much an await as the ones inside either one.
+  //
+  // This narrows that gap as far as a second check can, not closes it: a
+  // caller could still register between THIS check resolving and
+  // setDesiredCount(0) actually sending the request, since nothing short of
+  // a distributed lock makes that instant atomic across processes. Tracked
+  // as a follow-up (cross-process scale-down/acquire mutual exclusion), not
+  // fixed here -- the residual window is a handful of Redis round-trips
+  // wide, not the ~20-minute one this change and ensureYoloServiceUp's own
+  // register-before-wait fix (above) both close.
+  if (!(await isSafeToScaleDown())) {
+    logger.info('[YoloScaler] a request arrived right before the scale-down call — skipping, will recheck');
     armIdleTimer();
     return;
   }
