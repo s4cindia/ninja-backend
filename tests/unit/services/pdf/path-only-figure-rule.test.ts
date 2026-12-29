@@ -4,6 +4,7 @@ import {
   countPathOnlyKinds,
   addPathOnlyKindCounts,
   leadingTextByMcid,
+  pageBackdropBoxes,
   type Box,
   type PathOnlyFigureText,
 } from '../../../../src/services/pdf/path-only-figure-rule';
@@ -141,6 +142,61 @@ describe('classifyPathOnlyFigureGeometry', () => {
     it('a Caption role still vetoes a Figure that is not only a panel', () => {
       const v = classify([[100, 300, 160, 360], [100, 300, 101, 400]], [text([100, 280, 300, 290], { caption: true })]);
       expect(v.vetoes).toContain('caption');
+    });
+
+    describe('an icon split from its panel: the backdrop is drawn outside the Figure', () => {
+      const onPage = (t: PathOnlyFigureText[], pageBackdrops: Box[], paths: Box[] = icon) =>
+        classifyPathOnlyFigureGeometry({ paths, text: t, imageFigureBoxes: [], bodySize: BODY, pageBackdrops });
+      const tagged = prose.map((t) => ({ ...t, caption: true }));
+
+      it('Caption-tagged panel lines inside the page backdrop that holds the icon do not veto it', () => {
+        expect(onPage([head(), ...tagged], []).vetoes).toContain('caption');
+        const v = onPage([head(), ...tagged], [backdrop]);
+        expect(v.vetoes).not.toContain('caption');
+        expect(v).toMatchObject({ decorative: true, kind: 'icon' });
+      });
+
+      it('a Caption outside that backdrop still vetoes the icon', () => {
+        // Beside the icon, left of the panel's edge.
+        const v = onPage([head(), ...prose, text([0, 592, 45, 604], { caption: true, glyphs: 8 })], [backdrop]);
+        expect(v.vetoes).toContain('caption');
+        expect(v.decorative).toBe(false);
+      });
+
+      it('a page-sized background holding the panel is not the icon\'s host: a Caption outside the panel still vetoes it', () => {
+        const background: Box = [0, 0, 600, 800];
+        const v = onPage([head(), ...prose, text([0, 592, 45, 604], { caption: true, glyphs: 8 })], [background, backdrop]);
+        expect(v.vetoes).toContain('caption');
+        expect(v.decorative).toBe(false);
+        // The panel itself is still the host: its own Caption-tagged lines do not veto it.
+        expect(onPage([head(), ...tagged], [background, backdrop])).toMatchObject({ decorative: true, kind: 'icon' });
+      });
+
+      it('a caption lead word inside the backdrop still vetoes the icon', () => {
+        const v = onPage([head(), { ...prose[0], caption: true, captionWord: true }, ...prose.slice(1)], [backdrop]);
+        expect(v.vetoes).toContain('caption');
+        expect(v.decorative).toBe(false);
+      });
+
+      it('a backdrop beside the icon, not holding it, leaves the Caption veto', () => {
+        const beside: Box = [100, 500, 400, 620];
+        const v = onPage([head(), ...tagged], [beside]);
+        expect(v.vetoes).toContain('caption');
+        expect(v.decorative).toBe(false);
+      });
+
+      it('only a Figure of icons only uses a page backdrop', () => {
+        const line: Box = [60, 520, 380, 521];
+        const v = onPage([text([60, 524, 300, 534], { caption: true })], [backdrop], [line]);
+        expect(v.clusters.map((c) => c.kind)).toEqual(['rule']);
+        expect(v.vetoes).toContain('caption');
+      });
+
+      it('pageBackdropBoxes: a path holding a smaller path, with prose mostly inside', () => {
+        expect(pageBackdropBoxes([backdrop, ...icon], prose, BODY)).toEqual([backdrop]);
+        expect(pageBackdropBoxes([backdrop, ...icon], [head()], BODY)).toEqual([]);
+        expect(pageBackdropBoxes([backdrop], prose, BODY)).toEqual([]);
+      });
     });
   });
 
