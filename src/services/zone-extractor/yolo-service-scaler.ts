@@ -203,6 +203,29 @@ export function touchYoloIdleTimer(): void {
   armIdleTimer();
 }
 
+/**
+ * Call once at worker startup (alongside startBackgroundWorkers()). The idle
+ * timer above lives only in this process's memory, armed by
+ * touchYoloIdleTimer() once a real detection finishes -- a fresh process has
+ * no memory of any detection that ran before it started. If the service was
+ * left at a non-zero desiredCount by the previous process (a restart/deploy
+ * mid-cooldown, or mid-detection), nothing would ever scale it back down
+ * until the next real job happens to run to completion, which might be a
+ * long wait outside business hours (or never, if none arrives) -- the GPU
+ * would simply stay up. Checking desiredCount here and arming the idle timer
+ * if it's already warm closes that gap without waiting for a real request.
+ * Non-fatal: a failed check here must never block startup.
+ */
+export async function resyncIdleTimerOnStartup(): Promise<void> {
+  const desired = await getDesiredCount();
+  if (desired > 0) {
+    logger.info(
+      `[YoloScaler] zone-detector already at desiredCount ${desired} on startup — arming idle timer`,
+    );
+    armIdleTimer();
+  }
+}
+
 /** Exported for tests — cancel any pending idle timer. */
 export function __clearYoloIdleTimerForTest(): void {
   if (idleTimer) clearTimeout(idleTimer);

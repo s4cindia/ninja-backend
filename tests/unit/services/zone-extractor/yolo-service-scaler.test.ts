@@ -33,6 +33,7 @@ import {
   scaleYoloServiceDown,
   touchYoloIdleTimer,
   isWithinWarmWindow,
+  resyncIdleTimerOnStartup,
   __clearYoloIdleTimerForTest,
   __resetYoloActiveRequestCountForTest,
 } from '../../../../src/services/zone-extractor/yolo-service-scaler';
@@ -287,5 +288,48 @@ describe('scaleYoloServiceDown warm-window suppression', () => {
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(1);
     expect(updateCalls()[0][0].input.desiredCount).toBe(0);
+  });
+});
+
+describe('resyncIdleTimerOnStartup', () => {
+  it('arms the idle timer when the service was left warm from a previous process, so it still scales down once idle', async () => {
+    vi.useFakeTimers();
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: 1 }] });
+      return Promise.resolve({});
+    });
+
+    await resyncIdleTimerOnStartup();
+    expect(updateCalls()).toHaveLength(0); // doesn't scale anything itself, just arms the countdown
+    expect(vi.mocked(logger.info)).toHaveBeenCalledWith(expect.stringContaining('arming idle timer'));
+
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
+    const down = updateCalls();
+    expect(down).toHaveLength(1);
+    expect(down[0][0].input.desiredCount).toBe(0);
+  });
+
+  it('does nothing when the service is already at 0 -- no dangling timer to arm', async () => {
+    vi.useFakeTimers();
+    vi.mocked(logger.info).mockClear(); // isolate from the previous test's own "arming" log
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: 0 }] });
+      return Promise.resolve({});
+    });
+
+    await resyncIdleTimerOnStartup();
+    expect(vi.mocked(logger.info)).not.toHaveBeenCalledWith(expect.stringContaining('arming idle timer'));
+
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
+    expect(updateCalls()).toHaveLength(0); // nothing was armed, so nothing fires
+  });
+
+  it('rejects when the ECS call fails -- the caller (worker startup) decides how to log it, not this function', async () => {
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'DescribeServices') return Promise.reject(new Error('boom'));
+      return Promise.resolve({});
+    });
+
+    await expect(resyncIdleTimerOnStartup()).rejects.toThrow('boom');
   });
 });
