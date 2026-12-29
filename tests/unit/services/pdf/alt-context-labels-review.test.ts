@@ -263,7 +263,7 @@ describe('a long description built from the labels', () => {
   it('is added for review on a route that drafted no long description', async () => {
     const doc = await hubDoc();
 
-    const res = ai.withLabelLongDescription(drafted, doc, issue, 'diagram');
+    const res = ai.withLabelLongDescription(drafted, doc, issue, 'diagram', undefined);
 
     expect(res).toMatchObject({
       value: 'A hub joined to four points.',
@@ -279,7 +279,7 @@ describe('a long description built from the labels', () => {
   it('replaces the "none drafted" note', async () => {
     const doc = await hubDoc();
 
-    const res = ai.withLabelLongDescription({ ...drafted, guidance: ai.NO_LONG_DESCRIPTION_GUIDANCE, longDescriptionMissing: true }, doc, issue, null);
+    const res = ai.withLabelLongDescription({ ...drafted, guidance: ai.NO_LONG_DESCRIPTION_GUIDANCE, longDescriptionMissing: true }, doc, issue, null, undefined);
 
     expect(res.guidance).toBe(ai.LABEL_LONG_DESCRIPTION_GUIDANCE);
     expect(res.longDescriptionMissing).toBe(false);
@@ -288,14 +288,33 @@ describe('a long description built from the labels', () => {
   it('is never added to a photo, a group, a draft that has one, or a figure with too few labels', async () => {
     const doc = await hubDoc();
 
-    expect(ai.withLabelLongDescription(drafted, doc, issue, 'photo')).toBe(drafted);
+    expect(ai.withLabelLongDescription(drafted, doc, issue, 'photo', undefined)).toBe(drafted);
     const group = { ...drafted, suggestionType: 'alt-text-group' };
-    expect(ai.withLabelLongDescription(group, doc, issue, null)).toBe(group);
+    expect(ai.withLabelLongDescription(group, doc, issue, null, undefined)).toBe(group);
     const withLong = { ...drafted, extendedAlt: 'From the model.' };
-    expect(ai.withLabelLongDescription(withLong, doc, issue, null)).toBe(withLong);
+    expect(ai.withLabelLongDescription(withLong, doc, issue, null, undefined)).toBe(withLong);
 
     const sparse = await pageWithTags(HUB.slice(0, 2));
-    expect(ai.withLabelLongDescription(drafted, sparse, issue, null)).toBe(drafted);
+    expect(ai.withLabelLongDescription(drafted, sparse, issue, null, undefined)).toBe(drafted);
+  });
+
+  it('is not built for a non-English document: the figure keeps its normal path or review', async () => {
+    const doc = await hubDoc();
+
+    for (const lang of ['de-DE', 'fr', 'es-419', 'ja']) {
+      expect(ai.withLabelLongDescription(drafted, doc, issue, 'diagram', lang)).toBe(drafted);
+    }
+    // A draft already held because it has no long description stays held, unchanged.
+    const held = { ...drafted, guidance: ai.NO_LONG_DESCRIPTION_GUIDANCE, longDescriptionMissing: true, requiresManualReview: true };
+    expect(ai.withLabelLongDescription(held, doc, issue, null, 'de')).toBe(held);
+  });
+
+  it('is built for an English document, whatever its region or case', async () => {
+    const doc = await hubDoc();
+
+    for (const lang of ['en', 'en-GB', 'EN-us', 'en_US']) {
+      expect(ai.withLabelLongDescription(drafted, doc, issue, 'diagram', lang).longDescriptionSource).toBe('labels');
+    }
   });
 });
 

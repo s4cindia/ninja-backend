@@ -3968,15 +3968,21 @@ const NO_LABEL_LONG_DESCRIPTION_TYPES = new Set(['alt-text-formula-transcript', 
  * (requiresManualReview, longDescriptionSource 'labels'); the audit keeps
  * ALT-TEXT-LONG-DESCRIPTION-MISSING open for it until one is applied. Not
  * for a photo (`figureType`): its own text is a credit or a caption, not
- * labels. Unchanged with fewer than three labels.
+ * labels. Unchanged with fewer than three labels, and when the figure's
+ * language (`documentLanguage`, as its drafting resolved it) is not English:
+ * the layout's wording ("Labels, top to bottom", "Centre") is English, so
+ * the figure is left to its normal path or review. None resolved reads as
+ * English, as languageInstruction reads it.
  */
 export function withLabelLongDescription<T extends AiSuggestionResult | null>(
   suggestion: T,
   doc: PDFDocument | undefined,
   issue: Pick<AuditIssue, 'element' | 'pageNumber' | 'boundingBox'>,
   figureType: string | null | undefined,
+  documentLanguage: string | undefined,
 ): T {
   if (!suggestion || suggestion.extendedAlt || !suggestion.value) return suggestion;
+  if (documentLanguage?.trim() && !/^en([-_]|$)/i.test(documentLanguage.trim())) return suggestion;
   if (!ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(suggestion.suggestionType)) return suggestion;
   if (NO_LABEL_LONG_DESCRIPTION_TYPES.has(suggestion.suggestionType)) return suggestion;
   if (figureType === 'photo' || figureType === 'equation' || figureType === 'circuit') return suggestion;
@@ -5338,7 +5344,8 @@ class AiAnalysisService {
               // build one from the figure's own labels, for a person to accept.
               if (!drafted || drafted.extendedAlt || !issue.element || !ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(drafted.suggestionType)) return drafted;
               const figureType = await loadFigureType(jobId, issue.element);
-              return withLabelLongDescription(drafted, parsedDoc.parsedPdf?.pdfLibDoc, issue, figureType);
+              const figureLanguage = await this.resolveEffectiveLanguageForIssue(issue, parsedDoc, getDocumentLanguageResolution);
+              return withLabelLongDescription(drafted, parsedDoc.parsedPdf?.pdfLibDoc, issue, figureType, figureLanguage);
             });
             suggestionCache.set(cacheKey, suggestionPromise);
           }
