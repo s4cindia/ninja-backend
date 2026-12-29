@@ -96,7 +96,9 @@ import { computeCompliantColor } from './color-contrast-correction';
 import { pagePropertyMcids } from './table-content-tagger';
 import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
-import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys } from './pdf-artifact-tagger';
+import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys, spanPaintColourHash } from './pdf-artifact-tagger';
+import { pageUsesOptionalContent, renderSpanOwnPaints } from './span-own-paints';
+import { clipInEffectAt, complexVisionCarryOverEnabled, decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
 import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox, locateMcidBoundingBoxes } from './mcid-bounding-box';
 import { buildLabelLongDescription, type LabelPiece } from './alt-label-long-description';
@@ -262,6 +264,11 @@ interface AiSuggestionResult {
    * guidance-only issue open for it after this row is pruned.
    */
   longDescriptionMissing?: boolean;
+  /**
+   * ARTIFACT-SWALLOWS-CONTENT-COMPLEX only: the spans vision judged decorative, this round or carried from an earlier
+   * one (complex-vision-carryover.ts). Written to the row's `visionVerdicts`, so the next round skips those calls.
+   */
+  visionVerdicts?: ComplexSpanVisionVerdict[];
   /**
    * Where `extendedAlt` came from: 'model' (the vision model drafted it) or
    * 'labels' (built from the figure's own printed labels,
@@ -5391,6 +5398,16 @@ class AiAnalysisService {
       for (const row of reviewedRowsSnapshot) {
         if (row.issueFingerprint) reviewedRowsByFingerprint.set(row.issueFingerprint, row);
       }
+      // Earlier rounds' Tier 2 vision verdicts, by finding (complex-vision-carryover.ts), read once before any row is
+      // rewritten, for the same reason as the snapshot above.
+      const verdictRows = await prisma.aiAnalysis.findMany({
+        where: { jobId, visionVerdicts: { not: Prisma.DbNull } },
+        select: { issueFingerprint: true, visionVerdicts: true },
+      });
+      const priorVisionVerdictsByFingerprint = new Map<string, ComplexSpanVisionVerdict[]>();
+      for (const row of verdictRows) {
+        if (row.issueFingerprint) priorVisionVerdictsByFingerprint.set(row.issueFingerprint, parseVisionVerdicts(row.visionVerdicts));
+      }
 
       // Process up to aiConfig.suggestionConcurrency issues concurrently
       // (AI_SUGGESTION_CONCURRENCY, default 10 -- see that config field's
@@ -5424,7 +5441,8 @@ class AiAnalysisService {
               tenantId,
               fileName,
               getDocumentLanguageResolution,
-              imagesByGroupKey
+              imagesByGroupKey,
+              priorVisionVerdictsByFingerprint.get(buildIssueFingerprint(issue)) ?? []
             ).then(async (drafted) => {
               // Every route that drafted a short alt and no long description:
               // build one from the figure's own labels, for a person to accept.
@@ -5530,7 +5548,7 @@ class AiAnalysisService {
           const issueFingerprint = buildIssueFingerprint(issue);
           let existing = await prisma.aiAnalysis.findUnique({
             where: { jobId_issueId: { jobId, issueId: issue.id } },
-            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+            select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, visionVerdicts: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
           });
           // Fallback: issue.id can be stale even for THIS issue. An intervening
           // re-audit (e.g. applyAll's internal reauditAndCompare) regenerates every
@@ -5545,7 +5563,7 @@ class AiAnalysisService {
           if (!existing || existing.issueFingerprint !== issueFingerprint) {
             const byFingerprint = await prisma.aiAnalysis.findFirst({
               where: { jobId, issueFingerprint },
-              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
+              select: { status: true, suggestionType: true, value: true, issueFingerprint: true, failedAttempts: true, lastErrorReason: true, appliedAt: true, appliedButUnresolved: true, manualReviewCompletedAt: true, extendedAlt: true, requiresManualReview: true, rejectedBaselineHistory: true, visionVerdicts: true, guidance: true, approvedBy: true, reviewedAt: true, reviewedBy: true, reviewReason: true, reviewDecision: true },
               // Stale rows can accumulate under successive old ids sharing this
               // fingerprint across repeated re-audits — take the most recently
               // written one, not an arbitrary one.
@@ -5603,6 +5621,15 @@ class AiAnalysisService {
             : sameFinding && existing!.rejectedBaselineHistory != null
               ? (existing!.rejectedBaselineHistory as Prisma.InputJsonValue)
               : Prisma.DbNull;
+          // Tier 2 vision verdicts: this round's list (carried ones included)
+          // when it has one; otherwise the same finding's earlier list is kept,
+          // so a round whose calls failed doesn't lose what earlier rounds
+          // judged. Each entry is matched to its span again before any reuse.
+          const effectiveVisionVerdicts: Prisma.InputJsonValue | typeof Prisma.DbNull = suggestion.visionVerdicts && suggestion.visionVerdicts.length > 0
+            ? (suggestion.visionVerdicts as unknown as Prisma.InputJsonValue)
+            : sameFinding && existing!.visionVerdicts != null
+              ? (existing!.visionVerdicts as Prisma.InputJsonValue)
+              : Prisma.DbNull;
           // Kept only while the finding and its carried status are unchanged:
           // otherwise the status starts over, and so does who approved it.
           const effectiveApprovedBy = sameFinding && findingUnchanged ? (existing!.approvedBy ?? null) : null;
@@ -5631,6 +5658,7 @@ class AiAnalysisService {
             appliedButUnresolved,
             manualReviewCompletedAt: carriedManualReviewCompletedAt,
             rejectedBaselineHistory: effectiveRejectedBaselineHistory,
+            visionVerdicts: effectiveVisionVerdicts,
             ...carriedReviewFields,
             // Judged on what the row ends up holding (a completed review
             // keeps its own guidance and flag).
@@ -5922,7 +5950,8 @@ class AiAnalysisService {
     tenantId: string,
     fileName: string,
     getDocumentLanguageResolution: () => Promise<DocumentLanguageResolution | undefined>,
-    imagesByGroupKey: Map<string, ImageInfo[]>
+    imagesByGroupKey: Map<string, ImageInfo[]>,
+    priorVisionVerdicts: readonly ComplexSpanVisionVerdict[] = []
   ): Promise<AiSuggestionResult | null> {
     const code = issue.code;
     const page = issue.pageNumber ? parsed.pages[issue.pageNumber - 1] : undefined;
@@ -7172,7 +7201,7 @@ class AiAnalysisService {
         // signature cases before this issue was even emitted), every span
         // still reaching here is a genuine Tier 2 candidate: take an actual
         // look at the rendered region rather than declining blind.
-        const tier2Result = await this.analyzeComplexArtifactAsFigure(issue, parsed.parsedPdf);
+        const tier2Result = await this.analyzeComplexArtifactAsFigure(issue, parsed.parsedPdf, priorVisionVerdicts);
         if (tier2Result) return tier2Result;
       }
       return {
@@ -10747,8 +10776,15 @@ markdown code fences. Your response must start with "{" and contain nothing else
    * now enriched with the vision model's own description/reasoning where
    * available -- the SAME conservative "decline rather than guess"
    * posture as before this tier existed, just better-informed.
+   *
+   * Each span is drawn alone for the model (span-own-paints.ts), not cropped
+   * from the page render. A span that could not be judged (no geometry, no
+   * render, a failed call) is reported apart from one judged decorative. A
+   * "decorative" answer is recorded (visionVerdicts) and reused in a later
+   * round only for the identical span (complex-vision-carryover.ts): that
+   * skips the repeat call, never the manual review.
    */
-  private async analyzeComplexArtifactAsFigure(issue: AuditIssue, parsedPdf: ParsedPDF): Promise<AiSuggestionResult | null> {
+  private async analyzeComplexArtifactAsFigure(issue: AuditIssue, parsedPdf: ParsedPDF, priorVerdicts: readonly ComplexSpanVisionVerdict[] = []): Promise<AiSuggestionResult | null> {
     if (!issue.pageNumber) return null;
     const pageNumber = issue.pageNumber;
     const content = decodePageContent(parsedPdf.pdfLibDoc, pageNumber);
@@ -10756,8 +10792,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
 
     const spans = findOversizedArtifactSpans(content, undefined, pageFormPaints(parsedPdf.pdfLibDoc, pageNumber), pagePropertyMcids(parsedPdf.pdfLibDoc, pageNumber)).filter((s) => s.hasPathOps);
     // Only the spans the audit reported (the issue lists them by artifactSpanKey): the page's other oversized spans
-    // are ones it found decorative (straight-line art, art recurring across pages) or a hidden drawing's art, never
-    // this fix's to wrap. An issue saved before spans were listed still leaves out straight-line art.
+    // are ones it found decorative (straight-line art, art recurring across pages, icons) or a hidden drawing's art,
+    // never this fix's to wrap. An issue saved before spans were listed still leaves out straight-line art.
     const listed = listedArtifactSpanKeys(issue.element);
     const candidates = spans.filter((s) => findRealTextSegmentsInSpan(content, s).length === 0
       && (listed ? listed.has(artifactSpanKey(content, s)) : s.hasCurves));
@@ -10765,33 +10801,61 @@ markdown code fences. Your response must start with "{" and contain nothing else
 
     const confirmedSignatures: string[] = [];
     const descriptions: string[] = [];
-    const declineNotes: string[] = [];
+    // Kept apart, so a span that was never judged is never reported as judged decorative.
+    const ruleNotes: string[] = [];
+    const visionNotes: string[] = [];
+    const failures: string[] = [];
+    const verdicts: ComplexSpanVisionVerdict[] = [];
+    let carried = 0;
+    let visionAnswered = false;
     let lowestConfidence = 1.0;
     let totalUsage: { promptTokens: number; completionTokens: number } | undefined;
-    let anyCallFailed = false;
 
     const { height: pageHeight } = parsedPdf.pdfLibDoc.getPage(pageNumber - 1).getSize();
     const pathPage = readPathOnlyPage(parsedPdf.pdfLibDoc, pageNumber);
 
     for (const span of candidates) {
+      const range = { start: span.contentStart, end: span.closeOpStart };
       // Decoration by the path-only rule (an icon, a frame, a backdrop, a rule or a banner): it stays an Artifact,
       // with no vision call. The span is itself an Artifact, so its nested Artifacts count as its own content.
       const pathVerdict = pathPage
-        ? classifyPathOnlyContentRange(parsedPdf.pdfLibDoc, pageNumber, { start: span.contentStart, end: span.closeOpStart }, { page: pathPage, skipArtifacts: false })
+        ? classifyPathOnlyContentRange(parsedPdf.pdfLibDoc, pageNumber, range, { page: pathPage, skipArtifacts: false })
         : null;
       if (pathVerdict?.decorative) {
-        declineNotes.push(`one span is decoration by the path-only rule (${pathVerdict.kind})`);
+        ruleNotes.push(`one span is decoration by the path-only rule (${pathVerdict.kind})`);
         continue;
       }
-      const box = locateByteRangeBoundingBox(content, { start: span.contentStart, end: span.closeOpStart });
+      const box = locateByteRangeBoundingBox(content, range);
       if (!box) {
-        declineNotes.push('one span\'s geometry could not be located for rendering');
+        failures.push('one span\'s geometry could not be located for rendering');
         continue;
       }
-      // Device (bottom-left) -> top-left PDF-point region renderRegionToBase64
-      // expects -- same flip formula as pdf-figure-structtree.validator.ts's
-      // own boundingBox assignment (that method's own doc comment has the
-      // /Rotate 0 + zero-origin-MediaBox caveat this shares).
+      const normalized = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
+      const identity: ComplexSpanIdentity = {
+        page: pageNumber,
+        spanKey: artifactSpanKey(content, span),
+        contentHash: spanContentHash(normalized),
+        colourHash: spanPaintColourHash(content, span),
+        paints: span.opCount,
+        box: [box.minX, box.minY, box.maxX, box.maxY],
+      };
+      // Judged decorative by vision in an earlier round, and nothing about the span has changed since: no repeat
+      // call. The issue still goes to manual review below. Carry-over is off by default (complexVisionCarryOverEnabled);
+      // with it on, nothing is carried either way for a span under a clip or one whose isolated render is not faithful.
+      // The isolated render is used only when it is faithful (no clipping text, no ExtGState, no optional content);
+      // otherwise the span is judged from a crop of the normal page render, never from an unfaithful picture.
+      let ownPaints = !isolatedRenderUnfaithful(content, range) && !pageUsesOptionalContent(parsedPdf.pdfLibDoc, content);
+      const uncarried = !complexVisionCarryOverEnabled() || !ownPaints || clipInEffectAt(content, span.contentStart);
+      const earlier = uncarried ? null : matchCarriedVerdict(priorVerdicts, identity);
+      if (earlier) {
+        verdicts.push(earlier);
+        carried++;
+        continue;
+      }
+      // Device (bottom-left) -> top-left PDF-point region, the same flip as
+      // pdf-figure-structtree.validator.ts's own boundingBox assignment (that
+      // method's own doc comment has the /Rotate 0 + zero-origin-MediaBox
+      // caveat this shares).
       const region = {
         x: box.minX,
         y: pageHeight - box.maxY,
@@ -10799,24 +10863,41 @@ markdown code fences. Your response must start with "{" and contain nothing else
         height: box.maxY - box.minY,
       };
       if (region.width <= 0 || region.height <= 0) {
-        declineNotes.push('one span\'s own geometry has zero extent');
+        failures.push('one span\'s own geometry has zero extent');
         continue;
       }
 
-      const base64 = await this.renderRegionToBase64(parsedPdf, pageNumber, region);
+      // The span's own paints alone, on white (span-own-paints.ts): a crop of the page render would show whatever
+      // else lies in the span's box, and the model would judge that instead. When that render is not faithful, the
+      // crop of the normal page render it replaced, with that render's own prompt. The same when the own-paints picture
+      // comes out blank or near-uniform (light art whose backdrop lay outside the span): vision never judges a blank.
+      let base64: string | null = null;
+      if (ownPaints) {
+        const own = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region);
+        if (own?.nearUniform) ownPaints = false;
+        else base64 = own?.base64 ?? null;
+      }
+      if (!ownPaints) base64 = await this.renderRegionToBase64(parsedPdf, pageNumber, region);
       if (!base64) {
-        declineNotes.push('one span could not be rendered to an image');
+        failures.push('one span could not be rendered to an image');
         continue;
       }
 
-      const prompt =
-        'This image is a region cropped from a PDF page -- a vector-graphics region the document\'s own producer ' +
-        'marked as decorative ("Artifact"), oversized enough that it may actually be swallowing real, informative ' +
-        'content instead.\n\n' +
-        'Does this image show a MEANINGFUL chart, diagram, map, or illustration that conveys information a reader ' +
-        'would need (e.g. a bar chart, a flowchart, a labeled diagram) -- or is it genuinely decorative (a grid of ' +
-        'ruling lines, a background shape, a plain border or divider)?\n\n' +
-        'Respond ONLY with JSON: {"isMeaningfulDiagram": true|false, "description": "brief, 1 sentence", "confidence": 0.0-1.0}';
+      const prompt = ownPaints
+        ? 'This image shows one region of a PDF page drawn on its own: only the vector graphics the document\'s ' +
+          'producer marked as decorative ("Artifact") are drawn, on white, with the rest of the page removed. The ' +
+          'region is oversized enough that it may actually be swallowing real, informative content.\n\n' +
+          'Does it show a MEANINGFUL chart, diagram, map, or illustration that conveys information a reader ' +
+          'would need (e.g. a bar chart, a flowchart, a labeled diagram) -- or is it genuinely decorative (a grid of ' +
+          'ruling lines, a background shape, a plain border or divider, an ornament or emphasis mark)?\n\n' +
+          'Respond ONLY with JSON: {"isMeaningfulDiagram": true|false, "description": "brief, 1 sentence", "confidence": 0.0-1.0}'
+        : 'This image is a region cropped from a PDF page -- a vector-graphics region the document\'s own producer ' +
+          'marked as decorative ("Artifact"), oversized enough that it may actually be swallowing real, informative ' +
+          'content instead.\n\n' +
+          'Does this image show a MEANINGFUL chart, diagram, map, or illustration that conveys information a reader ' +
+          'would need (e.g. a bar chart, a flowchart, a labeled diagram) -- or is it genuinely decorative (a grid of ' +
+          'ruling lines, a background shape, a plain border or divider)?\n\n' +
+          'Respond ONLY with JSON: {"isMeaningfulDiagram": true|false, "description": "brief, 1 sentence", "confidence": 0.0-1.0}';
 
       let data: { isMeaningfulDiagram: boolean; description?: string; confidence: number };
       let usage: { promptTokens: number; completionTokens: number } | undefined;
@@ -10837,10 +10918,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
         data = result.data;
         usage = result.usage;
       } catch (err) {
-        anyCallFailed = true;
-        declineNotes.push(`AI vision call failed: ${err instanceof Error ? err.message : String(err)}`);
+        failures.push(`AI vision call failed: ${err instanceof Error ? err.message : String(err)}`);
         continue;
       }
+      visionAnswered = true;
 
       if (usage) {
         totalUsage = totalUsage
@@ -10848,27 +10929,34 @@ markdown code fences. Your response must start with "{" and contain nothing else
           : { ...usage };
       }
 
+      const confidence = typeof data.confidence === 'number' ? data.confidence : 0.5;
       if (data.isMeaningfulDiagram) {
-        const signature = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
-        confirmedSignatures.push(signature);
+        confirmedSignatures.push(normalized);
         if (data.description) descriptions.push(data.description);
-        lowestConfidence = Math.min(lowestConfidence, typeof data.confidence === 'number' ? data.confidence : 0.5);
-      } else if (data.description) {
-        declineNotes.push(data.description);
+        lowestConfidence = Math.min(lowestConfidence, confidence);
+      } else {
+        visionNotes.push(data.description ?? 'appears to be decorative, not a meaningful diagram');
+        const verdict = uncarried || !ownPaints ? null : decorativeVerdict(identity, confidence, 'gemini-flash', new Date());
+        if (verdict) verdicts.push(verdict);
       }
     }
 
     if (confirmedSignatures.length === 0) {
+      const parts: string[] = [];
+      if (visionNotes.length > 0) parts.push(`AI vision assessment: ${visionNotes.join('; ')}`);
+      if (carried > 0) parts.push(`${carried} span(s) were judged decorative by AI vision in an earlier round and have not changed since, so they were not sent again`);
+      if (ruleNotes.length > 0) parts.push(ruleNotes.join('; '));
+      if (failures.length > 0) parts.push(`${failures.length} span(s) could not be judged (${failures.join('; ')}) -- they need a manual look`);
       return {
         suggestionType: 'artifact-unwrap-review',
-        guidance: `This page has ${candidates.length} oversized /Artifact span(s) with no extractable text -- AI vision assessment: ${
-          declineNotes.length > 0 ? declineNotes.join('; ') : 'appears to be decorative, not a meaningful diagram'
-        }. Review manually if you believe otherwise.`,
+        guidance: `This page has ${candidates.length} oversized /Artifact span(s) with no extractable text -- ${parts.join('. ')}. Review manually if you believe otherwise.`,
         confidence: 0.3,
-        rationale: 'AI vision judgment on the rendered region -- probabilistic, not a deterministic structural fact',
-        model: anyCallFailed ? 'rule-based' : 'gemini-flash',
+        rationale: 'AI vision judgment on the span drawn alone -- probabilistic, not a deterministic structural fact',
+        model: visionAnswered || carried > 0 ? 'gemini-flash' : 'rule-based',
         applyMode: 'guidance-only',
         requiresManualReview: true,
+        usage: totalUsage,
+        visionVerdicts: verdicts,
       };
     }
 
@@ -10877,14 +10965,32 @@ markdown code fences. Your response must start with "{" and contain nothing else
       value: JSON.stringify(confirmedSignatures),
       guidance: `${confirmedSignatures.length} of this page's oversized /Artifact span(s) appear to be meaningful diagram(s)` +
         (descriptions.length > 0 ? ` (${descriptions.join('; ')})` : '') +
-        ' -- will be retagged as a real /Figure so the existing alt-text pipeline can describe it on the next pass.',
+        ' -- will be retagged as a real /Figure so the existing alt-text pipeline can describe it on the next pass.' +
+        (failures.length > 0 ? ` ${failures.length} other span(s) could not be judged (${failures.join('; ')}) -- they need a manual look.` : ''),
       confidence: Math.min(0.7, lowestConfidence),
-      rationale: 'AI vision assessment of the rendered span -- a probabilistic judgment call, surfaced for review rather than silently auto-applied',
+      rationale: 'AI vision assessment of the span drawn alone -- a probabilistic judgment call, surfaced for review rather than silently auto-applied',
       model: 'gemini-flash',
       applyMode: 'apply-to-pdf',
       requiresManualReview: true,
       usage: totalUsage,
+      visionVerdicts: verdicts,
     };
+  }
+
+  /** renderSpanOwnPaints under this service's render timeout: the picture and whether it is near-uniform; null on any failure or timeout. */
+  private async renderSpanOwnPaintsToBase64(
+    parsedPdf: ParsedPDF,
+    pageNumber: number,
+    range: { start: number; end: number },
+    region: { x: number; y: number; width: number; height: number },
+  ): Promise<{ base64: string; nearUniform: boolean } | null> {
+    try {
+      return await this.withRenderTimeout(pageNumber, (registerCancel) =>
+        renderSpanOwnPaints(parsedPdf.pdfLibDoc, pageNumber, range, region, { registerCancel }));
+    } catch (err) {
+      logger.warn(`[AiAnalysis] Failed to render a span's own paints on page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
   }
 
   /**
