@@ -1749,12 +1749,12 @@ export async function renderPageForContrastFromBuffer(
           const boxes: Array<StreamItemBox | null> = [];
           for (const rawItem of textContent.items) {
             if (!('str' in rawItem)) continue;
-            const it = rawItem as { transform: number[]; width?: number };
+            const it = rawItem as { str?: string; transform: number[]; width?: number };
             const t = it.transform;
             const upright = Math.abs(t[1]) < 1e-6 && Math.abs(t[2]) < 1e-6 && t[0] > 0 && t[3] > 0;
             const fs = pdfContrastValidator.textItemFontSize(t);
             boxes.push(upright && typeof it.width === 'number' && it.width > 0 && fs > 0
-              ? { x: t[4], baselineY: t[5], width: it.width, height: fs }
+              ? { x: t[4], baselineY: t[5], width: it.width, height: fs, text: it.str }
               : null);
           }
           streamContrast = measureItemsByStream(

@@ -75,4 +75,57 @@ describe('measureItemsByStream', () => {
     const { ops: otherOps } = await page('BT /F1 10 Tf 0 0 0 rg 1 0 0 1 50 200 Tm (A) Tj (B) Tj ET');
     expect(measureItemsByStream(content, otherOps, [ITEM])).toEqual([null]);
   });
+
+  describe('a run that several items draw from', () => {
+    // One run (no positioning op inside it): dark "Name", then a word drawn
+    // in the page's own white well to its right, then a dark full stop.
+    // pdfjs reports the dark text and the white word as separate items.
+    const line = (dark: string) =>
+      `BT /F1 10 Tf 1 0 0 1 50 200 Tm ${dark} rg (Name) Tj 1 1 1 rg (            XXXXX) Tj ${dark} rg (.) Tj ET`;
+    const NAME = { x: 50, baselineY: 200, width: 28, height: 10, text: 'Name' };
+    const WORD = { x: 110, baselineY: 200, width: 30, height: 10, text: '            XXXXX' };
+    const STOP = { x: 140, baselineY: 200, width: 3, height: 10, text: '.' };
+
+    it('judges each item by its own shows, not a neighbour drawn later in the same run', async () => {
+      const { content, ops } = await page(line('0 0 0'));
+      const [name] = measureItemsByStream(content, ops, [NAME, WORD, STOP]);
+      // Without the split the dark item read as white on white.
+      expect(name?.text).toBe('#000000');
+      expect(name!.ratio).toBeCloseTo(21, 1);
+    });
+
+    it('keeps the white reading of an invisible word that starts the run', async () => {
+      const { content, ops } = await page(
+        'BT /F1 10 Tf 1 0 0 1 50 200 Tm 1 1 1 rg (XXXXX) Tj 0 0 0 rg (            Name) Tj ET'
+      );
+      const lead = { x: 50, baselineY: 200, width: 33, height: 10, text: 'XXXXX' };
+      const after = { x: 116, baselineY: 200, width: 28, height: 10, text: '            Name' };
+      const [l, a] = measureItemsByStream(content, ops, [lead, after]);
+      expect(l?.text).toBe('#ffffff');
+      expect(l!.ratio).toBeCloseTo(1, 2);
+      expect(a).toBeNull(); // no run anchored at its left edge
+    });
+
+    it('gives no reading when the items carry no text to split the run by', async () => {
+      const { content, ops } = await page(line('0 0 0'));
+      const bare = ({ text: _t, ...rest }: typeof NAME) => rest;
+      const [name] = measureItemsByStream(content, ops, [bare(NAME), bare(WORD), bare(STOP)]);
+      expect(name).toBeNull();
+    });
+
+    it('still measures a one-colour run that several items draw from', async () => {
+      const { content, ops } = await page(
+        'BT /F1 10 Tf 1 0 0 1 50 200 Tm 0.8 0.8 0.8 rg (Name) Tj (            XXXXX) Tj ET'
+      );
+      const [name] = measureItemsByStream(content, ops, [NAME, WORD]);
+      expect(name?.text).toBe('#cccccc');
+      expect(name!.ratio).toBeLessThan(2);
+    });
+
+    it('still reports the worst colour of a two-colour run only one item draws from', async () => {
+      const { content, ops } = await page(line('0 0 0'));
+      const [m] = measureItemsByStream(content, ops, [{ x: 50, baselineY: 200, width: 120, height: 10 }]);
+      expect(m?.text).toBe('#ffffff');
+    });
+  });
 });

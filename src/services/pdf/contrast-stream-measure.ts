@@ -21,8 +21,12 @@ import { findRunsInItemBoxes, textRenderModesInRange, textShowOpStarts } from '.
 import { glyphCoreBox, solidBackgroundFromOperatorList, textShowFillColors, textShowOpIndices, type PageOperatorList } from './contrast-solid-background';
 import { findMarkedBackplateBoxes } from './contrast-backplate-marker';
 
-/** A text item's position in PDF user space: left edge, baseline, advance width, font size. */
-export interface StreamItemBox { x: number; baselineY: number; width: number; height: number }
+/**
+ * A text item's position in PDF user space: left edge, baseline, advance
+ * width, font size; and its text (pdfjs's `str`), which lets a run shared by
+ * several items be split between them (see measureItemsByStream).
+ */
+export interface StreamItemBox { x: number; baselineY: number; width: number; height: number; text?: string }
 
 /**
  * The worst-contrast run of one text item, by page colours. Colours as
@@ -50,6 +54,91 @@ export function contrastRatioOfRgb(a: Rgb, b: Rgb): number {
   const la = luminance(a);
   const lb = luminance(b);
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+/**
+ * For each item, the start offsets of the runs it draws from: the runs
+ * anchored inside its box, plus the run its left edge falls in (the nearest
+ * run anchored at or left of it on the same line). A line drawn as one run
+ * with several shows (dark text, then an invisible word, then a full stop,
+ * with no positioning op between them) is several pdfjs items but one run.
+ */
+function runStartsPerItem(
+  content: string,
+  items: ReadonlyArray<StreamItemBox>,
+  inBox: ReadonlyArray<TextRunMatch[]>,
+): Array<Set<number>> {
+  const lineLeft = findRunsInItemBoxes(
+    content,
+    items.map((it) => ({ x: -1e6, baselineY: it.baselineY, width: 1e6 + it.x + LEFT_EDGE_TOLERANCE + 0.5, height: it.height })),
+  );
+  return items.map((_, k) => {
+    const starts = new Set(inBox[k].map((r) => r.start));
+    let containing: TextRunMatch | null = null;
+    for (const r of lineLeft[k]) {
+      if (r.anchorX === undefined) continue;
+      if (!containing || r.anchorX > containing.anchorX!) containing = r;
+    }
+    if (containing) starts.add(containing.start);
+    return starts;
+  });
+}
+
+const noSpace = (t: string): string => t.replace(/\s+/g, '');
+
+/** The text pdfjs shows at one show op of the operator list (its glyphs' unicode, in order). */
+function showOpText(ops: PageOperatorList, opIndex: number): string | null {
+  const args = ops.argsArray[opIndex] as unknown[] | null;
+  const glyphs = args?.[0];
+  if (!Array.isArray(glyphs)) return null;
+  let out = '';
+  for (const g of glyphs) {
+    if (g && typeof g === 'object') {
+      const u = (g as { unicode?: unknown }).unicode;
+      if (typeof u !== 'string') return null;
+      out += u;
+    }
+  }
+  return out;
+}
+
+/**
+ * The shows of one run that belong to item `self`, when several items draw
+ * from the run: the run's shows and the items (left to right) are laid end to
+ * end by their text, whitespace left out, and an item owns the shows whose
+ * text overlaps its own. Null when that cannot be done exactly: an item
+ * without text, a show whose text pdfjs does not give, or texts that do not
+ * add up to the same string.
+ */
+function showsOfItem(
+  ops: PageOperatorList,
+  showOps: readonly number[],
+  runShows: readonly number[],
+  sharing: ReadonlyArray<StreamItemBox>,
+  self: StreamItemBox,
+): number[] | null {
+  const showTexts: string[] = [];
+  for (const sIdx of runShows) {
+    const t = showOpText(ops, showOps[sIdx]);
+    if (t === null) return null;
+    showTexts.push(noSpace(t));
+  }
+  const ordered = [...sharing].sort((a, b) => a.x - b.x);
+  if (ordered.some((it) => typeof it.text !== 'string')) return null;
+  const itemTexts = ordered.map((it) => noSpace(it.text!));
+  if (showTexts.join('') !== itemTexts.join('')) return null;
+  const k = ordered.indexOf(self);
+  if (k < 0 || itemTexts[k].length === 0) return null;
+  const from = itemTexts.slice(0, k).join('').length;
+  const to = from + itemTexts[k].length;
+  const mine: number[] = [];
+  let at = 0;
+  runShows.forEach((sIdx, i) => {
+    const len = showTexts[i].length;
+    if (len > 0 && at < to && at + len > from) mine.push(sIdx);
+    at += len;
+  });
+  return mine.length > 0 ? mine : null;
 }
 
 /**
@@ -93,6 +182,19 @@ export function measureItemsByStream(
 
   const present = items.map((it, i) => ({ it, i })).filter((e): e is { it: StreamItemBox; i: number } => e.it !== null);
   const runsPerItem = findRunsInItemBoxes(content, present.map((e) => e.it));
+  // The items that draw from each run. A run whose colour changes part-way
+  // and that other items also draw from is split between them by text
+  // (showsOfItem): its worst show may belong to a neighbour (an invisible
+  // word after this item's dark text, say). When it cannot be split exactly
+  // the run gives no reading, and the item stays with the pixel sampler.
+  const itemsPerRun = new Map<number, StreamItemBox[]>();
+  runStartsPerItem(content, present.map((e) => e.it), runsPerItem).forEach((starts, k) => {
+    for (const start of starts) {
+      const list = itemsPerRun.get(start) ?? [];
+      list.push(present[k].it);
+      itemsPerRun.set(start, list);
+    }
+  });
   const out: Array<StreamContrast | null> = [...none];
 
   present.forEach(({ it, i }, k) => {
@@ -104,14 +206,22 @@ export function measureItemsByStream(
     let measuredRuns = 0;
     let leftmostMeasured = Infinity;
     runs.forEach((run, r) => {
-      const idx: number[] = [];
+      let idx: number[] = [];
       for (let s = 0; s < shows.length; s++) if (shows[s] >= run.start && shows[s] < run.lastShowEnd!) idx.push(s);
       if (idx.length === 0 || idx.some((s) => modes[s] !== 0)) return;
       // Every show's colour must be known; a run whose shows change colour
       // part-way is judged by its worst show, all against the run's
-      // background (the solid fill under the whole run).
-      const runColours = idx.map((s) => colors[s]);
+      // background (the solid fill under the whole run). When other items
+      // also draw from it, only this item's own shows count (itemsPerRun).
+      let runColours = idx.map((s) => colors[s]);
       if (runColours.some((c) => c === null)) return;
+      const sharing = itemsPerRun.get(run.start) ?? [];
+      if (new Set((runColours as Rgb[]).map(toHex)).size > 1 && sharing.length > 1) {
+        const mine = showsOfItem(ops, showOps, idx, sharing, it);
+        if (!mine) return;
+        idx = mine;
+        runColours = idx.map((s) => colors[s]);
+      }
       // glyphCoreBox takes y = pageHeight - baseline; any consistent page height works.
       const core = glyphCoreBox({ x: boxes[r].x, y: -it.baselineY, width: boxes[r].width, height: it.height, pageHeight: 0 });
       // Scoped to this run's own shows: transparency elsewhere on the page
