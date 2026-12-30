@@ -303,11 +303,15 @@ locals {
     { name = "DB_USER", value = module.database.master_username },
     { name = "REDIS_HOST", value = module.redis.primary_endpoint },
     { name = "REDIS_PORT", value = tostring(module.redis.port) },
-    # Phase 8 -- same ALB, routed by path (/ace/*) to the ACE microservice's
-    # own target group below. ace-client.service.ts degrades gracefully
-    # (returns null, never throws) if this is ever unset or unreachable, so
-    # there's no ordering requirement between this and the ecs_ace module.
-    { name = "ACE_SERVICE_URL", value = "http://${module.alb.alb_dns_name}/ace" },
+    # Phase 8 -- the ACE microservice, by its Cloud Map name inside the VPC
+    # (http://ace.ninja-production.local:3001), not the ALB. The ALB's own
+    # /ace/* route (below) stays up alongside this for now -- see the Origin
+    # HTTPS rollout's step 3 comment further down. ace-client.service.ts
+    # degrades gracefully (returns null, never throws) if this is ever
+    # unset or unreachable. Takes effect when web and worker next deploy
+    # (their services ignore task_definition changes; the deploy workflows
+    # start from the latest revision).
+    { name = "ACE_SERVICE_URL", value = local.ace_service_url },
     # Phase 9 -- the frontend's custom domain, plus its raw CloudFront
     # domain kept alongside it during cutover (CloudFront keeps serving the
     # default *.cloudfront.net hostname even once an alias is attached, so
@@ -512,6 +516,41 @@ data "aws_ecr_repository" "ace" {
   name = "ace-microservice"
 }
 
+# web/worker reach Ace as ace.<namespace>:3001 inside the VPC, as staging
+# does with ace.ninja.local -- production uses its own namespace rather than
+# reusing staging's. Shares aws_service_discovery_private_dns_namespace.internal
+# (zone-detector-service.tf) rather than declaring a second namespace: one
+# Cloud Map namespace per VPC is enough, and zone-detector-service.tf's own
+# comment on that resource explains the shared rationale.
+locals {
+  ace_service_url = "http://ace.${local.zone_detector_namespace_name}:3001"
+}
+
+resource "aws_service_discovery_service" "ace" {
+  name = "ace"
+
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.internal.id
+    routing_policy = "MULTIVALUE"
+
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+  }
+
+  # failure_threshold must be set explicitly -- an empty block is never sent
+  # to AWS (provider 5.100), which makes every plan want to replace this
+  # service. AWS always defaults to 1; staging's own ace service shows 1.
+  health_check_custom_config {
+    failure_threshold = 1
+  }
+
+  # Deregister any instances before deleting, so a replacement can't fail on
+  # a registered instance.
+  force_destroy = true
+}
+
 resource "aws_security_group" "ace_ecs" {
   name_prefix = "ninja-production-ace-sg-"
   description = "ACE microservice -- ingress from the production ALB only, on its own port."
@@ -527,6 +566,15 @@ resource "aws_security_group" "ace_ecs" {
     to_port         = 3001
     protocol        = "tcp"
     security_groups = [module.networking.alb_security_group_id]
+  }
+
+  # Direct calls from web/worker by Cloud Map name (ACE_SERVICE_URL above).
+  ingress {
+    description     = "HTTP from the backend ECS tasks"
+    from_port       = 3001
+    to_port         = 3001
+    protocol        = "tcp"
+    security_groups = [module.networking.ecs_security_group_id]
   }
 
   egress {
@@ -622,10 +670,11 @@ module "ecs_ace" {
   task_role_arn      = aws_iam_role.ace_task.arn
   private_subnet_ids = module.networking.private_subnet_ids
   security_group_id  = aws_security_group.ace_ecs.id
-  # Matches staging's real ace-microservice-task sizing
-  # (docs/ACE_Microservices_Guide.md) -- 1 vCPU / 2GB.
+  # 1 vCPU / 4 GB, as staging's ace-microservice-task. A 55 MB EPUB peaked
+  # at about 2.4 GB on staging. Takes effect at the next Ace deploy (the
+  # deploy workflow starts from the latest task definition revision).
   cpu           = 1024
-  memory        = 2048
+  memory        = 4096
   desired_count = 1
   image         = "${data.aws_ecr_repository.ace.repository_url}:latest"
   app_port      = 3001
@@ -640,6 +689,9 @@ module "ecs_ace" {
   s3_bucket_name   = module.storage.bucket_name
   attach_to_alb    = true
   target_group_arn = aws_lb_target_group.ace.arn
+
+  register_in_service_discovery = true
+  service_registry_arn          = aws_service_discovery_service.ace.arn
 }
 
 # --- Origin HTTPS rollout (CloudFront -> ALB over TLS) ---
@@ -656,7 +708,8 @@ module "ecs_ace" {
 #   Step 2: api_origin_https_only = true -> CloudFront uses the hostname over
 #           https-only (Host header no longer forwarded).
 #   Step 3: alb_http_default_deny = true -> port 80 answers 403 except /ace/*
-#           (internal Ace route, until service discovery replaces it).
+#           (ALB route to Ace, kept alongside Cloud Map for now -- see
+#           ACE_SERVICE_URL's own comment above).
 locals {
   api_origin_https_listener = true
   api_origin_hostname       = "api-origin.ninja.s4carlisle.com"

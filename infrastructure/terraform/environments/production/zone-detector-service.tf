@@ -10,7 +10,7 @@
 # (no DB/Redis secrets, no app S3 writes).
 
 locals {
-  zone_detector_namespace_name = "ninja.production.local"
+  zone_detector_namespace_name = "ninja-production.local"
   zone_detector_service_name   = "zone-detector"
   zone_detector_dns_name       = "${local.zone_detector_service_name}.${local.zone_detector_namespace_name}"
 
@@ -30,17 +30,18 @@ resource "aws_cloudwatch_log_group" "zone_detector" {
   retention_in_days = 30
 }
 
-# Private DNS namespace for in-VPC service-to-service calls only -- mirrors
+# Private DNS namespace for in-VPC service-to-service calls -- mirrors
 # staging's own ninja-zone-detector.ninja.local, but production's own
-# namespace in production's own VPC (staging's doesn't exist here). ACE
-# uses ALB path-routing instead (module.alb.alb_dns_name/ace) because it's
-# effectively a peer of the main app; the zone detector is purely an
-# internal worker dependency with no reason to ever go through the
-# internet-facing ALB, so Cloud Map is the better fit here, same as
-# staging's own choice.
+# namespace in production's own VPC (staging's doesn't exist here). Shared
+# with ACE (main.tf's aws_service_discovery_service.ace): the zone detector
+# is purely an internal worker dependency with no reason to ever go through
+# the internet-facing ALB, and ACE reaches web/worker over Cloud Map too
+# (main.tf's ACE_SERVICE_URL) rather than a second namespace per service.
 resource "aws_service_discovery_private_dns_namespace" "internal" {
-  name = local.zone_detector_namespace_name
-  vpc  = module.networking.vpc_id
+  name        = local.zone_detector_namespace_name
+  description = "Ninja production internal service discovery"
+  vpc         = module.networking.vpc_id
+  tags        = {}
 }
 
 resource "aws_service_discovery_service" "zone_detector" {
