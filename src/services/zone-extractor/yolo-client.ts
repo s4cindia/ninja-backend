@@ -5,6 +5,10 @@ import type { YoloServiceResponse } from './types';
 // the docling submit-and-poll flow so a long detection doesn't hold a
 // connection open across the NAT idle timeout. Endpoint from YOLO_SERVICE_URL.
 
+// Exported so yolo-service-scaler.ts can derive its own active-lease TTL from
+// the real worst-case detection time instead of a separate, driftable guess.
+export const MAX_POLL_TIME_MS = 30 * 60 * 1000; // 30 min — GPU inference on a large PDF is minutes, not hours
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -51,7 +55,6 @@ export async function detectWithYolo(
 
   const MAX_RETRIES = 2; // re-submit on container restart (404)
   const POLL_INTERVAL_MS = 5_000;
-  const MAX_POLL_TIME_MS = 30 * 60 * 1000; // 30 min — GPU inference on a large PDF is minutes, not hours
   const startTime = Date.now();
 
   let asyncJobId = await submitAsyncJob(baseUrl, pdfPath, jobId);

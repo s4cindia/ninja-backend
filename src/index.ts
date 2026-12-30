@@ -11,6 +11,7 @@ import routes from './routes';
 import { closeQueues } from './queues';
 import { closeRedisConnection } from './lib/redis';
 import { startBackgroundWorkers, stopBackgroundWorkers, startWorkflowQueueWorker, stopWorkflowQueueWorker, failActiveJobsBeforeShutdown, failActiveAutoRemediationBeforeShutdown, interruptActiveEpubBuildsBeforeShutdown, pauseBackgroundWorkersForDrain } from './workers';
+import { resyncIdleTimerOnStartup } from './services/zone-extractor/yolo-service-scaler';
 import { beginDrain } from './workers/drain';
 import { startWorkflowRecovery, stopWorkflowRecovery } from './services/workflow/workflow-recovery.service';
 import { isRedisConfigured } from './config/redis.config';
@@ -197,6 +198,15 @@ if (processRole === 'worker') {
 
     startBackgroundWorkers();
 
+    // Non-fatal: the zone-detector may have been left warm by whatever
+    // process ran before this one restarted (deploy, crash, mid-cooldown) --
+    // this re-arms the idle timer so it still times out normally instead of
+    // waiting on the next real detection job. See that function's own
+    // doc comment.
+    resyncIdleTimerOnStartup().catch((err) => {
+      logger.warn(`Failed to resync zone-detector idle timer on startup (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+    });
+
     if (isRedisConfigured()) {
       startWorkflowRecovery();
       logger.info('✅ Workflow recovery scanner started');
@@ -241,6 +251,11 @@ if (processRole === 'worker') {
     // Only legacy (unset) still runs everything in one process.
     if (runsBackgroundWorkers) {
       startBackgroundWorkers();
+
+      // See the worker-role branch above for why this runs here too.
+      resyncIdleTimerOnStartup().catch((err) => {
+        logger.warn(`Failed to resync zone-detector idle timer on startup (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      });
 
       if (isRedisConfigured()) {
         startWorkflowRecovery();

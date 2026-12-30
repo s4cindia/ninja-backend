@@ -22,7 +22,7 @@ const DETECT_RESPONSE = {
 
 function mockDeps(overrides: Partial<SeamCDeps> = {}): SeamCDeps {
   return {
-    ensureUp: vi.fn(async () => {}),
+    ensureUp: vi.fn(async () => 'mock-lease-id'),
     touchIdle: vi.fn(),
     detect: vi.fn(async () => DETECT_RESPONSE),
     uploadTemp: vi.fn(async () => 's3://bucket/seam-c-temp/job.pdf'),

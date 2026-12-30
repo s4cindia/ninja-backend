@@ -66,8 +66,8 @@ type DetectResponse = { zones: RawYoloZone[]; modelInfo?: { weightsSha256?: stri
 
 /** Seams injected for testing (the real detector needs a live GPU service). */
 export interface SeamCDeps {
-  ensureUp: () => Promise<void>;
-  touchIdle: () => void;
+  ensureUp: () => Promise<string | null>;
+  touchIdle: (leaseId: string | null) => void;
   detect: (pdfPath: string, jobId: string) => Promise<DetectResponse>;
   uploadTemp: (buffer: Buffer, jobId: string) => Promise<string>;   // returns s3://uri
   deleteTemp: (uri: string) => Promise<void>;
@@ -140,14 +140,14 @@ export class SeamCTagService {
     }
 
     if (rawZones === null) {
-      await deps.ensureUp();
+      const yoloLeaseId = await deps.ensureUp();
       const uri = await deps.uploadTemp(pdfBuffer, jobId);
       let response: DetectResponse;
       try {
         response = await deps.detect(uri, jobId);
       } finally {
         await deps.deleteTemp(uri);
-        deps.touchIdle();
+        deps.touchIdle(yoloLeaseId);
       }
       rawZones = response.zones;
       if (tenantId) {
