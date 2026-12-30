@@ -50,4 +50,11 @@ describe('contrast audit: a run shared by several items', () => {
     expect(issues).toHaveLength(1);
     expect(issues[0].message).toMatch(/contrast ratio/);
   });
+
+  it('still flags a white word when a later black word in the same run is drawn back over it', async () => {
+    // White (XXXXX) Tj at x 50, then black [3435 (XXXXX)] TJ at about x 49.
+    const buf = await pageWith('BT /F1 10 Tf 1 0 0 1 50 200 Tm 1 1 1 rg (XXXXX) Tj 0 0 0 rg [3435 (XXXXX)] TJ ET');
+    const issues = await contrastIssues(buf);
+    expect(issues.some((i) => Math.abs((i.boundingBox?.x ?? -1) - 50) < 1)).toBe(true);
+  });
 });

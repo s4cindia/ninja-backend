@@ -16,6 +16,7 @@
  * run's background is read from what is painted under it before its own
  * text shows.
  */
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { TextRunMatch } from './contrast-content-stream';
 import { findRunAnchors, findRunsInItemBoxes, textRenderModesInRange, textShowOpStarts, type RunAnchor } from './contrast-content-stream';
 import { glyphCoreBox, solidBackgroundFromOperatorList, textShowFillColors, textShowOpIndices, type PageOperatorList } from './contrast-solid-background';
@@ -97,6 +98,47 @@ function runStartsPerItem(
 const noSpace = (t: string): string => t.replace(/\s+/g, '');
 
 /** The text pdfjs shows at one show op of the operator list (its glyphs' unicode, in order). */
+/**
+ * How far a show op moves the pen, in glyph units (thousandths of an em):
+ * glyph widths, minus TJ adjustments. Null if a glyph has no width.
+ */
+function showOpAdvance(ops: PageOperatorList, opIndex: number): number | null {
+  const args = ops.argsArray[opIndex] as unknown[] | null;
+  const glyphs = args?.[0];
+  if (!Array.isArray(glyphs)) return null;
+  let adv = 0;
+  for (const g of glyphs) {
+    if (typeof g === 'number') adv -= g;
+    else if (g && typeof g === 'object') {
+      const w = (g as { width?: unknown }).width;
+      if (typeof w !== 'number' || !Number.isFinite(w)) return null;
+      adv += w;
+    }
+  }
+  return adv;
+}
+
+/**
+ * True when the run's shows are drawn left to right: no show starts left of
+ * the one before it (a backward TJ offset can draw later text over or left
+ * of earlier text). Within a run there is no positioning op, so each show
+ * starts where the previous one left the pen. A font change between shows
+ * changes the scale, so it counts as not proven.
+ */
+function showsRunLeftToRight(ops: PageOperatorList, showOps: readonly number[], runShows: readonly number[]): boolean {
+  if (runShows.length < 2) return true;
+  const first = showOps[runShows[0]];
+  const last = showOps[runShows[runShows.length - 1]];
+  for (let i = first; i <= last; i++) {
+    if (ops.fnArray[i] === pdfjsLib.OPS.setFont) return false;
+  }
+  for (let i = 0; i < runShows.length - 1; i++) {
+    const adv = showOpAdvance(ops, showOps[runShows[i]]);
+    if (adv === null || adv < 0) return false;
+  }
+  return true;
+}
+
 function showOpText(ops: PageOperatorList, opIndex: number): string | null {
   const args = ops.argsArray[opIndex] as unknown[] | null;
   const glyphs = args?.[0];
@@ -118,7 +160,10 @@ function showOpText(ops: PageOperatorList, opIndex: number): string | null {
  * end by their text, whitespace left out, and an item owns the shows whose
  * text overlaps its own. Null when that cannot be done exactly: an item
  * without text, a show whose text pdfjs does not give, or texts that do not
- * add up to the same string.
+ * add up to the same string. 'whole' when the texts add up but which item
+ * owns which show is not proven (shows that go backward, or two items with
+ * the same text): the item is then judged by the whole run, as before the
+ * split, so an invisible word drawn under a later dark one stays flagged.
  */
 function showsOfItem(
   ops: PageOperatorList,
@@ -126,7 +171,7 @@ function showsOfItem(
   runShows: readonly number[],
   sharing: ReadonlyArray<StreamItemBox>,
   self: StreamItemBox,
-): number[] | null {
+): number[] | 'whole' | null {
   const showTexts: string[] = [];
   for (const sIdx of runShows) {
     const t = showOpText(ops, showOps[sIdx]);
@@ -139,6 +184,10 @@ function showsOfItem(
   if (ordered.some((it) => typeof it.text !== 'string')) return null;
   const itemTexts = ordered.map((it) => noSpace(it.text!));
   if (showTexts.join('') !== itemTexts.join('')) return null;
+  // Whitespace-only items own no show, so only items with text can clash.
+  const withText = itemTexts.filter((t) => t.length > 0);
+  if (new Set(withText).size !== withText.length) return 'whole';
+  if (!showsRunLeftToRight(ops, showOps, runShows)) return 'whole';
   const k = ordered.indexOf(self);
   // An item of only whitespace owns no show (and is never measured anyway);
   // the other items of the run are still split by the texts above.
@@ -245,8 +294,10 @@ export function measureItemsByStream(
       if (sharing.length > 1) {
         const mine = showsOfItem(ops, showOps, idx, sharing, it);
         if (!mine) return;
-        idx = mine;
-        runColours = idx.map((s) => colors[s]);
+        if (mine !== 'whole') {
+          idx = mine;
+          runColours = idx.map((s) => colors[s]);
+        }
       }
       // glyphCoreBox takes y = pageHeight - baseline; any consistent page height works.
       const core = glyphCoreBox({ x: boxes[r].x, y: -it.baselineY, width: boxes[r].width, height: it.height, pageHeight: 0 });

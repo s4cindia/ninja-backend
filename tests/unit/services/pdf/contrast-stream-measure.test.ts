@@ -106,6 +106,49 @@ describe('measureItemsByStream', () => {
       expect(a).toBeNull(); // no run anchored at its left edge
     });
 
+    // White (XXXXX) at x 50, then black [3435 (XXXXX)] TJ: the offset moves
+    // the pen back past the white word, so the black word starts at about
+    // x 49. Sorting the items by x would give the white item the black show.
+    const BACKWARD = 'BT /F1 10 Tf 1 0 0 1 50 200 Tm 1 1 1 rg (XXXXX) Tj 0 0 0 rg [3435 (XXXXX)] TJ ET';
+    const WHITE = { x: 50, baselineY: 200, width: 33.4, height: 10, text: 'XXXXX' };
+    const BLACK = { x: 49, baselineY: 200, width: 33.4, height: 10, text: 'XXXXX' };
+
+    it('judges both items by the whole run when the shows go backward and read the same', async () => {
+      const { content, ops } = await page(BACKWARD);
+      const [white, black] = measureItemsByStream(content, ops, [WHITE, BLACK]);
+      // Not split: the white word keeps the white reading (never the black
+      // show's 21:1), and so does the black word, as before the split.
+      expect(white?.text).toBe('#ffffff');
+      expect(white!.ratio).toBeCloseTo(1, 2);
+      expect(black?.text).toBe('#ffffff');
+    });
+
+    it('judges both items by the whole run when two items read the same, even left to right', async () => {
+      const { content, ops } = await page(
+        'BT /F1 10 Tf 1 0 0 1 50 200 Tm 0 0 0 rg (XXXXX) Tj 1 1 1 rg (            XXXXX) Tj ET'
+      );
+      const first = { x: 50, baselineY: 200, width: 33.4, height: 10, text: 'XXXXX' };
+      const second = { x: 117, baselineY: 200, width: 33.4, height: 10, text: '            XXXXX' };
+      const [a] = measureItemsByStream(content, ops, [first, second]);
+      expect(a?.text).toBe('#ffffff');
+    });
+
+    it('does not split a run whose shows go backward even when the texts differ', async () => {
+      const { content, ops } = await page(
+        'BT /F1 10 Tf 1 0 0 1 50 200 Tm 1 1 1 rg (XXXXX) Tj 0 0 0 rg [3435 (YYYYY)] TJ ET'
+      );
+      const [white] = measureItemsByStream(content, ops, [WHITE, { ...BLACK, text: 'YYYYY' }]);
+      expect(white === null || white.ratio < 1.5).toBe(true);
+    });
+
+    it('still splits a run when only whitespace items repeat', async () => {
+      const { content, ops } = await page(line('0 0 0'));
+      const gap1 = { x: 80, baselineY: 200, width: 2, height: 10, text: ' ' };
+      const gap2 = { x: 143, baselineY: 200, width: 2, height: 10, text: ' ' };
+      const [name] = measureItemsByStream(content, ops, [NAME, gap1, WORD, STOP, gap2]);
+      expect(name?.text).toBe('#000000');
+    });
+
     it('gives no reading when the items carry no text to split the run by', async () => {
       const { content, ops } = await page(line('0 0 0'));
       const bare = ({ text: _t, ...rest }: typeof NAME) => rest;
