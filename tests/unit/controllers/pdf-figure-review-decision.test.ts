@@ -253,7 +253,7 @@ describe('Mark reviewed on ALT-TEXT-REVIEW-PENDING', () => {
     await pdfAiAnalysisController.markReviewed(markReq('ALT-TEXT-REVIEW-PENDING'), res, next);
 
     expect(next).not.toHaveBeenCalled();
-    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1');
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1', { onlyIfOpen: true });
     expect(prisma.aiAnalysis.create).toHaveBeenCalled(); // the usual review row too
   });
 

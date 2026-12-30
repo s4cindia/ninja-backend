@@ -500,8 +500,10 @@ class PDFAltTextValidator {
 
     // An alt-text item for this figure was held for a person, who has not
     // decided it yet: open whatever else is found, with or without alt text
-    // (a held draft is often not applied). Guidance only.
-    if (reviewPendingFor(figureAltContext, [image.id, image.figureElementId])) {
+    // (a held draft is often not applied). Guidance only. A multi-panel
+    // group is validated once, as this image, but its held item opened a
+    // review on every panel: any panel still undecided keeps it open.
+    if (reviewPendingFor(figureAltContext, [image.id, image.figureElementId, ...groupImageIds, ...groupImages.map((g) => g.figureElementId)])) {
       issues.push(this.createIssue({
         source: 'pdf-alttext',
         severity: 'minor',

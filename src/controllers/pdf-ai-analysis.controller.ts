@@ -176,10 +176,12 @@ async function recordFigureReviewDecisionsBestEffort(
   imageIds: string[],
   decision: FigureReviewDecision,
   userId: string,
+  options?: { onlyIfOpen: true },
 ): Promise<void> {
   for (const imageId of imageIds) {
     try {
-      await recordFigureReviewDecision(jobId, imageId, decision, userId);
+      if (options) await recordFigureReviewDecision(jobId, imageId, decision, userId, options);
+      else await recordFigureReviewDecision(jobId, imageId, decision, userId);
     } catch (err) {
       logger.warn(`[AI Analysis] job ${jobId}: could not record the '${decision}' review decision for ${imageId}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1358,11 +1360,14 @@ export class PdfAiAnalysisController {
       // Figures panel's "keep": the figure's review is decided 'kept' (who,
       // when), so both audits stop raising it. Recorded first, so a failure
       // here leaves nothing half done; the other panels of a multi-panel
-      // group are then decided too, best effort.
+      // group are then decided too, best effort. Only an open review is
+      // decided: the issue can come from an audit older than an edit that
+      // already decided it 'applied' or 'edited', which must stand (and
+      // which undoing this Mark reviewed then leaves closed).
       if (originalIssue.code === ALT_TEXT_REVIEW_PENDING_CODE && originalIssue.element) {
-        await recordFigureReviewDecision(jobId, originalIssue.element, 'kept', req.user.id);
+        await recordFigureReviewDecision(jobId, originalIssue.element, 'kept', req.user.id, { onlyIfOpen: true });
         const others = await otherGroupPanelsWithReview(jobId, output, originalIssue.element, isOpenReview);
-        await recordFigureReviewDecisionsBestEffort(jobId, others, 'kept', req.user.id);
+        await recordFigureReviewDecisionsBestEffort(jobId, others, 'kept', req.user.id, { onlyIfOpen: true });
       }
 
       const reanalyzedConflict = () =>

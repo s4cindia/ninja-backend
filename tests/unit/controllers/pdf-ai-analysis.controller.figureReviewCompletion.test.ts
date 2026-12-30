@@ -239,8 +239,8 @@ describe('a 2-panel group: every completion path decides both panels', () => {
     await pdfAiAnalysisController.markReviewed(makeReq(reviewBody, [PENDING_ISSUE]), res, next);
 
     expect(next).not.toHaveBeenCalled();
-    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'img_p3_1', 'kept', 'user-1');
-    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'img_p3_2', 'kept', 'user-1');
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'img_p3_1', 'kept', 'user-1', { onlyIfOpen: true });
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'img_p3_2', 'kept', 'user-1', { onlyIfOpen: true });
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 

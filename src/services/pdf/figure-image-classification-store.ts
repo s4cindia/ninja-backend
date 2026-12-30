@@ -360,14 +360,26 @@ export async function recordFigureReviewOpened(jobId: string, imageId: string, c
  * Records a person's decision on a figure's review, closing
  * ALT_TEXT_REVIEW_PENDING_CODE for it at the next audit. False when the
  * figure has no review open (nothing to decide); throws on a database error,
- * so the endpoint can report it.
+ * so the endpoint can report it. With `onlyIfOpen`, an already decided
+ * review is left as it is (false): "Mark reviewed" on a pending issue from
+ * an audit older than the decision must not replace an applied or edited
+ * decision with 'kept'. The condition is in the write itself, so a decision
+ * made in between is not overwritten either.
  */
 export async function recordFigureReviewDecision(
   jobId: string,
   imageId: string,
   decision: FigureReviewDecision,
   decidedBy: string,
+  options: { onlyIfOpen?: boolean } = {},
 ): Promise<boolean> {
+  if (options.onlyIfOpen) {
+    const result = await prisma.figureImageClassification.updateMany({
+      where: { jobId, imageId, reviewCause: { not: null }, reviewDecision: null },
+      data: { reviewDecision: decision, reviewDecidedAt: new Date(), reviewDecidedBy: decidedBy },
+    });
+    return result.count > 0;
+  }
   const row = await prisma.figureImageClassification.findUnique({
     where: { jobId_imageId: { jobId, imageId } },
     select: { reviewCause: true },

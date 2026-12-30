@@ -181,6 +181,26 @@ describe('the alt-text audit (image path)', () => {
   });
 });
 
+describe('the alt-text audit (a multi-panel group)', () => {
+  it('raises the pending issue while any panel is undecided, even with the main panel decided', async () => {
+    const main = { ...IMAGE, altText: 'A square beside a circle.', figureGroupKey: 1 };
+    const other = { ...IMAGE, id: 'img_p4_1_Im1', index: 1, altText: 'A square beside a circle.', figureGroupKey: 1 };
+    await recordFigureReviewOpened('job-1', main.id, 'SIBLING_LABEL');
+    await recordFigureReviewOpened('job-1', other.id, 'SIBLING_LABEL');
+    await recordFigureReviewDecision('job-1', main.id, 'kept', 'user-1');
+
+    const groupPending = async (): Promise<AuditIssue[]> => {
+      const ctx = await loadFigureAltContext('job-1');
+      const issues: AuditIssue[] = await validator.validateImage(main, false, { width: 440, height: 660 }, [main.id, other.id], true, 1, [main, other], ctx);
+      return issues.filter((i) => i.code === CODE);
+    };
+    expect(await groupPending()).toHaveLength(1);
+
+    await recordFigureReviewDecision('job-1', other.id, 'kept', 'user-1');
+    expect(await groupPending()).toEqual([]);
+  });
+});
+
 describe('the struct-tree audit (drawn Figures)', () => {
   async function drawnFigure(alt?: string) {
     const doc = await PDFDocument.create();
