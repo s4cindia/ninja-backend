@@ -120,6 +120,8 @@ export interface AiRemediationConfig {
   bookmarkMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
   confidenceThreshold: number;
   autoApplyHighConfidence: boolean;
+  /** Holds AI-drafted alt text below a confidence cut-off: see holdBelowAltAutoApplyThreshold. */
+  altTextAutoApplyThreshold?: AltTextAutoApplyThreshold;
   /**
    * Per-type link switches (decision D1, 2026-12-14), off by default; one is
    * turned on only after its type passes on the measured corpus title.
@@ -149,6 +151,7 @@ const DEFAULT_CONFIG: AiRemediationConfig = {
   bookmarkMode: 'guidance-only',
   confidenceThreshold: 0.75,
   autoApplyHighConfidence: false,
+  altTextAutoApplyThreshold: 'OFF',
   linkAutoUri: false,
   linkAutoPlacement: false,
 };
@@ -3965,6 +3968,73 @@ export const NO_LONG_DESCRIPTION_GUIDANCE =
   'No long description was drafted for this figure, which shows more than a short alt can carry -- write one in the Figures panel.';
 
 /**
+ * The tenant's alt-text auto-apply threshold (settings.aiRemediation
+ * .altTextAutoApplyThreshold). OFF, the default, is the behaviour before
+ * the setting: a draft not held for another reason is applied whatever its
+ * confidence. HIGH and HIGH_MEDIUM hold an AI draft below their cut-off;
+ * NEVER holds every AI draft.
+ */
+export type AltTextAutoApplyThreshold = 'OFF' | 'HIGH' | 'HIGH_MEDIUM' | 'NEVER';
+
+/** The confidence an AI draft needs to be applied, per threshold; null when none applies (OFF: all apply, NEVER: none). */
+export const ALT_TEXT_AUTO_APPLY_CUTOFFS: Readonly<Record<AltTextAutoApplyThreshold, number | null>> = {
+  OFF: null,
+  HIGH: 0.9,
+  HIGH_MEDIUM: 0.7,
+  NEVER: null,
+};
+
+/** `value` as a threshold; anything else (unset, or a value this code doesn't know) reads as OFF. */
+export function resolveAltTextAutoApplyThreshold(value: unknown): AltTextAutoApplyThreshold {
+  return value === 'HIGH' || value === 'HIGH_MEDIUM' || value === 'NEVER' ? value : 'OFF';
+}
+
+/** Added to an alt draft held by holdBelowAltAutoApplyThreshold. */
+export const LOW_CONFIDENCE_GUIDANCE =
+  "Held for review: this alt text was drafted by AI with less confidence than this organisation's auto-apply threshold -- check it, then apply or edit it.";
+
+/** The suggestion types holdBelowAltAutoApplyThreshold can hold. */
+const AUTO_APPLY_THRESHOLD_TYPES = new Set([...ALT_TEXT_DRAFT_SUGGESTION_TYPES, 'alt-text-improvement']);
+
+/**
+ * `suggestion` held for a person (guidance-only, LOW_CONFIDENCE, its draft
+ * kept as its value) when it is an AI-drafted alt set to apply and its
+ * confidence is below `threshold`'s cut-off, or the threshold is NEVER.
+ * That includes a short alt applied while something else about the figure
+ * waits for review (a long description built from its labels, or one cut
+ * or missing): the short alt is held too, under LOW_CONFIDENCE, the reason
+ * it isn't in the PDF, with the earlier guidance kept. Unchanged for OFF;
+ * for a rule-based draft (a glyph, a literal text fallback: model
+ * 'rule-based'), which is read from the figure, not guessed; and for
+ * anything not set to apply, which includes every item already held.
+ */
+export function holdBelowAltAutoApplyThreshold<T extends AiSuggestionResult | null>(
+  suggestion: T,
+  threshold: AltTextAutoApplyThreshold,
+): T {
+  if (!suggestion || threshold === 'OFF') return suggestion;
+  if (suggestion.applyMode !== 'apply-to-pdf') return suggestion;
+  if (suggestion.model === 'rule-based' || !AUTO_APPLY_THRESHOLD_TYPES.has(suggestion.suggestionType)) return suggestion;
+  const cutoff = ALT_TEXT_AUTO_APPLY_CUTOFFS[threshold];
+  if (threshold !== 'NEVER' && cutoff !== null && suggestion.confidence >= cutoff) return suggestion;
+  return {
+    ...suggestion,
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+    reviewCause: 'LOW_CONFIDENCE',
+    guidance: suggestion.guidance ? `${suggestion.guidance} ${LOW_CONFIDENCE_GUIDANCE}` : LOW_CONFIDENCE_GUIDANCE,
+  };
+}
+
+/** The job report's (Job.output) altTextAutoApply entry: the threshold, its cut-off (null for OFF and NEVER) and the drafts it held. */
+export function altTextAutoApplySummary(
+  threshold: AltTextAutoApplyThreshold,
+  lowConfidenceHeld: number,
+): { threshold: AltTextAutoApplyThreshold; cutoff: number | null; lowConfidenceHeld: number } {
+  return { threshold, cutoff: ALT_TEXT_AUTO_APPLY_CUTOFFS[threshold], lowConfidenceHeld };
+}
+
+/**
  * Guidance a held alt-text suggestion carries, and the review cause it
  * stands for -- checked in this order, the first found wins.
  */
@@ -3985,6 +4055,7 @@ const REVIEW_CAUSE_BY_GUIDANCE: ReadonlyArray<readonly [string, AltTextReviewCau
   [DECORATIVE_CREDIT_ONLY_GUIDANCE, 'CREDIT_ONLY'],
   [CREDIT_ONLY_FIGURE_GUIDANCE, 'CREDIT_ONLY'],
   [PATH_ONLY_FIGURE_GUIDANCE, 'PATH_ONLY'],
+  [LOW_CONFIDENCE_GUIDANCE, 'LOW_CONFIDENCE'],
 ];
 
 /** Suggestion types whose held rows get a review cause. */
@@ -5055,6 +5126,7 @@ class AiAnalysisService {
       tableFixMode: AiRemediationConfig['tableFixMode'];
       linkAutoUri: boolean;
       linkAutoPlacement: boolean;
+      altTextAutoApplyThreshold: AltTextAutoApplyThreshold;
     }> | undefined;
     if (
       !storedModes ||
@@ -5067,7 +5139,9 @@ class AiAnalysisService {
       // a stored row from before a switch flipped (or before the switches
       // existed -- undefined counts as off) must not be reused.
       (storedModes.linkAutoUri ?? false) !== (config.linkAutoUri ?? false) ||
-      (storedModes.linkAutoPlacement ?? false) !== (config.linkAutoPlacement ?? false)
+      (storedModes.linkAutoPlacement ?? false) !== (config.linkAutoPlacement ?? false) ||
+      // Rows drafted under another threshold were held (or not) by it.
+      resolveAltTextAutoApplyThreshold(storedModes.altTextAutoApplyThreshold) !== resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold)
     ) {
       // modes differ (or predate this field entirely) -- fall back to a real analyzeJob call
       logger.info(
@@ -5393,6 +5467,10 @@ class AiAnalysisService {
       // AiSuggestionResult.altTextSafetyBlockedAfterRetry's own doc comment.
       // Same per-job accumulation/persistence shape as altTextGuardRejections.
       let altTextSafetyBlockedAfterRetry = 0;
+      // Alt drafts this pass held by the tenant's auto-apply threshold
+      // (holdBelowAltAutoApplyThreshold), one per issue.
+      const altTextAutoApplyThreshold = resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold);
+      let altTextLowConfidenceHeld = 0;
 
       // Canary for the exact bug class fixed for MATTERHORN-28-004/
       // TOC-LINK-MISSING (see buildSuggestionCacheKey's own doc comment):
@@ -5479,7 +5557,11 @@ class AiAnalysisService {
             suggestionCache.set(cacheKey, suggestionPromise);
           }
 
-          const suggestion = await suggestionPromise;
+          // Held here, per issue, not inside the cached promise: an issue
+          // sharing a cache key gets its own copy, and each one counts.
+          const drafted = await suggestionPromise;
+          const suggestion = holdBelowAltAutoApplyThreshold(drafted, altTextAutoApplyThreshold);
+          if (suggestion !== drafted) altTextLowConfidenceHeld++;
 
           // Accumulate token usage (and the guard-rejection count below) per
           // unique cacheKey, avoiding double-counting cached results -- same
@@ -5537,30 +5619,11 @@ class AiAnalysisService {
             return;
           }
 
-          // Auto-resolve if high confidence and tenant allows it — color-contrast-fix
-          // is excluded regardless of tenant settings: it's the only suggestion type
-          // that writes into a content stream rather than structure tags/metadata, and
-          // the initial rollout always requires an explicit human Approve/Apply click.
-          // alt-text-decorative is excluded too: a false-positive "decorative" call
-          // silently makes real content permanently invisible to screen readers — a
-          // worse failure mode than most other auto-apply mistakes — so it also always
-          // requires an explicit human click regardless of tenant auto-apply settings.
-          // header-footer-varying-artifact-fix is excluded for the same reason: it
-          // deletes a struct element and nulls its /ParentTree entry on a position +
-          // recurring-text heuristic (not an exact document-wide match), so a false
-          // positive silently destroys real content the same way alt-text-decorative's
-          // does — always requires an explicit human click too.
-          let effectiveApplyMode = suggestion.applyMode;
-          if (
-            config.autoApplyHighConfidence &&
-            suggestion.confidence >= 0.90 &&
-            suggestion.applyMode === 'apply-to-pdf' &&
-            suggestion.suggestionType !== 'color-contrast-fix' &&
-            suggestion.suggestionType !== 'alt-text-decorative' &&
-            suggestion.suggestionType !== 'header-footer-varying-artifact-fix'
-          ) {
-            effectiveApplyMode = 'apply-to-pdf';
-          }
+          // Whether this suggestion is applied comes from its own applyMode,
+          // set by its drafting step and, for alt text, by the tenant's
+          // auto-apply threshold above. Auto Mode never applies
+          // alt-text-decorative on its own (ALWAYS_MANUAL_SUGGESTION_TYPE).
+          const effectiveApplyMode = suggestion.applyMode;
 
           // Look up the current row so a re-analysis doesn't silently revert an
           // already-applied fix's status just because the suggestion was recomputed.
@@ -5877,11 +5940,15 @@ class AiAnalysisService {
           tableFixMode: config.tableFixMode,
           linkAutoUri: config.linkAutoUri ?? false,
           linkAutoPlacement: config.linkAutoPlacement ?? false,
+          altTextAutoApplyThreshold,
         };
+        // This pass's alt-text auto-apply threshold, its cut-off and how many
+        // drafts it held (LOW_CONFIDENCE), overwritten each pass.
+        const altTextAutoApply = altTextAutoApplySummary(altTextAutoApplyThreshold, altTextLowConfidenceHeld);
 
         await prisma.job.update({
           where: { id: jobId },
-          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes } as Prisma.InputJsonObject },
+          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, altTextAutoApply } as Prisma.InputJsonObject },
         });
         logger.info(`[AiAnalysis] Token stats saved for job ${jobId}: ${aiAnalysisStats.totalTokens} tokens, $${aiAnalysisStats.totalCostUsd}`);
       } catch (statsErr) {

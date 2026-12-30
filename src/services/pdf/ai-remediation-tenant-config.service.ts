@@ -27,6 +27,10 @@ export const DEFAULT_AI_REMEDIATION_CONFIG = {
   linkAutoPlacement: false,
   confidenceThreshold: 0.75,
   autoApplyHighConfidence: false,
+  // Alt-text auto-apply threshold: OFF (today's behaviour), HIGH (>= 0.90),
+  // HIGH_MEDIUM (>= 0.70) or NEVER -- see holdBelowAltAutoApplyThreshold in
+  // ai-analysis.service.ts.
+  altTextAutoApplyThreshold: 'OFF' as 'OFF' | 'HIGH' | 'HIGH_MEDIUM' | 'NEVER',
   // Tenant-wide default for "Full Auto Mode" -- when true, a newly uploaded
   // job (with no Job.fullAutoMode override) auto-starts the existing Auto
   // Mode loop itself once its initial audit + AI analysis complete, instead

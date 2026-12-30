@@ -281,6 +281,26 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
       expect(result).toBeNull();
     });
 
+    it('returns null when the tenant alt-text auto-apply threshold differs from the one the stored rows were drafted under', async () => {
+      // DEFAULT_MODES predates the threshold: it reads as OFF.
+      vi.mocked(prisma.tenant.findUnique).mockResolvedValue({ settings: { aiRemediation: { altTextAutoApplyThreshold: 'HIGH' } } } as any);
+
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+      expect(result).toBeNull();
+    });
+
+    it('still reuses when the stored and current auto-apply thresholds match', async () => {
+      vi.mocked(prisma.tenant.findUnique).mockResolvedValue({ settings: { aiRemediation: { altTextAutoApplyThreshold: 'HIGH' } } } as any);
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+        output: { fileName: 'doc.pdf', auditReport: { issues }, effectiveAiRemediationModes: { ...DEFAULT_MODES, altTextAutoApplyThreshold: 'HIGH' } },
+      }) as any);
+
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+      expect(result).not.toBeNull();
+    });
+
     it('still reuses when every mode matches exactly, including tableFixMode', async () => {
       const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
 
