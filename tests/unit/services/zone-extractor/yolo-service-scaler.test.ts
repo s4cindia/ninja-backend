@@ -426,22 +426,31 @@ describe('cross-process shared active-lease (two worker tasks)', () => {
     expect(down[0][0].input.desiredCount).toBe(0);
   });
 
-  it('releasing a failed acquire never removes a different caller\'s own lease (regression: lease ids are per-caller, never pooled)', async () => {
+  it('releasing a never-written lease never removes a different caller\'s own lease (regression: lease ids are per-caller, never pooled)', async () => {
     mockAlreadyHealthy();
-    // Caller A's shared acquire fails outright -- it gets no lease id.
+    // Caller A's shared acquire fails outright, every retry included (R05:
+    // LEASE_WRITE_ATTEMPTS = 3) -- its lease id is still real (always
+    // returned when Redis is configured, see "shared active-lease failure
+    // modes" below), just never actually written to the shared set.
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     const leaseA = await ensureYoloServiceUp();
-    expect(leaseA).toBeNull();
+    expect(leaseA).not.toBeNull();
+    expect(zsetStore.size).toBe(0); // A's write never actually landed
 
-    // Caller B's shared acquire succeeds normally and gets a real lease id.
+    // Caller B's shared acquire succeeds normally (the 3 queued rejections
+    // above are exhausted, so this call falls through to the real
+    // implementation) and gets a real lease id.
     const leaseB = await ensureYoloServiceUp();
     expect(leaseB).not.toBeNull();
-    expect(zsetStore.size).toBe(1);
+    expect(leaseB).not.toBe(leaseA);
+    expect(zsetStore.size).toBe(1); // only B's
 
-    // A finishes first and releases -- its own (null) lease, never B's. A
-    // pooled/FIFO release (the bug this fixes) would instead remove
-    // whichever lease happened to be first in a shared list, which here
-    // would be B's, even though A never held one.
+    // A finishes first and releases its own id. A pooled/FIFO release (the
+    // bug this fixes) would instead remove whichever lease happened to be
+    // first in a shared list, which here would be B's, even though A's own
+    // write never landed in the first place.
     touchYoloIdleTimer(leaseA);
     await new Promise((r) => setTimeout(r, 0)); // flush the fire-and-forget release
 
@@ -461,16 +470,32 @@ describe('cross-process shared active-lease (two worker tasks)', () => {
   });
 });
 
-describe('shared active-lease failure modes', () => {
-  it('does not scale down when the shared-lease acquire itself failed, since the request is still in-flight', async () => {
+describe('shared active-lease failure modes (R05)', () => {
+  it('does not scale down when the shared-lease acquire itself failed on every retry, since the request is still in-flight', async () => {
     // The local activeRequestCount is the only thing protecting this request
-    // now -- the shared sorted set never got a member for it at all.
+    // now -- the shared sorted set never got a member for it at all, even
+    // after every retry (LEASE_WRITE_ATTEMPTS = 3).
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     mockAlreadyHealthy();
     await ensureYoloServiceUp();
 
     await scaleYoloServiceDown();
     expect(updateCalls()).toHaveLength(0);
+  });
+
+  it('retries the lease-set write and succeeds on a later attempt, without exhausting all of them', async () => {
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED')); // only the first attempt fails
+    mockAlreadyHealthy();
+
+    const leaseId = await ensureYoloServiceUp();
+    expect(leaseId).not.toBeNull();
+    expect(zsetStore.has(leaseId as string)).toBe(true); // the retry actually landed
+    expect(redisMock.zadd).toHaveBeenCalledTimes(2); // one failure, one success
+    expect(vi.mocked(logger.warn)).not.toHaveBeenCalledWith(
+      expect.stringContaining('failed to record shared active-lease after'),
+    );
   });
 
   it('fails closed (does not scale down) when the shared-state read itself fails', async () => {
@@ -483,17 +508,61 @@ describe('shared active-lease failure modes', () => {
     );
   });
 
-  it('does not throw when the shared-state write itself fails on acquire or release', async () => {
+  it('keeps the real lease id, and does not throw, when the lease-set write fails on every retry', async () => {
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     mockAlreadyHealthy();
     const leaseId = await ensureYoloServiceUp();
-    expect(leaseId).toBeNull(); // the failed acquire returns no lease id at all
+    // R05 (point 1): never falls back to null while Redis is configured --
+    // a null id here would skip the last-activity re-stamp on release too
+    // (decrementSharedLease(null) is a no-op), not just at acquire time.
+    expect(leaseId).not.toBeNull();
+    expect(redisMock.set).toHaveBeenCalledWith(LAST_ACTIVITY_KEY, expect.any(String), 'EX', expect.any(Number));
 
-    // Nothing to remove for a lease that was never acquired -- confirmed by
-    // zrem never being called, not by a pooled guess at what to remove.
+    // zrem on a member that was never actually added is a harmless no-op --
+    // confirms release still runs (and still re-stamps last-activity) even
+    // though there was never a real lease-set entry to remove.
     expect(() => touchYoloIdleTimer(leaseId)).not.toThrow();
     await new Promise((r) => setTimeout(r, 0));
-    expect(redisMock.zrem).not.toHaveBeenCalled();
+    expect(redisMock.zrem).toHaveBeenCalledWith(ACTIVE_LEASES_KEY, leaseId);
+  });
+
+  it('keeps the real lease id, correctly written, when only the last-activity write fails (R05, point 4)', async () => {
+    redisMock.set.mockRejectedValueOnce(new Error('ECONNREFUSED')); // the lease-set write still succeeds
+    mockAlreadyHealthy();
+
+    const leaseId = await ensureYoloServiceUp();
+    expect(leaseId).not.toBeNull();
+    expect(zsetStore.has(leaseId as string)).toBe(true); // the real write landed
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('failed to record shared last-activity'),
+    );
+  });
+});
+
+describe('scaleYoloServiceDown re-arms on UpdateService failure (R05, point 4)', () => {
+  it('re-arms the idle timer when setDesiredCount(0) itself fails, instead of leaving nothing scheduled to retry', async () => {
+    vi.useFakeTimers();
+    let updateCallCount = 0;
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'UpdateService') {
+        updateCallCount++;
+        return updateCallCount === 1 ? Promise.reject(new Error('Throttling')) : Promise.resolve({});
+      }
+      return Promise.resolve({});
+    });
+
+    await scaleYoloServiceDown(); // first attempt fails, but does not throw
+    expect(updateCallCount).toBe(1);
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('scale-down to 0 failed'),
+    );
+
+    // Nothing else re-arms this on its own -- confirms the re-armed timer
+    // itself is what retries, not some other mechanism.
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
+    expect(updateCallCount).toBe(2);
   });
 });
 
@@ -579,13 +648,23 @@ describe('resyncIdleTimerOnStartup', () => {
     expect(updateCalls()).toHaveLength(0); // nothing was armed, so nothing fires
   });
 
-  it('rejects when the ECS call fails -- the caller (worker startup) decides how to log it, not this function', async () => {
+  it('arms the idle timer instead of rejecting when the startup desiredCount read fails (R05, point 4)', async () => {
+    vi.useFakeTimers();
     sendMock.mockImplementation((cmd) => {
       if (cmd.__type === 'DescribeServices') return Promise.reject(new Error('boom'));
       return Promise.resolve({});
     });
 
-    await expect(resyncIdleTimerOnStartup()).rejects.toThrow('boom');
+    await expect(resyncIdleTimerOnStartup()).resolves.toBeUndefined();
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('arming idle timer anyway'),
+    );
+
+    // The armed timer re-checks the real shared state for itself when it
+    // fires; nothing is active, so it scales to 0 as normal.
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
+    expect(updateCalls()).toHaveLength(1);
+    expect(updateCalls()[0][0].input.desiredCount).toBe(0);
   });
 });
 

@@ -162,30 +162,63 @@ const LAST_ACTIVITY_KEY = 'yolo:zone-detector:last-activity';
 // with it.
 const LEASE_TTL_SECONDS = Math.ceil((2 * READY_TIMEOUT_MS + MAX_POLL_TIME_MS) / 1000) + 20 * 60;
 
-// Registers this caller's own lease and returns its id (or null if no
-// shared lease was registered -- Redis isn't configured, or the write
-// itself failed). The caller must hold onto that id and pass it back to
-// decrementSharedLease() on release: ids are never pooled or guessed at
-// release time, because a per-process pool shared by every concurrent
-// caller (worker concurrency: 5 jobs at once, see the top comment) has no
-// way to tell whose lease is whose once any one acquire fails while others
-// succeed -- releasing a lease that was never this caller's would remove a
-// DIFFERENT, genuinely active caller's protection instead.
+// How many times to try the lease-set write before falling back (R05):
+// cheap insurance against a single transient Redis blip costing this
+// caller its only cross-process visibility for the whole lease's lifetime.
+const LEASE_WRITE_ATTEMPTS = 3;
+const LEASE_WRITE_RETRY_DELAY_MS = 150;
+
+// Registers this caller's own lease and returns its id. The caller must
+// hold onto that id and pass it back to decrementSharedLease() on release:
+// ids are never pooled or guessed at release time, because a per-process
+// pool shared by every concurrent caller (worker concurrency: 5 jobs at
+// once, see the top comment) has no way to tell whose lease is whose once
+// any one acquire fails while others succeed -- releasing a lease that was
+// never this caller's would remove a DIFFERENT, genuinely active caller's
+// protection instead.
+//
+// Only returns null when Redis isn't configured at all -- there's no
+// shared mechanism to register with (R05: previously also returned null
+// whenever the write itself failed, which fails OPEN from every OTHER
+// process's point of view: this caller's local activeRequestCount still
+// protects it in THIS process, but a lease that never made it into Redis
+// is invisible to every other worker's isSafeToScaleDown() check). The
+// zadd attempt gets a few retries first (cheap, see above); if it still
+// never succeeds, the last-activity write below is tried anyway and
+// independently, and the real leaseId is returned regardless -- a fresh
+// last-activity stamp is the one thing still giving every other process a
+// reason to wait, and returning null here would skip that at release time
+// too (decrementSharedLease(null) is a no-op), not just at acquire time.
 async function incrementSharedLease(): Promise<string | null> {
   if (!isRedisConfigured()) return null;
   const leaseId = `${process.pid}:${randomUUID()}`;
-  try {
-    const redis = getRedisClient();
-    await redis.zadd(ACTIVE_LEASES_KEY, Date.now() + LEASE_TTL_SECONDS * 1000, leaseId);
-    await redis.set(LAST_ACTIVITY_KEY, String(Date.now()), 'EX', LEASE_TTL_SECONDS);
-    return leaseId;
-  } catch (e) {
-    // Best-effort: a caller that already has a healthy task to use shouldn't
-    // fail just because shared-state bookkeeping hiccuped -- the local
-    // activeRequestCount above still protects this one process regardless.
-    logger.warn(`[YoloScaler] failed to record shared active-lease: ${(e as Error).message}`);
-    return null;
+  const redis = getRedisClient();
+  const expiresAt = Date.now() + LEASE_TTL_SECONDS * 1000;
+
+  for (let attempt = 1; attempt <= LEASE_WRITE_ATTEMPTS; attempt++) {
+    try {
+      await redis.zadd(ACTIVE_LEASES_KEY, expiresAt, leaseId);
+      break;
+    } catch (e) {
+      if (attempt < LEASE_WRITE_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, LEASE_WRITE_RETRY_DELAY_MS));
+      } else {
+        logger.warn(
+          `[YoloScaler] failed to record shared active-lease after ${LEASE_WRITE_ATTEMPTS} attempts: ${(e as Error).message}`,
+        );
+      }
+    }
   }
+
+  // Independent of whether the loop above ever succeeded -- see the
+  // function doc comment for why this still runs either way.
+  try {
+    await redis.set(LAST_ACTIVITY_KEY, String(Date.now()), 'EX', LEASE_TTL_SECONDS);
+  } catch (e) {
+    logger.warn(`[YoloScaler] failed to record shared last-activity: ${(e as Error).message}`);
+  }
+
+  return leaseId;
 }
 
 async function decrementSharedLease(leaseId: string | null): Promise<void> {
@@ -251,11 +284,13 @@ async function isSafeToScaleDown(): Promise<boolean> {
  * the service, so a DIFFERENT caller's idle timer firing mid-wait could scale
  * the very task this caller is waiting on down to 0 out from under it.
  *
- * Returns the lease id this call registered in the shared set (or null --
- * Redis isn't configured, or the shared write failed). The caller MUST pass
- * that id back to touchYoloIdleTimer() once done: it identifies exactly this
- * call's own lease, nothing else's, so release can never mistake a different
- * caller's genuinely active lease for its own (see decrementSharedLease()).
+ * Returns the lease id this call registered (or null only when Redis isn't
+ * configured at all -- see incrementSharedLease()'s own doc comment for why
+ * a failed shared write still returns a real id rather than null). The
+ * caller MUST pass that id back to touchYoloIdleTimer() once done: it
+ * identifies exactly this call's own lease, nothing else's, so release can
+ * never mistake a different caller's genuinely active lease for its own
+ * (see decrementSharedLease()).
  *
  * On failure (timeout or an ECS error), releases what it just registered --
  * callers call this from outside their own try/finally (see callers' finally
@@ -337,8 +372,33 @@ export async function scaleYoloServiceDown(): Promise<void> {
     armIdleTimer();
     return;
   }
+  // One more check, synchronous and local-only, after that last await and
+  // right before the UpdateService call itself (R05): JS only runs other
+  // code at an await point, so nothing can slip in between two purely
+  // synchronous statements -- but that's an invariant of the code as
+  // written today, not something enforced here. A later edit adding any
+  // await between the line above and setDesiredCount(0) would silently
+  // reopen exactly the gap this closes, so it's checked explicitly rather
+  // than left to hold on its own.
+  if (activeRequestCount > 0) {
+    logger.info('[YoloScaler] a request registered locally right before the scale-down call — skipping, will recheck');
+    armIdleTimer();
+    return;
+  }
   logger.info('[YoloScaler] scaling zone-detector service to 0 (idle)');
-  await setDesiredCount(0);
+  try {
+    await setDesiredCount(0);
+  } catch (e) {
+    // R05: don't just drop this on the floor -- armIdleTimer's own caller
+    // (the setTimeout callback below) already .catches and logs, but
+    // doesn't re-arm anything, so a persistent UpdateService failure (AWS
+    // throttling, a transient API error) would otherwise leave nothing
+    // scheduled to ever retry the scale-down until some future caller's own
+    // touchYoloIdleTimer() happens to re-arm it -- which may be a long wait,
+    // or never, outside business hours.
+    logger.warn(`[YoloScaler] scale-down to 0 failed, will retry: ${(e as Error).message}`);
+    armIdleTimer();
+  }
 }
 
 // Debounced idle scale-down. Kept module-level; in a multi-instance backend each
@@ -392,10 +452,25 @@ export function touchYoloIdleTimer(leaseId: string | null): void {
  * Non-fatal: a failed check here must never block startup.
  */
 export async function resyncIdleTimerOnStartup(): Promise<void> {
-  const desired = await getDesiredCount();
-  if (desired > 0) {
-    logger.info(
-      `[YoloScaler] zone-detector already at desiredCount ${desired} on startup — arming idle timer`,
+  try {
+    const desired = await getDesiredCount();
+    if (desired > 0) {
+      logger.info(
+        `[YoloScaler] zone-detector already at desiredCount ${desired} on startup — arming idle timer`,
+      );
+      armIdleTimer();
+    }
+  } catch (e) {
+    // R05: a failed read here is exactly the case this function exists to
+    // handle, not just an unrelated error to swallow -- if the service was
+    // actually left warm and this read fails, doing nothing would mean no
+    // timer is ever armed to find that out later either, which is the same
+    // "GPU just stays up" gap described above, just caused by a startup API
+    // error instead of a missing check. Arm anyway: scaleYoloServiceDown()
+    // re-reads the real shared state for itself when the timer fires, so
+    // the worst case is one needless recheck, not a wrong scale-down.
+    logger.warn(
+      `[YoloScaler] failed to read zone-detector desiredCount on startup — arming idle timer anyway: ${(e as Error).message}`,
     );
     armIdleTimer();
   }
