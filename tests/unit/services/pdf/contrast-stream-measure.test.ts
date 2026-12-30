@@ -128,4 +128,57 @@ describe('measureItemsByStream', () => {
       expect(m?.text).toBe('#ffffff');
     });
   });
+
+  describe('cost on a page of many separately positioned words', () => {
+    // 40 lines of 25 words, each word placed by its own Tm (one run each),
+    // as on a dense table or a justified page. In the mixed version each
+    // line ends in one run of two shows in two colours, read as two items.
+    function bigPage(mixed: boolean) {
+      const parts: string[] = ['BT /F1 8 Tf 0 0 0 rg'];
+      const items: Array<{ x: number; baselineY: number; width: number; height: number; text: string }> = [];
+      for (let line = 0; line < 40; line++) {
+        const y = 280 - line * 6.5;
+        for (let w = 0; w < 25; w++) {
+          const x = 4 + w * 11;
+          parts.push(`1 0 0 1 ${x} ${y} Tm (ab) Tj`);
+          items.push({ x, baselineY: y, width: 8.9, height: 8, text: 'ab' });
+        }
+        const x = 4 + 25 * 11;
+        parts.push(mixed
+          ? `1 0 0 1 ${x} ${y} Tm (c) Tj 0.8 0.8 0.8 rg (   d) Tj 0 0 0 rg`
+          : `1 0 0 1 ${x} ${y} Tm (c) Tj (   d) Tj`);
+        items.push({ x, baselineY: y, width: 4, height: 8, text: 'c' });
+        items.push({ x: x + 11, baselineY: y, width: 4.4, height: 8, text: '   d' });
+      }
+      parts.push('ET');
+      return { content: parts.join('\n'), items };
+    }
+
+    const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+    function time(fn: () => void): number {
+      fn(); // warm-up
+      const runs: number[] = [];
+      for (let i = 0; i < 5; i++) {
+        const t0 = performance.now();
+        fn();
+        runs.push(performance.now() - t0);
+      }
+      return median(runs);
+    }
+
+    it('splitting shared two-colour runs costs at most about 1.5x a one-colour page', async () => {
+      const one = bigPage(false);
+      const two = bigPage(true);
+      const p1 = await page(one.content);
+      const p2 = await page(two.content);
+      const t1 = time(() => measureItemsByStream(p1.content, p1.ops, one.items));
+      const t2 = time(() => measureItemsByStream(p2.content, p2.ops, two.items));
+      // A few ms of slack so timer noise on a fast run cannot fail it.
+      expect(t2).toBeLessThanOrEqual(1.5 * t1 + 5);
+      // And the split is made: each line's dark item is read by its own show.
+      const out = measureItemsByStream(p2.content, p2.ops, two.items);
+      expect(out[25]?.text).toBe('#000000');
+      expect(out[26]).toBeNull(); // no run anchored at its left edge
+    }, 60_000);
+  });
 });

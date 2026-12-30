@@ -17,7 +17,7 @@
  * text shows.
  */
 import type { TextRunMatch } from './contrast-content-stream';
-import { findRunsInItemBoxes, textRenderModesInRange, textShowOpStarts } from './contrast-content-stream';
+import { findRunAnchors, findRunsInItemBoxes, textRenderModesInRange, textShowOpStarts, type RunAnchor } from './contrast-content-stream';
 import { glyphCoreBox, solidBackgroundFromOperatorList, textShowFillColors, textShowOpIndices, type PageOperatorList } from './contrast-solid-background';
 import { findMarkedBackplateBoxes } from './contrast-backplate-marker';
 
@@ -62,22 +62,32 @@ export function contrastRatioOfRgb(a: Rgb, b: Rgb): number {
  * run anchored at or left of it on the same line). A line drawn as one run
  * with several shows (dark text, then an invisible word, then a full stop,
  * with no positioning op between them) is several pdfjs items but one run.
+ * The page's run anchors (sorted by anchorY, then anchorX) are read once;
+ * each item looks up its line's anchors by binary search.
  */
 function runStartsPerItem(
-  content: string,
+  anchors: readonly RunAnchor[],
   items: ReadonlyArray<StreamItemBox>,
   inBox: ReadonlyArray<TextRunMatch[]>,
 ): Array<Set<number>> {
-  const lineLeft = findRunsInItemBoxes(
-    content,
-    items.map((it) => ({ x: -1e6, baselineY: it.baselineY, width: 1e6 + it.x + LEFT_EDGE_TOLERANCE + 0.5, height: it.height })),
-  );
-  return items.map((_, k) => {
+  return items.map((it, k) => {
     const starts = new Set(inBox[k].map((r) => r.start));
-    let containing: TextRunMatch | null = null;
-    for (const r of lineLeft[k]) {
-      if (r.anchorX === undefined) continue;
-      if (!containing || r.anchorX > containing.anchorX!) containing = r;
+    // Same line test and left limit findRunsInItemBoxes would apply to a box
+    // reaching from far left to just past the item's left edge.
+    const yLo = it.baselineY - it.height / 2;
+    const yHi = it.baselineY + it.height / 2;
+    const xLimit = it.x + LEFT_EDGE_TOLERANCE;
+    let lo = 0;
+    let hi = anchors.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (anchors[mid].anchorY < yLo) lo = mid + 1;
+      else hi = mid;
+    }
+    let containing: RunAnchor | null = null;
+    for (let a = lo; a < anchors.length && anchors[a].anchorY <= yHi; a++) {
+      const r = anchors[a];
+      if (r.anchorX < xLimit && (!containing || r.anchorX > containing.anchorX)) containing = r;
     }
     if (containing) starts.add(containing.start);
     return starts;
@@ -123,11 +133,15 @@ function showsOfItem(
     if (t === null) return null;
     showTexts.push(noSpace(t));
   }
+  // Left to right. Two items at the same x (overprinted text) keep an
+  // arbitrary order; the text check below then fails unless they match.
   const ordered = [...sharing].sort((a, b) => a.x - b.x);
   if (ordered.some((it) => typeof it.text !== 'string')) return null;
   const itemTexts = ordered.map((it) => noSpace(it.text!));
   if (showTexts.join('') !== itemTexts.join('')) return null;
   const k = ordered.indexOf(self);
+  // An item of only whitespace owns no show (and is never measured anyway);
+  // the other items of the run are still split by the texts above.
   if (k < 0 || itemTexts[k].length === 0) return null;
   const from = itemTexts.slice(0, k).join('').length;
   const to = from + itemTexts[k].length;
@@ -187,14 +201,25 @@ export function measureItemsByStream(
   // (showsOfItem): its worst show may belong to a neighbour (an invisible
   // word after this item's dark text, say). When it cannot be split exactly
   // the run gives no reading, and the item stays with the pixel sampler.
-  const itemsPerRun = new Map<number, StreamItemBox[]>();
-  runStartsPerItem(content, present.map((e) => e.it), runsPerItem).forEach((starts, k) => {
-    for (const start of starts) {
-      const list = itemsPerRun.get(start) ?? [];
-      list.push(present[k].it);
-      itemsPerRun.set(start, list);
-    }
-  });
+  // Built only on the first run whose colour changes: a page whose text is
+  // all one colour never needs it.
+  let itemsPerRun: Map<number, StreamItemBox[]> | null = null;
+  const buildItemsPerRun = (): Map<number, StreamItemBox[]> => {
+    const map = new Map<number, StreamItemBox[]>();
+    runStartsPerItem(findRunAnchors(content), present.map((e) => e.it), runsPerItem).forEach((starts, k) => {
+      for (const st of starts) {
+        const list = map.get(st) ?? [];
+        list.push(present[k].it);
+        map.set(st, list);
+      }
+    });
+    return map;
+  };
+  const sharingOf = (start: number): StreamItemBox[] => {
+    const map = itemsPerRun ?? buildItemsPerRun();
+    itemsPerRun = map;
+    return map.get(start) ?? [];
+  };
   const out: Array<StreamContrast | null> = [...none];
 
   present.forEach(({ it, i }, k) => {
@@ -215,8 +240,9 @@ export function measureItemsByStream(
       // also draw from it, only this item's own shows count (itemsPerRun).
       let runColours = idx.map((s) => colors[s]);
       if (runColours.some((c) => c === null)) return;
-      const sharing = itemsPerRun.get(run.start) ?? [];
-      if (new Set((runColours as Rgb[]).map(toHex)).size > 1 && sharing.length > 1) {
+      const mixed = runColours.length > 1 && new Set((runColours as Rgb[]).map(toHex)).size > 1;
+      const sharing = mixed ? sharingOf(run.start) : [];
+      if (sharing.length > 1) {
         const mine = showsOfItem(ops, showOps, idx, sharing, it);
         if (!mine) return;
         idx = mine;
