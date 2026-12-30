@@ -26,6 +26,11 @@ const db = vi.hoisted(() => {
       if (!found) throw new Error('no row');
       return Object.assign(found, data);
     },
+    updateMany: async ({ where, data }: Row) => {
+      const found = tables[name].filter((r) => matches(r, where));
+      for (const row of found) Object.assign(row, data);
+      return { count: found.length };
+    },
     upsert: async ({ where, create, update }: Row) => {
       const found = tables[name].find((r) => matches(r, where));
       if (found) Object.assign(found, update);
@@ -53,6 +58,7 @@ import {
   loadFigureReviewStates,
   recordFigureReviewDecision,
   recordFigureReviewOpened,
+  reopenFigureReview,
 } from '../../../../src/services/pdf/figure-image-classification-store';
 import { pdfAltTextValidator } from '../../../../src/services/pdf/validators/pdf-alttext.validator';
 import { pdfFigureStructTreeValidator } from '../../../../src/services/pdf/validators/pdf-figure-structtree.validator';
@@ -121,6 +127,29 @@ describe('opening a review on a figure', () => {
   it('records no decision for a figure with no review open', async () => {
     expect(await recordFigureReviewDecision('job-1', 'img_p4_0_Im0', 'kept', 'user-1')).toBe(false);
     expect(db.tables.figureImageClassification).toHaveLength(0);
+  });
+
+  it("reopens a 'kept' review (undoing Mark reviewed), so the audit raises it again", async () => {
+    await recordFigureReviewOpened('job-1', 'img_p4_0_Im0', 'SIBLING_LABEL');
+    await recordFigureReviewDecision('job-1', 'img_p4_0_Im0', 'kept', 'user-1');
+    const image = { ...IMAGE, altText: 'A square beside a circle.' };
+    expect(await pendingIssues(image)).toEqual([]);
+
+    expect(await reopenFigureReview('job-1', 'img_p4_0_Im0')).toBe(true);
+
+    expect(db.tables.figureImageClassification[0]).toMatchObject({
+      reviewCause: 'SIBLING_LABEL', reviewDecision: null, reviewDecidedAt: null, reviewDecidedBy: null,
+    });
+    expect(await pendingIssues(image)).toHaveLength(1);
+  });
+
+  it("leaves an 'applied' or 'edited' decision standing, and a figure with no review alone", async () => {
+    await recordFigureReviewOpened('job-1', 'img_p4_0_Im0', 'SIBLING_LABEL');
+    await recordFigureReviewDecision('job-1', 'img_p4_0_Im0', 'edited', 'user-1');
+
+    expect(await reopenFigureReview('job-1', 'img_p4_0_Im0')).toBe(false);
+    expect(await reopenFigureReview('job-1', 'img_p9_0_Im1')).toBe(false);
+    expect(db.tables.figureImageClassification[0]).toMatchObject({ reviewDecision: 'edited' });
   });
 });
 

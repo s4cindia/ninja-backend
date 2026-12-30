@@ -380,6 +380,21 @@ export async function recordFigureReviewDecision(
   return true;
 }
 
+/**
+ * Reopens a figure's review that was decided 'kept' (undoing "Mark
+ * reviewed"), so ALT_TEXT_REVIEW_PENDING_CODE is raised again at the next
+ * audit. An 'applied', 'edited' or 'dismissed' decision is left standing:
+ * that alt was written or dismissed by a separate action. False when
+ * nothing was reopened; throws on a database error.
+ */
+export async function reopenFigureReview(jobId: string, imageId: string): Promise<boolean> {
+  const result = await prisma.figureImageClassification.updateMany({
+    where: { jobId, imageId, reviewCause: { not: null }, reviewDecision: 'kept' },
+    data: { reviewDecision: null, reviewDecidedAt: null, reviewDecidedBy: null },
+  });
+  return result.count > 0;
+}
+
 /** One figure's alt-text review state, as stored. */
 export interface FigureReviewState {
   imageId: string;

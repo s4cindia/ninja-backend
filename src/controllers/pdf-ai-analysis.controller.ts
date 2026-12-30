@@ -11,8 +11,8 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { AppError } from '../utils/app-error';
-import { ALT_TEXT_REVIEW_PENDING_CODE, recordFigureReviewDecision, type FigureReviewDecision } from '../services/pdf/figure-image-classification-store';
-import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON, canReviewIssue, buildIssueFingerprint, AI_DISPATCH_UNCOVERED_CODES } from '../services/pdf/ai-analysis.service';
+import { ALT_TEXT_REVIEW_PENDING_CODE, loadFigureReviewStates, recordFigureReviewDecision, reopenFigureReview, type FigureReviewDecision, type FigureReviewState } from '../services/pdf/figure-image-classification-store';
+import { aiAnalysisService, AiRemediationConfig, CONTRAST_CODES, NOT_APPLICABLE_STATUS, contrastHeldForReviewData, isLinkAutoSwitchOffDecline, ALREADY_TAGGED_REASON, isDeclinedExistingOverwrite, isFontToUnicodeExtendNoOp, FONT_TOUNICODE_EXTEND_NO_OP_MARKER, PUBLISHER_OUTLINE_KEPT_REASON, canReviewIssue, buildIssueFingerprint, AI_DISPATCH_UNCOVERED_CODES, otherGroupPanelIds } from '../services/pdf/ai-analysis.service';
 import { getHeadingPlan } from '../services/pdf/heading-plan-store';
 import { adobeAutoTagService } from '../services/pdf/adobe-autotag.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -126,27 +126,97 @@ function auditIssueForRow(
   return row.issueFingerprint ? issues.find((i) => buildIssueFingerprint(i) === row.issueFingerprint) : undefined;
 }
 
+/** An image id's page, from the extractor's `img_p<page>_...` shape; null for any other id. */
+function imagePageOf(imageId: string): number | null {
+  const m = /^img_p(\d+)_/.exec(imageId);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * The other panels of element's multi-panel group whose stored review
+ * matches `pick`. A held group item opens a review on every panel
+ * (ai-analysis records each of its groupElementIds), so whatever closes or
+ * reopens the item's review does the same for each panel. groupElementIds is
+ * not stored on the AiAnalysis row, so the group is re-derived from the
+ * job's PDF -- only when another figure on the same page has a matching
+ * review, so an ungrouped figure costs one database read. Best effort: on
+ * any failure, none (logged).
+ */
+async function otherGroupPanelsWithReview(
+  jobId: string,
+  output: unknown,
+  element: string,
+  pick: (state: FigureReviewState) => boolean,
+): Promise<string[]> {
+  const page = imagePageOf(element);
+  if (page === null) return [];
+  try {
+    const candidates = (await loadFigureReviewStates(jobId))
+      .filter((s) => s.imageId !== element && imagePageOf(s.imageId) === page && pick(s))
+      .map((s) => s.imageId);
+    if (candidates.length === 0) return [];
+    const fileName = (((output ?? {}) as Record<string, unknown>).fileName as string | undefined) ?? 'document.pdf';
+    const pdfBuffer = (await fileStorageService.getRemediatedFile(jobId, fileName).catch(() => null))
+      ?? (await fileStorageService.getFile(jobId, fileName));
+    if (!pdfBuffer) return [];
+    const panels = new Set(await otherGroupPanelIds(pdfBuffer, fileName, element));
+    return candidates.filter((id) => panels.has(id));
+  } catch (err) {
+    logger.warn(`[AI Analysis] job ${jobId}: could not find the group panels of ${element}; only its own review changes: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
+const isOpenReview = (s: FigureReviewState): boolean => !s.reviewDecision;
+const isKeptReview = (s: FigureReviewState): boolean => s.reviewDecision === 'kept';
+
+/** Records the decision on each figure, logging (not throwing) a failure. */
+async function recordFigureReviewDecisionsBestEffort(
+  jobId: string,
+  imageIds: string[],
+  decision: FigureReviewDecision,
+  userId: string,
+): Promise<void> {
+  for (const imageId of imageIds) {
+    try {
+      await recordFigureReviewDecision(jobId, imageId, decision, userId);
+    } catch (err) {
+      logger.warn(`[AI Analysis] job ${jobId}: could not record the '${decision}' review decision for ${imageId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
 /**
  * A completed review of a held alt-text row also decides the figure's
- * persistent review, so both audits stop raising ALT-TEXT-REVIEW-PENDING
- * and the Figures panel shows it decided. Only for a row held with a review
- * cause (the rows that open one). Best effort: it runs after the row (and,
- * on apply, the PDF) is saved, so a failure is logged and leaves the review
- * open; the request still succeeds.
+ * persistent review -- and, for a multi-panel group, every panel's -- so both
+ * audits stop raising ALT-TEXT-REVIEW-PENDING and the Figures panel shows it
+ * decided. Only for a row held with a review cause (the rows that open one).
+ * Best effort: it runs after the row (and, on apply, the PDF) is saved, so a
+ * failure is logged and leaves that review open; the request still succeeds.
  */
 async function decideFigureReviewForRow(
   jobId: string,
+  output: unknown,
   row: { altReviewCause: string | null },
   element: string | undefined,
   decision: FigureReviewDecision,
   userId: string,
 ): Promise<void> {
   if (!row.altReviewCause || !element) return;
-  try {
-    await recordFigureReviewDecision(jobId, element, decision, userId);
-  } catch (err) {
-    logger.warn(`[AI Analysis] job ${jobId}: could not record the '${decision}' review decision for ${element}: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  const others = await otherGroupPanelsWithReview(jobId, output, element, isOpenReview);
+  await recordFigureReviewDecisionsBestEffort(jobId, [element, ...others], decision, userId);
+}
+
+/**
+ * The figure an ALT-TEXT-REVIEW-PENDING "Mark reviewed" row is for: its
+ * current issue's element, or -- once a re-audit has dropped the issue (the
+ * decision closed it) -- the element in the row's own fingerprint
+ * (`<code>:<element>`, buildIssueFingerprint's default shape).
+ */
+function reviewPendingElementOf(issue: AuditIssue | undefined, fingerprint: string | null): string | undefined {
+  if (issue) return issue.code === ALT_TEXT_REVIEW_PENDING_CODE ? issue.element : undefined;
+  const prefix = `${ALT_TEXT_REVIEW_PENDING_CODE}:`;
+  return fingerprint?.startsWith(prefix) ? fingerprint.slice(prefix.length) || undefined : undefined;
 }
 
 // ─── Controller ──────────────────────────────────────────────────────────────
@@ -386,7 +456,7 @@ export class PdfAiAnalysisController {
       // Rejecting a held alt-text draft leaves the PDF's alt as it is: the
       // figure's review is decided 'kept'.
       if (parsed.data.status === 'rejected' && existing.requiresManualReview) {
-        await decideFigureReviewForRow(jobId, existing, auditIssueForRow(req.job!.output, existing)?.element, 'kept', req.user.id);
+        await decideFigureReviewForRow(jobId, req.job!.output, existing, auditIssueForRow(req.job!.output, existing)?.element, 'kept', req.user.id);
       }
 
       res.json({ success: true, data: updated });
@@ -1147,7 +1217,7 @@ export class PdfAiAnalysisController {
       if (manualReviewCompleted) {
         const bodyValue = (req.body as { value?: string }).value;
         const edited = bodyValue !== undefined && bodyValue.trim() !== (analysis.value ?? '').trim();
-        await decideFigureReviewForRow(jobId, analysis, originalIssue.element, edited ? 'edited' : 'applied', req.user.id);
+        await decideFigureReviewForRow(jobId, output, analysis, originalIssue.element, edited ? 'edited' : 'applied', req.user.id);
       }
 
       logger.info(`[AI Analysis] Applied ${suggestionType} for issue ${issueId} in job ${jobId}`);
@@ -1207,7 +1277,7 @@ export class PdfAiAnalysisController {
       });
 
       // The short alt in the PDF stays: the figure's review is decided 'kept'.
-      await decideFigureReviewForRow(jobId, existing, auditIssueForRow(req.job!.output, existing)?.element, 'kept', req.user.id);
+      await decideFigureReviewForRow(jobId, req.job!.output, existing, auditIssueForRow(req.job!.output, existing)?.element, 'kept', req.user.id);
 
       res.json({ success: true, data: updated });
     } catch (error) {
@@ -1287,9 +1357,12 @@ export class PdfAiAnalysisController {
       // Mark reviewed on a held alt-text item's pending issue is the
       // Figures panel's "keep": the figure's review is decided 'kept' (who,
       // when), so both audits stop raising it. Recorded first, so a failure
-      // here leaves nothing half done.
+      // here leaves nothing half done; the other panels of a multi-panel
+      // group are then decided too, best effort.
       if (originalIssue.code === ALT_TEXT_REVIEW_PENDING_CODE && originalIssue.element) {
         await recordFigureReviewDecision(jobId, originalIssue.element, 'kept', req.user.id);
+        const others = await otherGroupPanelsWithReview(jobId, output, originalIssue.element, isOpenReview);
+        await recordFigureReviewDecisionsBestEffort(jobId, others, 'kept', req.user.id);
       }
 
       const reanalyzedConflict = () =>
@@ -1432,6 +1505,24 @@ export class PdfAiAnalysisController {
       if (!existing.reviewedAt) throw AppError.badRequest('This issue has not been marked reviewed');
 
       await assertNotLocked(jobId);
+
+      // Undoing Mark reviewed on a held alt-text item's pending issue
+      // reopens the figure's review (and a multi-panel group's other
+      // panels'), so ALT-TEXT-REVIEW-PENDING comes back at the next audit.
+      // Reopened first, as markReviewed records it first: a failure leaves
+      // the row reviewed and the request can be retried.
+      const pendingElement = reviewPendingElementOf(originalIssue, existing.issueFingerprint);
+      if (pendingElement) {
+        const others = await otherGroupPanelsWithReview(jobId, output, pendingElement, isKeptReview);
+        await reopenFigureReview(jobId, pendingElement);
+        for (const imageId of others) {
+          try {
+            await reopenFigureReview(jobId, imageId);
+          } catch (err) {
+            logger.warn(`[AI Analysis] job ${jobId}: could not reopen the review of group panel ${imageId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
 
       // updateMany + a fingerprint-conditional where (not a plain update-by-id)
       // for the same reason as markReviewed's own write: a concurrent
