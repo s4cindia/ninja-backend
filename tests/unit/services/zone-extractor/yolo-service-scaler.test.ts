@@ -91,6 +91,7 @@ import {
   resyncIdleTimerOnStartup,
   __clearYoloIdleTimerForTest,
   __resetYoloActiveRequestCountForTest,
+  __clearYoloLeaseHeartbeatsForTest,
 } from '../../../../src/services/zone-extractor/yolo-service-scaler';
 
 const IDLE_MS = 10 * 60 * 1000;
@@ -132,6 +133,7 @@ beforeEach(() => {
 afterEach(() => {
   __clearYoloIdleTimerForTest();
   __resetYoloActiveRequestCountForTest();
+  __clearYoloLeaseHeartbeatsForTest();
   vi.useRealTimers();
 });
 
@@ -568,7 +570,7 @@ describe('scaleYoloServiceDown re-arms on UpdateService failure (R05, point 4)',
 });
 
 describe('ensureYoloServiceUp heartbeats shared last-activity on the failed-lease path (R05)', () => {
-  it('keeps refreshing LAST_ACTIVITY_KEY on the heartbeat cadence while still waiting, since its own lease-set write never landed', async () => {
+  it('keeps refreshing LAST_ACTIVITY_KEY through a slow detection after readiness, stopping only once touchYoloIdleTimer releases it', async () => {
     vi.useFakeTimers();
     redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
@@ -585,6 +587,7 @@ describe('ensureYoloServiceUp heartbeats shared last-activity on the failed-leas
       if (cmd.__type === 'DescribeTasks') return Promise.resolve({ tasks: [{ lastStatus: 'RUNNING', healthStatus: 'HEALTHY' }] });
       return Promise.resolve({});
     });
+    const lastActivitySets = () => redisMock.set.mock.calls.filter(([key]) => key === LAST_ACTIVITY_KEY).length;
 
     const p = ensureYoloServiceUp();
     await vi.advanceTimersByTimeAsync(HEALTHY_AFTER_MS + POLL_MS);
@@ -594,15 +597,23 @@ describe('ensureYoloServiceUp heartbeats shared last-activity on the failed-leas
     expect(zsetStore.size).toBe(0); // the lease-set write really never landed
 
     // One stamp at acquire time, plus at least one heartbeat tick during
-    // the ~6 minute wait.
-    const lastActivitySets = redisMock.set.mock.calls.filter(([key]) => key === LAST_ACTIVITY_KEY);
-    expect(lastActivitySets.length).toBeGreaterThanOrEqual(2);
+    // the ~6 minute wait for readiness.
+    const ticksAtReadiness = lastActivitySets();
+    expect(ticksAtReadiness).toBeGreaterThanOrEqual(2);
 
-    // No leaked interval still ticking after ensureYoloServiceUp() already
-    // resolved.
-    const countAtResolution = redisMock.set.mock.calls.length;
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-    expect(redisMock.set.mock.calls.length).toBe(countAtResolution);
+    // The gap the earlier version of this fix missed: a slow detection
+    // after ensureYoloServiceUp() already resolved -- the caller's own span
+    // between that and its matching touchYoloIdleTimer() -- must keep
+    // getting heartbeated too, not just the wait for readiness.
+    await vi.advanceTimersByTimeAsync(6 * 60 * 1000);
+    expect(lastActivitySets()).toBeGreaterThan(ticksAtReadiness);
+
+    // Release -- the heartbeat must stop right here, not drift on.
+    touchYoloIdleTimer(leaseId);
+    await vi.advanceTimersByTimeAsync(0); // flush touchYoloIdleTimer's fire-and-forget decrementSharedLease
+    const ticksAtRelease = lastActivitySets();
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000); // well past another tick, if one were still running
+    expect(lastActivitySets()).toBe(ticksAtRelease);
   });
 
   it('does not heartbeat when the lease-set write succeeds -- the zset entry already protects it regardless of last-activity staleness', async () => {

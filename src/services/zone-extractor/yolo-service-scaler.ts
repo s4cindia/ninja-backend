@@ -168,16 +168,45 @@ const LEASE_TTL_SECONDS = Math.ceil((2 * READY_TIMEOUT_MS + MAX_POLL_TIME_MS) / 
 const LEASE_WRITE_ATTEMPTS = 3;
 const LEASE_WRITE_RETRY_DELAY_MS = 150;
 
-// How often to re-stamp LAST_ACTIVITY_KEY while waiting, when this caller's
-// own lease-set write never landed (R05): the single stamp
-// incrementSharedLease() already wrote goes stale well before
-// waitForHealthyTask() is done -- it can run up to ~2*READY_TIMEOUT_MS,
-// routinely longer than IDLE_MS -- and a stale stamp plus an empty lease
-// set is exactly what isSafeToScaleDown() reads as "safe to scale down",
-// while this caller is still genuinely waiting on the task it needs.
-// Fires at well under half of IDLE_MS, so last-activity never goes stale
-// on this caller's watch even with one missed tick.
+// How often to re-stamp LAST_ACTIVITY_KEY while this caller holds a lease
+// that never actually landed in the shared set (R05): the single stamp
+// incrementSharedLease() wrote at acquire time goes stale well before this
+// caller is done with the service -- waitForHealthyTask() alone can run up
+// to ~2*READY_TIMEOUT_MS, and the detection work after it (the caller's own
+// span between ensureYoloServiceUp() returning and its matching
+// touchYoloIdleTimer()) adds more on top -- both routinely longer than
+// IDLE_MS. A stale stamp plus an empty lease set is exactly what
+// isSafeToScaleDown() reads as "safe to scale down" on another worker,
+// while this caller is still genuinely using the service. Fires at well
+// under half of IDLE_MS, so last-activity never goes stale on this
+// caller's watch even with one missed tick.
 const LEASE_HEARTBEAT_MS = Math.max(POLL_MS, Math.floor(IDLE_MS / 2));
+
+// Tracks the one heartbeat interval per never-written lease (R05), keyed by
+// its own leaseId -- worker concurrency is 5 jobs at once (see the top
+// comment), so more than one of these can be running concurrently, each its
+// own caller's. Started in ensureYoloServiceUp() once incrementSharedLease()
+// reports its write never landed; stopped in touchYoloIdleTimer() (the
+// caller's own release) or, on a failed wait, right alongside the early
+// decrementSharedLease() in ensureYoloServiceUp() itself -- never left to
+// outlive either exit path.
+const leaseHeartbeats = new Map<string, ReturnType<typeof setInterval>>();
+
+function startLeaseHeartbeat(leaseId: string): void {
+  const timer = setInterval(() => { void refreshSharedLastActivity(); }, LEASE_HEARTBEAT_MS);
+  if (typeof timer === 'object' && timer && 'unref' in timer) {
+    (timer as { unref: () => void }).unref();
+  }
+  leaseHeartbeats.set(leaseId, timer);
+}
+
+function stopLeaseHeartbeat(leaseId: string | null): void {
+  if (leaseId === null) return;
+  const timer = leaseHeartbeats.get(leaseId);
+  if (timer === undefined) return;
+  clearInterval(timer);
+  leaseHeartbeats.delete(leaseId);
+}
 
 // Registers this caller's own lease and returns its id. The caller must
 // hold onto that id and pass it back to decrementSharedLease() on release:
@@ -326,32 +355,32 @@ async function isSafeToScaleDown(): Promise<boolean> {
  * callers call this from outside their own try/finally (see callers' finally
  * blocks, which wrap only the work AFTER this resolves), so nothing else
  * will ever release this lease if it throws.
+ *
+ * R05: when incrementSharedLease() reports its write never landed, this
+ * also starts a heartbeat that keeps re-stamping LAST_ACTIVITY_KEY for as
+ * long as this lease is held -- not just for this function's own wait, but
+ * all the way through the caller's actual use of the service, since that's
+ * the whole span this lease is meant to cover. It's stopped either here, on
+ * a failed wait (alongside the early release below), or in
+ * touchYoloIdleTimer() once the caller is done -- see startLeaseHeartbeat()/
+ * stopLeaseHeartbeat() above.
  */
 export async function ensureYoloServiceUp(): Promise<string | null> {
   activeRequestCount++;
   const lease = await incrementSharedLease();
   const leaseId = lease?.leaseId ?? null;
 
-  // R05: the lease-set write never landed -- last-activity is the only
-  // thing telling every OTHER process this caller is still here, and the
-  // single stamp incrementSharedLease() just wrote goes stale well before
-  // this wait is done (see LEASE_HEARTBEAT_MS). Keep re-stamping it for as
-  // long as the wait below runs.
-  const heartbeat = lease && !lease.written
-    ? setInterval(() => { void refreshSharedLastActivity(); }, LEASE_HEARTBEAT_MS)
-    : null;
-  if (heartbeat && typeof heartbeat === 'object' && 'unref' in heartbeat) {
-    (heartbeat as { unref: () => void }).unref();
+  if (lease && !lease.written) {
+    startLeaseHeartbeat(lease.leaseId);
   }
 
   try {
     await waitForHealthyTask();
   } catch (e) {
     activeRequestCount = Math.max(0, activeRequestCount - 1);
+    stopLeaseHeartbeat(leaseId);
     await decrementSharedLease(leaseId);
     throw e;
-  } finally {
-    if (heartbeat) clearInterval(heartbeat);
   }
   return leaseId;
 }
@@ -472,10 +501,12 @@ function armIdleTimer(): void {
  * countdown. Must be called exactly once per successful ensureYoloServiceUp(),
  * with the exact lease id it returned, from a `finally` block so it always
  * runs even if the caller's own work (e.g. the detection call) throws --
- * otherwise the lease leaks and the service can never scale down again.
+ * otherwise the lease leaks and the service can never scale down again (and,
+ * R05, so does any heartbeat still refreshing LAST_ACTIVITY_KEY for it).
  */
 export function touchYoloIdleTimer(leaseId: string | null): void {
   activeRequestCount = Math.max(0, activeRequestCount - 1);
+  stopLeaseHeartbeat(leaseId);
   void decrementSharedLease(leaseId); // best-effort; already catches its own errors
   armIdleTimer();
 }
@@ -531,4 +562,10 @@ export function __clearYoloIdleTimerForTest(): void {
 /** Exported for tests — reset the active-request lease count to 0. */
 export function __resetYoloActiveRequestCountForTest(): void {
   activeRequestCount = 0;
+}
+
+/** Exported for tests — stop and forget every still-running lease heartbeat. */
+export function __clearYoloLeaseHeartbeatsForTest(): void {
+  for (const timer of leaseHeartbeats.values()) clearInterval(timer);
+  leaseHeartbeats.clear();
 }
