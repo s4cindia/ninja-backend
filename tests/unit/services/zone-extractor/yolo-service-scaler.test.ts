@@ -127,6 +127,7 @@ beforeEach(() => {
   redisMock.zrem.mockClear();
   redisMock.zremrangebyscore.mockClear();
   redisMock.zcard.mockClear();
+  vi.mocked(logger.warn).mockClear();
 });
 afterEach(() => {
   __clearYoloIdleTimerForTest();
@@ -563,6 +564,68 @@ describe('scaleYoloServiceDown re-arms on UpdateService failure (R05, point 4)',
     // itself is what retries, not some other mechanism.
     await vi.advanceTimersByTimeAsync(IDLE_MS + 100);
     expect(updateCallCount).toBe(2);
+  });
+});
+
+describe('ensureYoloServiceUp heartbeats shared last-activity on the failed-lease path (R05)', () => {
+  it('keeps refreshing LAST_ACTIVITY_KEY on the heartbeat cadence while still waiting, since its own lease-set write never landed', async () => {
+    vi.useFakeTimers();
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    redisMock.zadd.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+
+    const start = Date.now();
+    // Past one heartbeat tick (LEASE_HEARTBEAT_MS = max(POLL_MS, IDLE_MS/2)
+    // = 5 min by default), short of READY_TIMEOUT_MS (10 min) so no retry
+    // wait kicks in.
+    const HEALTHY_AFTER_MS = 6 * 60 * 1000;
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: 1 }] });
+      if (cmd.__type === 'ListTasks') return Promise.resolve({ taskArns: Date.now() - start > HEALTHY_AFTER_MS ? ['t1'] : [] });
+      if (cmd.__type === 'DescribeTasks') return Promise.resolve({ tasks: [{ lastStatus: 'RUNNING', healthStatus: 'HEALTHY' }] });
+      return Promise.resolve({});
+    });
+
+    const p = ensureYoloServiceUp();
+    await vi.advanceTimersByTimeAsync(HEALTHY_AFTER_MS + POLL_MS);
+    const leaseId = await p;
+
+    expect(leaseId).not.toBeNull();
+    expect(zsetStore.size).toBe(0); // the lease-set write really never landed
+
+    // One stamp at acquire time, plus at least one heartbeat tick during
+    // the ~6 minute wait.
+    const lastActivitySets = redisMock.set.mock.calls.filter(([key]) => key === LAST_ACTIVITY_KEY);
+    expect(lastActivitySets.length).toBeGreaterThanOrEqual(2);
+
+    // No leaked interval still ticking after ensureYoloServiceUp() already
+    // resolved.
+    const countAtResolution = redisMock.set.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    expect(redisMock.set.mock.calls.length).toBe(countAtResolution);
+  });
+
+  it('does not heartbeat when the lease-set write succeeds -- the zset entry already protects it regardless of last-activity staleness', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const HEALTHY_AFTER_MS = 6 * 60 * 1000; // same slow wait as above, past one heartbeat tick
+    sendMock.mockImplementation((cmd) => {
+      if (cmd.__type === 'DescribeServices') return Promise.resolve({ services: [{ desiredCount: 1 }] });
+      if (cmd.__type === 'ListTasks') return Promise.resolve({ taskArns: Date.now() - start > HEALTHY_AFTER_MS ? ['t1'] : [] });
+      if (cmd.__type === 'DescribeTasks') return Promise.resolve({ tasks: [{ lastStatus: 'RUNNING', healthStatus: 'HEALTHY' }] });
+      return Promise.resolve({});
+    });
+
+    const p = ensureYoloServiceUp();
+    await vi.advanceTimersByTimeAsync(HEALTHY_AFTER_MS + POLL_MS);
+    await p;
+
+    expect(zsetStore.size).toBe(1); // the lease really did land this time
+
+    // Exactly the one stamp incrementSharedLease() wrote at acquire time --
+    // no heartbeat ticks during the same slow wait that triggered one above.
+    const lastActivitySets = redisMock.set.mock.calls.filter(([key]) => key === LAST_ACTIVITY_KEY);
+    expect(lastActivitySets.length).toBe(1);
   });
 });
 
