@@ -28,6 +28,9 @@ import {
   longDescriptionDraftedFor,
   longDescriptionMissing,
   longDescriptionStillNeeded,
+  ALT_TEXT_REVIEW_PENDING_CODE,
+  ALT_TEXT_REVIEW_PENDING_SUGGESTION,
+  reviewPendingFor,
   type FigureAltContext,
 } from '../figure-image-classification-store';
 
@@ -494,6 +497,34 @@ class PDFAltTextValidator {
     const sharedNote = isShared
       ? ` (this Figure's alt text is shared with ${otherGroupIds.length} other image placement(s) on this page: ${otherGroupIds.join(', ')} -- fixing or reviewing this one issue covers the whole group)`
       : '';
+
+    // An alt-text item for this figure was held for a person, who has not
+    // decided it yet: open whatever else is found, with or without alt text
+    // (a held draft is often not applied). Guidance only. A multi-panel
+    // group is validated once, as this image, but its held item opened a
+    // review on every panel: any panel still undecided keeps it open.
+    if (reviewPendingFor(figureAltContext, [image.id, image.figureElementId, ...groupImageIds, ...groupImages.map((g) => g.figureElementId)])) {
+      issues.push(this.createIssue({
+        source: 'pdf-alttext',
+        severity: 'minor',
+        code: ALT_TEXT_REVIEW_PENDING_CODE,
+        message: `An alt-text item for the Figure on page ${image.pageNumber} is waiting for a review decision${sharedNote}`,
+        wcagCriteria: ['1.1.1'],
+        location: `Page ${image.pageNumber}, Image ${pageImageOrdinal}`,
+        suggestion: ALT_TEXT_REVIEW_PENDING_SUGGESTION,
+        category: 'alt-text',
+        element: image.id,
+        pageNumber: image.pageNumber,
+        boundingBox: {
+          x: image.position.x,
+          y: image.position.y,
+          width: image.position.width,
+          height: image.position.height,
+          pageWidth: pageSize.width,
+          pageHeight: pageSize.height,
+        },
+      }));
+    }
 
     // Check if image has alt text
     if (!image.altText) {

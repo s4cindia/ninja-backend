@@ -28,8 +28,11 @@ import { listFiguresInDoc, writeFigureAlt } from '../services/pdf/figure-review.
 import {
   loadFigureAltDrafts,
   loadFigureClassifications,
+  loadFigureReviewStates,
+  recordFigureReviewDecision,
   type FigureAltDraft,
   type FigureClassificationRecord,
+  type FigureReviewState,
 } from '../services/pdf/figure-image-classification-store';
 import { resolveElementPageNumber, buildPageByRef, resolveElementRef } from '../services/pdf/structure-tag-inventory.service';
 import { isGenericAltText, buildIssueFingerprint, SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH } from '../services/pdf/ai-analysis.service';
@@ -138,6 +141,8 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
 
   const draftOf = figureLookup<FigureAltDraft>(jobId, doc, await loadFigureAltDrafts(jobId), 'draft');
   const classificationOf = figureLookup<FigureClassificationRecord>(jobId, doc, await loadFigureClassifications(jobId), 'classification');
+  const reviewStates = await loadFigureReviewStates(jobId);
+  const reviewOf = figureLookup<FigureReviewState>(jobId, doc, reviewStates, 'review');
 
   /** The figure's alt texts: what /Alt holds, the long description, the short alt, the AI drafts. */
   const altsOf = (figure: ListedFigure) => {
@@ -164,10 +169,60 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
       /** /Alt is exactly the long description: a short alt can be added in the database only. */
       altIsLongDescription: figure.alt !== null && longDescription !== null && figure.alt === longDescription,
       classification: classificationOf(figure),
+      /** The figure's alt-text review (open or decided), null when none is recorded. */
+      review: reviewOf(figure) ?? null,
     };
   };
 
-  return { edits, altsOf };
+  /**
+   * Reviews still open whose figure is not in the current PDF (re-tagged,
+   * merged, or removed since the review opened): listed for the Figures
+   * panel to close with 'dismissed'.
+   */
+  const orphanedReviews = (figures: readonly ListedFigure[]): FigureReviewState[] => {
+    const matched = new Set<FigureReviewState>();
+    for (const figure of figures) {
+      const r = reviewOf(figure);
+      if (r) matched.add(r);
+    }
+    return reviewStates.filter((r) => !r.reviewDecision && !matched.has(r));
+  };
+
+  return { edits, altsOf, orphanedReviews };
+}
+
+/**
+ * The figure's texts and review before an alt edit, read before the PDF is
+ * changed. Undefined when the figure is not listed or the read fails: a
+ * failure here never blocks the edit itself, it only leaves the review open.
+ */
+async function openReviewBeforeEdit(jobId: string, output: JobOutput, doc: PDFDocument, ref: string) {
+  try {
+    const listed = listFiguresInDoc(doc).find((f) => f.ref === ref);
+    return listed ? (await loadFigureContext(jobId, output, doc)).altsOf(listed) : undefined;
+  } catch (err) {
+    logger.warn(`[PdfFigures] job ${jobId}: could not read the review state of ${ref} before an edit: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
+
+/** The page a stored element id names (img_p{N}_..., figure_p{N}_...), or null. */
+function pageOfElementId(imageId: string): number | null {
+  const m = /^(?:img|figure)_p(\d+)_/.exec(imageId);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+/** A review state as the Figures panel shows it; decidedBy resolved to a name. */
+function reviewView(r: FigureReviewState, nameOf: (id: string) => string | null) {
+  return {
+    imageId: r.imageId,
+    cause: r.reviewCause,
+    openedAt: r.reviewOpenedAt,
+    decision: r.reviewDecision,
+    decidedAt: r.reviewDecidedAt,
+    decidedBy: r.reviewDecidedBy ? nameOf(r.reviewDecidedBy) : null,
+    pending: !r.reviewDecision,
+  };
 }
 
 class PdfFiguresController {
@@ -182,16 +237,24 @@ class PdfFiguresController {
       const output = (job.output ?? {}) as JobOutput;
       const { doc } = await loadJobPdf(jobId, output);
       const figures = listFiguresInDoc(doc);
-      const { edits, altsOf } = await loadFigureContext(jobId, output, doc);
-      const editorIds = [...new Set(edits.map((e) => e.editedById))];
+      const { edits, altsOf, orphanedReviews } = await loadFigureContext(jobId, output, doc);
+      const reviewsByFigure = figures.map((f) => altsOf(f).review);
+      const editorIds = [...new Set([
+        ...edits.map((e) => e.editedById),
+        ...reviewsByFigure.flatMap((r) => (r?.reviewDecidedBy ? [r.reviewDecidedBy] : [])),
+      ])];
       const editors = editorIds.length > 0
         ? await prisma.user.findMany({ where: { id: { in: editorIds } }, select: { id: true, email: true, firstName: true, lastName: true } })
         : [];
       const editorById = new Map(editors.map((u) => [u.id, u]));
+      const nameOf = (id: string): string | null => {
+        const u = editorById.get(id);
+        return u ? `${u.firstName} ${u.lastName}`.trim() || u.email : null;
+      };
 
       const data = figures.map((figure) => {
         const altTrimmed = figure.alt?.trim() ?? '';
-        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, draftShortAlt, altIsLongDescription, classification } = altsOf(figure);
+        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, draftShortAlt, altIsLongDescription, classification, review } = altsOf(figure);
         const onManualReviewList = !!matchedAnalysis?.requiresManualReview && matchedAnalysis.manualReviewCompletedAt === null;
         const editor = lastEdit ? editorById.get(lastEdit.editedById) : undefined;
 
@@ -221,18 +284,23 @@ class PdfFiguresController {
            * nothing is stored for it.
            */
           classification: classification ? { type: classification.type, complexity: classification.complexity } : null,
+          /** The figure's alt-text review: why an item was held for a person, and the decision once made. */
+          review: review ? reviewView(review, nameOf) : null,
           flags: {
             missing: figure.alt === null,
             generic: figure.alt !== null && altTrimmed.length > 0 && isGenericAltText(altTrimmed),
             short: figure.alt !== null && altTrimmed.length > 0 && altTrimmed.length < MIN_ALT_TEXT_LENGTH,
             onManualReviewList,
+            /** An alt-text item for this figure waits for a decision (ALT-TEXT-REVIEW-PENDING). */
+            reviewPending: !!review && !review.reviewDecision,
           },
           lastEditedBy: editor ? `${editor.firstName} ${editor.lastName}`.trim() || editor.email : null,
           lastEditedAt: lastEdit?.editedAt ?? null,
         };
       });
 
-      res.json({ success: true, data: { figures: data } });
+      const orphans = orphanedReviews(figures).map((r) => ({ ...reviewView(r, nameOf), pageNumber: pageOfElementId(r.imageId) }));
+      res.json({ success: true, data: { figures: data, orphanedReviews: orphans } });
     } catch (error) {
       next(error);
     }
@@ -280,6 +348,11 @@ class PdfFiguresController {
 
       const output = (job.output ?? {}) as JobOutput;
       const { fileName, doc } = await loadJobPdf(jobId, output);
+      // An open review on this figure is decided by this edit: 'applied'
+      // when the alt written is the held draft, 'edited' when it is the
+      // person's own.
+      const before = await openReviewBeforeEdit(jobId, output, doc, ref);
+      const openReview = before?.review && !before.review.reviewDecision ? before.review : undefined;
 
       // The long description, when present, IS the real accessible
       // description that ends up in /Alt -- same precedent as "Approve &
@@ -325,6 +398,20 @@ class PdfFiguresController {
           editedById: req.user.id,
         },
       });
+
+      if (openReview) {
+        const wroteDraft = altTrimmed === before?.draftShortAlt?.trim() &&
+          (!longDescriptionTrimmed || longDescriptionTrimmed === before?.longDescription?.trim());
+        // Best effort: the PDF, the job and the edit history are already
+        // saved, so a failure is logged and leaves the review open, rather
+        // than reporting a saved edit as failed (and inviting a retry that
+        // appends a duplicate edit).
+        try {
+          await recordFigureReviewDecision(jobId, openReview.imageId, wroteDraft ? 'applied' : 'edited', req.user.id);
+        } catch (err) {
+          logger.warn(`[PdfFigures] job ${jobId}: alt edit of ${ref} saved, but its review decision could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
 
       logger.info(`[PdfFigures] Updated alt text for ${ref} in job ${jobId}`);
 
@@ -421,6 +508,49 @@ class PdfFiguresController {
   }
 }
 
+export interface FigureReviewDecisionBody { decision: 'kept' | 'dismissed' }
+
+/**
+ * PUT /pdf/:jobId/figure-reviews/:imageId/decision (D7)
+ *
+ * Records a person's decision on a figure's open alt-text review, database
+ * only: 'kept' (the alt text in the PDF stays; the held draft is set aside)
+ * for a figure in the current PDF, 'dismissed' for an orphaned review whose
+ * figure is gone. Applying the draft, or writing one's own, goes through PUT
+ * .../figures/:ref/alt, which records 'applied' or 'edited' itself. Closes
+ * ALT-TEXT-REVIEW-PENDING at the next audit; carried forward after that.
+ */
+async function decideFigureReview(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    if (!req.user) throw AppError.unauthorized('Not authenticated');
+    const job = req.job!;
+    const jobId = job.id;
+    const { imageId } = req.params;
+    const { decision } = req.body as FigureReviewDecisionBody;
+
+    const output = (job.output ?? {}) as JobOutput;
+    const { doc } = await loadJobPdf(jobId, output);
+    const figures = listFiguresInDoc(doc);
+    const { altsOf, orphanedReviews } = await loadFigureContext(jobId, output, doc);
+    const live = figures.map((f) => altsOf(f).review).find((r) => r?.imageId === imageId && !r.reviewDecision);
+    const orphan = orphanedReviews(figures).find((r) => r.imageId === imageId);
+    if (!live && !orphan) throw AppError.notFound('No open alt-text review for this figure');
+    if (decision === 'dismissed' && !orphan) {
+      throw AppError.conflict("This figure is still in the PDF: keep its alt text, or apply or edit it, instead of dismissing its review.", 'REVIEW_FIGURE_PRESENT');
+    }
+    if (decision === 'kept' && !live) {
+      throw AppError.conflict("This review's figure is no longer in the PDF: dismiss it instead.", 'REVIEW_FIGURE_GONE');
+    }
+
+    await assertNotLocked(jobId);
+    await recordFigureReviewDecision(jobId, imageId, decision, req.user.id);
+    logger.info(`[PdfFigures] Recorded review decision '${decision}' for ${imageId} in job ${jobId}`);
+    res.json({ success: true, data: { imageId, decision } });
+  } catch (error) {
+    next(error);
+  }
+}
+
 /** Cheap shape check ("{objNum}-{gen}") before acquiring the remediation
  * lock or loading the PDF -- resolveElementRef (inside writeFigureAlt)
  * still does the real, doc-scoped resolution/existence check. */
@@ -428,4 +558,4 @@ function looksLikeElementRef(ref: string | undefined): ref is string {
   return !!ref && /^\d+-\d+$/.test(ref);
 }
 
-export const pdfFiguresController = new PdfFiguresController();
+export const pdfFiguresController = Object.assign(new PdfFiguresController(), { decideFigureReview });
