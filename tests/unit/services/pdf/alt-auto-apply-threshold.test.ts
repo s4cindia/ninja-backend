@@ -283,6 +283,18 @@ describe('analyzeJob with an alt-text auto-apply threshold', () => {
     expect(reportEntry()).toEqual({ threshold: 'NEVER', cutoff: null, lowConfidenceHeld: 1 });
   });
 
+  it('keeps a held improvement draft for the Figures review: its replacement is the figure\'s draft short alt', async () => {
+    tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH' };
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ suggestionType: 'alt-text-improvement', value: 'A triangle above a line.', confidence: 0.6 }));
+
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
+
+    expect(row()).toMatchObject({ applyMode: 'guidance-only', altReviewCause: 'LOW_CONFIDENCE', value: 'A triangle above a line.' });
+    // The store the figure context reads draftShortAlt from (loadFigureAltDrafts).
+    expect(figure()).toMatchObject({ reviewCause: 'LOW_CONFIDENCE', draftShortAlt: 'A triangle above a line.' });
+    expect(reportEntry()).toEqual({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 1 });
+  });
+
   it('applies a rule-based draft under NEVER', async () => {
     tenant.aiRemediation = { altTextAutoApplyThreshold: 'NEVER' };
     vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ suggestionType: 'alt-text-glyph', model: 'rule-based', value: 'X', confidence: 1 }));

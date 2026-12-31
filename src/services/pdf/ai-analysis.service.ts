@@ -557,6 +557,14 @@ const ALT_TEXT_DRAFT_SUGGESTION_TYPES = new Set([
 ]);
 
 /**
+ * The types whose drafts recordAltTextDrafts keeps per figure: the drafting
+ * types, plus an improvement's replacement for an existing alt (short alt
+ * only), so a held replacement (LOW_CONFIDENCE, a trait rewrite) shows in
+ * the Figures review.
+ */
+const RECORDED_ALT_DRAFT_SUGGESTION_TYPES = new Set([...ALT_TEXT_DRAFT_SUGGESTION_TYPES, 'alt-text-improvement']);
+
+/**
  * Keeps an alt-text drafting result's short alt and long description per
  * figure (figure-image-classification-store.ts), so the Figures panel still
  * shows them for review after the AiAnalysis row is pruned (once the issue
@@ -568,7 +576,15 @@ export async function recordAltTextDrafts(
   issue: Pick<AuditIssue, 'element'>,
   suggestion: Pick<AiSuggestionResult, 'suggestionType' | 'value' | 'extendedAlt' | 'groupElementIds' | 'longDescriptionMissing' | 'longDescriptionSource'>
 ): Promise<void> {
-  if (!issue.element || !ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(suggestion.suggestionType)) return;
+  if (!issue.element || !RECORDED_ALT_DRAFT_SUGGESTION_TYPES.has(suggestion.suggestionType)) return;
+  if (suggestion.suggestionType === 'alt-text-improvement') {
+    // A replacement for an existing alt: its short alt only, never clearing
+    // a long description drafting stored for the figure.
+    for (const draftId of new Set([issue.element, ...(suggestion.groupElementIds ?? [])])) {
+      await recordFigureAltDraft(jobId, draftId, { shortAlt: suggestion.value, shortAltOnly: true });
+    }
+    return;
+  }
   // Needed when the short alt goes in without its wanted long description;
   // no longer needed once one is drafted; otherwise left as it was.
   const longDescriptionNeeded = suggestion.longDescriptionMissing ? true : suggestion.extendedAlt ? false : undefined;
