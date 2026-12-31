@@ -229,6 +229,29 @@ describe('PdfController.getAuditResult', () => {
       });
     });
 
+    it('adds a scored draft\'s confidence breakdown and reason, and nothing to an unscored one', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      const signals = {
+        version: 1, signals: { grounding: 0, caption: null, labels: null, classifier: 1, quality: 1, model: 1 },
+        capsApplied: ['NOT_GROUNDED'], raw: 0.65, score: 0.6, band: 'LOW', modelScore: 1, reason: 'not grounded in nearby text',
+      };
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValueOnce([
+        { issueId: 'a-1', issueFingerprint: 'F:1', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.6, applyMode: 'guidance-only', status: 'pending', altReviewCause: 'LOW_CONFIDENCE', confidenceSignals: signals },
+        { issueId: 'a-2', issueFingerprint: 'F:2', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, applyMode: 'apply-to-pdf', status: 'applied', altReviewCause: null, confidenceSignals: null },
+      ] as any);
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(baseJob, { id: 'owner-1' }), res);
+
+      expect(prisma.aiAnalysis.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        select: expect.objectContaining({ confidenceSignals: true }),
+      }));
+      const [scored, unscored] = (res.json as any).mock.calls[0][0].data.altTextAutoApply.drafts;
+      expect(scored).toMatchObject({ decision: 'held', confidenceSignals: signals, confidenceReason: 'not grounded in nearby text' });
+      expect(unscored).not.toHaveProperty('confidenceSignals');
+      expect(unscored).not.toHaveProperty('confidenceReason');
+    });
+
     it('reports altTextAutoApply: null for a job with no stored summary and no AI alt drafts', async () => {
       vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
       const res = makeRes();

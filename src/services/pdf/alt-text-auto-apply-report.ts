@@ -10,6 +10,7 @@
  * signals and reason behind its confidence) without changing the rest.
  */
 import { AUTO_APPLY_THRESHOLD_TYPES } from './ai-analysis.service';
+import { confidenceReasonOf, type AltConfidenceSignals } from './alt-confidence-score';
 
 /**
  * What the threshold did with a draft:
@@ -31,6 +32,14 @@ export interface AltTextDraftReportEntry {
   reviewCause: string | null;
   /** The suggestion's own status: pending, approved, applied, failed, ... */
   status: string;
+  /**
+   * The breakdown behind `confidence` (alt-confidence-score.ts): each
+   * signal, the caps applied, the raw and final score, the band, the
+   * model's own score and the reason. Present only on a scored draft.
+   */
+  confidenceSignals?: AltConfidenceSignals;
+  /** The short reason the score was pulled down, or null when nothing did. Present only on a scored draft. */
+  confidenceReason?: string | null;
 }
 
 export interface AltTextAutoApplyReport {
@@ -55,6 +64,8 @@ export interface AltTextDraftRow {
   applyMode: string;
   status: string;
   altReviewCause: string | null;
+  /** AiAnalysis.confidenceSignals: null for a rule-based, held or pre-scoring draft. */
+  confidenceSignals?: unknown;
 }
 
 /** The suggestion types the report lists: the ones the threshold can hold. */
@@ -63,6 +74,12 @@ export const ALT_TEXT_REPORT_SUGGESTION_TYPES: readonly string[] = [...AUTO_APPL
 export function altTextThresholdDecision(row: Pick<AltTextDraftRow, 'applyMode' | 'altReviewCause'>): AltTextThresholdDecision {
   if (row.altReviewCause === 'LOW_CONFIDENCE') return 'held';
   return row.applyMode === 'apply-to-pdf' ? 'applied' : 'held-other';
+}
+
+/** A scored draft's breakdown and reason, or nothing when it was not scored. */
+function scoredFields(stored: unknown): Pick<AltTextDraftReportEntry, 'confidenceSignals' | 'confidenceReason'> {
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
+  return { confidenceSignals: stored as AltConfidenceSignals, confidenceReason: confidenceReasonOf(stored) };
 }
 
 /**
@@ -85,6 +102,7 @@ export function buildAltTextAutoApplyReport(
       decision: altTextThresholdDecision(r),
       reviewCause: r.altReviewCause,
       status: r.status,
+      ...scoredFields(r.confidenceSignals),
     }));
   if (!summary && drafts.length === 0) return null;
   return {
