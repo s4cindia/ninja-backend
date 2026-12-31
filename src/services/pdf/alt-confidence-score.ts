@@ -122,17 +122,64 @@ export interface AltConfidenceSignals {
 // Whole-word overlap, shared with the grounding guard (hasGroundedWordOverlap
 // in ai-analysis.service.ts): words of 3 or more letters or digits, without
 // these common ones, so a shared "the" or "and" can't make a false match.
+// The last line holds common Hindi function words ("in", "are", "for",
+// "with") for the same reason.
 export const ALT_TEXT_OVERLAP_STOPWORDS: ReadonlySet<string> = new Set([
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'her', 'was',
   'one', 'our', 'out', 'day', 'get', 'has', 'him', 'his', 'how', 'man', 'new',
   'now', 'old', 'see', 'two', 'way', 'who', 'boy', 'did', 'its', 'let', 'put',
   'say', 'she', 'too', 'use', 'with', 'this', 'that', 'from', 'have', 'been',
   'into', 'over', 'under', 'between',
+  '\u092e\u0947\u0902', '\u0939\u0948\u0902', '\u0932\u093f\u090f', '\u0938\u093e\u0925',
 ]);
 
+/** Scripts written without spaces between words, matched by pairs of characters instead. */
+const UNSPACED_SCRIPT = '\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Thai}';
+/** A run of letters, combining marks (Devanagari and Tamil vowel signs, for example) and digits. */
+const WORD_RUN = /[\p{L}\p{M}\p{N}]+/gu;
+const SCRIPT_SPLIT = new RegExp(`[${UNSPACED_SCRIPT}]+|[^${UNSPACED_SCRIPT}]+`, 'gu');
+const UNSPACED_RUN = new RegExp(`^[${UNSPACED_SCRIPT}]`, 'u');
+/** One character with any combining marks after it. */
+const CHARACTER = /\P{M}\p{M}*/gu;
+const HIRAGANA_ONLY = /^\p{scx=Hiragana}+$/u;
+const HAN = /^\p{scx=Han}/u;
+
+/**
+ * The tokens of a run in an unspaced script: each pair of neighbouring
+ * characters, except pairs that are all Hiragana (particles and endings,
+ * which nearly every Japanese text shares); a lone Han character is a word
+ * on its own.
+ */
+function characterPairs(run: string): string[] {
+  const chars = run.match(CHARACTER) ?? [];
+  if (chars.length === 1) return HAN.test(chars[0]) ? [chars[0]] : [];
+  const pairs: string[] = [];
+  for (let i = 0; i + 1 < chars.length; i++) {
+    const pair = chars[i] + chars[i + 1];
+    if (!HIRAGANA_ONLY.test(pair)) pairs.push(pair);
+  }
+  return pairs;
+}
+
+/**
+ * The words of `text` to match on. In scripts that put spaces between
+ * words, a word is a run of letters, combining marks and digits of 3 or
+ * more characters, without the stop words. In Han, Hiragana, Katakana and
+ * Thai text, pairs of characters stand in for words (characterPairs). On
+ * plain ASCII text this gives the same words as before.
+ */
 export function meaningfulWords(text: string): Set<string> {
-  const words = text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
-  return new Set(words.filter((w) => w.length >= 3 && !ALT_TEXT_OVERLAP_STOPWORDS.has(w)));
+  const out = new Set<string>();
+  for (const run of text.normalize('NFC').toLowerCase().match(WORD_RUN) ?? []) {
+    for (const part of run.match(SCRIPT_SPLIT) ?? []) {
+      if (UNSPACED_RUN.test(part)) {
+        for (const pair of characterPairs(part)) out.add(pair);
+      } else if (part.length >= 3 && !ALT_TEXT_OVERLAP_STOPWORDS.has(part)) {
+        out.add(part);
+      }
+    }
+  }
+  return out;
 }
 
 /**

@@ -10,7 +10,11 @@ import {
   captionSignal,
   classifierSignal,
   confidenceReasonOf,
+  countCoveredLabels,
   groundingSignal,
+  hasGroundedWordOverlap,
+  meaningfulWords,
+  ALT_TEXT_OVERLAP_STOPWORDS,
   labelSignal,
   qualitySignal,
   scoreAltDraftConfidence,
@@ -175,6 +179,63 @@ describe('scoreAltDraftConfidence', () => {
     expect(doubtful.score).toBe(0.771);
     expect(doubtful.reason).toBe('the AI was unsure');
     expect(scoreAltDraftConfidence(input({ modelScore: 7 })).modelScore).toBe(1);
+  });
+});
+
+describe('word matching across scripts', () => {
+  /** The ASCII-only matcher these helpers used before. */
+  const asciiWords = (text: string) => new Set(
+    (text.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= 3 && !ALT_TEXT_OVERLAP_STOPWORDS.has(w)),
+  );
+
+  it('gives the same words as the ASCII matcher on ASCII text', () => {
+    for (const text of [
+      'A red barn beside the river, with two cows.',
+      'Figure 3: Sales (2019-2021) by REGION_NORTH and region-south.',
+      "It's a bar chart; values: 12%, 7.5, x2, abc123def.",
+      'THE AND FOR with this that between under over',
+      '',
+    ]) {
+      expect(meaningfulWords(text)).toEqual(asciiWords(text));
+    }
+  });
+
+  // Each case: page text, a draft that matches it, and a draft that does not.
+  const cases: Array<[string, string, string, string]> = [
+    ['Hindi', 'नदी पर पुल का चित्र', 'नदी के ऊपर पुराना पुल', 'पहाड़ों के बीच सूरज'],
+    ['Tamil', 'ஆற்றின் மேல் பாலம்', 'பழைய பாலம்', 'மலைகளுக்கு இடையே சூரியன்'],
+    ['Japanese', '川にかかる古い橋の写真', '古い橋', '山の間の太陽'],
+    ['English with Hindi', 'Bridge over the नदी', 'पुराना bridge', 'सूरज and mountains'],
+    ['Thai', 'สะพานข้ามแม่น้ำ', 'สะพานเก่า', 'ภูเขากับดวงอาทิตย์'],
+  ];
+
+  it.each(cases)('%s: a matching draft overlaps, a different one does not', (_script, page, match, other) => {
+    expect(meaningfulWords(page).size).toBeGreaterThan(0);
+    expect(hasGroundedWordOverlap(match, page)).toBe(true);
+    expect(hasGroundedWordOverlap(other, page)).toBe(false);
+    expect(groundingSignal(match, page)).toBeGreaterThan(0);
+    expect(groundingSignal(other, page)).toBe(0);
+    expect(countCoveredLabels(match, [page]).coveredCount).toBe(1);
+    expect(countCoveredLabels(other, [page]).coveredCount).toBe(0);
+  });
+
+  it('keeps vowel signs inside a word, so a Hindi word is not cut into pieces', () => {
+    expect(meaningfulWords('पुराना पुल')).toEqual(new Set(['पुराना', 'पुल']));
+  });
+
+  it('does not match on Hiragana-only pairs or common Hindi function words', () => {
+    expect(hasGroundedWordOverlap('山があります', '川があります')).toBe(false);
+    expect(hasGroundedWordOverlap('पहाड़ में', 'नदी में')).toBe(false);
+  });
+
+  it('lets a draft in another script score grounded on the same chart', () => {
+    const input = (draft: string, context: string): AltConfidenceInput => ({
+      draft, modelScore: 1, contextText: context, caption: null, labelDisagrees: false, labels: [],
+      classified: true, figureType: 'bar-chart', figureComplexity: 'simple', textContent: true,
+      passedOnRetry: false, decorativeRedraft: false, generic: false, redundantPrefix: false,
+    });
+    expect(scoreAltDraftConfidence(input('古い橋', '古い橋の写真')).band).toBe('HIGH');
+    expect(scoreAltDraftConfidence(input('山の間の太陽', '古い橋の写真')).capsApplied).toContain('NOT_GROUNDED');
   });
 });
 
