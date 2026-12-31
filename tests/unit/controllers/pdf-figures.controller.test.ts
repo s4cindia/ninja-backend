@@ -95,9 +95,9 @@ describe('PdfFiguresController.listFigures', () => {
 
   it('merges struct-tree figures with AiAnalysis flags and edit history', async () => {
     vi.mocked(listFiguresInDoc).mockReturnValue([
-      { ref: '10-0', pageNumber: 5, bbox: { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 }, alt: null, caption: null, mcids: [42] },
-      { ref: '11-0', pageNumber: 6, bbox: { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 }, alt: 'figure', caption: null, mcids: [] },
-      { ref: '12-0', pageNumber: 7, bbox: { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 }, alt: 'ok', caption: null, mcids: [] },
+      { ref: '10-0', pageNumber: 5, bbox: { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 }, alt: null, caption: null, mcids: [42], ownMcids: [42] },
+      { ref: '11-0', pageNumber: 6, bbox: { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 }, alt: 'figure', caption: null, mcids: [], ownMcids: [] },
+      { ref: '12-0', pageNumber: 7, bbox: { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 }, alt: 'ok', caption: null, mcids: [], ownMcids: [] },
     ] as any);
 
     const req = makeReq({
@@ -288,7 +288,7 @@ const LONG = 'A synthetic long description: three bars rise from left to right, 
 const SHORT = 'Bar chart of three rising bars';
 
 function figureWithAlt(alt: string | null, mcids: number[] = []) {
-  return { ref: '10-0', pageNumber: 5, bbox: BBOX, alt, caption: null, mcids };
+  return { ref: '10-0', pageNumber: 5, bbox: BBOX, alt, caption: null, mcids, ownMcids: mcids };
 }
 
 describe('PdfFiguresController.listFigures -- short alt and long description', () => {

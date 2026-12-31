@@ -9,7 +9,7 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFString, PDFDict } from 'pdf-lib';
 import { writePageContent } from '../../../../src/services/pdf/pdf-content-stream-io';
-import { listFiguresInDoc, writeFigureAlt } from '../../../../src/services/pdf/figure-review.service';
+import { listFiguresInDoc, writeFigureAlt, ownFigureMcids } from '../../../../src/services/pdf/figure-review.service';
 
 async function makeDoc(): Promise<PDFDocument> {
   const doc = await PDFDocument.create();
@@ -104,6 +104,20 @@ describe('listFiguresInDoc', () => {
 
     const figures = listFiguresInDoc(doc);
     expect(figures.map((f) => f.pageNumber).sort()).toEqual([1, 2]);
+  });
+});
+
+describe('ownFigureMcids', () => {
+  it('leaves out a nested Figure\'s MCIDs, and keeps those under a non-Figure child', async () => {
+    const doc = await PDFDocument.create();
+    const ctx = doc.context;
+    const child = ctx.register(ctx.obj({ Type: 'StructElem', S: 'Figure', K: 43 }));
+    const span = ctx.register(ctx.obj({ Type: 'StructElem', S: 'Span', K: 44 }));
+    const parent = ctx.obj({ Type: 'StructElem', S: 'Figure', K: [42, child, span, { Type: 'MCR', MCID: 45 }] });
+    const isFigure = (d: PDFDict): boolean => (d.get(PDFName.of('S')) as PDFName | undefined)?.decodeText() === 'Figure';
+
+    expect(ownFigureMcids(doc, parent, isFigure)).toEqual([42, 44, 45]);
+    expect(ownFigureMcids(doc, ctx.lookup(child) as PDFDict, isFigure)).toEqual([43]);
   });
 });
 

@@ -104,7 +104,9 @@ function figureLookup<T extends { imageId: string }>(jobId: string, doc: PDFDocu
  * Every row stored for a Figure, under either id shape (see figureLookup),
  * in stored order without repeats. Several image placements can share one
  * Figure, and each can carry its own row: the alt-text reviews need all of
- * them, not just the first.
+ * them, not just the first. An MCID-form row matches only an MCID the Figure
+ * owns directly (ownMcids): a nested Figure's MCIDs are that Figure's, so
+ * deciding the outer one never closes the inner one's review.
  */
 function figureLookupAll<T extends { imageId: string }>(jobId: string, doc: PDFDocument, rows: T[], what: string) {
   const byPageMcid = new Map<string, T[]>();
@@ -131,7 +133,7 @@ function figureLookupAll<T extends { imageId: string }>(jobId: string, doc: PDFD
   }
   return (figure: ListedFigure): T[] => {
     const found = new Set<T>();
-    for (const mcid of figure.mcids) {
+    for (const mcid of figure.ownMcids) {
       for (const row of byPageMcid.get(`${figure.pageNumber}:${mcid}`) ?? []) found.add(row);
     }
     if (byFigure.size > 0) {

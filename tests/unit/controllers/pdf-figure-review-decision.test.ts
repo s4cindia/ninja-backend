@@ -75,12 +75,15 @@ import { AppError } from '../../../src/utils/app-error';
 
 const BBOX = { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 };
 /** One figure in the PDF (page 5, MCID 42); its review is stored under its MCID-form id. */
-const FIGURE = { ref: '10-0', pageNumber: 5, bbox: BBOX, alt: 'A square.', caption: null, mcids: [42] };
+const FIGURE = { ref: '10-0', pageNumber: 5, bbox: BBOX, alt: 'A square.', caption: null, mcids: [42], ownMcids: [42] };
 const OPEN = { imageId: 'figure_p5_mc42', reviewCause: 'SIBLING_LABEL', reviewOpenedAt: new Date('2026-12-20T00:00:00Z'), reviewDecision: null, reviewDecidedAt: null, reviewDecidedBy: null };
 /** A review whose figure (page 9) is no longer in the PDF. */
 const ORPHAN = { imageId: 'figure_p9_mc3', reviewCause: 'PARTIAL_REGION', reviewOpenedAt: new Date('2026-12-19T00:00:00Z'), reviewDecision: null, reviewDecidedAt: null, reviewDecidedBy: null };
 /** One Figure shared by two image placements (MCIDs 42 and 43), each with its own review. */
-const SHARED_FIGURE = { ...FIGURE, mcids: [42, 43] };
+const SHARED_FIGURE = { ...FIGURE, mcids: [42, 43], ownMcids: [42, 43] };
+/** A Figure (/K [42 child]) with a nested Figure (/K 43): each owns one MCID; the parent's leaf MCIDs include the child's. */
+const PARENT_FIGURE = { ...FIGURE, mcids: [42, 43], ownMcids: [42] };
+const CHILD_FIGURE = { ...FIGURE, ref: '11-0', mcids: [43], ownMcids: [43] };
 const OPEN_SECOND = { ...OPEN, imageId: 'figure_p5_mc43' };
 
 function makeRes(): Response {
@@ -208,6 +211,57 @@ describe('a Figure shared by several image placements', () => {
     expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc43', 'edited', 'user-1');
     // MCID 44 is not one of this Figure's: its review is not touched.
     expect(recordFigureReviewDecision).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('a Figure with a nested Figure', () => {
+  beforeEach(() => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([PARENT_FIGURE, CHILD_FIGURE] as any);
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, OPEN_SECOND] as any);
+  });
+  const decide = async (imageId: string) => {
+    const res = makeRes();
+    await pdfFiguresController.decideFigureReview(makeReq({ params: { jobId: 'job-1', imageId }, body: { decision: 'kept' } }), res, next);
+    return res;
+  };
+
+  it('lists each review on the Figure that owns its MCID, none orphaned', async () => {
+    const res = makeRes();
+    await pdfFiguresController.listFigures(makeReq(), res, next);
+
+    const { figures, orphanedReviews } = (res.json as any).mock.calls[0][0].data;
+    expect(figures.map((f: any) => [f.ref, f.review?.imageId])).toEqual([['10-0', 'figure_p5_mc42'], ['11-0', 'figure_p5_mc43']]);
+    expect(orphanedReviews).toEqual([]);
+  });
+
+  it('deciding the parent closes only its own review', async () => {
+    const res = await decide('figure_p5_mc42');
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledTimes(1);
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1');
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: { imageId: 'figure_p5_mc42', decision: 'kept', decidedImageIds: ['figure_p5_mc42'] } });
+  });
+
+  it('deciding the child closes only its own review', async () => {
+    const res = await decide('figure_p5_mc43');
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledTimes(1);
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc43', 'kept', 'user-1');
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: { imageId: 'figure_p5_mc43', decision: 'kept', decidedImageIds: ['figure_p5_mc43'] } });
+  });
+
+  it('an alt edit of the parent decides only the parent\'s review', async () => {
+    vi.mocked(writeFigureAlt).mockReturnValue({ success: true, before: 'A square.' });
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
+    vi.mocked(prisma.figureAltEdit.create).mockResolvedValue({ editedAt: new Date('2026-12-22T00:00:00Z') } as any);
+
+    await pdfFiguresController.updateFigureAlt(makeReq({ body: { alt: 'A small square to the left of a circle.' } }), makeRes(), next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledTimes(1);
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'edited', 'user-1');
   });
 });
 
