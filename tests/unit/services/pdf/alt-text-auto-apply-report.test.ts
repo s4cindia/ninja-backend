@@ -90,6 +90,30 @@ describe('buildAltTextAutoApplyReport', () => {
     expect(report?.drafts.map((d) => [d.issueFingerprint, d.decision, d.pass])).toEqual([['A', 'applied', null]]);
   });
 
+  it('keeps a live draft with no recorded decision, with pass: null, beside the recorded ones', () => {
+    // B was recorded; A's re-analysis failed, so its row stayed but it has no record.
+    const log = mergeAltTextAutoApplyLog(undefined, { ...PASS, lowConfidenceHeld: 0 }, [draft('B')]);
+    const report = buildAltTextAutoApplyReport(undefined, log, [
+      { issueId: 'id-A', issueFingerprint: 'A', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.6, applyMode: 'guidance-only', status: 'pending', altReviewCause: 'LOW_CONFIDENCE' },
+      { issueId: 'id-B', issueFingerprint: 'B', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, applyMode: 'apply-to-pdf', status: 'applied', altReviewCause: null },
+    ]);
+    expect(report?.drafts.map((d) => [d.issueFingerprint, d.decision, d.pass, d.status])).toEqual([
+      ['A', 'held', null, 'pending'],
+      ['B', 'applied', 1, 'applied'],
+    ]);
+  });
+
+  it('takes threshold and cutoff from the same pass, keeping a null cutoff for OFF', () => {
+    const log = mergeAltTextAutoApplyLog(undefined, { at: PASS.at, threshold: 'OFF', cutoff: null, lowConfidenceHeld: 0 }, []);
+    const report = buildAltTextAutoApplyReport({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 3 }, log, []);
+    expect(report).toMatchObject({ threshold: 'OFF', cutoff: null, lowConfidenceHeld: 0 });
+  });
+
+  it('takes all three from the stored summary when no pass is recorded, keeping a null cutoff for NEVER', () => {
+    const report = buildAltTextAutoApplyReport({ threshold: 'NEVER', cutoff: null, lowConfidenceHeld: 2 }, undefined, []);
+    expect(report).toMatchObject({ threshold: 'NEVER', cutoff: null, lowConfidenceHeld: 2, source: 'live-rows' });
+  });
+
   it('is null for a job with no summary, no record and no AI alt drafts', () => {
     expect(buildAltTextAutoApplyReport(undefined, undefined, [])).toBeNull();
   });

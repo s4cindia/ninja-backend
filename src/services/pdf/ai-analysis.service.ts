@@ -5420,6 +5420,12 @@ class AiAnalysisService {
       await prisma.aiAnalysis.deleteMany({ where: staleSuggestionPruneWhere(jobId, currentIssueIds) }).catch((err) => {
         logger.warn(`[AiAnalysis] Failed to prune stale suggestions for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       });
+      // This pass still counts in the alt-text auto-apply record: nothing
+      // held, under the current threshold. Earlier drafts' records are kept.
+      const zeroPassSummary = altTextAutoApplySummary(resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold), 0);
+      await appendAltTextAutoApplyPass(jobId, { at: new Date().toISOString(), ...zeroPassSummary }, []).catch((err) => {
+        logger.warn(`[AiAnalysis] Failed to record the alt-text auto-apply pass for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      });
       return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode };
     }
 

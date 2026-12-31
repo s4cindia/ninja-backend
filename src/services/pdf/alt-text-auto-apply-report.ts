@@ -181,10 +181,14 @@ export interface AltTextDraftRow {
 }
 
 /**
- * The report entry. From the recorded log when it has drafts (each joined
- * to its live row, if any, for the current status); otherwise from the live
- * rows (AI drafts only: rule-based drafts are never thresholded). Null when
- * the job has neither a stored summary, a log, nor AI alt drafts.
+ * The report entry. Each recorded draft (joined to its live row, if any, for
+ * its current status), plus every live AI draft with no recorded decision
+ * (pass: null): a job analysed before the log existed, or a draft whose
+ * re-analysis failed while others were recorded. Rule-based drafts are never
+ * thresholded and are left out. Threshold, cutoff and held count come from
+ * one source: the latest recorded pass, else the stored summary; a null
+ * cutoff (OFF, NEVER) stays null. Null when the job has neither a stored
+ * summary, a log, nor AI alt drafts.
  */
 export function buildAltTextAutoApplyReport(
   storedSummary: unknown,
@@ -199,21 +203,16 @@ export function buildAltTextAutoApplyReport(
   const aiRows = rows.filter((r) => r.model !== 'rule-based');
   const latest = log.passes.length > 0 ? log.passes[log.passes.length - 1] : null;
 
-  let drafts: AltTextDraftReportEntry[];
-  let source: AltTextAutoApplyReport['source'];
-  if (recorded.length > 0) {
-    const statusByFingerprint = new Map(aiRows.filter((r) => r.issueFingerprint).map((r) => [r.issueFingerprint!, r.status]));
-    drafts = recorded
-      .map(({ fingerprint, earlier, ...rest }) => ({
-        ...rest,
-        issueFingerprint: fingerprint,
-        earlier: Array.isArray(earlier) ? earlier : [],
-        status: statusByFingerprint.get(fingerprint) ?? null,
-      }) as AltTextDraftReportEntry)
-      .sort((a, b) => (a.issueFingerprint ?? '').localeCompare(b.issueFingerprint ?? ''));
-    source = 'recorded';
-  } else {
-    drafts = aiRows.map((r) => ({
+  const statusByFingerprint = new Map(aiRows.filter((r) => r.issueFingerprint).map((r) => [r.issueFingerprint!, r.status]));
+  const fromLog: AltTextDraftReportEntry[] = recorded.map(({ fingerprint, earlier, ...rest }) => ({
+    ...rest,
+    issueFingerprint: fingerprint,
+    earlier: Array.isArray(earlier) ? earlier : [],
+    status: statusByFingerprint.get(fingerprint) ?? null,
+  }) as AltTextDraftReportEntry);
+  const fromRows: AltTextDraftReportEntry[] = aiRows
+    .filter((r) => !r.issueFingerprint || !(r.issueFingerprint in log.drafts))
+    .map((r) => ({
       issueId: r.issueId,
       issueFingerprint: r.issueFingerprint,
       suggestionType: r.suggestionType,
@@ -225,23 +224,21 @@ export function buildAltTextAutoApplyReport(
       earlier: [],
       status: r.status,
     }));
-    source = 'live-rows';
-  }
+  const drafts = [...fromLog, ...fromRows].sort((a, b) => (a.issueFingerprint ?? '').localeCompare(b.issueFingerprint ?? ''));
+  const source: AltTextAutoApplyReport['source'] = recorded.length > 0 ? 'recorded' : 'live-rows';
   if (!summary && !latest && drafts.length === 0) return null;
 
-  const pick = <T>(key: string, ok: (v: unknown) => v is T): T | null => {
-    const fromPass = latest?.[key];
-    if (ok(fromPass)) return fromPass;
-    const fromSummary = summary?.[key];
-    return ok(fromSummary) ? fromSummary : null;
-  };
-  const isString = (v: unknown): v is string => typeof v === 'string';
-  const isNumber = (v: unknown): v is number => typeof v === 'number';
+  // One source for all three, so a threshold is never paired with another
+  // pass's cutoff.
+  const from: Record<string, unknown> | null = latest ?? summary;
+  const threshold = typeof from?.threshold === 'string' ? from.threshold : null;
+  const cutoff = typeof from?.cutoff === 'number' ? from.cutoff : null;
+  const lowConfidenceHeld = typeof from?.lowConfidenceHeld === 'number' ? from.lowConfidenceHeld : null;
   return {
     ...summary,
-    threshold: pick('threshold', isString),
-    cutoff: pick('cutoff', isNumber),
-    lowConfidenceHeld: pick('lowConfidenceHeld', isNumber),
+    threshold,
+    cutoff,
+    lowConfidenceHeld,
     passes: log.passes,
     drafts,
     source,
