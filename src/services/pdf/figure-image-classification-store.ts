@@ -280,6 +280,20 @@ export async function recordFigureAltDraft(
   }
 }
 
+/** One figure's stored type and complexity, or null when no type is stored (unclassified) or on any failure. */
+export async function loadFigureClassification(jobId: string, imageId: string): Promise<{ type: string; complexity: string } | null> {
+  try {
+    const row = await prisma.figureImageClassification.findUnique({
+      where: { jobId_imageId: { jobId, imageId } },
+      select: { type: true, complexity: true },
+    });
+    return row && row.type !== UNCLASSIFIED_TYPE ? { type: row.type, complexity: row.complexity } : null;
+  } catch (err) {
+    logger.debug(`[FigureClassification] job ${jobId}: could not read ${imageId}'s classification: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
 /** One figure's stored image type (bar-chart, photo, ...), or null when none is stored or on any failure. */
 export async function loadFigureType(jobId: string, imageId: string): Promise<string | null> {
   try {
