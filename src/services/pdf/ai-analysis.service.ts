@@ -4124,7 +4124,8 @@ export async function withAltConfidenceScore<T extends AiSuggestionResult | null
     caption,
     labelDisagrees,
     labels,
-    classified: !textOnly,
+    // The multi-panel group path never runs the classifier: no classifier signal, as for text-only drafts.
+    classified: !textOnly && suggestion.suggestionType !== 'alt-text-group',
     figureType,
     figureComplexity: classification?.complexity ?? null,
     textContent: textOnly || (figureType !== null && DIAGRAM_OR_CHART_TYPES.has(figureType)),

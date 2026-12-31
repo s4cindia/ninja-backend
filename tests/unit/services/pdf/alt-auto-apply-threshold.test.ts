@@ -229,6 +229,13 @@ describe('withAltConfidenceScore', () => {
     expect(scored.confidenceSignals).toMatchObject({ modelScore: 0.9, band: 'HIGH', signals: { classifier: 1, grounding: null } });
   });
 
+  it('scores a multi-panel group draft without a classifier signal, so a clean one can reach High', async () => {
+    const scored = await withAltConfidenceScore(draft({ suggestionType: 'alt-text-group', confidence: 1 }), ISSUE, undefined, 'job-1');
+    expect(scored.confidenceSignals!.signals.classifier).toBeNull();
+    expect(scored.confidenceSignals!.capsApplied).not.toContain('TYPE_UNCERTAIN');
+    expect(scored.confidenceSignals!.band).toBe('HIGH');
+  });
+
   it('scores a text-only draft without a classifier signal, and a retry pass or decorative redraft with its cap', async () => {
     const textOnly = await withAltConfidenceScore(draft({ suggestionType: 'alt-text-grounded-text-only', confidence: 1 }), ISSUE, undefined, 'job-1');
     expect(textOnly.confidenceSignals!.signals.classifier).toBeNull();
