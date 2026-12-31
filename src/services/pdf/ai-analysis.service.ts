@@ -9,6 +9,7 @@
  */
 
 import pLimit from 'p-limit';
+import { mergeAltTextAutoApplyLog, altTextThresholdDecision, type AltTextDraftDecisionInput } from './alt-text-auto-apply-report';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createHash } from 'crypto';
 import { z } from 'zod';
@@ -5487,6 +5488,10 @@ class AiAnalysisService {
       // (holdBelowAltAutoApplyThreshold), one per issue.
       const altTextAutoApplyThreshold = resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold);
       let altTextLowConfidenceHeld = 0;
+      // Every AI alt draft's threshold decision this pass, recorded in
+      // Job.output (altTextAutoApplyLog) so it outlives the draft's row,
+      // which is pruned once its issue resolves.
+      const altDraftDecisions: AltTextDraftDecisionInput[] = [];
 
       // Canary for the exact bug class fixed for MATTERHORN-28-004/
       // TOC-LINK-MISSING (see buildSuggestionCacheKey's own doc comment):
@@ -5780,6 +5785,19 @@ class AiAnalysisService {
             create: { jobId, issueId: issue.id, ...rowFields },
             update: rowFields,
           });
+          // Judged on what the row holds, the same as the report's live-row
+          // fallback; rule-based drafts are never thresholded.
+          if (suggestion.model !== 'rule-based' && AUTO_APPLY_THRESHOLD_TYPES.has(suggestion.suggestionType)) {
+            altDraftDecisions.push({
+              fingerprint: issueFingerprint,
+              issueId: issue.id,
+              suggestionType: suggestion.suggestionType,
+              model: suggestion.model,
+              confidence: suggestion.confidence,
+              decision: altTextThresholdDecision({ applyMode: effectiveApplyMode, altReviewCause: rowFields.altReviewCause }),
+              reviewCause: rowFields.altReviewCause,
+            });
+          }
 
           // Not once a human has completed review: the row then carries
           // what they approved, not a fresh draft.
@@ -5961,10 +5979,17 @@ class AiAnalysisService {
         // This pass's alt-text auto-apply threshold, its cut-off and how many
         // drafts it held (LOW_CONFIDENCE), overwritten each pass.
         const altTextAutoApply = altTextAutoApplySummary(altTextAutoApplyThreshold, altTextLowConfidenceHeld);
+        // Kept across passes: this pass's summary and each draft's decision
+        // (latest pass wins per fingerprint, earlier decisions kept).
+        const altTextAutoApplyLog = mergeAltTextAutoApplyLog(
+          latestOutput.altTextAutoApplyLog,
+          { at: new Date().toISOString(), ...altTextAutoApply },
+          altDraftDecisions,
+        );
 
         await prisma.job.update({
           where: { id: jobId },
-          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, altTextAutoApply } as Prisma.InputJsonObject },
+          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, altTextAutoApply, altTextAutoApplyLog } as unknown as Prisma.InputJsonObject },
         });
         logger.info(`[AiAnalysis] Token stats saved for job ${jobId}: ${aiAnalysisStats.totalTokens} tokens, $${aiAnalysisStats.totalCostUsd}`);
       } catch (statsErr) {

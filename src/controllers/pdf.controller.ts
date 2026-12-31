@@ -10,8 +10,8 @@ import { textExtractorService } from '../services/pdf/text-extractor.service';
 import { imageExtractorService } from '../services/pdf/image-extractor.service';
 import { structureAnalyzerService } from '../services/pdf/structure-analyzer.service';
 import { pdfAuditService } from '../services/pdf/pdf-audit.service';
-import { buildIssueFingerprint } from '../services/pdf/ai-analysis.service';
-import { ALT_TEXT_REPORT_SUGGESTION_TYPES, buildAltTextAutoApplyReport } from '../services/pdf/alt-text-auto-apply-report';
+import { AUTO_APPLY_THRESHOLD_TYPES, buildIssueFingerprint } from '../services/pdf/ai-analysis.service';
+import { buildAltTextAutoApplyReport } from '../services/pdf/alt-text-auto-apply-report';
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
 import { s3Service } from '../services/s3.service';
@@ -989,16 +989,19 @@ export class PdfController {
         const reviewBlocked = teamReviews.length > 0 && teamReviews[0].outcome === 'NEEDS_CORRECTION';
 
         // The alt-text auto-apply threshold and every AI alt draft's
-        // confidence and decision (alt-text-auto-apply-report.ts).
+        // confidence and decision (alt-text-auto-apply-report.ts): from the
+        // decisions each pass recorded, with the live rows giving each one's
+        // current status, and standing in for jobs analysed before the
+        // record existed.
         const altDraftRows = await prisma.aiAnalysis.findMany({
-          where: { jobId: job.id, suggestionType: { in: [...ALT_TEXT_REPORT_SUGGESTION_TYPES] } },
+          where: { jobId: job.id, suggestionType: { in: [...AUTO_APPLY_THRESHOLD_TYPES] } },
           select: {
             issueId: true, issueFingerprint: true, suggestionType: true, model: true,
             confidence: true, applyMode: true, status: true, altReviewCause: true,
           },
           orderBy: { issueId: 'asc' },
         });
-        const altTextAutoApply = buildAltTextAutoApplyReport(output?.altTextAutoApply, altDraftRows);
+        const altTextAutoApply = buildAltTextAutoApplyReport(output?.altTextAutoApply, output?.altTextAutoApplyLog, altDraftRows);
 
         return res.json({
           success: true,
