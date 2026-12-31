@@ -182,6 +182,30 @@ export function meaningfulWords(text: string): Set<string> {
   return out;
 }
 
+/** Scripts that add suffixes to a word (case endings and the like): Tamil, Malayalam, Telugu, Kannada. */
+const SUFFIXING_WORD = /^[\p{scx=Tamil}\p{scx=Malayalam}\p{scx=Telugu}\p{scx=Kannada}]+$/u;
+/** Letters, each with its combining marks, for a stem match: at least this many must be shared. */
+const MIN_STEM_LETTERS = 3;
+
+/**
+ * True if `word` is one of `words`, or, in a script that adds suffixes,
+ * one of the two starts with the other and the shorter has at least 3
+ * letters (a letter counted with its combining marks), so a word with a
+ * suffix matches its stem.
+ */
+export function wordFoundIn(word: string, words: ReadonlySet<string>): boolean {
+  if (words.has(word)) return true;
+  if (!SUFFIXING_WORD.test(word)) return false;
+  const letters = word.match(CHARACTER) ?? [];
+  for (const other of words) {
+    if (!SUFFIXING_WORD.test(other)) continue;
+    const otherLetters = other.match(CHARACTER) ?? [];
+    const [shorter, longer] = letters.length <= otherLetters.length ? [letters, otherLetters] : [otherLetters, letters];
+    if (shorter.length >= MIN_STEM_LETTERS && shorter.every((l, i) => longer[i] === l)) return true;
+  }
+  return false;
+}
+
 /**
  * True if `candidateAlt` shares at least one meaningful word with
  * `groundingText`; true also when the grounding text has none (nothing to
@@ -191,7 +215,7 @@ export function hasGroundedWordOverlap(candidateAlt: string, groundingText: stri
   const groundingWords = meaningfulWords(groundingText);
   if (groundingWords.size === 0) return true;
   for (const w of meaningfulWords(candidateAlt)) {
-    if (groundingWords.has(w)) return true;
+    if (wordFoundIn(w, groundingWords)) return true;
   }
   return false;
 }
@@ -212,7 +236,7 @@ export function groundingSignal(draft: string, contextText: string): number {
   const words = meaningfulWords(draft);
   if (context.size === 0 || words.size === 0) return 0.5;
   let found = 0;
-  for (const w of words) if (context.has(w)) found++;
+  for (const w of words) if (wordFoundIn(w, context)) found++;
   return found / words.size;
 }
 

@@ -29,10 +29,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // real code called it through `tx` or directly. vi.hoisted is required here
 // (not just naming these `mock*`) since vi.mock's factory is hoisted above
 // regular top-level const declarations.
-const { mockComparisonTrialUpdateMany, mockPdfAutoRemediationRunUpdateMany, mockQueryRaw } = vi.hoisted(() => ({
+const { mockComparisonTrialUpdateMany, mockPdfAutoRemediationRunUpdateMany, mockQueryRaw, mockExecuteRaw } = vi.hoisted(() => ({
   mockComparisonTrialUpdateMany: vi.fn(),
   mockPdfAutoRemediationRunUpdateMany: vi.fn(),
   mockQueryRaw: vi.fn(),
+  mockExecuteRaw: vi.fn(),
 }));
 
 vi.mock('../../../../src/lib/prisma', () => ({
@@ -42,6 +43,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
     job: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
     aiAnalysis: { updateMany: vi.fn(), count: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn() },
     $queryRaw: mockQueryRaw,
+    $executeRaw: mockExecuteRaw,
     $transaction: (fn: (tx: unknown) => Promise<unknown>) =>
       fn({
         $queryRaw: mockQueryRaw,
@@ -258,38 +260,82 @@ describe('autoRemediationLoopService memory heartbeat (writeMemoryHeartbeat, pri
     vi.resetAllMocks();
   });
 
+  // The heartbeat writes Job.output.memoryHeartbeat only, as one raw UPDATE:
+  // the SQL text and its two values (the heartbeat JSON, the job id).
+  const heartbeatWrite = (): { sql: string; heartbeat: Record<string, unknown>; jobId: unknown } => {
+    const [strings, payload, jobId] = mockExecuteRaw.mock.calls[0] as [string[], string, unknown];
+    return { sql: strings.join('?').replace(/\s+/g, ' '), heartbeat: JSON.parse(payload), jobId };
+  };
+
   it('includes a numeric eventLoopLagMaxMs alongside rssBytes, and resets the histogram after reading it', async () => {
-    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
-    vi.mocked(prisma.job.update).mockResolvedValue({} as any);
+    mockExecuteRaw.mockResolvedValue(1);
     const fakeHistogram = { max: 12_500_000, reset: vi.fn() }; // 12.5ms in nanoseconds
 
     await svc.writeMemoryHeartbeat('job-1', 'cycle1_apply_fixes', fakeHistogram);
 
     expect(fakeHistogram.reset).toHaveBeenCalledTimes(1);
-    expect(prisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1' },
-      data: {
-        output: expect.objectContaining({
-          memoryHeartbeat: expect.objectContaining({
-            stage: 'cycle1_apply_fixes',
-            eventLoopLagMaxMs: 13, // 12_500_000ns / 1e6, rounded
-          }),
-        }),
-      },
-    });
+    const { heartbeat, jobId } = heartbeatWrite();
+    expect(jobId).toBe('job-1');
+    expect(heartbeat).toEqual(expect.objectContaining({
+      stage: 'cycle1_apply_fixes',
+      eventLoopLagMaxMs: 13, // 12_500_000ns / 1e6, rounded
+      rssBytes: expect.any(Number),
+    }));
   });
 
   it('writes null eventLoopLagMaxMs rather than NaN/Infinity when the histogram reports a non-finite value (e.g. no samples yet)', async () => {
-    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
-    vi.mocked(prisma.job.update).mockResolvedValue({} as any);
+    mockExecuteRaw.mockResolvedValue(1);
     const fakeHistogram = { max: Infinity, reset: vi.fn() };
 
     await svc.writeMemoryHeartbeat('job-1', 'cycle1_apply_fixes', fakeHistogram);
 
-    expect(prisma.job.update).toHaveBeenCalledWith({
-      where: { id: 'job-1' },
-      data: { output: expect.objectContaining({ memoryHeartbeat: expect.objectContaining({ eventLoopLagMaxMs: null }) }) },
+    expect(heartbeatWrite().heartbeat.eventLoopLagMaxMs).toBeNull();
+  });
+
+  it('writes only its own key with jsonb_set, and refreshes updatedAt for the stale-job watchdog', async () => {
+    mockExecuteRaw.mockResolvedValue(1);
+
+    await svc.writeMemoryHeartbeat('job-1', 'cycle1_ai_analysis', { max: 1_000_000, reset: vi.fn() });
+
+    const { sql, heartbeat } = heartbeatWrite();
+    expect(sql).toContain('UPDATE "Job"');
+    expect(sql).toContain("jsonb_set(");
+    expect(sql).toContain("'{memoryHeartbeat}'");
+    expect(sql).toContain('"updatedAt" = NOW()');
+    expect(Object.keys(heartbeat).sort()).toEqual(['at', 'eventLoopLagMaxMs', 'rssBytes', 'stage']);
+    // No read-modify-write of the whole output.
+    expect(prisma.job.findUnique).not.toHaveBeenCalled();
+    expect(prisma.job.update).not.toHaveBeenCalled();
+  });
+
+  it('keeps a key another writer adds to Job.output while the heartbeat is being written', async () => {
+    // Job.output in memory, with another writer that lands mid-heartbeat:
+    // after a whole-output read (the old way), or just before the key-only
+    // UPDATE applies (the new way).
+    const stored: { output: Record<string, unknown> } = { output: { auditReport: { issues: [] } } };
+    const otherWriter = () => { stored.output = { ...stored.output, altTextAutoApplyLog: { passes: [], drafts: {} } }; };
+    vi.mocked(prisma.job.findUnique).mockImplementation((async () => {
+      const snapshot = structuredClone(stored.output);
+      otherWriter();
+      return { id: 'job-1', output: snapshot };
+    }) as any);
+    vi.mocked(prisma.job.update).mockImplementation((async (args: any) => {
+      stored.output = args.data.output;
+      return {};
+    }) as any);
+    mockExecuteRaw.mockImplementation(async (strings: string[], payload: string) => {
+      otherWriter();
+      const sql = strings.join('?');
+      const key = /'\{(\w+)\}'/.exec(sql)?.[1];
+      if (sql.includes('jsonb_set(') && key) stored.output = { ...stored.output, [key]: JSON.parse(payload) };
+      return 1;
     });
+
+    await svc.writeMemoryHeartbeat('job-1', 'cycle1_ai_analysis', { max: 1_000_000, reset: vi.fn() });
+
+    expect(stored.output.altTextAutoApplyLog).toEqual({ passes: [], drafts: {} });
+    expect(stored.output.auditReport).toEqual({ issues: [] });
+    expect(stored.output.memoryHeartbeat).toEqual(expect.objectContaining({ stage: 'cycle1_ai_analysis' }));
   });
 });
 

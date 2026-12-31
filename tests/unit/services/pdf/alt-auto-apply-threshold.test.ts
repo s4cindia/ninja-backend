@@ -88,7 +88,12 @@ vi.mock('../../../../src/services/storage/file-storage.service', () => ({
   },
 }));
 
+vi.mock('../../../../src/services/pdf/alt-text-auto-apply-log-store', () => ({
+  appendAltTextAutoApplyPass: vi.fn(async () => null),
+}));
+
 import prisma from '../../../../src/lib/prisma';
+import { appendAltTextAutoApplyPass } from '../../../../src/services/pdf/alt-text-auto-apply-log-store';
 import {
   aiAnalysisService,
   holdBelowAltAutoApplyThreshold,
@@ -229,6 +234,13 @@ describe('withAltConfidenceScore', () => {
     expect(scored.confidenceSignals).toMatchObject({ modelScore: 0.9, band: 'HIGH', signals: { classifier: 1, grounding: null } });
   });
 
+  it('scores a multi-panel group draft without a classifier signal, so a clean one can reach High', async () => {
+    const scored = await withAltConfidenceScore(draft({ suggestionType: 'alt-text-group', confidence: 1 }), ISSUE, undefined, 'job-1');
+    expect(scored.confidenceSignals!.signals.classifier).toBeNull();
+    expect(scored.confidenceSignals!.capsApplied).not.toContain('TYPE_UNCERTAIN');
+    expect(scored.confidenceSignals!.band).toBe('HIGH');
+  });
+
   it('scores a text-only draft without a classifier signal, and a retry pass or decorative redraft with its cap', async () => {
     const textOnly = await withAltConfidenceScore(draft({ suggestionType: 'alt-text-grounded-text-only', confidence: 1 }), ISSUE, undefined, 'job-1');
     expect(textOnly.confidenceSignals!.signals.classifier).toBeNull();
@@ -286,6 +298,14 @@ describe('analyzeJob with an alt-text auto-apply threshold', () => {
     expect(row()!.confidenceSignals).toMatchObject({ version: 1, score: 0.771, band: 'MEDIUM', modelScore: 0.2, reason: 'the AI was unsure' });
     expect(figure()).toMatchObject({ reviewCause: 'LOW_CONFIDENCE' });
     expect(reportEntry()).toEqual({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 1 });
+    // The pass records the breakdown and reason with its decision, so the report keeps them once the row is pruned.
+    const decisions = vi.mocked(appendAltTextAutoApplyPass).mock.calls.at(-1)![2];
+    expect(decisions).toEqual([expect.objectContaining({
+      decision: 'held',
+      reviewCause: 'LOW_CONFIDENCE',
+      confidenceSignals: expect.objectContaining({ score: 0.771, band: 'MEDIUM' }),
+      confidenceReason: 'the AI was unsure',
+    })]);
   });
 
   it('applies the same Medium draft under HIGH_MEDIUM', async () => {

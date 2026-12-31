@@ -14,6 +14,7 @@ import {
   groundingSignal,
   hasGroundedWordOverlap,
   meaningfulWords,
+  wordFoundIn,
   ALT_TEXT_OVERLAP_STOPWORDS,
   labelSignal,
   qualitySignal,
@@ -198,6 +199,9 @@ describe('word matching across scripts', () => {
     ]) {
       expect(meaningfulWords(text)).toEqual(asciiWords(text));
     }
+    // Overlap is exact on Latin words: no stem matching.
+    expect(hasGroundedWordOverlap('A red barn', 'Barns beside a road')).toBe(false);
+    expect(hasGroundedWordOverlap('A red barn', 'The barn at dusk')).toBe(true);
   });
 
   // Each case: page text, a draft that matches it, and a draft that does not.
@@ -217,6 +221,22 @@ describe('word matching across scripts', () => {
     expect(groundingSignal(other, page)).toBe(0);
     expect(countCoveredLabels(match, [page]).coveredCount).toBe(1);
     expect(countCoveredLabels(other, [page]).coveredCount).toBe(0);
+  });
+
+  it('matches a Tamil word with a suffix to its stem, but not two unrelated words', () => {
+    // bird / birds: the stem has 3 letters, each with its vowel sign.
+    expect(hasGroundedWordOverlap('பறவைகள்', 'ஒரு பறவை')).toBe(true);
+    expect(hasGroundedWordOverlap('பறவை', 'பறவைகள் பறக்கின்றன')).toBe(true);
+    expect(groundingSignal('பறவைகள்', 'பறவை')).toBe(1);
+    expect(hasGroundedWordOverlap('மலைகள்', 'ஒரு பறவை')).toBe(false);
+  });
+
+  it('needs a whole letter and 3 of them for a stem match, and only in a suffixing script', () => {
+    // A prefix that ends inside a letter (before its vowel sign) is not a stem.
+    expect(wordFoundIn('பறவ', new Set(['பறவை']))).toBe(false);
+    expect(wordFoundIn('பற', new Set(['பறவை']))).toBe(false);
+    expect(wordFoundIn('bird', new Set(['birds']))).toBe(false);
+    expect(wordFoundIn('पुल', new Set(['पुलों']))).toBe(false);
   });
 
   it('keeps vowel signs inside a word, so a Hindi word is not cut into pieces', () => {
