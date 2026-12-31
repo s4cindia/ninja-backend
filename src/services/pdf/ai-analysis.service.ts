@@ -9,7 +9,8 @@
  */
 
 import pLimit from 'p-limit';
-import { mergeAltTextAutoApplyLog, altTextThresholdDecision, type AltTextDraftDecisionInput } from './alt-text-auto-apply-report';
+import { altTextThresholdDecision, type AltTextDraftDecisionInput } from './alt-text-auto-apply-report';
+import { appendAltTextAutoApplyPass } from './alt-text-auto-apply-log-store';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createHash } from 'crypto';
 import { z } from 'zod';
@@ -5979,18 +5980,17 @@ class AiAnalysisService {
         // This pass's alt-text auto-apply threshold, its cut-off and how many
         // drafts it held (LOW_CONFIDENCE), overwritten each pass.
         const altTextAutoApply = altTextAutoApplySummary(altTextAutoApplyThreshold, altTextLowConfidenceHeld);
-        // Kept across passes: this pass's summary and each draft's decision
-        // (latest pass wins per fingerprint, earlier decisions kept).
-        const altTextAutoApplyLog = mergeAltTextAutoApplyLog(
-          latestOutput.altTextAutoApplyLog,
-          { at: new Date().toISOString(), ...altTextAutoApply },
-          altDraftDecisions,
-        );
 
         await prisma.job.update({
           where: { id: jobId },
-          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, altTextAutoApply, altTextAutoApplyLog } as unknown as Prisma.InputJsonObject },
+          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, altTextAutoApply } as Prisma.InputJsonObject },
         });
+        // Kept across passes: this pass's summary and each draft's decision
+        // (latest pass wins per fingerprint, earlier decisions kept). Written
+        // after the whole-output update above, as that key alone under a row
+        // lock (alt-text-auto-apply-log-store.ts), so neither write undoes
+        // the other.
+        await appendAltTextAutoApplyPass(jobId, { at: new Date().toISOString(), ...altTextAutoApply }, altDraftDecisions);
         logger.info(`[AiAnalysis] Token stats saved for job ${jobId}: ${aiAnalysisStats.totalTokens} tokens, $${aiAnalysisStats.totalCostUsd}`);
       } catch (statsErr) {
         logger.warn(`[AiAnalysis] Failed to save token stats for job ${jobId} (non-fatal): ${statsErr instanceof Error ? statsErr.message : String(statsErr)}`);
