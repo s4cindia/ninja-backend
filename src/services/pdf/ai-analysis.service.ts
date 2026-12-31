@@ -9,6 +9,8 @@
  */
 
 import pLimit from 'p-limit';
+import { altTextThresholdDecision, type AltTextDraftDecisionInput } from './alt-text-auto-apply-report';
+import { appendAltTextAutoApplyPass } from './alt-text-auto-apply-log-store';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createHash } from 'crypto';
 import { z } from 'zod';
@@ -4027,7 +4029,7 @@ export const LOW_CONFIDENCE_GUIDANCE =
   "Held for review: this alt text was drafted by AI with less confidence than this organisation's auto-apply threshold -- check it, then apply or edit it.";
 
 /** The suggestion types holdBelowAltAutoApplyThreshold can hold. */
-const AUTO_APPLY_THRESHOLD_TYPES = new Set([...ALT_TEXT_DRAFT_SUGGESTION_TYPES, 'alt-text-improvement']);
+export const AUTO_APPLY_THRESHOLD_TYPES: ReadonlySet<string> = new Set([...ALT_TEXT_DRAFT_SUGGESTION_TYPES, 'alt-text-improvement']);
 
 /**
  * `suggestion` held for a person (guidance-only, LOW_CONFIDENCE, its draft
@@ -5418,6 +5420,12 @@ class AiAnalysisService {
       await prisma.aiAnalysis.deleteMany({ where: staleSuggestionPruneWhere(jobId, currentIssueIds) }).catch((err) => {
         logger.warn(`[AiAnalysis] Failed to prune stale suggestions for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       });
+      // This pass still counts in the alt-text auto-apply record: nothing
+      // held, under the current threshold. Earlier drafts' records are kept.
+      const zeroPassSummary = altTextAutoApplySummary(resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold), 0);
+      await appendAltTextAutoApplyPass(jobId, { at: new Date().toISOString(), ...zeroPassSummary }, []).catch((err) => {
+        logger.warn(`[AiAnalysis] Failed to record the alt-text auto-apply pass for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      });
       return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode };
     }
 
@@ -5553,6 +5561,10 @@ class AiAnalysisService {
       // (holdBelowAltAutoApplyThreshold), one per issue.
       const altTextAutoApplyThreshold = resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold);
       let altTextLowConfidenceHeld = 0;
+      // Every AI alt draft's threshold decision this pass, recorded in
+      // Job.output (altTextAutoApplyLog) so it outlives the draft's row,
+      // which is pruned once its issue resolves.
+      const altDraftDecisions: AltTextDraftDecisionInput[] = [];
       // Each page's figure item labels, read once a pass for the confidence score.
       const pageItemLabels = new Map<number, string[]>();
 
@@ -5853,6 +5865,19 @@ class AiAnalysisService {
             create: { jobId, issueId: issue.id, ...rowFields },
             update: rowFields,
           });
+          // Judged on what the row holds, the same as the report's live-row
+          // fallback; rule-based drafts are never thresholded.
+          if (suggestion.model !== 'rule-based' && AUTO_APPLY_THRESHOLD_TYPES.has(suggestion.suggestionType)) {
+            altDraftDecisions.push({
+              fingerprint: issueFingerprint,
+              issueId: issue.id,
+              suggestionType: suggestion.suggestionType,
+              model: suggestion.model,
+              confidence: suggestion.confidence,
+              decision: altTextThresholdDecision({ applyMode: effectiveApplyMode, altReviewCause: rowFields.altReviewCause }),
+              reviewCause: rowFields.altReviewCause,
+            });
+          }
 
           // Not once a human has completed review: the row then carries
           // what they approved, not a fresh draft.
@@ -6040,6 +6065,12 @@ class AiAnalysisService {
           where: { id: jobId },
           data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, altTextAutoApply } as Prisma.InputJsonObject },
         });
+        // Kept across passes: this pass's summary and each draft's decision
+        // (latest pass wins per fingerprint, earlier decisions kept). Written
+        // after the whole-output update above, as that key alone under a row
+        // lock (alt-text-auto-apply-log-store.ts), so neither write undoes
+        // the other.
+        await appendAltTextAutoApplyPass(jobId, { at: new Date().toISOString(), ...altTextAutoApply }, altDraftDecisions);
         logger.info(`[AiAnalysis] Token stats saved for job ${jobId}: ${aiAnalysisStats.totalTokens} tokens, $${aiAnalysisStats.totalCostUsd}`);
       } catch (statsErr) {
         logger.warn(`[AiAnalysis] Failed to save token stats for job ${jobId} (non-fatal): ${statsErr instanceof Error ? statsErr.message : String(statsErr)}`);
