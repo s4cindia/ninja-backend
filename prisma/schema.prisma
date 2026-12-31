@@ -2611,6 +2611,13 @@ model AiAnalysis {
   /// {page, spanKey, contentHash, inheritedColours, paints, box, decorative,
   /// confidence, model, round, judgedAt}. Null on every other row.
   visionVerdicts       Json?
+  /// How an AI alt-text draft's confidence was worked out from checkable
+  /// signals (grounding, caption agreement, label coverage, classifier,
+  /// quality, the model's own score), the caps applied, the score, its band
+  /// and the scoring version. Null for any other suggestion, for rule-based
+  /// or already-held drafts, and for rows that predate it. Column added by
+  /// migration 20261231010000 (PR M3), merged ahead of the code that writes it.
+  confidenceSignals    Json?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 
