@@ -93,7 +93,8 @@ model Team {
 
 /// Why an alt-text suggestion was held for a person instead of applied.
 /// Type added by migration 20261228010000 (PR M), merged ahead of this code;
-/// LOW_CONFIDENCE added by 20261230010000.
+/// LOW_CONFIDENCE added by 20261230010000; GROUP_REVIEW to DRAFT_FAILED by
+/// 20270101010000.
 enum AltTextReviewCause {
   PARTIAL_REGION
   PARTIAL_FIGURE
@@ -109,6 +110,12 @@ enum AltTextReviewCause {
   PATH_ONLY
   NESTED_ARTIFACT_DRAWING
   LOW_CONFIDENCE
+  GROUP_REVIEW
+  NEEDS_EXPERT
+  NOT_GROUNDED
+  OVER_LENGTH
+  SAFETY_BLOCKED
+  DRAFT_FAILED
   OTHER
 }
 
@@ -241,6 +248,13 @@ model Job {
   // editable at any time via GET/PATCH /pdf/:jobId/settings, same as
   // fullAutoMode above -- not frozen at upload time.
   autoEscalateOnStall Boolean?
+
+  // Per-job override for the alt-text auto-apply threshold -- null means
+  // "inherit the tenant's own aiRemediation.altTextAutoApplyThreshold
+  // setting". Otherwise OFF, HIGH, HIGH_MEDIUM or NEVER (checked by the API).
+  // Set at upload and editable via GET/PATCH /pdf/:jobId/settings. Added by
+  // 20270101010000; no code reads it yet.
+  altTextAutoApplyThreshold String?
 
   // Per-file override for the "Full QC" structure-tag review feature -- null
   // means "inherit the tenant's own aiRemediation.fullQCDefault setting" (see
