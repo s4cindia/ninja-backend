@@ -5159,9 +5159,18 @@ class AiAnalysisService {
           linkAutoPlacement: config.linkAutoPlacement ?? false,
         };
 
+        // Preserved once, on the first real pass, and never overwritten
+        // after -- effectiveAiRemediationModes above is always the LATEST
+        // pass. Keeping the first pass too lets the downloadable report /
+        // audit page (Job options) show both and flag a mode that changed
+        // mid-job (e.g. auto-escalate forcing apply-to-pdf partway through).
+        const effectiveAiRemediationModesFirstPass =
+          (latestOutput.effectiveAiRemediationModesFirstPass as typeof effectiveAiRemediationModes | undefined) ??
+          effectiveAiRemediationModes;
+
         await prisma.job.update({
           where: { id: jobId },
-          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes } as Prisma.InputJsonObject },
+          data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, effectiveAiRemediationModesFirstPass } as Prisma.InputJsonObject },
         });
         logger.info(`[AiAnalysis] Token stats saved for job ${jobId}: ${aiAnalysisStats.totalTokens} tokens, $${aiAnalysisStats.totalCostUsd}`);
       } catch (statsErr) {

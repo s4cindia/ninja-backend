@@ -22,7 +22,9 @@ import { resolveAssignedOwner, JobOwnerAssignment } from '../utils/team-roster';
 import { notificationService } from '../services/notification/notification.service';
 import { emailService } from '../services/email/email.service';
 import { AppError } from '../utils/app-error';
-import { parseEpubIsbnField } from '../services/epub-from-pdf/epub-settings';
+import { parseEpubIsbnField, resolveProduceAccessibleEpub } from '../services/epub-from-pdf/epub-settings';
+import { resolveFullAutoMode, resolveEscalateOnStall } from '../services/pdf/auto-remediation-loop.service';
+import { getEffectiveAiRemediationConfig } from '../services/pdf/ai-remediation-tenant-config.service';
 
 /**
  * Fires the "you've been assigned a new title" notification (in-app +
@@ -987,6 +989,52 @@ export class PdfController {
         // both in sync if that gate's definition of "blocked" ever changes.
         const reviewBlocked = teamReviews.length > 0 && teamReviews[0].outcome === 'NEEDS_CORRECTION';
 
+        // Job options recorded at upload (release item 1, 2026-12-31 scope
+        // note) -- override/tenantDefault/effective for the three per-job
+        // override columns that already exist (fullAutoMode/
+        // autoEscalateOnStall/produceAccessibleEpub use the same resolvers
+        // as GET/PATCH /pdf/:jobId/settings, so this always matches that
+        // endpoint's own numbers). Contrast/link auto-apply have no per-job
+        // column -- effectiveAiRemediationModes is already frozen per
+        // analysis pass (ai-analysis.service.ts), so this reads that
+        // instead of adding a new field: firstPass is the upload-time
+        // analysis's own modes, lastPass only appears when a later pass
+        // (escalation, a tenant-config change mid-job) actually changed it.
+        // altTextAutoApplyThreshold joins this block once M4 merges.
+        const aiRemediationConfig = await getEffectiveAiRemediationConfig(job.tenantId);
+        const firstPassModes = output?.effectiveAiRemediationModesFirstPass as
+          { colorContrastMode?: string; linkTextMode?: string } | undefined;
+        const lastPassModes = output?.effectiveAiRemediationModes as
+          { colorContrastMode?: string; linkTextMode?: string } | undefined;
+        const contrastOrLinkModeChanged = !!firstPassModes && !!lastPassModes &&
+          (firstPassModes.colorContrastMode !== lastPassModes.colorContrastMode ||
+            firstPassModes.linkTextMode !== lastPassModes.linkTextMode);
+        const jobOptions = {
+          fullAutoMode: {
+            override: job.fullAutoMode,
+            tenantDefault: aiRemediationConfig.fullAutoModeDefault,
+            effective: resolveFullAutoMode(job.fullAutoMode, aiRemediationConfig.fullAutoModeDefault),
+          },
+          autoEscalateOnStall: {
+            override: job.autoEscalateOnStall,
+            tenantDefault: aiRemediationConfig.autoEscalateOnStallDefault,
+            effective: resolveEscalateOnStall(job.autoEscalateOnStall, aiRemediationConfig.autoEscalateOnStallDefault),
+          },
+          produceAccessibleEpub: {
+            override: job.produceAccessibleEpub,
+            tenantDefault: aiRemediationConfig.epubFromPdfDefault,
+            effective: resolveProduceAccessibleEpub(job.produceAccessibleEpub, aiRemediationConfig.epubFromPdfDefault),
+          },
+          contrastAndLinkAutoApply: {
+            firstPass: firstPassModes
+              ? { colorContrastMode: firstPassModes.colorContrastMode, linkTextMode: firstPassModes.linkTextMode }
+              : null,
+            lastPass: contrastOrLinkModeChanged
+              ? { colorContrastMode: lastPassModes!.colorContrastMode, linkTextMode: lastPassModes!.linkTextMode }
+              : null,
+          },
+        };
+
         return res.json({
           success: true,
           data: {
@@ -1050,6 +1098,7 @@ export class PdfController {
             isOwner,
             teamReviews,
             reviewBlocked,
+            jobOptions,
           },
         });
       }
