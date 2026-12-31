@@ -243,9 +243,28 @@ export async function recordFigureAltDraft(
     longDescriptionNeeded?: boolean;
     /** Where the long description came from: the vision model, or the figure's own labels. Stored only with one. */
     longDescriptionSource?: 'model' | 'labels';
+    /**
+     * Write the short alt only, leaving any stored long description and its
+     * flags as they are: an improvement's replacement carries no long
+     * description, and must not clear one drafting stored.
+     */
+    shortAltOnly?: boolean;
   }
 ): Promise<void> {
   const draftShortAlt = draft.shortAlt?.trim() || null;
+  if (draft.shortAltOnly) {
+    if (!draftShortAlt) return;
+    try {
+      await prisma.figureImageClassification.upsert({
+        where: { jobId_imageId: { jobId, imageId } },
+        create: { jobId, imageId, type: UNCLASSIFIED_TYPE, complexity: 'unknown', draftShortAlt },
+        update: { draftShortAlt },
+      });
+    } catch (err) {
+      logger.warn(`[FigureClassification] job ${jobId}: could not store ${imageId}'s alt-text draft: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
   const draftLongDescription = draft.longDescription?.trim() || null;
   if (!draftShortAlt && !draftLongDescription) return;
   const flag = draft.longDescriptionNeeded === undefined ? {} : { longDescriptionNeeded: draft.longDescriptionNeeded };

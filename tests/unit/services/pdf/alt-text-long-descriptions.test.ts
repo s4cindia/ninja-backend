@@ -374,16 +374,26 @@ describe('the checker: one rule set, reading stored drafts', () => {
 });
 
 describe('drafting keeps its drafts per figure', () => {
-  it('stores the short alt and long description, for every panel of a group; not the improvement step', async () => {
+  it('stores the short alt and long description, for every panel of a group; the improvement step stores its short alt only', async () => {
     await recordAltTextDrafts('job-1', ISSUE, {
       suggestionType: 'alt-text-group', value: 'Two panels compared.', extendedAlt: 'A shows one; B shows two.', groupElementIds: ['img_p4_0_Im1'],
     });
     await recordAltTextDrafts('job-1', { element: 'img_p4_0_Im9' }, { suggestionType: 'alt-text-improvement', value: 'Replacement.' });
 
     const rows = db.tables.figureImageClassification;
-    expect(rows.map((r) => [r.imageId, r.draftShortAlt, r.draftLongDescription])).toEqual([
+    expect(rows.map((r) => [r.imageId, r.draftShortAlt, r.draftLongDescription ?? null])).toEqual([
       ['img_p4_0_Im0', 'Two panels compared.', 'A shows one; B shows two.'],
       ['img_p4_0_Im1', 'Two panels compared.', 'A shows one; B shows two.'],
+      ['img_p4_0_Im9', 'Replacement.', null],
+    ]);
+  });
+
+  it('an improvement replaces the draft short alt but keeps the long description drafting stored', async () => {
+    await recordAltTextDrafts('job-1', ISSUE, { suggestionType: 'alt-text', value: 'First draft.', extendedAlt: 'The long description.', longDescriptionSource: 'labels' });
+    await recordAltTextDrafts('job-1', ISSUE, { suggestionType: 'alt-text-improvement', value: 'Replacement.' });
+
+    expect(db.tables.figureImageClassification).toEqual([
+      expect.objectContaining({ imageId: ISSUE.element, draftShortAlt: 'Replacement.', draftLongDescription: 'The long description.', draftLongDescriptionSource: 'labels' }),
     ]);
   });
 });
