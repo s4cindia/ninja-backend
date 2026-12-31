@@ -4010,7 +4010,7 @@ export const LOW_CONFIDENCE_GUIDANCE =
   "Held for review: this alt text was drafted by AI with less confidence than this organisation's auto-apply threshold -- check it, then apply or edit it.";
 
 /** The suggestion types holdBelowAltAutoApplyThreshold can hold. */
-const AUTO_APPLY_THRESHOLD_TYPES = new Set([...ALT_TEXT_DRAFT_SUGGESTION_TYPES, 'alt-text-improvement']);
+export const AUTO_APPLY_THRESHOLD_TYPES: ReadonlySet<string> = new Set([...ALT_TEXT_DRAFT_SUGGESTION_TYPES, 'alt-text-improvement']);
 
 /**
  * `suggestion` held for a person (guidance-only, LOW_CONFIDENCE, its draft
