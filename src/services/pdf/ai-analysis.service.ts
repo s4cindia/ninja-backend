@@ -59,10 +59,19 @@ import { REDUNDANT_ALT_TEXT_PREFIXES, ALT_TEXT_LENGTH_PROBLEMS } from './validat
 import { CHART_TYPES, DIAGRAM_OR_CHART_TYPES, classifyImageType, wantsLongDescription, type ImageClassification } from './image-type-classifier';
 import { SHORT_ALT_MAX_LENGTH, LONG_DESCRIPTION_MAX_LENGTH, draftLengthProblems } from './alt-text-length-rules';
 import {
+  ALT_CONFIDENCE_SCALE_DESCRIPTION,
+  ALT_CONFIDENCE_SCORING_VERSION,
+  countCoveredLabels,
+  hasGroundedWordOverlap,
+  scoreAltDraftConfidence,
+  type AltConfidenceSignals,
+} from './alt-confidence-score';
+import {
   recordFigureClassification,
   recordFigureAltDraft,
   loadFigureLongDescriptionDraft,
   loadFigureType,
+  loadFigureClassification,
   recordFigureReviewOpened,
   ALT_TEXT_REVIEW_PENDING_CODE,
   LONG_DESCRIPTION_NEEDED_CODE,
@@ -212,6 +221,14 @@ interface AiSuggestionResult {
    * aiAnalysisStats.altTextRegroundingRescues.
    */
   altTextRegroundingRescued?: boolean;
+  /**
+   * The draft passed only on a second call: a forced-language retry or a
+   * safety-filter retry with the document's subject added. Caps its
+   * confidence (alt-confidence-score.ts PASSED_ON_RETRY).
+   */
+  altTextPassedOnRetry?: boolean;
+  /** How this AI alt draft's confidence was worked out (withAltConfidenceScore); stored as AiAnalysis.confidenceSignals. */
+  confidenceSignals?: AltConfidenceSignals;
   /**
    * Set when a drafted shortAlt (first attempt or the re-grounding retry)
    * passed the grounding guard specifically via overlap with the figure's
@@ -2825,7 +2842,7 @@ const ALT_TEXT_SCHEMA: Schema = {
   properties: {
     isDecorative: { type: SchemaType.BOOLEAN },
     altText: { type: SchemaType.STRING },
-    confidence: { type: SchemaType.NUMBER },
+    confidence: { type: SchemaType.NUMBER, description: ALT_CONFIDENCE_SCALE_DESCRIPTION },
     rationale: { type: SchemaType.STRING },
   },
   required: ['isDecorative', 'confidence', 'rationale'],
@@ -2850,7 +2867,7 @@ const DIAGRAM_ALT_TEXT_SCHEMA: Schema = {
     isDecorative: { type: SchemaType.BOOLEAN },
     altText: { type: SchemaType.STRING },
     longDescription: { type: SchemaType.STRING },
-    confidence: { type: SchemaType.NUMBER },
+    confidence: { type: SchemaType.NUMBER, description: ALT_CONFIDENCE_SCALE_DESCRIPTION },
     rationale: { type: SchemaType.STRING },
   },
   required: ['isDecorative', 'confidence', 'rationale'],
@@ -2897,7 +2914,7 @@ const COMPLEX_IMAGE_BASELINE_SCHEMA: Schema = {
   properties: {
     shortAlt: { type: SchemaType.STRING },
     longDescription: { type: SchemaType.STRING },
-    confidence: { type: SchemaType.NUMBER },
+    confidence: { type: SchemaType.NUMBER, description: ALT_CONFIDENCE_SCALE_DESCRIPTION },
     rationale: { type: SchemaType.STRING },
   },
   required: ['confidence', 'rationale'],
@@ -4033,13 +4050,90 @@ export function holdBelowAltAutoApplyThreshold<T extends AiSuggestionResult | nu
   if (suggestion.model === 'rule-based' || !AUTO_APPLY_THRESHOLD_TYPES.has(suggestion.suggestionType)) return suggestion;
   const cutoff = ALT_TEXT_AUTO_APPLY_CUTOFFS[threshold];
   if (threshold !== 'NEVER' && cutoff !== null && suggestion.confidence >= cutoff) return suggestion;
+  // Below a cut-off, say why (the scored reason); under NEVER every draft is
+  // held whatever its score, so no reason is given.
+  const reason = threshold !== 'NEVER' ? suggestion.confidenceSignals?.reason : null;
+  const held = reason ? `${LOW_CONFIDENCE_GUIDANCE} Low confidence: ${reason}.` : LOW_CONFIDENCE_GUIDANCE;
   return {
     ...suggestion,
     applyMode: 'guidance-only',
     requiresManualReview: true,
     reviewCause: 'LOW_CONFIDENCE',
-    guidance: suggestion.guidance ? `${suggestion.guidance} ${LOW_CONFIDENCE_GUIDANCE}` : LOW_CONFIDENCE_GUIDANCE,
+    guidance: suggestion.guidance ? `${suggestion.guidance} ${held}` : held,
   };
+}
+
+/** Text-only drafts: no image, so no classifier ran, and the draft must share the figure's words. */
+const TEXT_ONLY_ALT_DRAFT_TYPES = new Set(['alt-text-grounded-text-only', 'alt-text-formula-transcript']);
+
+/** An AI alt draft set to apply with a draft to score: the drafts holdBelowAltAutoApplyThreshold can hold. */
+export function isAltConfidenceScorable(suggestion: AiSuggestionResult | null): suggestion is AiSuggestionResult & { value: string } {
+  return !!suggestion &&
+    suggestion.applyMode === 'apply-to-pdf' &&
+    suggestion.model !== 'rule-based' &&
+    AUTO_APPLY_THRESHOLD_TYPES.has(suggestion.suggestionType) &&
+    !!suggestion.value?.trim();
+}
+
+/**
+ * `suggestion` with its confidence worked out from checkable signals
+ * (alt-confidence-score.ts) in place of the model's own number, and the
+ * breakdown as confidenceSignals. Only an AI alt draft set to apply is
+ * scored (isAltConfidenceScorable); rule-based and already-held drafts are
+ * returned unchanged. A decorative redraft is scored and capped at Medium.
+ * The page is read for the figure's text; on any failure to read it, the
+ * draft is scored on what was read. `pageItemLabels` caches each page's
+ * item labels across a pass. No AI calls.
+ */
+export async function withAltConfidenceScore<T extends AiSuggestionResult | null>(
+  suggestion: T,
+  issue: Pick<AuditIssue, 'element' | 'pageNumber' | 'boundingBox'>,
+  doc: PDFDocument | undefined,
+  jobId: string,
+  pageItemLabels: Map<number, string[]> = new Map(),
+): Promise<T> {
+  if (!isAltConfidenceScorable(suggestion)) return suggestion;
+  const draft = suggestion.value.trim();
+  let context: FigurePageContext = {};
+  let caption: string | null = null;
+  let labels: string[] = [];
+  let labelDisagrees = false;
+  if (doc && issue.pageNumber) {
+    try {
+      context = findFigurePageContext(doc, issue.pageNumber, issue.boundingBox);
+      caption = findNearbyCaptionText(doc, issue.pageNumber, issue.boundingBox);
+      labels = extractFigureOverlaidLabels(doc, issue.pageNumber, issue.boundingBox);
+      let siblings = pageItemLabels.get(issue.pageNumber);
+      if (!siblings) {
+        siblings = pageFigureItemLabels(doc, issue.pageNumber);
+        pageItemLabels.set(issue.pageNumber, siblings);
+      }
+      labelDisagrees = itemLabelDisagreement(draft, context.itemLabel, siblings) !== null;
+    } catch (err) {
+      logger.debug(`[AiAnalysis] confidence score: could not read page ${issue.pageNumber}'s text: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const textOnly = TEXT_ONLY_ALT_DRAFT_TYPES.has(suggestion.suggestionType);
+  const classification = !textOnly && issue.element ? await loadFigureClassification(jobId, issue.element) : null;
+  const figureType = classification?.type ?? null;
+  const lower = draft.toLowerCase();
+  const confidenceSignals = scoreAltDraftConfidence({
+    draft,
+    modelScore: suggestion.confidence,
+    contextText: [context.heading, context.itemLabel, context.nearbyText, caption, ...labels].filter((t): t is string => !!t).join(' '),
+    caption,
+    labelDisagrees,
+    labels,
+    classified: !textOnly,
+    figureType,
+    figureComplexity: classification?.complexity ?? null,
+    textContent: textOnly || (figureType !== null && DIAGRAM_OR_CHART_TYPES.has(figureType)),
+    passedOnRetry: !!(suggestion.altTextRegroundingRescued || suggestion.altTextCaptionOverlapRescued || suggestion.altTextPassedOnRetry),
+    decorativeRedraft: !!suggestion.guidance?.includes(DECORATIVE_REDRAFT_GUIDANCE),
+    generic: isGenericAltText(draft),
+    redundantPrefix: REDUNDANT_ALT_TEXT_PREFIXES.some((p) => lower.startsWith(p)),
+  });
+  return { ...suggestion, confidence: confidenceSignals.score, confidenceSignals };
 }
 
 /** The job report's (Job.output) altTextAutoApply entry: the threshold, its cut-off (null for OFF and NEVER) and the drafts it held. */
@@ -4331,33 +4425,8 @@ export function isGenericAltText(text: string): boolean {
 // grounding text doesn't spuriously "cover" an unrelated "category" in a
 // candidate. Short/common words are excluded so a shared "the" or "and"
 // can't manufacture a false pass.
-const ALT_TEXT_OVERLAP_STOPWORDS = new Set([
-  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'her', 'was',
-  'one', 'our', 'out', 'day', 'get', 'has', 'him', 'his', 'how', 'man', 'new',
-  'now', 'old', 'see', 'two', 'way', 'who', 'boy', 'did', 'its', 'let', 'put',
-  'say', 'she', 'too', 'use', 'with', 'this', 'that', 'from', 'have', 'been',
-  'into', 'over', 'under', 'between',
-]);
-function meaningfulWords(text: string): Set<string> {
-  const words = text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
-  return new Set(words.filter((w) => w.length >= 3 && !ALT_TEXT_OVERLAP_STOPWORDS.has(w)));
-}
-/**
- * True if `candidateAlt` shares at least one meaningful word with
- * `groundingText` -- the hallucination/no-overlap guard for alt text
- * drafted for a region whose only real content is its own text, never an
- * image. Returns true (cannot be rejected) when groundingText itself has
- * no meaningful words at all (e.g. only numbers/symbols) -- there would be
- * nothing principled to check the candidate against.
- */
-function hasGroundedWordOverlap(candidateAlt: string, groundingText: string): boolean {
-  const groundingWords = meaningfulWords(groundingText);
-  if (groundingWords.size === 0) return true;
-  for (const w of meaningfulWords(candidateAlt)) {
-    if (groundingWords.has(w)) return true;
-  }
-  return false;
-}
+// ALT_TEXT_OVERLAP_STOPWORDS, meaningfulWords and hasGroundedWordOverlap live in
+// alt-confidence-score.ts, shared with the confidence score's grounding signal.
 
 /**
  * Option 2, rules 2/3: for a complex diagram/chart with several distinct
@@ -4374,14 +4443,7 @@ function hasGroundedWordOverlap(candidateAlt: string, groundingText: string): bo
  * hasGroundedWordOverlap) below that, so a simple photo or a diagram with
  * only one or two overlaid labels is unaffected by this stricter rule.
  */
-function countCoveredLabels(candidateAlt: string, labels: string[]): { coveredCount: number; distinctCount: number } {
-  const distinct = new Set(labels.map((l) => l.trim().toLowerCase()).filter((l) => l.length > 0));
-  let coveredCount = 0;
-  for (const label of distinct) {
-    if (hasGroundedWordOverlap(candidateAlt, label)) coveredCount++;
-  }
-  return { coveredCount, distinctCount: distinct.size };
-}
+// countCoveredLabels lives in alt-confidence-score.ts.
 
 function meetsLabelCoverage(candidateAlt: string, labels: string[]): boolean {
   const { coveredCount, distinctCount } = countCoveredLabels(candidateAlt, labels);
@@ -4513,7 +4575,7 @@ const FORMULA_TRANSCRIPT_ALT_TEXT_SCHEMA: Schema = {
   type: SchemaType.OBJECT,
   properties: {
     altText: { type: SchemaType.STRING },
-    confidence: { type: SchemaType.NUMBER },
+    confidence: { type: SchemaType.NUMBER, description: ALT_CONFIDENCE_SCALE_DESCRIPTION },
     rationale: { type: SchemaType.STRING },
   },
   required: ['altText', 'confidence', 'rationale'],
@@ -4533,7 +4595,7 @@ const TEXT_ONLY_FIGURE_ALT_TEXT_SCHEMA: Schema = {
   type: SchemaType.OBJECT,
   properties: {
     altText: { type: SchemaType.STRING },
-    confidence: { type: SchemaType.NUMBER },
+    confidence: { type: SchemaType.NUMBER, description: ALT_CONFIDENCE_SCALE_DESCRIPTION },
     rationale: { type: SchemaType.STRING },
   },
   required: ['altText', 'confidence', 'rationale'],
@@ -4615,7 +4677,7 @@ const ALT_TEXT_IMPROVEMENT_SCHEMA: Schema = {
     improvedAltText: { type: SchemaType.STRING },
     statesProtectedTrait: { type: SchemaType.BOOLEAN },
     onlyProtectedTrait: { type: SchemaType.BOOLEAN },
-    confidence: { type: SchemaType.NUMBER },
+    confidence: { type: SchemaType.NUMBER, description: ALT_CONFIDENCE_SCALE_DESCRIPTION },
     rationale: { type: SchemaType.STRING },
   },
   required: ['keepExisting', 'confidence', 'rationale'],
@@ -5143,6 +5205,7 @@ class AiAnalysisService {
       linkAutoUri: boolean;
       linkAutoPlacement: boolean;
       altTextAutoApplyThreshold: AltTextAutoApplyThreshold;
+      altConfidenceScoringVersion: number;
     }> | undefined;
     if (
       !storedModes ||
@@ -5157,7 +5220,9 @@ class AiAnalysisService {
       (storedModes.linkAutoUri ?? false) !== (config.linkAutoUri ?? false) ||
       (storedModes.linkAutoPlacement ?? false) !== (config.linkAutoPlacement ?? false) ||
       // Rows drafted under another threshold were held (or not) by it.
-      resolveAltTextAutoApplyThreshold(storedModes.altTextAutoApplyThreshold) !== resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold)
+      resolveAltTextAutoApplyThreshold(storedModes.altTextAutoApplyThreshold) !== resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold) ||
+      // Rows scored by another confidence version (or none) would be held by the old score.
+      storedModes.altConfidenceScoringVersion !== ALT_CONFIDENCE_SCORING_VERSION
     ) {
       // modes differ (or predate this field entirely) -- fall back to a real analyzeJob call
       logger.info(
@@ -5487,6 +5552,8 @@ class AiAnalysisService {
       // (holdBelowAltAutoApplyThreshold), one per issue.
       const altTextAutoApplyThreshold = resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold);
       let altTextLowConfidenceHeld = 0;
+      // Each page's figure item labels, read once a pass for the confidence score.
+      const pageItemLabels = new Map<number, string[]>();
 
       // Canary for the exact bug class fixed for MATTERHORN-28-004/
       // TOC-LINK-MISSING (see buildSuggestionCacheKey's own doc comment):
@@ -5575,9 +5642,11 @@ class AiAnalysisService {
 
           // Held here, per issue, not inside the cached promise: an issue
           // sharing a cache key gets its own copy, and each one counts.
+          // Scored per issue too: each issue has its own page and box.
           const drafted = await suggestionPromise;
-          const suggestion = holdBelowAltAutoApplyThreshold(drafted, altTextAutoApplyThreshold);
-          if (suggestion !== drafted) altTextLowConfidenceHeld++;
+          const scored = await withAltConfidenceScore(drafted, issue, parsedDoc.parsedPdf?.pdfLibDoc, jobId, pageItemLabels);
+          const suggestion = holdBelowAltAutoApplyThreshold(scored, altTextAutoApplyThreshold);
+          if (suggestion !== scored) altTextLowConfidenceHeld++;
 
           // Accumulate token usage (and the guard-rejection count below) per
           // unique cacheKey, avoiding double-counting cached results -- same
@@ -5763,6 +5832,9 @@ class AiAnalysisService {
             manualReviewCompletedAt: carriedManualReviewCompletedAt,
             rejectedBaselineHistory: effectiveRejectedBaselineHistory,
             visionVerdicts: effectiveVisionVerdicts,
+            confidenceSignals: suggestion.confidenceSignals
+              ? (suggestion.confidenceSignals as unknown as Prisma.InputJsonValue)
+              : Prisma.DbNull,
             ...carriedReviewFields,
             // Judged on what the row ends up holding (a completed review
             // keeps its own guidance and flag).
@@ -5957,6 +6029,7 @@ class AiAnalysisService {
           linkAutoUri: config.linkAutoUri ?? false,
           linkAutoPlacement: config.linkAutoPlacement ?? false,
           altTextAutoApplyThreshold,
+          altConfidenceScoringVersion: ALT_CONFIDENCE_SCORING_VERSION,
         };
         // This pass's alt-text auto-apply threshold, its cut-off and how many
         // drafts it held (LOW_CONFIDENCE), overwritten each pass.
@@ -7738,6 +7811,7 @@ class AiAnalysisService {
         rationale: string;
         rescuedByRegrounding?: boolean;
         rescuedByCaptionOverlap?: boolean;
+        passedOnSafetyRetry?: boolean;
       }
     // rejectedNoOverlap distinguishes the hasGroundedWordOverlap rejection
     // from every other reason (empty/generic shortAlt, caption echo, the
@@ -7802,7 +7876,7 @@ class AiAnalysisService {
       // retries at most once" reasoning as shortenedLongDescription above.
       withSubjectContext = false
     ): Promise<
-      | { accepted: true; shortAlt: string; longDescription?: string; confidence: number; rationale: string; rescuedByCaptionOverlap: boolean }
+      | { accepted: true; shortAlt: string; longDescription?: string; confidence: number; rationale: string; rescuedByCaptionOverlap: boolean; passedOnSafetyRetry?: boolean }
       | { accepted: false; rejectedNoOverlap: boolean; rejectedAlt?: string; rejectedGroundingText?: string; rejectedSafetyBlocked?: boolean }
     > => {
       const longDescriptionMaxChars = shortenedLongDescription ? 400 : LONG_DESCRIPTION_MAX_LENGTH;
@@ -7915,7 +7989,7 @@ class AiAnalysisService {
               '[AiAnalysis] draftComplexImageBaseline blocked by safety filter -- retrying once with ' +
               `document subject context (regroundingRetry=${regroundingRetry})`
             );
-            return attempt(regroundingRetry, shortenedLongDescription, true);
+            return attempt(regroundingRetry, shortenedLongDescription, true).then((r) => (r.accepted ? { ...r, passedOnSafetyRetry: true } : r));
           }
           logger.warn(
             '[AiAnalysis] draftComplexImageBaseline blocked by safety filter, no recovery possible ' +
@@ -7967,7 +8041,7 @@ class AiAnalysisService {
     properties: {
       altText: { type: SchemaType.STRING },
       longDescription: { type: SchemaType.STRING },
-      confidence: { type: SchemaType.NUMBER },
+      confidence: { type: SchemaType.NUMBER, description: ALT_CONFIDENCE_SCALE_DESCRIPTION },
     },
     required: ['altText', 'confidence'],
   };
@@ -8079,7 +8153,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
       } catch (err) {
         if (err instanceof GeminiBlockedResponseError) {
           if (!withSubjectContext && documentSubjectContext(doc)) {
-            return attempt(true);
+            return attempt(true).then((r) => (r ? { ...r, altTextPassedOnRetry: true } : r));
           }
           return {
             suggestionType: 'alt-text-group',
@@ -8176,6 +8250,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
               usage: addUsage(classification.usage, limitedLong.usage),
               ...(baseline.rescuedByRegrounding ? { altTextRegroundingRescued: true } : {}),
               ...(baseline.rescuedByCaptionOverlap ? { altTextCaptionOverlapRescued: true } : {}),
+              ...(baseline.passedOnSafetyRetry ? { altTextPassedOnRetry: true } : {}),
             };
           }
           guardRejectedNoOverlap = baseline.rejectedNoOverlap;
@@ -8457,7 +8532,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
           `with document subject context (finishReason: ${first.finishReason})`
         );
         const retry = await attemptPlainAltText(true);
-        if (!('blocked' in retry)) return await withLongDescription(retry, true);
+        if (!('blocked' in retry)) return { ...(await withLongDescription(retry, true)), altTextPassedOnRetry: true };
       }
 
       // A durable, non-retryable block (content flagged by Gemini's safety
@@ -9798,7 +9873,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
 
     const retried = await generate(true);
     if (!retried?.value || exempt(retried)) return retried;
-    if (await this.isInTargetLanguage(retried.value, targetLanguage)) return retried;
+    if (await this.isInTargetLanguage(retried.value, targetLanguage)) return { ...retried, altTextPassedOnRetry: true };
 
     return {
       suggestionType: `${retried.suggestionType}-language-rejected`,

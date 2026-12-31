@@ -95,6 +95,7 @@ import {
   resolveAltTextAutoApplyThreshold,
   altTextAutoApplySummary,
   altReviewCauseFor,
+  withAltConfidenceScore,
   LOW_CONFIDENCE_GUIDANCE,
   type AltTextAutoApplyThreshold,
 } from '../../../../src/services/pdf/ai-analysis.service';
@@ -210,6 +211,49 @@ const reportEntry = () => {
 const row = () => db.state.rows.find((r) => r.issueId === ISSUE.id);
 const figure = () => db.state.figures.find((r) => r.imageId === ISSUE.element);
 
+describe('withAltConfidenceScore', () => {
+  beforeEach(() => { db.state.figures = []; });
+
+  it('returns a rule-based or already-held draft as it is', async () => {
+    const ruleBased = draft({ model: 'rule-based', confidence: 1 });
+    const held = draft({ applyMode: 'guidance-only', requiresManualReview: true });
+    expect(await withAltConfidenceScore(ruleBased, ISSUE, undefined, 'job-1')).toBe(ruleBased);
+    expect(await withAltConfidenceScore(held, ISSUE, undefined, 'job-1')).toBe(held);
+    expect(await withAltConfidenceScore(null, ISSUE, undefined, 'job-1')).toBeNull();
+  });
+
+  it('replaces the model\'s number with the computed score, keeping the model\'s in the breakdown', async () => {
+    db.state.figures = [{ jobId: 'job-1', imageId: ISSUE.element, type: 'photo', complexity: 'simple' }];
+    const scored = await withAltConfidenceScore(draft({ confidence: 0.9 }), ISSUE, undefined, 'job-1');
+    expect(scored.confidence).toBe(0.971);
+    expect(scored.confidenceSignals).toMatchObject({ modelScore: 0.9, band: 'HIGH', signals: { classifier: 1, grounding: null } });
+  });
+
+  it('scores a text-only draft without a classifier signal, and a retry pass or decorative redraft with its cap', async () => {
+    const textOnly = await withAltConfidenceScore(draft({ suggestionType: 'alt-text-grounded-text-only', confidence: 1 }), ISSUE, undefined, 'job-1');
+    expect(textOnly.confidenceSignals!.signals.classifier).toBeNull();
+    db.state.figures = [{ jobId: 'job-1', imageId: ISSUE.element, type: 'photo', complexity: 'simple' }];
+    const retried = await withAltConfidenceScore(draft({ altTextPassedOnRetry: true }), ISSUE, undefined, 'job-1');
+    expect(retried.confidence).toBe(0.85);
+    const rescued = await withAltConfidenceScore(draft({ altTextRegroundingRescued: true }), ISSUE, undefined, 'job-1');
+    expect(rescued.confidenceSignals!.capsApplied).toContain('PASSED_ON_RETRY');
+  });
+});
+
+describe('holdBelowAltAutoApplyThreshold with a scored reason', () => {
+  const scored = (score: number) => draft({ confidence: score, confidenceSignals: { score, reason: 'not grounded in nearby text' } });
+
+  it('says why below a cut-off, and keeps the LOW_CONFIDENCE cause', () => {
+    const held = holdBelowAltAutoApplyThreshold(scored(0.75), 'HIGH');
+    expect(held.guidance).toBe(`${LOW_CONFIDENCE_GUIDANCE} Low confidence: not grounded in nearby text.`);
+    expect(altReviewCauseFor(held)).toBe('LOW_CONFIDENCE');
+  });
+
+  it('gives no reason under NEVER, which holds whatever the score', () => {
+    expect(holdBelowAltAutoApplyThreshold(scored(0.99), 'NEVER').guidance).toBe(LOW_CONFIDENCE_GUIDANCE);
+  });
+});
+
 describe('analyzeJob with an alt-text auto-apply threshold', () => {
   beforeEach(async () => {
     const doc = await PDFDocument.create();
@@ -224,25 +268,66 @@ describe('analyzeJob with an alt-text auto-apply threshold', () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it('holds a draft below the cut-off with LOW_CONFIDENCE, opens its review, and reports it', async () => {
+  /** A stored classification for the issue's figure: a simple photo. */
+  const storePhoto = () => {
+    db.state.figures = [{ jobId: 'job-1', imageId: ISSUE.element, type: 'photo', complexity: 'simple' }];
+  };
+
+  it('holds a draft whose computed score is below the cut-off with LOW_CONFIDENCE and its reason, opens its review, and reports it', async () => {
     tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH' };
-    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 0.89 }));
+    storePhoto();
+    // A clean photo with no page text: classifier 1, quality 1, model 0.2 -> 0.771 (Medium).
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 0.2 }));
 
     await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
 
-    expect(row()).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true, altReviewCause: 'LOW_CONFIDENCE', value: 'A square beside a circle.' });
+    expect(row()).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true, altReviewCause: 'LOW_CONFIDENCE', value: 'A square beside a circle.', confidence: 0.771 });
+    expect(row()!.guidance).toContain('Low confidence: the AI was unsure.');
+    expect(row()!.confidenceSignals).toMatchObject({ version: 1, score: 0.771, band: 'MEDIUM', modelScore: 0.2, reason: 'the AI was unsure' });
     expect(figure()).toMatchObject({ reviewCause: 'LOW_CONFIDENCE' });
     expect(reportEntry()).toEqual({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 1 });
   });
 
-  it('applies a draft at the cut-off', async () => {
+  it('applies the same Medium draft under HIGH_MEDIUM', async () => {
+    tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH_MEDIUM' };
+    storePhoto();
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 0.2 }));
+
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
+
+    expect(row()).toMatchObject({ applyMode: 'apply-to-pdf', altReviewCause: null, confidence: 0.771 });
+    expect(reportEntry()).toEqual({ threshold: 'HIGH_MEDIUM', cutoff: 0.7, lowConfidenceHeld: 0 });
+  });
+
+  it('applies a draft whose computed score reaches the cut-off', async () => {
     tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH' };
+    storePhoto();
+    // Model 0.9 -> 0.971 (High).
     vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 0.9 }));
 
     await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
 
-    expect(row()).toMatchObject({ applyMode: 'apply-to-pdf', altReviewCause: null });
+    expect(row()).toMatchObject({ applyMode: 'apply-to-pdf', altReviewCause: null, confidence: 0.971 });
     expect(reportEntry()).toEqual({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 0 });
+  });
+
+  it('holds an unclassified figure\'s draft under HIGH, whatever the model says: image type uncertain', async () => {
+    tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH' };
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 1 }));
+
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
+
+    expect(row()).toMatchObject({ applyMode: 'guidance-only', altReviewCause: 'LOW_CONFIDENCE', confidence: 0.8 });
+    expect(row()!.guidance).toContain('Low confidence: image type uncertain.');
+  });
+
+  it('stores no breakdown for a rule-based or already-held draft', async () => {
+    tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH' };
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ suggestionType: 'alt-text-glyph', model: 'rule-based', value: 'X', confidence: 1 }));
+
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
+
+    expect(row()).toMatchObject({ applyMode: 'apply-to-pdf', confidence: 1, confidenceSignals: null });
   });
 
   it('is OFF with no tenant setting: a low-confidence draft still applies, as before', async () => {

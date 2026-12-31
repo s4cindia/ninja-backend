@@ -45,6 +45,7 @@ import { remediationCycleLockService, assertNotLocked } from '../services/pdf/re
 import { remediationCycleHistoryService } from '../services/pdf/remediation-cycle-history.service';
 import { notificationService } from '../services/notification/notification.service';
 import { buildRegressionDetailsJson, capReauditComparisonForStatus } from '../services/pdf/regression-details';
+import { confidenceReasonOf } from '../services/pdf/alt-confidence-score';
 
 // ─── Validation Schemas ───────────────────────────────────────────────────────
 
@@ -343,6 +344,9 @@ export class PdfAiAnalysisController {
         // code to pass here.
         canReview: canReviewIssue(s, ''),
         reviewedByName: s.reviewedBy ? (reviewerNames.get(s.reviewedBy) ?? null) : null,
+        // Why an AI alt draft scored as it did (confidenceSignals.reason),
+        // e.g. "not grounded in nearby text"; null when nothing pulled it down.
+        confidenceReason: confidenceReasonOf(s.confidenceSignals),
       }));
 
       const analyzed = suggestions.length;

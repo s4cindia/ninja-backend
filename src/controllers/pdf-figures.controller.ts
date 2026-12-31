@@ -40,6 +40,7 @@ import { MIN_ALT_TEXT_LENGTH } from '../services/pdf/validators/pdf-alttext.vali
 import { remediationCycleLockService, assertNotLocked } from '../services/pdf/remediation-cycle-lock.service';
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { PDFDict, type PDFDocument } from 'pdf-lib';
+import { confidenceReasonOf } from '../services/pdf/alt-confidence-score';
 
 /** "figure_p{page}_mc{mcid}" -- the element-id convention AiAnalysis issues
  * for a Figure already use (pdf-figure-structtree.validator.ts et al.) --
@@ -112,7 +113,7 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
 
   const analysisRows = await prisma.aiAnalysis.findMany({
     where: { jobId },
-    select: { issueFingerprint: true, extendedAlt: true, requiresManualReview: true, manualReviewCompletedAt: true },
+    select: { issueFingerprint: true, extendedAlt: true, requiresManualReview: true, manualReviewCompletedAt: true, confidenceSignals: true },
   });
   // Keyed "{page}:{mcid}" -- only rows whose matched issue resolves to a
   // Figure's mc-form element id are reachable here; rows for a
@@ -143,6 +144,14 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
   const classificationOf = figureLookup<FigureClassificationRecord>(jobId, doc, await loadFigureClassifications(jobId), 'classification');
   const reviewStates = await loadFigureReviewStates(jobId);
   const reviewOf = figureLookup<FigureReviewState>(jobId, doc, reviewStates, 'review');
+  // Each scored AI alt draft's reason, by its issue's element id (either id
+  // shape), so a held figure can say why it scored low.
+  const reasonRows = analysisRows.flatMap((row) => {
+    const element = row.issueFingerprint ? issueByFingerprint.get(row.issueFingerprint)?.element : undefined;
+    const reason = confidenceReasonOf(row.confidenceSignals);
+    return element && reason ? [{ imageId: element, reason }] : [];
+  });
+  const confidenceReasonFor = figureLookup<{ imageId: string; reason: string }>(jobId, doc, reasonRows, 'confidence reason');
 
   /** The figure's alt texts: what /Alt holds, the long description, the short alt, the AI drafts. */
   const altsOf = (figure: ListedFigure) => {
@@ -171,6 +180,8 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
       classification: classificationOf(figure),
       /** The figure's alt-text review (open or decided), null when none is recorded. */
       review: reviewOf(figure) ?? null,
+      /** Why the figure's AI alt draft scored as it did, null when not scored or nothing pulled it down. */
+      confidenceReason: confidenceReasonFor(figure)?.reason ?? null,
     };
   };
 
@@ -254,7 +265,7 @@ class PdfFiguresController {
 
       const data = figures.map((figure) => {
         const altTrimmed = figure.alt?.trim() ?? '';
-        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, draftShortAlt, altIsLongDescription, classification, review } = altsOf(figure);
+        const { matchedAnalysis, lastEdit, longDescription, longDescriptionSource, shortAlt, draftShortAlt, altIsLongDescription, classification, review, confidenceReason } = altsOf(figure);
         const onManualReviewList = !!matchedAnalysis?.requiresManualReview && matchedAnalysis.manualReviewCompletedAt === null;
         const editor = lastEdit ? editorById.get(lastEdit.editedById) : undefined;
 
@@ -286,6 +297,8 @@ class PdfFiguresController {
           classification: classification ? { type: classification.type, complexity: classification.complexity } : null,
           /** The figure's alt-text review: why an item was held for a person, and the decision once made. */
           review: review ? reviewView(review, nameOf) : null,
+          /** Why the AI alt draft scored as it did (e.g. "not grounded in nearby text"); null when not scored. */
+          confidenceReason,
           flags: {
             missing: figure.alt === null,
             generic: figure.alt !== null && altTrimmed.length > 0 && isGenericAltText(altTrimmed),
