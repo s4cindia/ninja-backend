@@ -34,6 +34,7 @@ import prisma from '../../../../src/lib/prisma';
 import { aiAnalysisService } from '../../../../src/services/pdf/ai-analysis.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
 import { pdfParserService } from '../../../../src/services/pdf/pdf-parser.service';
+import { ALT_CONFIDENCE_SCORING_VERSION } from '../../../../src/services/pdf/alt-confidence-score';
 
 const issues = [
   { id: 'issue-1', code: 'FIGURE-NO-ALT', element: 'fig-1', pageNumber: 1 },
@@ -50,6 +51,7 @@ const DEFAULT_MODES = {
   linkTextMode: 'guidance-only',
   bookmarkMode: 'guidance-only',
   tableFixMode: 'summaries-to-pdf-headers-as-guidance',
+  altConfidenceScoringVersion: ALT_CONFIDENCE_SCORING_VERSION,
 };
 
 function jobRow(overrides: Record<string, unknown> = {}) {
@@ -288,6 +290,17 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
       const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
 
       expect(result).toBeNull();
+    });
+
+    it('returns null when the rows were scored by another confidence version, or before scoring existed', async () => {
+      const unscored: Record<string, unknown> = { ...DEFAULT_MODES };
+      delete unscored.altConfidenceScoringVersion;
+      for (const modes of [unscored, { ...DEFAULT_MODES, altConfidenceScoringVersion: ALT_CONFIDENCE_SCORING_VERSION - 1 }]) {
+        vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+          output: { fileName: 'doc.pdf', auditReport: { issues }, effectiveAiRemediationModes: modes },
+        }) as any);
+        expect(await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1')).toBeNull();
+      }
     });
 
     it('still reuses when the stored and current auto-apply thresholds match', async () => {
