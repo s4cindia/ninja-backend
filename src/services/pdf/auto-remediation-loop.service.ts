@@ -1251,22 +1251,27 @@ class AutoRemediationLoopService {
       // reports ITS OWN interval's peak, not a running max since loop start.
       const maxLagMs = eventLoopDelay.max / 1e6;
       eventLoopDelay.reset();
-      const latestJob = await prisma.job.findUnique({ where: { id: jobId } });
-      const latestOutput = (latestJob?.output ?? {}) as Record<string, unknown>;
-      await prisma.job.update({
-        where: { id: jobId },
-        data: {
-          output: {
-            ...latestOutput,
-            memoryHeartbeat: {
-              stage,
-              rssBytes: process.memoryUsage().rss,
-              eventLoopLagMaxMs: Number.isFinite(maxLagMs) ? Math.round(maxLagMs) : null,
-              at: new Date().toISOString(),
-            },
-          } as Prisma.InputJsonObject,
-        },
-      });
+      const memoryHeartbeat = {
+        stage,
+        rssBytes: process.memoryUsage().rss,
+        eventLoopLagMaxMs: Number.isFinite(maxLagMs) ? Math.round(maxLagMs) : null,
+        at: new Date().toISOString(),
+      };
+      // Only this key, in one UPDATE: this runs on a timer while other code
+      // (AI analysis among it) writes Job.output, so reading the whole object
+      // and writing it back could undo a key written in between. updatedAt is
+      // set too, as the Prisma update did: the stale-job watchdog
+      // (cleanupStalePdfJobs) reads it as proof the job is still alive.
+      await prisma.$executeRaw`
+        UPDATE "Job"
+        SET "output" = jsonb_set(
+              CASE WHEN jsonb_typeof("output") = 'object' THEN "output" ELSE '{}'::jsonb END,
+              '{memoryHeartbeat}',
+              ${JSON.stringify(memoryHeartbeat)}::jsonb,
+              true
+            ),
+            "updatedAt" = NOW()
+        WHERE "id" = ${jobId}`;
     } catch (err) {
       logger.warn(
         `[AutoRemediationLoop] Failed to write memory heartbeat for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`
