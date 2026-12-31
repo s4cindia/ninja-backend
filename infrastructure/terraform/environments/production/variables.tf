@@ -22,27 +22,27 @@ variable "zone_detector_instance_type" {
 }
 
 variable "zone_detector_desired_count" {
-  description = "Zone-detector ECS service task count. Starts at 1 (not 0) so applying this PR brings the service up on its own for the 31 December standalone smoke test, ahead of the 2 January app release. The S4-working-hours scheduled actions (zone-detector-service.tf) take over day-to-day afterwards."
+  description = "Zone-detector ECS service task count. Starts at 0 -- there is no scheduled or automatic scale-up anymore (the S4-working-hours scheduled actions this used to reference were removed; the worker's own on-demand scaler, yolo-service-scaler.ts, owns desired_count from here via direct ecs:UpdateService calls, via lifecycle.ignore_changes on the service). The 31 December standalone smoke test scales this to 1 by hand first, then back to 0 afterwards -- see the smoke-test task definition's own comment for the exact commands."
   type        = number
-  default     = 1
+  default     = 0
 }
 
 variable "zone_detector_task_cpu" {
-  description = "Zone-detector task cpu units. NOT confirmed against staging's real ninja-zone-detector:3 task definition -- this is a conservative default (half of the g4dn.xlarge host's 4096 total, leaving headroom for the ECS agent and OS) pending that confirmation."
+  description = "Zone-detector task cpu units. Confirmed against staging's real ninja-zone-detector:3 task definition (describe-task-definition, 2026-12-29): the g4dn.xlarge host's full 4096 vCPU units -- not the conservative half-host default this carried before that confirmation."
   type        = number
-  default     = 2048
+  default     = 4096
 }
 
 variable "zone_detector_task_memory" {
-  description = "Zone-detector task memory (MiB). NOT confirmed against staging's real ninja-zone-detector:3 task definition -- see zone_detector_task_cpu."
+  description = "Zone-detector task memory (MiB). Confirmed against staging's real ninja-zone-detector:3 task definition (describe-task-definition, 2026-12-29) -- see zone_detector_task_cpu."
   type        = number
-  default     = 8192
+  default     = 15360
 }
 
 variable "zone_detector_weights_s3_uri" {
-  description = "Optional direct s3://bucket/key to the zone-detector's YOLO weights. When set, passed to the detector as MODEL_WEIGHTS_S3, which the service's own code prefers over an SSM lookup (lower-latency, and avoids any SSM-reachability assumption). Left unset by default: production's private subnets do have NAT (unlike staging's GPU subnet), so the WEIGHTS_SSM_PARAM fallback already works; set this later as a pure optimization once the real S3 key is known, no new PR needed."
+  description = "Direct s3://bucket/key to the zone-detector's YOLO weights, passed to the detector as MODEL_WEIGHTS_S3, which the service's own code prefers over an SSM lookup (lower-latency, no cold-start SSM round-trip -- see zone-detector-service/main.py's own _resolve_weights_uri()). Production's private subnets do have NAT (unlike staging's GPU subnet), so WEIGHTS_SSM_PARAM alone would work too, but setting both matches staging's own pattern and doesn't depend on that NAT path at all. Set to the real promoted baseline-v7 weights object, 2026-12-29."
   type        = string
-  default     = null
+  default     = "s3://ninja-epub-production/ml/zone-detector/baseline-v7/best.pt"
 }
 
 variable "aws_account_id" {

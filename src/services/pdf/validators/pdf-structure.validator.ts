@@ -23,6 +23,7 @@ import { logger } from '../../../lib/logger';
 import { findHiddenDrawings, hiddenDrawingKey, RECURRING_PAGES, type HiddenDrawing } from '../hidden-drawing';
 import { placedPdfSpanContent } from '../placed-pdf-content';
 import { pagePropertyMcids } from '../table-content-tagger';
+import { classifyPathOnlyContentRange, readPathOnlyPage, type PathOnlyPage } from '../path-only-figure-classifier';
 import { findPdfXClaims, PDFX_CLAIM_CODE } from '../pdfx-claim';
 import { findNestedListsInItems, LIST_NESTED_L_IN_LI_CODE } from '../list-structure-legality';
 
@@ -924,6 +925,16 @@ class PDFStructureValidator {
       // fails both tests is the genuine residual this check exists to
       // protect -- reported as -COMPLEX below for Tier 2 (AI vision
       // judgment, ai-analysis.service.ts) to take a shot at.
+      // A span the path-only rule reads as icons only (iconsOnlySpan) is
+      // confirmed decorative too: Tier 2 declines it without a vision call
+      // (the same rule), so reporting it only re-raised it every round.
+      let pathPage: PathOnlyPage | null | undefined;
+      const iconsOnlySpan = (span: (typeof spans)[number]): boolean => {
+        if (pathPage === undefined) pathPage = readPathOnlyPage(parsedPdf.pdfLibDoc, pageNumber);
+        if (!pathPage) return false;
+        const verdict = classifyPathOnlyContentRange(parsedPdf.pdfLibDoc, pageNumber, { start: span.contentStart, end: span.closeOpStart }, { page: pathPage, skipArtifacts: false });
+        return !!verdict?.decorative && verdict.kinds.length > 0 && verdict.kinds.every((k) => k === 'icon');
+      };
       const isConfirmedDecorative = (span: (typeof spans)[number]): boolean => {
         // Text that is all page numbers and running heads (artifact-pagination.ts) is page furniture,
         // never freed. A simple span holding only that has nothing to report; a complex one still has its
@@ -934,7 +945,8 @@ class PDFStructureValidator {
         if (!span.hasCurves) return true;
         const signature = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
         const pages = signaturePages.get(signature);
-        return !!pages && pages.size >= RECURRING_SIGNATURE_THRESHOLD;
+        if (pages && pages.size >= RECURRING_SIGNATURE_THRESHOLD) return true;
+        return iconsOnlySpan(span);
       };
 
       // A span that is a reported hidden drawing's art is that issue's, not this one's.

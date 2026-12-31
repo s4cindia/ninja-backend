@@ -224,8 +224,24 @@ module "storage" {
 # own WEIGHTS_SSM_PARAM env var (added in a later, stacked PR) can't
 # drift apart -- a path-only mismatch between the two would be swallowed
 # non-fatally by zone-detection-cache.service.ts's own error handling.
+#
+# zone_detector_ecs_service_name/cluster_arn/service_arn feed module
+# "iam" below, for yolo-service-scaler.ts's on-demand-scaling grant
+# (ecs:UpdateService/DescribeServices/ListTasks/DescribeTasks, called
+# from the worker's own task role). Built from aws_ecs_cluster.this's
+# own name (that resource has no dependency on module.iam, so
+# referencing it here is safe) and a plain literal for the service name
+# -- deliberately NOT aws_ecs_service.zone_detector.name
+# (zone-detector-service.tf): that resource's task definition takes its
+# task_role_arn/execution_role_arn from module.iam, so referencing it
+# back from inside module.iam's own block would be a dependency cycle.
+# zone-detector-service.tf's own aws_ecs_service.zone_detector.name is
+# set to this same local instead, so the two can never drift apart.
 locals {
   zone_detector_weights_ssm_param_path = "/ninja/production/zone-extractor/model-weights-path"
+  zone_detector_ecs_service_name       = "ninja-production-zone-detector-service"
+  zone_detector_cluster_arn            = "arn:aws:ecs:${var.aws_region}:${var.aws_account_id}:cluster/${aws_ecs_cluster.this.name}"
+  zone_detector_service_arn            = "arn:aws:ecs:${var.aws_region}:${var.aws_account_id}:service/${aws_ecs_cluster.this.name}/${local.zone_detector_ecs_service_name}"
 }
 
 module "iam" {
@@ -234,6 +250,8 @@ module "iam" {
   environment                         = "production"
   s3_bucket_arn                       = module.storage.bucket_arn
   zone_detector_weights_ssm_param_arn = "arn:aws:ssm:${var.aws_region}:${var.aws_account_id}:parameter${local.zone_detector_weights_ssm_param_path}"
+  zone_detector_cluster_arn           = local.zone_detector_cluster_arn
+  zone_detector_service_arn           = local.zone_detector_service_arn
   secret_arns = [
     module.database.master_user_secret_arn,
     aws_secretsmanager_secret.redis_auth_token.arn,
@@ -285,11 +303,15 @@ locals {
     { name = "DB_USER", value = module.database.master_username },
     { name = "REDIS_HOST", value = module.redis.primary_endpoint },
     { name = "REDIS_PORT", value = tostring(module.redis.port) },
-    # Phase 8 -- same ALB, routed by path (/ace/*) to the ACE microservice's
-    # own target group below. ace-client.service.ts degrades gracefully
-    # (returns null, never throws) if this is ever unset or unreachable, so
-    # there's no ordering requirement between this and the ecs_ace module.
-    { name = "ACE_SERVICE_URL", value = "http://${module.alb.alb_dns_name}/ace" },
+    # Phase 8 -- the ACE microservice, by its Cloud Map name inside the VPC
+    # (http://ace.ninja-production.local:3001), not the ALB. The ALB's own
+    # /ace/* route (below) stays up alongside this for now -- see the Origin
+    # HTTPS rollout's step 3 comment further down. ace-client.service.ts
+    # degrades gracefully (returns null, never throws) if this is ever
+    # unset or unreachable. Takes effect when web and worker next deploy
+    # (their services ignore task_definition changes; the deploy workflows
+    # start from the latest revision).
+    { name = "ACE_SERVICE_URL", value = local.ace_service_url },
     # Phase 9 -- the frontend's custom domain, plus its raw CloudFront
     # domain kept alongside it during cutover (CloudFront keeps serving the
     # default *.cloudfront.net hostname even once an alias is attached, so
@@ -399,6 +421,14 @@ module "ecs_worker" {
     { name = "YOLO_SERVICE_URL", value = "http://${local.zone_detector_dns_name}:8083" },
     { name = "YOLO_WARM_START_HOUR_IST", value = "9" },
     { name = "YOLO_WARM_END_HOUR_IST", value = "19" },
+    # yolo-service-scaler.ts defaults to staging's own cluster/service
+    # names (ninja-cluster / ninja-zone-detector-service) when these are
+    # unset -- without them, the worker's on-demand scale-up/down would
+    # target the wrong cluster entirely (or just AccessDenied, since the
+    # task role's new grant below is scoped to production's real ARNs,
+    # not staging's).
+    { name = "YOLO_ECS_CLUSTER", value = aws_ecs_cluster.this.name },
+    { name = "YOLO_ECS_SERVICE", value = local.zone_detector_ecs_service_name },
   ])
   secrets = local.app_secrets
 }
@@ -486,6 +516,41 @@ data "aws_ecr_repository" "ace" {
   name = "ace-microservice"
 }
 
+# web/worker reach Ace as ace.<namespace>:3001 inside the VPC, as staging
+# does with ace.ninja.local -- production uses its own namespace rather than
+# reusing staging's. Shares aws_service_discovery_private_dns_namespace.internal
+# (zone-detector-service.tf) rather than declaring a second namespace: one
+# Cloud Map namespace per VPC is enough, and zone-detector-service.tf's own
+# comment on that resource explains the shared rationale.
+locals {
+  ace_service_url = "http://ace.${local.zone_detector_namespace_name}:3001"
+}
+
+resource "aws_service_discovery_service" "ace" {
+  name = "ace"
+
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.internal.id
+    routing_policy = "MULTIVALUE"
+
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+  }
+
+  # failure_threshold must be set explicitly -- an empty block is never sent
+  # to AWS (provider 5.100), which makes every plan want to replace this
+  # service. AWS always defaults to 1; staging's own ace service shows 1.
+  health_check_custom_config {
+    failure_threshold = 1
+  }
+
+  # Deregister any instances before deleting, so a replacement can't fail on
+  # a registered instance.
+  force_destroy = true
+}
+
 resource "aws_security_group" "ace_ecs" {
   name_prefix = "ninja-production-ace-sg-"
   description = "ACE microservice -- ingress from the production ALB only, on its own port."
@@ -501,6 +566,15 @@ resource "aws_security_group" "ace_ecs" {
     to_port         = 3001
     protocol        = "tcp"
     security_groups = [module.networking.alb_security_group_id]
+  }
+
+  # Direct calls from web/worker by Cloud Map name (ACE_SERVICE_URL above).
+  ingress {
+    description     = "HTTP from the backend ECS tasks"
+    from_port       = 3001
+    to_port         = 3001
+    protocol        = "tcp"
+    security_groups = [module.networking.ecs_security_group_id]
   }
 
   egress {
@@ -596,10 +670,11 @@ module "ecs_ace" {
   task_role_arn      = aws_iam_role.ace_task.arn
   private_subnet_ids = module.networking.private_subnet_ids
   security_group_id  = aws_security_group.ace_ecs.id
-  # Matches staging's real ace-microservice-task sizing
-  # (docs/ACE_Microservices_Guide.md) -- 1 vCPU / 2GB.
+  # 1 vCPU / 4 GB, as staging's ace-microservice-task. A 55 MB EPUB peaked
+  # at about 2.4 GB on staging. Takes effect at the next Ace deploy (the
+  # deploy workflow starts from the latest task definition revision).
   cpu           = 1024
-  memory        = 2048
+  memory        = 4096
   desired_count = 1
   image         = "${data.aws_ecr_repository.ace.repository_url}:latest"
   app_port      = 3001
@@ -614,6 +689,9 @@ module "ecs_ace" {
   s3_bucket_name   = module.storage.bucket_name
   attach_to_alb    = true
   target_group_arn = aws_lb_target_group.ace.arn
+
+  register_in_service_discovery = true
+  service_registry_arn          = aws_service_discovery_service.ace.arn
 }
 
 # --- Origin HTTPS rollout (CloudFront -> ALB over TLS) ---
@@ -630,7 +708,8 @@ module "ecs_ace" {
 #   Step 2: api_origin_https_only = true -> CloudFront uses the hostname over
 #           https-only (Host header no longer forwarded).
 #   Step 3: alb_http_default_deny = true -> port 80 answers 403 except /ace/*
-#           (internal Ace route, until service discovery replaces it).
+#           (ALB route to Ace, kept alongside Cloud Map for now -- see
+#           ACE_SERVICE_URL's own comment above).
 locals {
   api_origin_https_listener = true
   api_origin_hostname       = "api-origin.ninja.s4carlisle.com"

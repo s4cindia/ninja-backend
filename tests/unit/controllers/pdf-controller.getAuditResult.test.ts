@@ -18,6 +18,7 @@ vi.mock('../../../src/lib/logger', () => ({
 vi.mock('../../../src/lib/prisma', () => ({
   default: {
     teamReview: { findMany: vi.fn() },
+    aiAnalysis: { findMany: vi.fn().mockResolvedValue([]) },
   },
 }));
 
@@ -194,6 +195,79 @@ describe('PdfController.getAuditResult', () => {
         { id: 'bookmark-1', code: 'BOOKMARK-MISSING-FRONT-MATTER', element: undefined, pageNumber: 1, fingerprint: 'BOOKMARK-MISSING-FRONT-MATTER:1' },
         { id: 'alt-7', code: 'MATTERHORN-13-001', element: 'img_p82_0_Im0', pageNumber: 82, fingerprint: 'MATTERHORN-13-001:img_p82_0_Im0' },
       ]);
+    });
+
+    it('reports the alt-text auto-apply threshold from the live rows for a job with no recorded decisions', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValueOnce([
+        { issueId: 'a-1', issueFingerprint: 'F:1', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, applyMode: 'apply-to-pdf', status: 'applied', altReviewCause: null },
+        { issueId: 'a-2', issueFingerprint: 'F:2', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.55, applyMode: 'guidance-only', status: 'pending', altReviewCause: 'LOW_CONFIDENCE' },
+        { issueId: 'a-3', issueFingerprint: 'F:3', suggestionType: 'alt-text-long-description', model: 'gemini-flash', confidence: 0.8, applyMode: 'guidance-only', status: 'pending', altReviewCause: 'LABEL_MISMATCH' },
+        { issueId: 'a-4', issueFingerprint: 'F:4', suggestionType: 'alt-text', model: 'rule-based', confidence: 0.9, applyMode: 'apply-to-pdf', status: 'applied', altReviewCause: null },
+      ] as any);
+      const job = {
+        ...baseJob,
+        output: { ...baseJob.output, altTextAutoApply: { threshold: 'HIGH_MEDIUM', cutoff: 0.7, lowConfidenceHeld: 1 } },
+      };
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(job, { id: 'owner-1' }), res);
+
+      const data = (res.json as any).mock.calls[0][0].data;
+      expect(prisma.aiAnalysis.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: expect.objectContaining({ jobId: 'job-1' }),
+      }));
+      expect(data.altTextAutoApply).toEqual({
+        threshold: 'HIGH_MEDIUM',
+        cutoff: 0.7,
+        lowConfidenceHeld: 1,
+        passes: [],
+        source: 'live-rows',
+        drafts: [
+          { issueId: 'a-1', issueFingerprint: 'F:1', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, decision: 'applied', reviewCause: null, pass: null, earlier: [], status: 'applied' },
+          { issueId: 'a-2', issueFingerprint: 'F:2', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.55, decision: 'held', reviewCause: 'LOW_CONFIDENCE', pass: null, earlier: [], status: 'pending' },
+          { issueId: 'a-3', issueFingerprint: 'F:3', suggestionType: 'alt-text-long-description', model: 'gemini-flash', confidence: 0.8, decision: 'held-other', reviewCause: 'LABEL_MISMATCH', pass: null, earlier: [], status: 'pending' },
+        ],
+      });
+    });
+
+    it('reports a recorded draft that was applied and then pruned, with the summary of every pass', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValueOnce([]); // its row was pruned
+      const altTextAutoApplyLog = {
+        passes: [
+          { pass: 1, at: '2026-01-01T00:00:00.000Z', threshold: 'HIGH_MEDIUM', cutoff: 0.7, lowConfidenceHeld: 1, drafts: 2 },
+          { pass: 2, at: '2026-01-01T01:00:00.000Z', threshold: 'HIGH_MEDIUM', cutoff: 0.7, lowConfidenceHeld: 0, drafts: 0 },
+        ],
+        drafts: {
+          'F:1': { fingerprint: 'F:1', issueId: 'a-1', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, decision: 'applied', reviewCause: null, pass: 1, earlier: [] },
+          'F:2': { fingerprint: 'F:2', issueId: 'a-2', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.5, decision: 'held', reviewCause: 'LOW_CONFIDENCE', pass: 1, earlier: [] },
+        },
+      };
+      const job = {
+        ...baseJob,
+        output: { ...baseJob.output, altTextAutoApply: { threshold: 'HIGH_MEDIUM', cutoff: 0.7, lowConfidenceHeld: 0 }, altTextAutoApplyLog },
+      };
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(job, { id: 'owner-1' }), res);
+
+      const report = (res.json as any).mock.calls[0][0].data.altTextAutoApply;
+      expect(report.source).toBe('recorded');
+      expect(report.passes.map((p: any) => p.lowConfidenceHeld)).toEqual([1, 0]);
+      expect(report.drafts.map((d: any) => [d.issueFingerprint, d.decision, d.pass, d.status])).toEqual([
+        ['F:1', 'applied', 1, null],
+        ['F:2', 'held', 1, null],
+      ]);
+    });
+
+    it('reports altTextAutoApply: null for a job with no stored summary and no AI alt drafts', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(baseJob, { id: 'owner-1' }), res);
+
+      expect((res.json as any).mock.calls[0][0].data.altTextAutoApply).toBeNull();
     });
   });
 });

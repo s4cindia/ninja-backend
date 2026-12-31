@@ -35,7 +35,7 @@ resource "aws_ecs_task_definition" "this" {
       stopTimeout = 120
       command     = var.command
       portMappings = [
-        { containerPort = var.app_port, protocol = "tcp" }
+        { containerPort = var.app_port, hostPort = var.app_port, protocol = "tcp" }
       ]
       environment = concat(
         [
@@ -95,6 +95,16 @@ resource "aws_ecs_service" "this" {
       target_group_arn = var.target_group_arn
       container_name   = local.container_name
       container_port   = var.app_port
+    }
+  }
+
+  # Cloud Map registration (an A record per task). Updated in place. A
+  # plain bool rather than gating on service_registry_arn != null, so the
+  # plan knows whether this block exists before the ARN itself is computed.
+  dynamic "service_registries" {
+    for_each = var.register_in_service_discovery ? [1] : []
+    content {
+      registry_arn = var.service_registry_arn
     }
   }
 

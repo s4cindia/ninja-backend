@@ -155,7 +155,7 @@ describe('the photo prompt carries the page context', () => {
   } as AuditIssue;
   const IMAGE = { id: 'img_p1_0_Im0', pageNumber: 1, index: 0, base64: 'ZmFrZQ==', mimeType: 'image/png' } as ImageInfo;
 
-  it('adds the heading and nearby text to a photo prompt, and not to a diagram prompt', async () => {
+  it('adds the heading and nearby text to a photo prompt, and to a diagram prompt too', async () => {
     const doc = await pageWithTags([
       { id: 'h', tag: 'H3', box: [60, 280, 120, 14], text: 'Rain Gauge' },
       { id: 'p', tag: 'P', box: [60, 300, 220, 80], text: 'A funnel collects rain into a narrow tube.' },
@@ -181,7 +181,8 @@ describe('the photo prompt carries the page context', () => {
       usage: { promptTokens: 1, completionTokens: 1 },
     } as never);
     await svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc);
-    expect(spy.mock.calls[0][2] as string).not.toContain('<<<CONTEXT>>>');
+    // A diagram of one item on a page of several needs its item named too.
+    expect(spy.mock.calls[0][2] as string).toContain('Heading: Rain Gauge');
   });
 });
 
@@ -426,5 +427,85 @@ describe('fence markers in page text and drafts', () => {
     expect(prompt.match(/<<<END_TEXT>>>/g)).toHaveLength(2);
     expect(prompt).toContain('<END_TEXT>');
     expect(prompt.indexOf('Add a new sentence')).toBeLessThan(prompt.lastIndexOf('<<<END_TEXT>>>'));
+  });
+});
+
+describe('every prompt that reads page text carries the page-text evidence rule', () => {
+  // The nearby-text finder can pick a paragraph from another column or a neighbouring item.
+  const ISSUE: AuditIssue = {
+    id: 'alt-2', source: 'pdf-alttext', severity: 'serious', code: 'MATTERHORN-13-001', message: 'Image has no alt text',
+    pageNumber: 1, element: 'img_p1_0_Im0', boundingBox: { ...FIGURE_BOX, pageWidth: 600, pageHeight: 800 },
+  } as AuditIssue;
+  const IMAGE = { id: 'img_p1_0_Im0', pageNumber: 1, index: 0, base64: 'ZmFrZQ==', mimeType: 'image/png' } as ImageInfo;
+  const WITH_ALT = { ...IMAGE, altText: 'A clear plastic gauge fixed to a wooden post.' } as ImageInfo;
+  const panel = (i: number, caption?: string): ImageInfo => ({
+    id: `img_p1_${i}_Im${i}`, pageNumber: 1, index: i, base64: 'ZmFrZQ==', mimeType: 'image/png',
+    altText: 'A clear plastic gauge fixed to a wooden post.',
+    position: { x: 300 + i * 80, y: 300, width: 70, height: 100 },
+    multiPanelGroup: { groupKey: 'g1', panelLabel: String.fromCharCode(65 + i), ...(caption ? { groupCaptionText: caption } : {}) },
+  }) as unknown as ImageInfo;
+  const pageText = () => pageWithTags([
+    { id: 'h', tag: 'H3', box: [60, 280, 120, 14], text: 'Rain Gauge' },
+    { id: 'p', tag: 'P', box: [60, 300, 220, 80], text: 'A funnel collects rain into a narrow tube.' },
+  ]);
+  const settle = async (p: Promise<unknown>) => { try { await p; } catch { /* only the prompt is checked */ } };
+  const stop = () => Promise.reject(new Error('stop after the prompt'));
+
+  it('the context blocks carry it, and an empty block stays empty', () => {
+    expect(ai.pageContextBlock({ nearbyText: 'Some text.' })).toContain(ai.PAGE_TEXT_EVIDENCE_RULE);
+    expect(ai.improvementPageContextBlock('Figure 1', {})).toContain(ai.PAGE_TEXT_EVIDENCE_RULE);
+    expect(ai.pageContextBlock({})).toBe('');
+    expect(ai.improvementPageContextBlock(null, {})).toBe('');
+  });
+
+  it('the rule ranks the evidence, calls nearby text context only, and says to describe the image', () => {
+    const rule = ai.PAGE_TEXT_EVIDENCE_RULE as string;
+    expect(rule).toMatch(/caption first, then the item label, then the heading, then the nearby text/);
+    expect(rule).toMatch(/may be unrelated .*another column or a neighbouring item.*context only/);
+    expect(rule).toMatch(/Never describe or name anything that is not visible in the image because the page text mentions it/);
+    expect(rule).toMatch(/disagree, describe the image/);
+  });
+
+  it('alt-text draft and long-description draft (single route)', async () => {
+    const doc = await pageText();
+    const spy = vi.spyOn(geminiService, 'analyzeImage').mockImplementation(stop as never);
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    await settle(svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc));
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'diagram', complexity: 'simple' });
+    await settle(svc.analyzeAltText(ISSUE, IMAGE, 'apply-to-pdf', 'job-1', 'tenant-1', doc));
+    // A failed call may be retried; every prompt sent must carry the rule, the long-description one included.
+    expect(spy.mock.calls.some((call) => (call[2] as string).includes('long description'))).toBe(true);
+    expect(spy.mock.calls.some((call) => !(call[2] as string).includes('long description'))).toBe(true);
+    for (const call of spy.mock.calls) expect(call[2] as string).toContain(ai.PAGE_TEXT_EVIDENCE_RULE);
+  });
+
+  it('decorative redraft', async () => {
+    const doc = await pageText();
+    const spy = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockImplementation(stop as never);
+    const decorative = { suggestionType: 'alt-text-decorative', confidence: 0.9, rationale: 'r', model: 'gemini-flash', applyMode: 'apply-to-pdf' };
+    await settle(svc.describeDecorativePhoto(decorative, IMAGE, ISSUE, doc, 'apply-to-pdf'));
+    expect(spy).toHaveBeenCalled();
+    for (const call of spy.mock.calls) expect(call[2] as string).toContain(ai.PAGE_TEXT_EVIDENCE_RULE);
+  });
+
+  it('alt-improvement check (single route)', async () => {
+    const doc = await pageText();
+    vi.spyOn(svc, 'classifyImageType').mockResolvedValue({ type: 'photo', complexity: 'simple' });
+    const spy = vi.spyOn(geminiService, 'analyzeImageWithSchema').mockImplementation(stop as never);
+    await settle(svc.analyzeAltTextImprovement(ISSUE, WITH_ALT, 'apply-to-pdf', undefined, false, 'job-1', doc));
+    expect(spy).toHaveBeenCalled();
+    for (const call of spy.mock.calls) expect(call[2] as string).toContain(ai.PAGE_TEXT_EVIDENCE_RULE);
+  });
+
+  it('alt-improvement check and alt-text draft (group routes)', async () => {
+    const doc = await pageText();
+    const spy = vi.spyOn(geminiService, 'analyzeImagesWithSchema').mockImplementation(stop as never);
+    const panels = [panel(0, 'Figure 2 Two gauges'), panel(1, 'Figure 2 Two gauges')];
+    await settle(svc.analyzeGroupAltTextImprovement(ISSUE, panels[0], panels, undefined, doc));
+    await settle(svc.analyzeMultiPanelGroupAltText(ISSUE, panels, 'apply-to-pdf', doc));
+    // One prompt from each route (a failed call may be retried): the improvement check's and the draft's.
+    expect(spy.mock.calls.some((call) => (call[1] as string).includes('existing alt text'))).toBe(true);
+    expect(spy.mock.calls.some((call) => (call[1] as string).includes('Write for the whole figure as a group'))).toBe(true);
+    for (const call of spy.mock.calls) expect(call[1] as string).toContain(ai.PAGE_TEXT_EVIDENCE_RULE);
   });
 });

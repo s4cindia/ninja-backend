@@ -13,6 +13,7 @@
  * stored, or the table not migrated yet, the audit applies its normal
  * length rule and the panel shows no draft.
  */
+import type { AltTextReviewCause } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { DIAGRAM_OR_CHART_TYPES } from './image-type-classifier';
@@ -26,6 +27,8 @@ export interface FigureAltContext {
   longDescriptionNeeded: ReadonlySet<string>;
   /** imageIds with a stored long-description draft of their own (draftLongDescription), waiting in the Figures panel. */
   longDescriptionDrafted: ReadonlySet<string>;
+  /** imageIds with an alt-text review open and no decision yet (reviewCause set, reviewDecision null). */
+  reviewPending: ReadonlySet<string>;
 }
 
 export const EMPTY_FIGURE_ALT_CONTEXT: FigureAltContext = {
@@ -33,7 +36,35 @@ export const EMPTY_FIGURE_ALT_CONTEXT: FigureAltContext = {
   longDescriptions: new Set(),
   longDescriptionNeeded: new Set(),
   longDescriptionDrafted: new Set(),
+  reviewPending: new Set(),
 };
+
+/**
+ * A guidance-only alt-text issue: an alt-text item for this figure was held
+ * for a person (its review cause is stored on the figure), and nobody has
+ * decided it yet. Raised by both alt-text audits until a decision is
+ * recorded in the Figures panel; never dispatched for AI and never applied
+ * by Auto Mode. Survives the AiAnalysis prune: the state is per figure.
+ */
+export const ALT_TEXT_REVIEW_PENDING_CODE = 'ALT-TEXT-REVIEW-PENDING';
+
+export const ALT_TEXT_REVIEW_PENDING_SUGGESTION =
+  "An alt-text item for this figure is waiting for a person. Check it in the Figures panel and keep the figure's alt text, " +
+  'apply the drafted one, or write your own there.';
+
+/**
+ * A person's decision on a figure's held alt-text item: 'kept' (the alt text
+ * in the PDF stays), 'applied' (the held draft was written), 'edited' (they
+ * wrote their own), 'dismissed' (an orphaned review closed: its figure is
+ * gone).
+ */
+export const FIGURE_REVIEW_DECISIONS = ['kept', 'applied', 'edited', 'dismissed'] as const;
+export type FigureReviewDecision = (typeof FIGURE_REVIEW_DECISIONS)[number];
+
+/** Whether a review is open for the figure (under any of `ids`) and undecided. */
+export function reviewPendingFor(context: FigureAltContext, ids: ReadonlyArray<string | undefined>): boolean {
+  return ids.some((id) => id !== undefined && context.reviewPending.has(id));
+}
 
 /**
  * A guidance-only alt-text issue: the figure has alt text, but it shows more
@@ -90,6 +121,15 @@ export function longDescriptionDraftedFor(context: FigureAltContext, ids: Readon
 export const LONG_DESCRIPTION_MISSING_SUGGESTION =
   'This figure shows more than its alt text can carry. A long description will be drafted for review in the Figures panel; ' +
   'its alt text is kept as it is.';
+
+/**
+ * LONG_DESCRIPTION_MISSING_CODE's suggestion for a drawn Figure (no
+ * extracted image): no long description is drafted for one, so this asks a
+ * person to write it rather than promising a draft.
+ */
+export const LONG_DESCRIPTION_DRAWN_MISSING_SUGGESTION =
+  'This drawn figure shows more than its alt text can carry, and no long description is drafted for it. ' +
+  'Write its long description in the Figures panel, or mark this issue reviewed once it is written. Its alt text is kept as it is.';
 
 export const LONG_DESCRIPTION_DRAFT_WAITING_SUGGESTION =
   'A drafted long description is waiting in the Figures panel. Review it and apply it there, ' +
@@ -197,20 +237,74 @@ export interface FigureAltDraft {
 export async function recordFigureAltDraft(
   jobId: string,
   imageId: string,
-  draft: { shortAlt?: string | null; longDescription?: string | null; longDescriptionNeeded?: boolean }
+  draft: {
+    shortAlt?: string | null;
+    longDescription?: string | null;
+    longDescriptionNeeded?: boolean;
+    /** Where the long description came from: the vision model, or the figure's own labels. Stored only with one. */
+    longDescriptionSource?: 'model' | 'labels';
+    /**
+     * Write the short alt only, leaving any stored long description and its
+     * flags as they are: an improvement's replacement carries no long
+     * description, and must not clear one drafting stored.
+     */
+    shortAltOnly?: boolean;
+  }
 ): Promise<void> {
   const draftShortAlt = draft.shortAlt?.trim() || null;
+  if (draft.shortAltOnly) {
+    if (!draftShortAlt) return;
+    try {
+      await prisma.figureImageClassification.upsert({
+        where: { jobId_imageId: { jobId, imageId } },
+        create: { jobId, imageId, type: UNCLASSIFIED_TYPE, complexity: 'unknown', draftShortAlt },
+        update: { draftShortAlt },
+      });
+    } catch (err) {
+      logger.warn(`[FigureClassification] job ${jobId}: could not store ${imageId}'s alt-text draft: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
   const draftLongDescription = draft.longDescription?.trim() || null;
   if (!draftShortAlt && !draftLongDescription) return;
   const flag = draft.longDescriptionNeeded === undefined ? {} : { longDescriptionNeeded: draft.longDescriptionNeeded };
+  const draftLongDescriptionSource = draftLongDescription ? draft.longDescriptionSource ?? 'model' : null;
   try {
     await prisma.figureImageClassification.upsert({
       where: { jobId_imageId: { jobId, imageId } },
-      create: { jobId, imageId, type: UNCLASSIFIED_TYPE, complexity: 'unknown', draftShortAlt, draftLongDescription, ...flag },
-      update: { draftShortAlt, draftLongDescription, ...flag },
+      create: { jobId, imageId, type: UNCLASSIFIED_TYPE, complexity: 'unknown', draftShortAlt, draftLongDescription, draftLongDescriptionSource, ...flag },
+      update: { draftShortAlt, draftLongDescription, draftLongDescriptionSource, ...flag },
     });
   } catch (err) {
     logger.warn(`[FigureClassification] job ${jobId}: could not store ${imageId}'s alt-text draft: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** One figure's stored type and complexity, or null when no type is stored (unclassified) or on any failure. */
+export async function loadFigureClassification(jobId: string, imageId: string): Promise<{ type: string; complexity: string } | null> {
+  try {
+    const row = await prisma.figureImageClassification.findUnique({
+      where: { jobId_imageId: { jobId, imageId } },
+      select: { type: true, complexity: true },
+    });
+    return row && row.type !== UNCLASSIFIED_TYPE ? { type: row.type, complexity: row.complexity } : null;
+  } catch (err) {
+    logger.debug(`[FigureClassification] job ${jobId}: could not read ${imageId}'s classification: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/** One figure's stored image type (bar-chart, photo, ...), or null when none is stored or on any failure. */
+export async function loadFigureType(jobId: string, imageId: string): Promise<string | null> {
+  try {
+    const row = await prisma.figureImageClassification.findUnique({
+      where: { jobId_imageId: { jobId, imageId } },
+      select: { type: true },
+    });
+    return row && row.type !== UNCLASSIFIED_TYPE ? row.type : null;
+  } catch (err) {
+    logger.debug(`[FigureClassification] job ${jobId}: could not read ${imageId}'s type: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
   }
 }
 
@@ -247,7 +341,10 @@ export async function loadFigureClassifications(jobId: string): Promise<FigureCl
 export async function loadFigureAltContext(jobId: string): Promise<FigureAltContext> {
   const [classifications, edits, drafts] = await Promise.all([
     readOrEmpty(jobId, 'classifications', () =>
-      prisma.figureImageClassification.findMany({ where: { jobId }, select: { imageId: true, type: true, draftLongDescription: true, longDescriptionNeeded: true } })),
+      prisma.figureImageClassification.findMany({
+        where: { jobId },
+        select: { imageId: true, type: true, draftLongDescription: true, longDescriptionNeeded: true, reviewCause: true, reviewDecision: true },
+      })),
     readOrEmpty(jobId, 'long descriptions', () =>
       prisma.figureAltEdit.findMany({ where: { jobId, longDescription: { not: null } }, select: { longDescription: true } })),
     readOrEmpty(jobId, 'extended alts', () =>
@@ -263,7 +360,104 @@ export async function loadFigureAltContext(jobId: string): Promise<FigureAltCont
     // Null is read as false: only a recorded true raises the issue.
     longDescriptionNeeded: new Set(classifications.filter((c) => c.longDescriptionNeeded === true).map((c) => c.imageId)),
     longDescriptionDrafted: new Set(classifications.filter((c) => !!c.draftLongDescription?.trim()).map((c) => c.imageId)),
+    reviewPending: new Set(classifications.filter((c) => !!c.reviewCause && !c.reviewDecision).map((c) => c.imageId)),
   };
+}
+
+/**
+ * Opens an alt-text review on one figure: its cause, and when it opened
+ * (the first time; a later round's held item keeps the original time and
+ * takes the newer cause). A decided review is carried forward: a later
+ * round holding an item for the same figure leaves the decision standing
+ * and opens nothing. Never throws.
+ */
+export async function recordFigureReviewOpened(jobId: string, imageId: string, cause: AltTextReviewCause): Promise<void> {
+  try {
+    const row = await prisma.figureImageClassification.findUnique({
+      where: { jobId_imageId: { jobId, imageId } },
+      select: { reviewDecision: true, reviewOpenedAt: true },
+    });
+    if (row?.reviewDecision) return;
+    const reviewOpenedAt = row?.reviewOpenedAt ?? new Date();
+    await prisma.figureImageClassification.upsert({
+      where: { jobId_imageId: { jobId, imageId } },
+      create: { jobId, imageId, type: UNCLASSIFIED_TYPE, complexity: 'unknown', reviewCause: cause, reviewOpenedAt },
+      update: { reviewCause: cause, reviewOpenedAt },
+    });
+  } catch (err) {
+    logger.warn(`[FigureClassification] job ${jobId}: could not open a review for ${imageId}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Records a person's decision on a figure's review, closing
+ * ALT_TEXT_REVIEW_PENDING_CODE for it at the next audit. False when the
+ * figure has no review open (nothing to decide); throws on a database error,
+ * so the endpoint can report it. With `onlyIfOpen`, an already decided
+ * review is left as it is (false): "Mark reviewed" on a pending issue from
+ * an audit older than the decision must not replace an applied or edited
+ * decision with 'kept'. The condition is in the write itself, so a decision
+ * made in between is not overwritten either.
+ */
+export async function recordFigureReviewDecision(
+  jobId: string,
+  imageId: string,
+  decision: FigureReviewDecision,
+  decidedBy: string,
+  options: { onlyIfOpen?: boolean } = {},
+): Promise<boolean> {
+  if (options.onlyIfOpen) {
+    const result = await prisma.figureImageClassification.updateMany({
+      where: { jobId, imageId, reviewCause: { not: null }, reviewDecision: null },
+      data: { reviewDecision: decision, reviewDecidedAt: new Date(), reviewDecidedBy: decidedBy },
+    });
+    return result.count > 0;
+  }
+  const row = await prisma.figureImageClassification.findUnique({
+    where: { jobId_imageId: { jobId, imageId } },
+    select: { reviewCause: true },
+  });
+  if (!row?.reviewCause) return false;
+  await prisma.figureImageClassification.update({
+    where: { jobId_imageId: { jobId, imageId } },
+    data: { reviewDecision: decision, reviewDecidedAt: new Date(), reviewDecidedBy: decidedBy },
+  });
+  return true;
+}
+
+/**
+ * Reopens a figure's review that was decided 'kept' (undoing "Mark
+ * reviewed"), so ALT_TEXT_REVIEW_PENDING_CODE is raised again at the next
+ * audit. An 'applied', 'edited' or 'dismissed' decision is left standing:
+ * that alt was written or dismissed by a separate action. False when
+ * nothing was reopened; throws on a database error.
+ */
+export async function reopenFigureReview(jobId: string, imageId: string): Promise<boolean> {
+  const result = await prisma.figureImageClassification.updateMany({
+    where: { jobId, imageId, reviewCause: { not: null }, reviewDecision: 'kept' },
+    data: { reviewDecision: null, reviewDecidedAt: null, reviewDecidedBy: null },
+  });
+  return result.count > 0;
+}
+
+/** One figure's alt-text review state, as stored. */
+export interface FigureReviewState {
+  imageId: string;
+  reviewCause: AltTextReviewCause;
+  reviewOpenedAt: Date | null;
+  reviewDecision: string | null;
+  reviewDecidedAt: Date | null;
+  reviewDecidedBy: string | null;
+}
+
+/** Every figure of the job with a review recorded (open or decided). Empty on any failure. */
+export async function loadFigureReviewStates(jobId: string): Promise<FigureReviewState[]> {
+  const rows = await readOrEmpty(jobId, 'review states', () =>
+    prisma.figureImageClassification.findMany({
+      where: { jobId, reviewCause: { not: null } },
+      select: { imageId: true, reviewCause: true, reviewOpenedAt: true, reviewDecision: true, reviewDecidedAt: true, reviewDecidedBy: true },
+    }));
+  return rows.filter((r): r is FigureReviewState => r.reviewCause !== null);
 }
 
 /** The read's rows, or none on any failure (thrown or rejected). */

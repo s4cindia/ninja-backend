@@ -559,8 +559,12 @@ const PAINT_OPS = new Set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
 const FILL_PAINTS = new Set(['f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
 const STROKE_PAINTS = new Set(['S', 's', 'B', 'B*', 'b', 'b*']);
 
-/** The colours each paint of a span body uses, in order; null when a paint uses a colour the body does not set. */
-function spanPaintColours(body: string, tokens: Token[]): string[] | null {
+/**
+ * The colours each paint of a span body uses, in order; null when a paint uses a colour the body does not set.
+ * With `recordFrom`, `body` is a page's content up to the span's end: only paints from that offset on are listed, and
+ * a colour never set reads as the page default, so the list is the colours those paints have on the page.
+ */
+function spanPaintColours(body: string, tokens: Token[], recordFrom?: number): string[] | null {
   interface Colour { space: string | null; value: string | null }
   interface State { fill: Colour; stroke: Colour }
   let st: State = { fill: { space: null, value: null }, stroke: { space: null, value: null } };
@@ -595,8 +599,10 @@ function spanPaintColours(body: string, tokens: Token[]): string[] | null {
       case 'BI': k = skipInlineImage(body, tokens, k); break;
       default: {
         if (!PAINT_OPS.has(tk.v)) break;
-        const f = FILL_PAINTS.has(tk.v) ? known(st.fill) : '';
-        const sk = STROKE_PAINTS.has(tk.v) ? known(st.stroke) : '';
+        if (recordFrom !== undefined && tk.start < recordFrom) break;
+        const unknown = recordFrom !== undefined ? 'default' : null;
+        const f = FILL_PAINTS.has(tk.v) ? known(st.fill) ?? unknown : '';
+        const sk = STROKE_PAINTS.has(tk.v) ? known(st.stroke) ?? unknown : '';
         if (f === null || sk === null) return null;
         out.push(`${tk.v} f=${f} s=${sk}`);
         break;
@@ -614,6 +620,17 @@ function spanPaintColours(body: string, tokens: Token[]): string[] | null {
 export function spanUsesInheritedColour(content: string, span: Pick<OversizedArtifactSpan, 'contentStart' | 'closeOpStart'>): boolean {
   const body = content.slice(span.contentStart, span.closeOpStart);
   return spanPaintColours(body, tokenize(body)) === null;
+}
+
+/**
+ * A short hash of the colours each of the span's paints has on its page: colours it sets itself and those it inherits
+ * from earlier in the stream (through q/Q), a never-set colour reading as the page default. Two spans with the same
+ * content and the same hash paint the same shapes in the same colours.
+ */
+export function spanPaintColourHash(content: string, span: Pick<OversizedArtifactSpan, 'contentStart' | 'closeOpStart'>): string {
+  const upTo = content.slice(0, span.closeOpStart);
+  const colours = spanPaintColours(upTo, tokenize(upTo), span.contentStart) ?? [];
+  return createHash('sha256').update(colours.join('|'), 'latin1').digest('hex').slice(0, 16);
 }
 
 /**

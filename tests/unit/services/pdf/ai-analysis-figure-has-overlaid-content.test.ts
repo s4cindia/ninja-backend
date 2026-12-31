@@ -54,6 +54,7 @@ describe('figureHasOverlaidContent', () => {
     ]);
     vi.mocked(resolveElementRef).mockReturnValue(FAKE_REF as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue(`/Figure <</MCID 3 >>BDC\nBT\n(BATNA)Tj\nET\nq\n/Im0 Do\nQ\nEMC\n`);
 
     expect(figureHasOverlaidContent(realDoc, 1, BBOX)).toBe(true);
@@ -65,6 +66,7 @@ describe('figureHasOverlaidContent', () => {
     ]);
     vi.mocked(resolveElementRef).mockReturnValue(FAKE_REF as never);
     vi.spyOn(pdfStructureWriterService, 'collectLeafMcids').mockReturnValue([3]);
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([3]);
     vi.mocked(decodePageContent).mockReturnValue(`/Figure <</MCID 3 >>BDC\nq\n/Im0 Do\nQ\nEMC\n`);
 
     expect(figureHasOverlaidContent(realDoc, 1, BBOX)).toBe(false);
@@ -105,6 +107,9 @@ describe('figureHasOverlaidContent', () => {
   });
 
   it('signal 2 excludes another Figure sibling (the deferred duplicate-tile case, not this fix\'s concern)', () => {
+    // realDoc's lookup stub answers every ref with an empty Figure, page tree
+    // included: its MCIDs on the page are none.
+    vi.spyOn(pdfStructureWriterService, 'leafMcidsOnPage').mockReturnValue([]);
     vi.mocked(extractStructureTagsForPage).mockReturnValue([
       { elementId: '5-0', tag: 'Figure', pageNumber: 1, bbox: { x: 100, y: 500, width: 100, height: 60, pageWidth: 612, pageHeight: 792 } },
     ]);

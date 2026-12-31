@@ -84,6 +84,9 @@ const aiRemediationConfigUpdateSchema = z.object({
   linkAutoPlacement: z.boolean().optional(),
   confidenceThreshold: z.number().min(0.5).max(0.95).optional(),
   autoApplyHighConfidence: z.boolean().optional(),
+  // Alt-text auto-apply threshold -- see holdBelowAltAutoApplyThreshold in
+  // ai-analysis.service.ts.
+  altTextAutoApplyThreshold: z.enum(['OFF', 'HIGH', 'HIGH_MEDIUM', 'NEVER']).optional(),
   // Tenant-wide default for "Full Auto Mode" -- when true, a newly uploaded
   // job (with no Job.fullAutoMode override) auto-starts the existing Auto
   // Mode loop itself once its initial audit completes, instead of waiting

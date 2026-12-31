@@ -292,8 +292,8 @@ function findFillColorOps(
   const ops: Array<{ start: number; end: number }> = [];
   let pendingStart: number | null = null;
 
-  for (const tk of tokens) {
-    if (tk.start < rangeStart) continue;
+  for (let i = firstTokenAtOrAfter(tokens, rangeStart); i < tokens.length; i++) {
+    const tk = tokens[i];
     if (tk.start >= rangeEnd) break;
 
     if (tk.t !== 'op') {
@@ -307,6 +307,21 @@ function findFillColorOps(
   }
 
   return ops;
+}
+
+/**
+ * Index of the first token starting at or after `pos` (tokens are in stream
+ * order), so a scan of one range need not walk the page from its start.
+ */
+function firstTokenAtOrAfter(tokens: readonly Token[], pos: number): number {
+  let lo = 0;
+  let hi = tokens.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (tokens[mid].start < pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 /**
@@ -894,6 +909,9 @@ export function prepareClipExclusionCheck(
 function isWhitespaceOnlyRun(content: string, run: { start: number; end: number }): boolean {
   const tokens = tokenizeContent(content);
   let sawAnyShow = false;
+  // TJ looks back from its own index for its array, so only the scan's
+  // starting point moves; every token it reads is the same as before.
+  const first = firstTokenAtOrAfter(tokens, run.start);
 
   const operandIsConfirmedWhitespace = (tk: Token): boolean => {
     if (tk.t !== 's') return false; // hex ('h') or anything else -- decline
@@ -905,9 +923,8 @@ function isWhitespaceOnlyRun(content: string, run: { start: number; end: number 
     return /^[\s\0]*$/.test(decoded);
   };
 
-  for (let i = 0; i < tokens.length; i++) {
+  for (let i = first; i < tokens.length; i++) {
     const tk = tokens[i];
-    if (tk.start < run.start) continue;
     if (tk.start >= run.end) break;
     if (tk.t !== 'op') continue;
 
@@ -1378,22 +1395,52 @@ export function findRunsInItemBoxes(
 ): TextRunMatch[][] {
   const tokens = tokenizeContent(content);
   const units = findTextUnits(tokens);
-  return boxes.map((box) => runsInItemBox(content, tokens, units, box));
+  // Per page: each run's whitespace test and fill-colour ops are the same
+  // for every box that finds it.
+  const perUnit = new Map<number, { whitespace: boolean; ops?: Array<{ start: number; end: number }> }>();
+  return boxes.map((box) => runsInItemBox(content, tokens, units, box, perUnit));
+}
+
+/** A text run's anchor (its first show's position) and where the run begins. */
+export interface RunAnchor { start: number; anchorX: number; anchorY: number }
+
+/**
+ * Every text run on the page that findRunsInItemBoxes could return (anchored,
+ * with a show, not only whitespace), sorted by anchorY then anchorX. Built
+ * once per page, so a caller can look up the nearest run to the left of a
+ * point on a line without rebuilding matches.
+ */
+export function findRunAnchors(content: string): RunAnchor[] {
+  const tokens = tokenizeContent(content);
+  const out: RunAnchor[] = [];
+  for (const u of findTextUnits(tokens)) {
+    if (u.anchorX === null || u.anchorY === null || u.lastShowEnd === null) continue;
+    if (isWhitespaceOnlyRun(content, { start: u.start, end: u.end })) continue;
+    out.push({ start: u.start, anchorX: u.anchorX, anchorY: u.anchorY });
+  }
+  return out.sort((a, b) => a.anchorY - b.anchorY || a.anchorX - b.anchorX);
 }
 
 function runsInItemBox(
   content: string,
   tokens: readonly Token[],
   units: ReturnType<typeof findTextUnits>,
-  box: { x: number; baselineY: number; width: number; height: number }
+  box: { x: number; baselineY: number; width: number; height: number },
+  perUnit: Map<number, { whitespace: boolean; ops?: Array<{ start: number; end: number }> }>,
 ): TextRunMatch[] {
   const runs: TextRunMatch[] = [];
   for (const u of units) {
     if (u.anchorX === null || u.anchorY === null || u.lastShowEnd === null) continue;
     if (Math.abs(u.anchorY - box.baselineY) > box.height / 2) continue;
     if (u.anchorX < box.x - 2 || u.anchorX >= box.x + box.width - 0.5) continue;
-    if (isWhitespaceOnlyRun(content, { start: u.start, end: u.end })) continue;
-    const ops = findFillColorOps(tokens, u.start, u.lastShowEnd);
+    let known = perUnit.get(u.start);
+    if (!known) {
+      known = { whitespace: isWhitespaceOnlyRun(content, { start: u.start, end: u.end }) };
+      perUnit.set(u.start, known);
+    }
+    if (known.whitespace) continue;
+    known.ops ??= findFillColorOps(tokens, u.start, u.lastShowEnd);
+    const ops = known.ops;
     runs.push({
       start: u.start,
       end: u.end,
