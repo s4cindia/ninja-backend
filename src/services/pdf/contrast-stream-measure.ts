@@ -95,6 +95,14 @@ function runStartsPerItem(
   });
 }
 
+/**
+ * The start offsets of the runs one item draws from (runStartsPerItem): the
+ * runs anchored inside its box and the run its left edge falls in.
+ */
+export function runStartsForItem(content: string, item: StreamItemBox): Set<number> {
+  return runStartsPerItem(findRunAnchors(content), [item], findRunsInItemBoxes(content, [item]))[0];
+}
+
 const noSpace = (t: string): string => t.replace(/\s+/g, '');
 
 /** The text pdfjs shows at one show op of the operator list (its glyphs' unicode, in order). */
@@ -139,7 +147,7 @@ function showsRunLeftToRight(ops: PageOperatorList, showOps: readonly number[], 
   return true;
 }
 
-function showOpText(ops: PageOperatorList, opIndex: number): string | null {
+export function showOpText(ops: PageOperatorList, opIndex: number): string | null {
   const args = ops.argsArray[opIndex] as unknown[] | null;
   const glyphs = args?.[0];
   if (!Array.isArray(glyphs)) return null;

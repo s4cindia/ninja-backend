@@ -123,7 +123,7 @@ export function backplateMaskFor(
  * Below this ratio by page colours, text and background are the same colour
  * (allowing for rounding): treated as no detectable ink, not a ratio.
  */
-const SAME_COLOUR_RATIO = 1.05;
+export const SAME_COLOUR_RATIO = 1.05;
 
 /** One text item as scorePageContrast measured it. */
 interface MeasuredItem {
