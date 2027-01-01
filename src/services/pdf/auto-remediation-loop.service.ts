@@ -2480,11 +2480,14 @@ class AutoRemediationLoopService {
     // this round's analysis ran under (the job's own override, else the
     // tenant's): a draft kept from an earlier pass, or decided before the
     // threshold changed, is held or released before anything is approved.
-    // Skipped when the analysis reports no threshold.
+    // Releases only under the alt-text mode this round resolved to (after
+    // the untagged-PDF downgrade), so the guidance-only downgrade above is
+    // never undone. Skipped when the analysis reports no threshold.
     if (analysis.altTextAutoApplyThreshold) {
       await reconcileAltTextAutoApplyThreshold(jobId, analysis.altTextAutoApplyThreshold, {
         trigger: 'auto-mode-round',
         thresholdChanged: false,
+        altTextMode: analysis.altTextMode,
       });
     }
 

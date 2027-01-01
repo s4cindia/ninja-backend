@@ -162,6 +162,19 @@ export function reportedAutoStatus(row: {
 }
 
 /**
+ * The alt-text mode the job's last analysis ran under
+ * (Job.output.effectiveAiRemediationModes.altTextMode, after the
+ * untagged-PDF downgrade), or null when none is stored.
+ */
+export function storedAltTextMode(output: unknown): string | null {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return null;
+  const modes = (output as Record<string, unknown>).effectiveAiRemediationModes;
+  if (!modes || typeof modes !== 'object' || Array.isArray(modes)) return null;
+  const mode = (modes as Record<string, unknown>).altTextMode;
+  return typeof mode === 'string' ? mode : null;
+}
+
+/**
  * The job's alt-text auto-apply threshold as the settings endpoints report
  * it: its own override (null = inherit), the tenant's setting, and the one
  * the job runs under.
@@ -641,6 +654,10 @@ export class PdfAutoModeController {
           altTextReconcile = await reconcileAltTextAutoApplyThreshold(jobId, after, {
             trigger: 'settings',
             thresholdChanged: before !== after,
+            // Releases only under the alt-text mode the job's last analysis
+            // ran under (effectiveAiRemediationModes, which includes the
+            // untagged-PDF downgrade); none stored releases nothing.
+            altTextMode: storedAltTextMode(req.job!.output),
             deferRowChanges: lock.inProgress,
           });
         } catch (reconcileError) {

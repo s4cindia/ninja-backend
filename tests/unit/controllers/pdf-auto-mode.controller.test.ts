@@ -1060,8 +1060,9 @@ describe('PdfAutoModeController', () => {
         await pdfAutoModeController.updateJobSettings(makeReq({ body: { altTextAutoApplyThreshold: 'HIGH' } as any }), res, next);
 
         expect(prisma.job.update).toHaveBeenCalledWith(expect.objectContaining({ data: { altTextAutoApplyThreshold: 'HIGH' } }));
+        // No analysis stored on this job: its alt-text mode is unknown, so nothing is released.
         expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'HIGH', {
-          trigger: 'settings', thresholdChanged: true, deferRowChanges: false,
+          trigger: 'settings', thresholdChanged: true, altTextMode: null, deferRowChanges: false,
         });
         const data = (res.json as any).mock.calls[0][0].data;
         expect(data.altTextAutoApplyThreshold).toEqual({ override: 'HIGH', tenantDefault: 'HIGH_MEDIUM', effective: 'HIGH' });
@@ -1123,6 +1124,19 @@ describe('PdfAutoModeController', () => {
 
         expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'NEVER', expect.objectContaining({ deferRowChanges: true }));
         expect((res.json as any).mock.calls[0][0].data.altTextReconcile).toEqual({ held: 3, released: 0, appliedBefore: 0, deferred: true });
+      });
+
+      it("passes the alt-text mode stored with the job's last analysis, so a guidance-only job releases nothing", async () => {
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: 'OFF' } as any);
+        for (const altTextMode of ['guidance-only', 'apply-to-pdf']) {
+          vi.mocked(reconcileAltTextAutoApplyThreshold).mockClear();
+          const req = makeReq({ body: { altTextAutoApplyThreshold: 'OFF' } as any });
+          (req.job as any).output = { effectiveAiRemediationModes: { altTextMode } };
+
+          await pdfAutoModeController.updateJobSettings(req, makeRes(), next);
+
+          expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'OFF', expect.objectContaining({ altTextMode }));
+        }
       });
 
       it('still saves the override and reports the step deferred when the reconcile fails', async () => {

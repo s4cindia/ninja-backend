@@ -64,8 +64,8 @@ function heldRow(confidence: number, reason?: string, over: Partial<AltThreshold
   });
 }
 
-const actionsOf = (rows: AltThresholdReconcileRow[], threshold: any, count = true) =>
-  planAltThresholdReconcile(rows, threshold, count).actions.map((a) => a.action);
+const actionsOf = (rows: AltThresholdReconcileRow[], threshold: any, count = true, allowRelease = true) =>
+  planAltThresholdReconcile(rows, threshold, count, allowRelease).actions.map((a) => a.action);
 
 describe('planAltThresholdReconcile: a tighter threshold', () => {
   it('holds a pending or Auto Mode-approved draft below the new cut-off, and leaves one above it', () => {
@@ -87,7 +87,7 @@ describe('planAltThresholdReconcile: a tighter threshold', () => {
 
   it('counts an applied draft the new threshold would have held as applied before the change, and changes nothing about it', () => {
     const applied = row({ confidence: 0.6, status: 'applied' });
-    const plan = planAltThresholdReconcile([applied], 'HIGH_MEDIUM', true);
+    const plan = planAltThresholdReconcile([applied], 'HIGH_MEDIUM', true, true);
     expect(plan.actions.map((a) => a.action)).toEqual(['applied-before']);
     expect(plan.appliedBefore).toBe(1);
     expect(reconciledRow(applied, 'applied-before', 'HIGH_MEDIUM')).toEqual(applied);
@@ -133,6 +133,11 @@ describe('planAltThresholdReconcile: a looser threshold', () => {
     ], 'OFF')).toEqual(['unchanged', 'unchanged', 'unchanged']);
   });
 
+  it('releases nothing unless the alt-text mode is apply-to-pdf, but still holds', () => {
+    // allowRelease false: guidance-only (the tenant's, or the untagged-PDF downgrade) or unknown.
+    expect(actionsOf([heldRow(0.95), row({ confidence: 0.5 })], 'HIGH', true, false)).toEqual(['unchanged', 'hold']);
+  });
+
   it('sets a released draft to apply, with no cause and no threshold guidance', () => {
     const released = reconciledRow(heldRow(0.8), 'release', 'OFF');
     expect(released).toMatchObject({ applyMode: 'apply-to-pdf', requiresManualReview: false, altReviewCause: null, guidance: null });
@@ -145,7 +150,7 @@ describe('planAltThresholdReconcile: drafts the threshold never decides', () => 
       row({ model: 'rule-based', confidence: 0.1 }),
       row({ suggestionType: 'table-summary', confidence: 0.1 }),
       row({ value: '  ', confidence: 0.1 }),
-    ], 'NEVER', true);
+    ], 'NEVER', true, true);
     expect(plan.actions).toEqual([]);
   });
 
@@ -183,16 +188,16 @@ describe('reconciledRow: a hold reads as drafting would have written it', () => 
 describe('reconcileDecisions', () => {
   it('records each draft as it now stands, flags applied-before drafts, and leaves out rows with no fingerprint', () => {
     const rows = [row({ confidence: 0.6 }), row({ confidence: 0.6, status: 'applied' }), row({ confidence: 0.6, issueFingerprint: null })];
-    const plan = planAltThresholdReconcile(rows, 'HIGH', true);
-    const decisions = reconcileDecisions(plan, 'HIGH', true);
+    const plan = planAltThresholdReconcile(rows, 'HIGH', true, true);
+    const decisions = reconcileDecisions(plan, 'HIGH', new Set(rows.map((r) => r.id)));
     expect(decisions).toHaveLength(2);
     expect(decisions[0]).toMatchObject({ decision: 'held', reviewCause: 'LOW_CONFIDENCE', heldByThresholdChange: true });
     expect(decisions[1]).toMatchObject({ decision: 'applied', reviewCause: null, appliedBeforeThresholdChange: true });
   });
 
-  it('records the rows unchanged when the changes are deferred', () => {
-    const plan = planAltThresholdReconcile([row({ confidence: 0.6 })], 'HIGH', true);
-    const [d] = reconcileDecisions(plan, 'HIGH', false);
+  it('records a row whose change was not written (deferred, or skipped) as it was', () => {
+    const plan = planAltThresholdReconcile([row({ confidence: 0.6 })], 'HIGH', true, true);
+    const [d] = reconcileDecisions(plan, 'HIGH', new Set());
     expect(d).toMatchObject({ decision: 'applied', reviewCause: null });
     expect(d.heldByThresholdChange).toBeUndefined();
   });
@@ -212,7 +217,7 @@ describe('reconcileAltTextAutoApplyThreshold', () => {
     const applied = row({ confidence: 0.6, status: 'applied' });
     aiAnalysis.findMany.mockResolvedValue([toHold, toRelease, applied]);
 
-    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'settings', thresholdChanged: true });
+    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'settings', thresholdChanged: true, altTextMode: 'apply-to-pdf' });
 
     expect(result).toEqual({ held: 1, released: 1, appliedBefore: 1, deferred: false });
     expect(transaction).toHaveBeenCalledTimes(1);
@@ -238,7 +243,7 @@ describe('reconcileAltTextAutoApplyThreshold', () => {
     aiAnalysis.findMany.mockResolvedValue([row({ confidence: 0.5 })]);
     transaction.mockImplementation(async (ops: any[]) => ops.map(() => ({ count: 0 })));
 
-    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'auto-mode-round', thresholdChanged: false });
+    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'auto-mode-round', thresholdChanged: false, altTextMode: 'apply-to-pdf' });
 
     expect(result).toEqual({ held: 0, released: 0, appliedBefore: 0, deferred: false });
     expect(appendPass).not.toHaveBeenCalled();
@@ -247,7 +252,7 @@ describe('reconcileAltTextAutoApplyThreshold', () => {
   it('changes no row while deferred, but still counts and records what it found', async () => {
     aiAnalysis.findMany.mockResolvedValue([row({ confidence: 0.5 }), row({ confidence: 0.5, status: 'applied' })]);
 
-    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'settings', thresholdChanged: true, deferRowChanges: true });
+    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'settings', thresholdChanged: true, altTextMode: 'apply-to-pdf', deferRowChanges: true });
 
     expect(result).toEqual({ held: 1, released: 0, appliedBefore: 1, deferred: true });
     expect(transaction).not.toHaveBeenCalled();
@@ -257,7 +262,7 @@ describe('reconcileAltTextAutoApplyThreshold', () => {
   it('records nothing when nothing changed', async () => {
     aiAnalysis.findMany.mockResolvedValue([row({ confidence: 0.95 })]);
 
-    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'auto-mode-round', thresholdChanged: false });
+    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'auto-mode-round', thresholdChanged: false, altTextMode: 'apply-to-pdf' });
 
     expect(result).toEqual({ held: 0, released: 0, appliedBefore: 0, deferred: false });
     expect(transaction).not.toHaveBeenCalled();
@@ -268,8 +273,39 @@ describe('reconcileAltTextAutoApplyThreshold', () => {
     aiAnalysis.findMany.mockResolvedValue([row({ confidence: 0.5 })]);
     appendPass.mockRejectedValue(new Error('db down'));
 
-    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'settings', thresholdChanged: true });
+    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'settings', thresholdChanged: true, altTextMode: 'apply-to-pdf' });
 
     expect(result.held).toBe(1);
+  });
+
+  it('releases nothing when the alt-text mode is guidance-only or unknown, on either trigger', async () => {
+    for (const [trigger, altTextMode] of [['auto-mode-round', 'guidance-only'], ['settings', 'guidance-only'], ['settings', null]] as const) {
+      vi.clearAllMocks();
+      aiAnalysis.updateMany.mockImplementation((args: any) => ({ op: 'updateMany', args }));
+      transaction.mockImplementation(async (ops: any[]) => ops.map(() => ({ count: 1 })));
+      aiAnalysis.findMany.mockResolvedValue([heldRow(0.95)]);
+
+      const result = await reconcileAltTextAutoApplyThreshold('job-1', 'OFF', { trigger, thresholdChanged: true, altTextMode });
+
+      expect(result).toEqual({ held: 0, released: 0, appliedBefore: 0, deferred: false });
+      expect(transaction).not.toHaveBeenCalled();
+    }
+  });
+
+  it('logs a row whose guarded write was skipped as it was, and the others as changed', async () => {
+    const skipped = row({ confidence: 0.5, status: 'approved', approvedBy: 'auto-mode' });
+    const written = row({ confidence: 0.5 });
+    aiAnalysis.findMany.mockResolvedValue([skipped, written]);
+    transaction.mockImplementation(async () => [{ count: 0 }, { count: 1 }]);
+
+    const result = await reconcileAltTextAutoApplyThreshold('job-1', 'HIGH', { trigger: 'settings', thresholdChanged: true, altTextMode: 'apply-to-pdf' });
+
+    expect(result.held).toBe(1);
+    const decisions = appendPass.mock.calls[0][2];
+    const byFp = new Map(decisions.map((d: any) => [d.fingerprint, d]));
+    expect(byFp.get(skipped.issueFingerprint)).toMatchObject({ decision: 'applied', reviewCause: null });
+    expect((byFp.get(skipped.issueFingerprint) as any).heldByThresholdChange).toBeUndefined();
+    expect(byFp.get(written.issueFingerprint)).toMatchObject({ decision: 'held', reviewCause: 'LOW_CONFIDENCE', heldByThresholdChange: true });
+    expect(appendPass.mock.calls[0][1]).toMatchObject({ heldByThresholdChange: 1, lowConfidenceHeld: 1 });
   });
 });

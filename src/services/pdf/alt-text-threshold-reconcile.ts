@@ -13,8 +13,10 @@
  *   would have held it. A draft a person approved is left alone.
  * - release: a draft held ONLY by the threshold (its guidance is nothing
  *   but the threshold's hold) that the threshold no longer holds is set to
- *   apply again. A draft held for any other reason too, or one a person
- *   has already reviewed, stays held.
+ *   apply again -- only when the job's effective alt-text mode is
+ *   apply-to-pdf, so a release never undoes a guidance-only mode (the
+ *   tenant's, or the downgrade for an untagged PDF). A draft held for any
+ *   other reason too, or one a person has already reviewed, stays held.
  * - applied before: a draft already applied that the new threshold would
  *   have held stays in the PDF. It is counted and recorded, so the report
  *   lists it as applied before the threshold change.
@@ -95,12 +97,15 @@ export function heldOnlyByThreshold(row: Pick<AltThresholdReconcileRow, 'altRevi
 /**
  * What to do with each row under `threshold`. `countAppliedBefore` is false
  * when the threshold has not changed (the Auto Mode round's run), so an
- * applied draft is not counted again on every round.
+ * applied draft is not counted again on every round. `allowRelease` is
+ * false unless the job's effective alt-text mode is apply-to-pdf: then no
+ * draft is released.
  */
 export function planAltThresholdReconcile(
   rows: readonly AltThresholdReconcileRow[],
   threshold: AltTextAutoApplyThreshold,
   countAppliedBefore: boolean,
+  allowRelease: boolean,
 ): AltThresholdReconcilePlan {
   const actions: AltThresholdReconcilePlan['actions'] = [];
   let held = 0;
@@ -117,6 +122,7 @@ export function planAltThresholdReconcile(
         action = 'hold';
       }
     } else if (
+      allowRelease &&
       row.applyMode === 'guidance-only' &&
       !holds &&
       row.status === 'pending' &&
@@ -158,15 +164,21 @@ export function reconciledRow(
   return row;
 }
 
-/** Each draft's decision as it now stands, for the log; a row with no fingerprint is left out. */
+/**
+ * Each draft's decision as it now stands, for the log; a row with no
+ * fingerprint is left out. `changed` holds the ids of the rows whose hold or
+ * release was written: any other row (deferred, or changed by another
+ * writer meanwhile so its guarded write was skipped) is recorded as it was.
+ */
 export function reconcileDecisions(
   plan: AltThresholdReconcilePlan,
   threshold: AltTextAutoApplyThreshold,
-  applyChanges: boolean,
+  changed: ReadonlySet<string>,
 ): AltTextDraftDecisionInput[] {
   const out: AltTextDraftDecisionInput[] = [];
   for (const { row, action } of plan.actions) {
     if (!row.issueFingerprint) continue;
+    const applyChanges = changed.has(row.id);
     const now = applyChanges ? reconciledRow(row, action, threshold) : row;
     out.push({
       fingerprint: row.issueFingerprint,
@@ -207,6 +219,11 @@ const RECONCILE_SELECT = {
 /**
  * Reconciles `jobId`'s AI alt drafts with `threshold` and records the pass.
  *
+ * `altTextMode`: the job's effective alt-text mode -- the round's analysis
+ * reports it; on PATCH it is the mode stored with the job's last analysis.
+ * Drafts are released only when it is 'apply-to-pdf'; unknown (null) or
+ * guidance-only releases nothing.
+ *
  * `trigger`: 'settings' when the job's override changed (applied drafts
  * are counted when the threshold the job runs under changed), or
  * 'auto-mode-round' at the start of each Auto Mode approve step (no
@@ -222,16 +239,27 @@ const RECONCILE_SELECT = {
 export async function reconcileAltTextAutoApplyThreshold(
   jobId: string,
   threshold: AltTextAutoApplyThreshold,
-  opts: { trigger: 'settings' | 'auto-mode-round'; thresholdChanged: boolean; deferRowChanges?: boolean },
+  opts: {
+    trigger: 'settings' | 'auto-mode-round';
+    thresholdChanged: boolean;
+    altTextMode: string | null | undefined;
+    deferRowChanges?: boolean;
+  },
 ): Promise<AltThresholdReconcileResult> {
   const rows = await prisma.aiAnalysis.findMany({
     where: { jobId, suggestionType: { in: [...AUTO_APPLY_THRESHOLD_TYPES] } },
     select: RECONCILE_SELECT,
   });
-  const plan = planAltThresholdReconcile(rows as AltThresholdReconcileRow[], threshold, opts.trigger === 'settings' && opts.thresholdChanged);
+  const plan = planAltThresholdReconcile(
+    rows as AltThresholdReconcileRow[],
+    threshold,
+    opts.trigger === 'settings' && opts.thresholdChanged,
+    opts.altTextMode === 'apply-to-pdf',
+  );
   const deferred = !!opts.deferRowChanges;
   let held = 0;
   let released = 0;
+  const changed = new Set<string>();
   if (!deferred) {
     const changes = plan.actions.filter((a) => a.action === 'hold' || a.action === 'release');
     if (changes.length > 0) {
@@ -249,8 +277,9 @@ export async function reconcileAltTextAutoApplyThreshold(
           },
         });
       }));
-      changes.forEach(({ action }, i) => {
+      changes.forEach(({ row, action }, i) => {
         if (counts[i].count === 0) return;
+        changed.add(row.id);
         if (action === 'hold') held++;
         else released++;
       });
@@ -263,7 +292,7 @@ export async function reconcileAltTextAutoApplyThreshold(
     deferred,
   };
   if (result.held + result.released + result.appliedBefore > 0) {
-    const decisions = reconcileDecisions(plan, threshold, !deferred);
+    const decisions = reconcileDecisions(plan, threshold, changed);
     const lowConfidenceHeld = decisions.filter((d) => d.reviewCause === 'LOW_CONFIDENCE').length;
     try {
       await appendAltTextAutoApplyPass(jobId, {

@@ -203,15 +203,28 @@ describe('each round reconciles the alt-text threshold before approving anything
     mockJobFound();
     vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
     vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce(null);
-    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 0, skipped: 0, altTextAutoApplyThreshold: 'HIGH' } as any);
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 0, skipped: 0, altTextMode: 'apply-to-pdf', altTextAutoApplyThreshold: 'HIGH' } as any);
     vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(0);
 
     await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
 
-    expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'HIGH', { trigger: 'auto-mode-round', thresholdChanged: false });
+    expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'HIGH', { trigger: 'auto-mode-round', thresholdChanged: false, altTextMode: 'apply-to-pdf' });
     const reconciledAt = vi.mocked(reconcileAltTextAutoApplyThreshold).mock.invocationCallOrder[0];
     const countedAt = vi.mocked(prisma.aiAnalysis.count).mock.invocationCallOrder[0];
     expect(reconciledAt).toBeLessThan(countedAt);
+  });
+
+  it("passes the round's guidance-only alt-text mode (the untagged-PDF downgrade included), so the step releases nothing", async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce(null);
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 0, skipped: 0, altTextMode: 'guidance-only', altTextAutoApplyThreshold: 'OFF' } as any);
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(0);
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'OFF', expect.objectContaining({ altTextMode: 'guidance-only' }));
   });
 
   it('skips the step when the analysis reports no threshold', async () => {
