@@ -137,16 +137,16 @@ describe('dispatchIssue: COLOR-CONTRAST without contrastData routes to invisible
       }
     };
 
-    it('is applied when the flag is on and colorContrastMode is apply-to-pdf', async () => {
-      const res = await withFlag('true', () => svc.dispatchIssue(placeholderIssue, parsed, config('apply-to-pdf'), new Map(), new Map(), new Map(), new Map()));
+    it('is applied by default (flag unset) when colorContrastMode is apply-to-pdf', async () => {
+      const res = await withFlag(undefined, () => svc.dispatchIssue(placeholderIssue, parsed, config('apply-to-pdf'), new Map(), new Map(), new Map(), new Map()));
       expect(res.suggestionType).toBe('invisible-text-artifact-fix');
       expect(res.applyMode).toBe('apply-to-pdf');
       expect(res.confidence).toBe(1);
       expect(res.requiresManualReview).toBeUndefined();
     });
 
-    it('stays guidance-only with the flag off (the default)', async () => {
-      const res = await withFlag(undefined, () => svc.dispatchIssue(placeholderIssue, parsed, config('apply-to-pdf'), new Map(), new Map(), new Map(), new Map()));
+    it('stays guidance-only with the flag set to false', async () => {
+      const res = await withFlag('false', () => svc.dispatchIssue(placeholderIssue, parsed, config('apply-to-pdf'), new Map(), new Map(), new Map(), new Map()));
       expect(res.applyMode).toBe('guidance-only');
       expect(res.requiresManualReview).toBe(true);
     });

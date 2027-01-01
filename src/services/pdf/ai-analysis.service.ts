@@ -7203,7 +7203,7 @@ class AiAnalysisService {
         // path -- an operator who wants zero auto-applied contrast changes
         // still gets that.
         // Invisible placeholder text (a fill-in word, or underscores, dots or
-        // dashes), behind INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED: the whole
+        // dashes), on unless INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED=false: the whole
         // item is a placeholder token, never real text, so it can be marked
         // Artifact without asking. The writer marks only the placeholder's
         // own show, by splitting its span, and declines unless it locates

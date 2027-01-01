@@ -43,9 +43,9 @@ import { parentTreePageArray } from './struct-parent-tree';
 import { SAME_COLOUR_RATIO } from './validators/pdf-contrast.validator';
 import type { AuditIssue } from '../audit/base-audit.service';
 
-/** Off unless INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED=true: only then are placeholder rows made apply-to-pdf. */
+/** On by default; INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED=false turns it off, leaving placeholder rows guidance-only. */
 export function isInvisiblePlaceholderArtifactEnabled(): boolean {
-  return process.env.INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED === 'true';
+  return process.env.INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED !== 'false';
 }
 
 export type PlaceholderKind = 'word' | 'underscores' | 'dots' | 'dashes';
