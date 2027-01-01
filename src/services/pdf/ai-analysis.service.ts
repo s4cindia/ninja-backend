@@ -4147,9 +4147,23 @@ export function altTextAutoApplySummary(
   return { threshold, cutoff: ALT_TEXT_AUTO_APPLY_CUTOFFS[threshold], lowConfidenceHeld };
 }
 
+/** Opens the guidance of a figure that needs a subject expert: a complex chart or diagram. */
+export const NEEDS_EXPERT_GUIDANCE = 'requires a subject matter expert to write an accurate description';
+/** Opens overLimitDraft's guidance: a draft over the alt-text length limits. */
+export const OVER_LENGTH_GUIDANCE = 'The AI draft is over the length limits';
+/** Named in the guidance of every draft the model's content filter blocked. */
+export const SAFETY_FILTER_GUIDANCE = 'content safety filter';
+/** Open the guidance of a draft that could not be made: a failed call, or one that returned no alt. */
+export const DRAFTING_FAILED_GUIDANCE = 'Automated alt-text generation failed';
+export const NO_SHORT_ALT_DRAFTED_GUIDANCE = 'The AI drafted no short alt text';
+export const NO_ALT_DRAFTED_GUIDANCE = 'No alt text could be drafted';
+
 /**
  * Guidance a held alt-text suggestion carries, and the review cause it
- * stands for -- checked in this order, the first found wins.
+ * stands for -- checked in this order, the first found wins. The last group
+ * names what an item is held for when nothing above it applies: it comes
+ * last so an item keeps any more specific cause its guidance also carries
+ * (a cut or missing long description, say).
  */
 const REVIEW_CAUSE_BY_GUIDANCE: ReadonlyArray<readonly [string, AltTextReviewCause]> = [
   [SIBLING_LABEL_GUIDANCE, 'SIBLING_LABEL'],
@@ -4169,6 +4183,13 @@ const REVIEW_CAUSE_BY_GUIDANCE: ReadonlyArray<readonly [string, AltTextReviewCau
   [CREDIT_ONLY_FIGURE_GUIDANCE, 'CREDIT_ONLY'],
   [PATH_ONLY_FIGURE_GUIDANCE, 'PATH_ONLY'],
   [LOW_CONFIDENCE_GUIDANCE, 'LOW_CONFIDENCE'],
+  [SAFETY_FILTER_GUIDANCE, 'SAFETY_BLOCKED'],
+  [DRAFTING_FAILED_GUIDANCE, 'DRAFT_FAILED'],
+  [NO_SHORT_ALT_DRAFTED_GUIDANCE, 'DRAFT_FAILED'],
+  [NO_ALT_DRAFTED_GUIDANCE, 'DRAFT_FAILED'],
+  [JOINED_FIGURE_RENDER_FAILED_GUIDANCE, 'DRAFT_FAILED'],
+  [OVER_LENGTH_GUIDANCE, 'OVER_LENGTH'],
+  [NEEDS_EXPERT_GUIDANCE, 'NEEDS_EXPERT'],
 ];
 
 /** Suggestion types whose held rows get a review cause. */
@@ -4236,6 +4257,7 @@ async function drawnFigureLongDescriptionReview(
       model: 'rule-based',
       applyMode: 'guidance-only',
       requiresManualReview: true,
+      reviewCause: 'LONG_DESCRIPTION_REVIEW',
     };
   }
   return {
@@ -4379,7 +4401,7 @@ export function overLimitDraft(
     applyMode: shortOver ? 'guidance-only' : mode,
     requiresManualReview: true,
     guidance:
-      `The AI draft is over the length limits (${problems.join('; ')}). It is kept for manual review: ` +
+      `${OVER_LENGTH_GUIDANCE} (${problems.join('; ')}). It is kept for manual review: ` +
       (shortOver
         ? 'shorten it in the Figures panel before applying -- nothing has been written to the PDF.'
         : 'the short alt text is applied; shorten the long description in the Figures panel before applying it.'),
@@ -4550,7 +4572,7 @@ const MAX_SUBJECT_CONTEXT_FIELD_CHARS = 200;
 // actually had something to add (an untitled/subjectless document never
 // attempts one), and this phrasing stays accurate either way rather than
 // claiming a retry happened when it didn't.
-const SAFETY_BLOCK_GUIDANCE_PHRASE = 'content safety filter -- retried with document context where available, still declined';
+const SAFETY_BLOCK_GUIDANCE_PHRASE = `${SAFETY_FILTER_GUIDANCE} -- retried with document context where available, still declined`;
 
 function documentSubjectContext(doc: PDFDocument | undefined): string {
   if (!doc) return '';
@@ -6559,6 +6581,7 @@ class AiAnalysisService {
           model: 'rule-based',
           applyMode: 'guidance-only',
           requiresManualReview: true,
+          reviewCause: 'LONG_DESCRIPTION_REVIEW',
         };
       }
       // The same crop as drafting: the whole Figure over several placements,
@@ -8159,7 +8182,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
           return {
             suggestionType: 'alt-text-group',
             extendedAlt: longDescription,
-            guidance: `The AI drafted no short alt text for this multi-panel figure -- it is kept for manual review; write one covering every panel in the Figures panel.${cutNote}`,
+            guidance: `${NO_SHORT_ALT_DRAFTED_GUIDANCE} for this multi-panel figure -- it is kept for manual review; write one covering every panel in the Figures panel.${cutNote}`,
             confidence: 0,
             rationale,
             model: 'gemini-flash',
@@ -8203,7 +8226,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         logger.warn(`[AiAnalysis] Multi-panel group alt-text drafting failed for a ${withImages.length}-panel group: ${err instanceof Error ? err.message : String(err)}`);
         return {
           suggestionType: 'alt-text-group',
-          guidance: 'Automated alt-text generation failed for this multi-panel figure. A subject matter expert should write one description covering every panel manually.',
+          guidance: `${DRAFTING_FAILED_GUIDANCE} for this multi-panel figure. A subject matter expert should write one description covering every panel manually.`,
           confidence: 0,
           rationale: 'Gemini call failed for a non-safety-filter reason.',
           model: 'gemini-flash',
@@ -8272,8 +8295,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
               value: baseline.shortAlt,
               extendedAlt: baselineLong,
               guidance: (overLimit
-                ? `This ${classification.type} requires a subject matter expert to write an accurate description. ${overLimit.guidance}`
-                : `This ${classification.type} requires a subject matter expert to write an accurate description. A short AI-drafted alt text has been applied as a baseline${baselineLong ? '; a fuller draft description is also available for review.' : `. ${NO_LONG_DESCRIPTION_GUIDANCE}`}`) + cutNote,
+                ? `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}. ${overLimit.guidance}`
+                : `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}. A short AI-drafted alt text has been applied as a baseline${baselineLong ? '; a fuller draft description is also available for review.' : `. ${NO_LONG_DESCRIPTION_GUIDANCE}`}`) + cutNote,
               confidence: baseline.confidence,
               rationale: baseline.rationale,
               model: 'gemini-flash',
@@ -8322,8 +8345,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
           guidance: guardRejectedSafetyBlocked
             ? `AI declined to generate alt text for this image (${SAFETY_BLOCK_GUIDANCE_PHRASE}) — needs manual alt.${fallback ? ' AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.' : ' A subject matter expert should write the description manually.'}`
             : fallback
-              ? `This ${classification.type} requires a subject matter expert to write an accurate description. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.`
-              : `This ${classification.type} requires a subject matter expert to write an accurate description.`,
+              ? `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.`
+              : `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}.`,
           confidence: 0,
           rationale: guardRejectedSafetyBlocked
             ? `AI declined (${SAFETY_BLOCK_GUIDANCE_PHRASE}) -- needs manual alt`
@@ -8337,6 +8360,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
           ...(guardRejectedNoOverlap
             ? { altTextGuardRejected: true, guardRejectedAlt, guardRejectedGroundingText }
             : {}),
+          // Rejected for sharing no words with its figure's text: said
+          // directly, as the guidance names only the expert. A safety block
+          // takes priority, as it does in the guidance.
+          ...(guardRejectedNoOverlap && !guardRejectedSafetyBlocked ? { reviewCause: 'NOT_GROUNDED' as const } : {}),
           ...(guardRejectedAndFallbackFailed ? { altTextFallbackFailedAfterGuardRejection: true } : {}),
           ...(guardRejectedSafetyBlocked ? { altTextSafetyBlockedAfterRetry: true } : {}),
         };
@@ -8608,8 +8635,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
         value: genericFallback?.shortAlt,
         extendedAlt: genericFallback?.extendedAlt,
         guidance: genericFallback
-          ? 'Automated alt-text generation failed for this image. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.'
-          : 'Automated alt-text generation failed for this image. A subject matter expert should write the description manually.',
+          ? `${DRAFTING_FAILED_GUIDANCE} for this image. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.`
+          : `${DRAFTING_FAILED_GUIDANCE} for this image. A subject matter expert should write the description manually.`,
         confidence: 0,
         rationale: `Automated alt-text generation failed: ${err instanceof Error ? err.message : String(err)}`,
         model: 'gemini-flash',
@@ -9088,7 +9115,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
       if (needsManual) {
         return {
           suggestionType: 'alt-text-improvement',
-          guidance: `This ${classification.type} requires a subject matter expert to write an accurate description.`,
+          guidance: `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}.`,
           confidence: 0,
           rationale: `Image classified as ${classification.type} (${classification.complexity}) — automated alt text improvement would be inaccurate`,
           model: 'gemini-flash',
@@ -9201,7 +9228,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         return {
           suggestionType: 'alt-text-improvement',
           guidance: existingIsGenericOrEmpty
-            ? 'No alt text could be drafted for this image -- write a description of it.'
+            ? `${NO_ALT_DRAFTED_GUIDANCE} for this image -- write a description of it.`
             : `The existing alt text ("${existingAlt}") was judged to describe the image already, so no replacement is offered. ` +
               'Review the finding, and mark it reviewed if the alt text is right.',
           confidence: data.confidence,
@@ -9233,7 +9260,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         logger.warn(`[AiAnalysis] analyzeAltTextImprovement blocked by safety filter for issue ${issue.id} (finishReason: ${err.finishReason})`);
         return {
           suggestionType: 'alt-text-improvement',
-          guidance: 'Automated alt-text improvement was blocked by a content safety filter for this image. A subject matter expert should review the description manually.',
+          guidance: `Automated alt-text improvement was blocked by a ${SAFETY_FILTER_GUIDANCE} for this image. A subject matter expert should review the description manually.`,
           confidence: 0,
           rationale: `Gemini blocked this request (finishReason: ${err.finishReason})`,
           model: 'gemini-flash',
