@@ -13,6 +13,7 @@
  * say) is flagged, so the caller judges the normal render instead.
  */
 
+import { createHash } from 'crypto';
 import { PDFDocument, PDFName } from 'pdf-lib';
 import { createCanvas } from '@napi-rs/canvas';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
@@ -111,9 +112,23 @@ export function isNearUniform(data: Uint8Array | Uint8ClampedArray): boolean {
 const PDFJS_LOAD_OPTIONS = { useSystemFonts: true, isEvalSupported: false, ...SOFT_MASK_LOAD_OPTIONS };
 
 /**
+ * Bumped whenever the own-paints render changes how a span is drawn (its stream rewrite, pad, scale or renderer
+ * options), so a picture hash recorded before the change never matches one made after it.
+ */
+export const OWN_PAINTS_RENDER_VERSION = 'own-paints-1';
+
+/** renderSpanOwnPaints's picture: the PNG, whether it is near-uniform, and a hash of its exact pixels and size. */
+export interface OwnPaintsPicture {
+  base64: string;
+  nearUniform: boolean;
+  /** sha256 of OWN_PAINTS_RENDER_VERSION, the scale, the crop size and the crop's RGBA pixels; null unless asked for (withPixelHash). */
+  pixelHash: string | null;
+}
+
+/**
  * A PNG (base64) of `range`'s own paints on page `pageNumber`, cropped to `region` (top-left PDF points, as
  * AuditIssue.boundingBox) with a small pad, on white, and whether it is near-uniform (isNearUniform). Null when the
- * page can't be decoded or rendered. Never throws.
+ * page can't be decoded or rendered. Never throws. With `withPixelHash`, the picture's pixelHash identifies it exactly, for complex-vision-carryover.ts (only carry-over needs it).
  * `registerCancel` receives a function that cancels the render, for a caller's timeout.
  */
 export async function renderSpanOwnPaints(
@@ -121,8 +136,8 @@ export async function renderSpanOwnPaints(
   pageNumber: number,
   range: { start: number; end: number },
   region: { x: number; y: number; width: number; height: number },
-  options: { scale?: number; registerCancel?: (cancel: () => void) => void } = {},
-): Promise<{ base64: string; nearUniform: boolean } | null> {
+  options: { scale?: number; registerCancel?: (cancel: () => void) => void; withPixelHash?: boolean } = {},
+): Promise<OwnPaintsPicture | null> {
   const scale = options.scale ?? 2;
   let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
@@ -159,8 +174,11 @@ export async function renderSpanOwnPaints(
       const cctx = crop.getContext('2d');
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       cctx.drawImage(full as any, sx, sy, sw, sh, 0, 0, sw, sh);
-      const nearUniform = isNearUniform(cctx.getImageData(0, 0, sw, sh).data);
-      return { base64: crop.toBuffer('image/png').toString('base64'), nearUniform };
+      const pixels = cctx.getImageData(0, 0, sw, sh).data;
+      const pixelHash = options.withPixelHash
+        ? createHash('sha256').update(`${OWN_PAINTS_RENDER_VERSION}|${scale}|${sw}x${sh}|`).update(pixels).digest('hex')
+        : null;
+      return { base64: crop.toBuffer('image/png').toString('base64'), nearUniform: isNearUniform(pixels), pixelHash };
     } finally {
       page.cleanup();
     }

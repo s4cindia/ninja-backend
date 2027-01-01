@@ -9,8 +9,10 @@ import {
   matchCarriedVerdict,
   parseVisionVerdicts,
   spanContentHash,
+  annotationsOverBoxHash,
   type ComplexSpanIdentity,
 } from '../../../../src/services/pdf/complex-vision-carryover';
+import { PDFDocument, PDFName } from 'pdf-lib';
 
 const SPAN: ComplexSpanIdentity = {
   page: 4,
@@ -19,6 +21,8 @@ const SPAN: ComplexSpanIdentity = {
   colourHash: 'c1',
   paints: 18,
   box: [10, 20, 110, 220],
+  imageHash: 'a'.repeat(64),
+  annotationsHash: 'n0',
 };
 const JUDGED = new Date('2026-01-02T03:04:05Z');
 const recorded = decorativeVerdict(SPAN, 0.9, 'gemini-flash', JUDGED)!;
@@ -51,6 +55,8 @@ describe('matchCarriedVerdict', () => {
     ['other content', { contentHash: spanContentHash('0 0 m 10 11 l S') }],
     ['other colours (an inherited colour changed)', { colourHash: 'c2' }],
     ['another paint count', { paints: 19 }],
+    ['another own-paints picture (inherited state changed how it looks)', { imageHash: 'b'.repeat(64) }],
+    ['other annotations over its box', { annotationsHash: 'n1' }],
   ])('does not match %s', (_label, change) => {
     expect(matchCarriedVerdict([recorded], { ...SPAN, ...change })).toBeNull();
   });
@@ -105,12 +111,38 @@ describe('complexVisionCarryOverEnabled', () => {
 
 describe('parseVisionVerdicts', () => {
   it('keeps well-formed verdicts and drops anything else', () => {
-    const raw = [recorded, { ...recorded, confidence: 0.5 }, { ...recorded, decorative: false }, { ...recorded, box: [1, 2, 3] }, 'x', null];
+    const noImage: Partial<typeof recorded> = { ...recorded };
+    delete noImage.imageHash;
+    const raw = [recorded, { ...recorded, confidence: 0.5 }, { ...recorded, decorative: false }, { ...recorded, box: [1, 2, 3] }, noImage, { ...recorded, imageHash: '' }, 'x', null];
     expect(parseVisionVerdicts(raw)).toEqual([recorded]);
   });
 
   it('reads anything that is not an array as no verdicts', () => {
     expect(parseVisionVerdicts(null)).toEqual([]);
     expect(parseVisionVerdicts({ a: 1 })).toEqual([]);
+  });
+});
+
+describe('annotationsOverBoxHash', () => {
+  async function withAnnots(annots: Array<Record<string, unknown>>): Promise<PDFDocument> {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    if (annots.length) page.node.set(PDFName.of('Annots'), doc.context.obj(annots.map((a) => doc.context.obj(a))));
+    return doc;
+  }
+  const BOX: [number, number, number, number] = [100, 100, 200, 200];
+
+  it('ignores annotations away from the box, and matches a page with none', async () => {
+    const none = annotationsOverBoxHash(await withAnnots([]), 1, BOX);
+    expect(annotationsOverBoxHash(await withAnnots([{ Subtype: 'Square', Rect: [300, 300, 320, 320] }]), 1, BOX)).toBe(none);
+  });
+
+  it('changes with an annotation over the box, its rectangle, flags or appearance state', async () => {
+    const none = annotationsOverBoxHash(await withAnnots([]), 1, BOX);
+    const one = annotationsOverBoxHash(await withAnnots([{ Subtype: 'Square', Rect: [150, 150, 170, 170] }]), 1, BOX);
+    expect(one).not.toBe(none);
+    expect(annotationsOverBoxHash(await withAnnots([{ Subtype: 'Square', Rect: [150, 150, 171, 170] }]), 1, BOX)).not.toBe(one);
+    expect(annotationsOverBoxHash(await withAnnots([{ Subtype: 'Square', Rect: [150, 150, 170, 170], F: 2 }]), 1, BOX)).not.toBe(one);
+    expect(annotationsOverBoxHash(await withAnnots([{ Subtype: 'Square', Rect: [150, 150, 170, 170], AS: PDFName.of('On') }]), 1, BOX)).not.toBe(one);
   });
 });
