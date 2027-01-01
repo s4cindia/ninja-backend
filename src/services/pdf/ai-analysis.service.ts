@@ -11,12 +11,14 @@
 import pLimit from 'p-limit';
 import { altConfidenceReportFields, altTextThresholdDecision, type AltTextDraftDecisionInput } from './alt-text-auto-apply-report';
 import { appendAltTextAutoApplyPass } from './alt-text-auto-apply-log-store';
+import { getEffectiveAiRemediationConfig } from './ai-remediation-tenant-config.service';
+import { resolveProduceAccessibleEpub } from '../epub-from-pdf/epub-settings';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createHash } from 'crypto';
 import { z } from 'zod';
 import { SchemaType, Schema } from '@google/generative-ai';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { Prisma, type AltTextReviewCause } from '@prisma/client';
+import { Prisma, type AltTextReviewCause, type Job } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { geminiService } from '../ai/gemini.service';
@@ -4024,6 +4026,129 @@ export function resolveAltTextAutoApplyThreshold(value: unknown): AltTextAutoApp
   return value === 'HIGH' || value === 'HIGH_MEDIUM' || value === 'NEVER' ? value : 'OFF';
 }
 
+/**
+ * effectiveAiRemediationModesFirstPass: preserved once, on the job's first
+ * real analysis pass, never overwritten after. PR #1186 review finding: a
+ * job whose first-ever pass predates effectiveAiRemediationModesFirstPass
+ * existing as its own field has storedLatest (effectiveAiRemediationModes,
+ * from that pass) but no storedFirstPass companion -- falling straight
+ * through to freshlyComputed (THIS pass's own modes) would silently
+ * discard the real first pass's modes and claim the latest pass was also
+ * the first. storedLatest, when there's no storedFirstPass, is what was
+ * genuinely first; only a job with neither has truly never run a pass
+ * before, so freshlyComputed is correct there.
+ */
+export function resolveFirstPassModes<T>(storedFirstPass: T | undefined, storedLatest: T | undefined, freshlyComputed: T): T {
+  return storedFirstPass ?? storedLatest ?? freshlyComputed;
+}
+
+/** One override/tenantDefault/effective triple, frozen at analysis time -- see writeJobOptionsSnapshot. */
+export interface JobOptionSnapshotField<T> {
+  override: T | null;
+  tenantDefault: T;
+  effective: T;
+}
+
+/** Job.output.jobOptionsSnapshot -- see writeJobOptionsSnapshot's own doc comment. */
+export interface JobOptionsSnapshot {
+  fullAutoMode: JobOptionSnapshotField<boolean>;
+  autoEscalateOnStall: JobOptionSnapshotField<boolean>;
+  produceAccessibleEpub: JobOptionSnapshotField<boolean>;
+  altTextAutoApplyThreshold: JobOptionSnapshotField<AltTextAutoApplyThreshold>;
+  /** When this pass recorded the snapshot. */
+  at: string;
+}
+
+/**
+ * Records fullAutoMode/autoEscalateOnStall/produceAccessibleEpub/
+ * altTextAutoApplyThreshold's override/tenantDefault/effective exactly as
+ * this analysis pass resolved them, onto Job.output.jobOptionsSnapshot --
+ * PR #1186 review finding: pdf.controller.ts's jobOptions previously
+ * recomputed tenantDefault/effective from the tenant's settings AT REQUEST
+ * TIME, so a tenant config change after a job finished silently rewrote
+ * what that job is shown to have run under. pdf.controller.ts now reads
+ * this snapshot first, falling back to a live recompute (marked as such)
+ * only for a job whose last pass predates this snapshot existing.
+ *
+ * altTextAutoApplyThreshold.effective is `resolvedThreshold` (the value
+ * that actually governed THIS pass's holdBelowAltAutoApplyThreshold calls),
+ * not a job-override-aware recomputation -- Job.altTextAutoApplyThreshold
+ * isn't wired into analysis yet (see its own doc comment in schema.prisma),
+ * so honoring the override here would claim this pass used it when it
+ * didn't. override is still the job's stored value, for when that wiring
+ * lands.
+ *
+ * fullAutoMode/autoEscalateOnStall/produceAccessibleEpub don't change this
+ * pass's own behavior; freezing their resolution here is purely so a later
+ * tenant-default change can't retroactively alter what's shown for this
+ * job. Their "jobOverride ?? tenantDefault" is inlined (not imported from
+ * resolveFullAutoMode/resolveEscalateOnStall in auto-remediation-loop.
+ * service.ts, or resolveProduceAccessibleEpub's own import) to avoid a
+ * circular import -- auto-remediation-loop.service.ts already imports this
+ * file to call analyzeJob. Keep these three in sync with those resolvers'
+ * semantics by hand if that inherit-with-null contract ever changes.
+ *
+ * Own key (jsonb_set), not folded into analyzeJob's existing whole-output
+ * update: the memory heartbeat (writeMemoryHeartbeat,
+ * auto-remediation-loop.service.ts) can write Job.output around the same
+ * time from a timer on another tick, and a second whole-object write here
+ * could undo whichever of the two lost the race. Non-fatal, like every
+ * other best-effort observability write in this file -- a missed snapshot
+ * just means pdf.controller.ts falls back to a live recompute for this one
+ * pass, never worth failing the analysis over.
+ */
+export async function writeJobOptionsSnapshot(
+  jobId: string,
+  job: Pick<Job, 'tenantId' | 'fullAutoMode' | 'autoEscalateOnStall' | 'produceAccessibleEpub' | 'altTextAutoApplyThreshold'>,
+  resolvedThreshold: AltTextAutoApplyThreshold,
+): Promise<void> {
+  try {
+    const tenantConfig = await getEffectiveAiRemediationConfig(job.tenantId);
+    const snapshot: JobOptionsSnapshot = {
+      fullAutoMode: {
+        override: job.fullAutoMode,
+        tenantDefault: tenantConfig.fullAutoModeDefault,
+        effective: job.fullAutoMode ?? tenantConfig.fullAutoModeDefault,
+      },
+      autoEscalateOnStall: {
+        override: job.autoEscalateOnStall,
+        tenantDefault: tenantConfig.autoEscalateOnStallDefault,
+        effective: job.autoEscalateOnStall ?? tenantConfig.autoEscalateOnStallDefault,
+      },
+      produceAccessibleEpub: {
+        override: job.produceAccessibleEpub,
+        tenantDefault: tenantConfig.epubFromPdfDefault,
+        effective: resolveProduceAccessibleEpub(job.produceAccessibleEpub, tenantConfig.epubFromPdfDefault),
+      },
+      altTextAutoApplyThreshold: {
+        override: job.altTextAutoApplyThreshold as AltTextAutoApplyThreshold | null,
+        tenantDefault: resolveAltTextAutoApplyThreshold(tenantConfig.altTextAutoApplyThreshold),
+        effective: resolvedThreshold,
+      },
+      at: new Date().toISOString(),
+    };
+    // Only this key, in one UPDATE -- same reasoning and shape as
+    // writeMemoryHeartbeat's own jsonb_set write (auto-remediation-loop.
+    // service.ts): reading the whole object and writing it back here could
+    // undo a key another concurrent writer just set. updatedAt is bumped
+    // too, matching that same convention.
+    await prisma.$executeRaw`
+      UPDATE "Job"
+      SET "output" = jsonb_set(
+            CASE WHEN jsonb_typeof("output") = 'object' THEN "output" ELSE '{}'::jsonb END,
+            '{jobOptionsSnapshot}',
+            ${JSON.stringify(snapshot)}::jsonb,
+            true
+          ),
+          "updatedAt" = NOW()
+      WHERE "id" = ${jobId}`;
+  } catch (err) {
+    logger.warn(
+      `[AiAnalysis] Failed to write job options snapshot for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
 /** Added to an alt draft held by holdBelowAltAutoApplyThreshold. */
 export const LOW_CONFIDENCE_GUIDANCE =
   "Held for review: this alt text was drafted by AI with less confidence than this organisation's auto-apply threshold -- check it, then apply or edit it.";
@@ -6067,14 +6192,34 @@ class AiAnalysisService {
         // pass. Keeping the first pass too lets the downloadable report /
         // audit page (Job options) show both and flag a mode that changed
         // mid-job (e.g. auto-escalate forcing apply-to-pdf partway through).
-        const effectiveAiRemediationModesFirstPass =
-          (latestOutput.effectiveAiRemediationModesFirstPass as typeof effectiveAiRemediationModes | undefined) ??
-          effectiveAiRemediationModes;
+        // See resolveFirstPassModes's own doc comment for the PR #1186
+        // review finding this guards against.
+        const effectiveAiRemediationModesFirstPass = resolveFirstPassModes(
+          latestOutput.effectiveAiRemediationModesFirstPass as typeof effectiveAiRemediationModes | undefined,
+          latestOutput.effectiveAiRemediationModes as typeof effectiveAiRemediationModes | undefined,
+          effectiveAiRemediationModes,
+        );
 
         await prisma.job.update({
           where: { id: jobId },
           data: { output: { ...latestOutput, aiAnalysisStats, effectiveAiRemediationModes, effectiveAiRemediationModesFirstPass, altTextAutoApply } as Prisma.InputJsonObject },
         });
+        // PR #1186 review finding: jobOptions on the audit page/report
+        // previously recomputed "tenantDefault"/"effective" for
+        // fullAutoMode/autoEscalateOnStall/produceAccessibleEpub/
+        // altTextAutoApplyThreshold from TODAY's tenant settings -- so a
+        // tenant config change after this job finished silently rewrote
+        // what it's shown to have run under. Snapshotting them here, at the
+        // same moment effectiveAiRemediationModes itself is frozen above,
+        // fixes that: pdf.controller.ts reads this snapshot first and only
+        // falls back to a live recompute (marked as such) for a job that
+        // predates this snapshot existing at all. Written as its own key
+        // (jsonb_set, not folded into the whole-output update just above)
+        // since this and the memory heartbeat (writeMemoryHeartbeat,
+        // auto-remediation-loop.service.ts) can both write Job.output
+        // around the same time -- a second whole-object write here could
+        // undo whichever of the two lost the race.
+        await writeJobOptionsSnapshot(jobId, job, altTextAutoApplyThreshold);
         // Kept across passes: this pass's summary and each draft's decision
         // (latest pass wins per fingerprint, earlier decisions kept). Written
         // after the whole-output update above, as that key alone under a row

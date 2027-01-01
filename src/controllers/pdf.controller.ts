@@ -15,6 +15,8 @@ import {
   buildIssueFingerprint,
   resolveAltTextAutoApplyThreshold,
   type AltTextAutoApplyThreshold,
+  type JobOptionSnapshotField,
+  type JobOptionsSnapshot,
 } from '../services/pdf/ai-analysis.service';
 import { buildAltTextAutoApplyReport } from '../services/pdf/alt-text-auto-apply-report';
 import type { AuditIssue } from '../services/audit/base-audit.service';
@@ -1006,15 +1008,18 @@ export class PdfController {
         // instead of adding a new field: firstPass is the upload-time
         // analysis's own modes, lastPass only appears when a later pass
         // (escalation, a tenant-config change mid-job) actually changed it.
-        // altTextAutoApplyThreshold: M4 added Job.altTextAutoApplyThreshold
-        // (override) and the tenant default (aiRemediationConfig), but no
-        // code reads the per-job column yet -- the job-level override isn't
-        // wired into the analysis pass or GET/PATCH /pdf/:jobId/settings.
-        // "effective" here is our own override-over-default computation,
-        // the same resolveAltTextAutoApplyThreshold the analysis pass uses
-        // for the tenant default, so it'll read correctly even before that
-        // wiring lands.
-        const aiRemediationConfig = await getEffectiveAiRemediationConfig(job.tenantId);
+        //
+        // PR #1186 review finding: tenantDefault/effective below used to be
+        // recomputed from the tenant's settings at REQUEST time, so a
+        // tenant config change after this job finished silently rewrote
+        // what it's shown to have run under. writeJobOptionsSnapshot
+        // (ai-analysis.service.ts) now freezes all four fields at the same
+        // moment effectiveAiRemediationModes itself is frozen, onto
+        // Job.output.jobOptionsSnapshot; read that first. Only a job whose
+        // last pass predates this snapshot existing falls back to the old
+        // live recompute, marked with fromLiveTenantSettings so the caller
+        // can tell the difference.
+        const jobOptionsSnapshot = output?.jobOptionsSnapshot as JobOptionsSnapshot | undefined;
         const firstPassModes = output?.effectiveAiRemediationModesFirstPass as
           { colorContrastMode?: string; linkTextMode?: string } | undefined;
         const lastPassModes = output?.effectiveAiRemediationModes as
@@ -1022,38 +1027,61 @@ export class PdfController {
         const contrastOrLinkModeChanged = !!firstPassModes && !!lastPassModes &&
           (firstPassModes.colorContrastMode !== lastPassModes.colorContrastMode ||
             firstPassModes.linkTextMode !== lastPassModes.linkTextMode);
-        const jobOptions = {
-          fullAutoMode: {
-            override: job.fullAutoMode,
-            tenantDefault: aiRemediationConfig.fullAutoModeDefault,
-            effective: resolveFullAutoMode(job.fullAutoMode, aiRemediationConfig.fullAutoModeDefault),
-          },
-          autoEscalateOnStall: {
-            override: job.autoEscalateOnStall,
-            tenantDefault: aiRemediationConfig.autoEscalateOnStallDefault,
-            effective: resolveEscalateOnStall(job.autoEscalateOnStall, aiRemediationConfig.autoEscalateOnStallDefault),
-          },
-          produceAccessibleEpub: {
-            override: job.produceAccessibleEpub,
-            tenantDefault: aiRemediationConfig.epubFromPdfDefault,
-            effective: resolveProduceAccessibleEpub(job.produceAccessibleEpub, aiRemediationConfig.epubFromPdfDefault),
-          },
-          contrastAndLinkAutoApply: {
-            firstPass: firstPassModes
-              ? { colorContrastMode: firstPassModes.colorContrastMode, linkTextMode: firstPassModes.linkTextMode }
-              : null,
-            lastPass: contrastOrLinkModeChanged
-              ? { colorContrastMode: lastPassModes!.colorContrastMode, linkTextMode: lastPassModes!.linkTextMode }
-              : null,
-          },
-          altTextAutoApplyThreshold: {
-            override: job.altTextAutoApplyThreshold as AltTextAutoApplyThreshold | null,
-            tenantDefault: resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
-            effective: job.altTextAutoApplyThreshold
-              ? resolveAltTextAutoApplyThreshold(job.altTextAutoApplyThreshold)
-              : resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
-          },
+        const contrastAndLinkAutoApply = {
+          firstPass: firstPassModes
+            ? { colorContrastMode: firstPassModes.colorContrastMode, linkTextMode: firstPassModes.linkTextMode }
+            : null,
+          lastPass: contrastOrLinkModeChanged
+            ? { colorContrastMode: lastPassModes!.colorContrastMode, linkTextMode: lastPassModes!.linkTextMode }
+            : null,
         };
+        let jobOptions: {
+          fullAutoMode: JobOptionSnapshotField<boolean>;
+          autoEscalateOnStall: JobOptionSnapshotField<boolean>;
+          produceAccessibleEpub: JobOptionSnapshotField<boolean>;
+          contrastAndLinkAutoApply: typeof contrastAndLinkAutoApply;
+          altTextAutoApplyThreshold: JobOptionSnapshotField<AltTextAutoApplyThreshold>;
+          fromLiveTenantSettings?: true;
+        };
+        if (jobOptionsSnapshot) {
+          jobOptions = {
+            fullAutoMode: jobOptionsSnapshot.fullAutoMode,
+            autoEscalateOnStall: jobOptionsSnapshot.autoEscalateOnStall,
+            produceAccessibleEpub: jobOptionsSnapshot.produceAccessibleEpub,
+            contrastAndLinkAutoApply,
+            altTextAutoApplyThreshold: jobOptionsSnapshot.altTextAutoApplyThreshold,
+          };
+        } else {
+          // Predates the snapshot: the only source left is today's tenant
+          // settings, which may not be what this job actually ran under.
+          const aiRemediationConfig = await getEffectiveAiRemediationConfig(job.tenantId);
+          jobOptions = {
+            fullAutoMode: {
+              override: job.fullAutoMode,
+              tenantDefault: aiRemediationConfig.fullAutoModeDefault,
+              effective: resolveFullAutoMode(job.fullAutoMode, aiRemediationConfig.fullAutoModeDefault),
+            },
+            autoEscalateOnStall: {
+              override: job.autoEscalateOnStall,
+              tenantDefault: aiRemediationConfig.autoEscalateOnStallDefault,
+              effective: resolveEscalateOnStall(job.autoEscalateOnStall, aiRemediationConfig.autoEscalateOnStallDefault),
+            },
+            produceAccessibleEpub: {
+              override: job.produceAccessibleEpub,
+              tenantDefault: aiRemediationConfig.epubFromPdfDefault,
+              effective: resolveProduceAccessibleEpub(job.produceAccessibleEpub, aiRemediationConfig.epubFromPdfDefault),
+            },
+            contrastAndLinkAutoApply,
+            altTextAutoApplyThreshold: {
+              override: job.altTextAutoApplyThreshold as AltTextAutoApplyThreshold | null,
+              tenantDefault: resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
+              effective: job.altTextAutoApplyThreshold
+                ? resolveAltTextAutoApplyThreshold(job.altTextAutoApplyThreshold)
+                : resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
+            },
+            fromLiveTenantSettings: true,
+          };
+        }
 
         // The alt-text auto-apply threshold and every AI alt draft's
         // confidence and decision (alt-text-auto-apply-report.ts): from the
