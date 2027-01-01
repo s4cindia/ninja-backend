@@ -17,6 +17,7 @@
  *
  * No imports from ai-analysis.service.ts, which uses this module.
  */
+import { confidenceReasonOf, type AltConfidenceSignals } from './alt-confidence-score';
 
 /**
  * What the threshold did with a draft:
@@ -41,6 +42,15 @@ export interface AltTextDraftDecision {
   decision: AltTextThresholdDecision;
   /** Why it was held (AltTextReviewCause), or null when it was not held. */
   reviewCause: string | null;
+  /**
+   * The breakdown behind `confidence` (alt-confidence-score.ts): each signal,
+   * the caps applied, the raw and final score, the band, the model's own
+   * score and the reason. Present only on a scored draft's latest decision;
+   * dropped from `earlier`, which keeps the reason only.
+   */
+  confidenceSignals?: AltConfidenceSignals;
+  /** The short reason the score was pulled down, or null when nothing did. Present only on a scored draft. */
+  confidenceReason?: string | null;
   [extra: string]: unknown;
 }
 
@@ -128,6 +138,9 @@ export function mergeAltTextAutoApplyLog(
       delete decision.fingerprint;
       delete decision.issueId;
       delete decision.earlier;
+      // The reason stays; the full breakdown is kept for the latest
+      // decision only, which bounds the log's size over a long run.
+      delete decision.confidenceSignals;
       const older = Array.isArray(before.earlier) ? before.earlier : [];
       earlier = [...older, decision as AltTextDraftDecision].slice(-MAX_EARLIER_DECISIONS);
     }
@@ -178,6 +191,17 @@ export interface AltTextDraftRow {
   applyMode: string;
   status: string;
   altReviewCause: string | null;
+  /** AiAnalysis.confidenceSignals: null for a rule-based, held or pre-scoring draft. */
+  confidenceSignals?: unknown;
+}
+
+/**
+ * A scored draft's breakdown and reason, for its recorded decision and its
+ * report entry; nothing when it was not scored.
+ */
+export function altConfidenceReportFields(stored: unknown): Pick<AltTextDraftDecision, 'confidenceSignals' | 'confidenceReason'> {
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
+  return { confidenceSignals: stored as AltConfidenceSignals, confidenceReason: confidenceReasonOf(stored) };
 }
 
 /**
@@ -223,6 +247,7 @@ export function buildAltTextAutoApplyReport(
       pass: null,
       earlier: [],
       status: r.status,
+      ...altConfidenceReportFields(r.confidenceSignals),
     }));
   const drafts = [...fromLog, ...fromRows].sort((a, b) => (a.issueFingerprint ?? '').localeCompare(b.issueFingerprint ?? ''));
   const source: AltTextAutoApplyReport['source'] = recorded.length > 0 ? 'recorded' : 'live-rows';

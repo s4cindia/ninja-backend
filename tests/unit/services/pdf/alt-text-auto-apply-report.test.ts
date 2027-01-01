@@ -53,6 +53,19 @@ describe('mergeAltTextAutoApplyLog', () => {
     expect(log.drafts.A.confidenceSignals).toEqual({ s: 1 });
     expect(log.drafts.A.confidenceReason).toBe('r');
   });
+
+  it('keeps the confidence breakdown on the latest decision only, and the reason on earlier ones', () => {
+    let log: unknown = undefined;
+    log = mergeAltTextAutoApplyLog(log, { ...PASS, lowConfidenceHeld: 1 }, [
+      draft('A', { confidence: 0.6, decision: 'held', reviewCause: 'LOW_CONFIDENCE', confidenceSignals: { s: 1 }, confidenceReason: 'r1' }),
+    ]);
+    log = mergeAltTextAutoApplyLog(log, { ...PASS, lowConfidenceHeld: 0 }, [draft('A', { confidenceSignals: { s: 2 }, confidenceReason: null })]);
+    const a = (log as ReturnType<typeof mergeAltTextAutoApplyLog>).drafts.A;
+    expect(a.confidenceSignals).toEqual({ s: 2 });
+    expect(a.earlier).toHaveLength(1);
+    expect(a.earlier[0]).not.toHaveProperty('confidenceSignals');
+    expect(a.earlier[0].confidenceReason).toBe('r1');
+  });
 });
 
 describe('buildAltTextAutoApplyReport', () => {
@@ -88,6 +101,18 @@ describe('buildAltTextAutoApplyReport', () => {
     expect(report?.source).toBe('live-rows');
     expect(report?.passes).toEqual([]);
     expect(report?.drafts.map((d) => [d.issueFingerprint, d.decision, d.pass])).toEqual([['A', 'applied', null]]);
+  });
+
+  it('gives a live-row draft its stored confidence breakdown and reason, and an unscored one neither', () => {
+    const signals = { version: 1, score: 0.6, band: 'LOW', reason: 'r' };
+    const report = buildAltTextAutoApplyReport(undefined, undefined, [
+      { issueId: 'id-A', issueFingerprint: 'A', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.6, applyMode: 'guidance-only', status: 'pending', altReviewCause: 'LOW_CONFIDENCE', confidenceSignals: signals },
+      { issueId: 'id-B', issueFingerprint: 'B', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, applyMode: 'apply-to-pdf', status: 'applied', altReviewCause: null, confidenceSignals: null },
+    ]);
+    const [a, b] = report!.drafts;
+    expect(a).toMatchObject({ confidenceSignals: signals, confidenceReason: 'r' });
+    expect(b).not.toHaveProperty('confidenceSignals');
+    expect(b).not.toHaveProperty('confidenceReason');
   });
 
   it('keeps a live draft with no recorded decision, with pass: null, beside the recorded ones', () => {

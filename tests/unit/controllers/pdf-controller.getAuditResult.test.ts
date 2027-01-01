@@ -231,6 +231,54 @@ describe('PdfController.getAuditResult', () => {
       });
     });
 
+    it('adds a scored draft\'s confidence breakdown and reason, and nothing to an unscored one', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      const signals = {
+        version: 1, signals: { grounding: 0, caption: null, labels: null, classifier: 1, quality: 1, model: 1 },
+        capsApplied: ['NOT_GROUNDED'], raw: 0.65, score: 0.6, band: 'LOW', modelScore: 1, reason: 'not grounded in nearby text',
+      };
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValueOnce([
+        { issueId: 'a-1', issueFingerprint: 'F:1', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.6, applyMode: 'guidance-only', status: 'pending', altReviewCause: 'LOW_CONFIDENCE', confidenceSignals: signals },
+        { issueId: 'a-2', issueFingerprint: 'F:2', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, applyMode: 'apply-to-pdf', status: 'applied', altReviewCause: null, confidenceSignals: null },
+      ] as any);
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(baseJob, { id: 'owner-1' }), res);
+
+      expect(prisma.aiAnalysis.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        select: expect.objectContaining({ confidenceSignals: true }),
+      }));
+      const [scored, unscored] = (res.json as any).mock.calls[0][0].data.altTextAutoApply.drafts;
+      expect(scored).toMatchObject({ decision: 'held', confidenceSignals: signals, confidenceReason: 'not grounded in nearby text' });
+      expect(unscored).not.toHaveProperty('confidenceSignals');
+      expect(unscored).not.toHaveProperty('confidenceReason');
+    });
+
+    it('carries a recorded draft\'s confidence breakdown and reason through to the report', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValueOnce([]); // its row was pruned
+      const signals = {
+        version: 1, signals: { grounding: 1, caption: null, labels: null, classifier: 1, quality: 1, model: 1 },
+        capsApplied: ['PASSED_ON_RETRY'], raw: 1, score: 0.85, band: 'MEDIUM', modelScore: 1, reason: 'passed on retry',
+      };
+      const altTextAutoApplyLog = {
+        passes: [{ pass: 1, at: '2026-01-01T00:00:00.000Z', threshold: 'HIGH_MEDIUM', cutoff: 0.7, lowConfidenceHeld: 0, drafts: 1 }],
+        drafts: {
+          'F:1': {
+            fingerprint: 'F:1', issueId: 'a-1', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.85, decision: 'applied',
+            reviewCause: null, pass: 1, earlier: [], confidenceSignals: signals, confidenceReason: 'passed on retry',
+          },
+        },
+      };
+      const job = { ...baseJob, output: { ...baseJob.output, altTextAutoApplyLog } };
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(job, { id: 'owner-1' }), res);
+
+      const [draft] = (res.json as any).mock.calls[0][0].data.altTextAutoApply.drafts;
+      expect(draft).toMatchObject({ issueFingerprint: 'F:1', decision: 'applied', confidenceSignals: signals, confidenceReason: 'passed on retry' });
+    });
+
     it('reports a recorded draft that was applied and then pruned, with the summary of every pass', async () => {
       vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValueOnce([]); // its row was pruned

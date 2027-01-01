@@ -9,7 +9,7 @@
  */
 
 import pLimit from 'p-limit';
-import { altTextThresholdDecision, type AltTextDraftDecisionInput } from './alt-text-auto-apply-report';
+import { altConfidenceReportFields, altTextThresholdDecision, type AltTextDraftDecisionInput } from './alt-text-auto-apply-report';
 import { appendAltTextAutoApplyPass } from './alt-text-auto-apply-log-store';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createHash } from 'crypto';
@@ -5876,6 +5876,7 @@ class AiAnalysisService {
               confidence: suggestion.confidence,
               decision: altTextThresholdDecision({ applyMode: effectiveApplyMode, altReviewCause: rowFields.altReviewCause }),
               reviewCause: rowFields.altReviewCause,
+              ...altConfidenceReportFields(suggestion.confidenceSignals),
             });
           }
 
