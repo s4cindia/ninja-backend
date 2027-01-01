@@ -73,6 +73,9 @@ vi.mock('../../../../src/services/notification/notification.service');
 vi.mock('../../../../src/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
+vi.mock('../../../../src/services/pdf/alt-text-threshold-reconcile', () => ({
+  reconcileAltTextAutoApplyThreshold: vi.fn(async () => ({ held: 0, released: 0, appliedBefore: 0, deferred: false })),
+}));
 
 import prisma from '../../../../src/lib/prisma';
 import { logger } from '../../../../src/lib/logger';
@@ -84,6 +87,7 @@ import { remediationCycleLockService } from '../../../../src/services/pdf/remedi
 import { notificationService } from '../../../../src/services/notification/notification.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes } from '../../../../src/services/pdf/remediation-cycle-history.service';
 import { fileStorageService } from '../../../../src/services/storage/file-storage.service';
+import { reconcileAltTextAutoApplyThreshold } from '../../../../src/services/pdf/alt-text-threshold-reconcile';
 
 function makeTrial(overrides: Record<string, unknown> = {}) {
   return {
@@ -186,6 +190,55 @@ function mockEmptyRound(colorContrastMode?: ColorContrastMode, altTextMode?: Alt
   vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 0, skipped: 0, colorContrastMode, altTextMode, linkTextMode, bookmarkMode } as any);
   vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(0);
 }
+
+describe('each round reconciles the alt-text threshold before approving anything', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({ autoEscalateOnStallDefault: false } as any);
+    vi.mocked(reconcileAltTextAutoApplyThreshold).mockResolvedValue({ held: 0, released: 0, appliedBefore: 0, deferred: false });
+  });
+
+  it('reconciles under the threshold the round\'s analysis ran under, before counting actionable work', async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce(null);
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 0, skipped: 0, altTextMode: 'apply-to-pdf', altTextAutoApplyThreshold: 'HIGH' } as any);
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(0);
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'HIGH', { trigger: 'auto-mode-round', thresholdChanged: false, altTextMode: 'apply-to-pdf' });
+    const reconciledAt = vi.mocked(reconcileAltTextAutoApplyThreshold).mock.invocationCallOrder[0];
+    const countedAt = vi.mocked(prisma.aiAnalysis.count).mock.invocationCallOrder[0];
+    expect(reconciledAt).toBeLessThan(countedAt);
+  });
+
+  it("passes the round's guidance-only alt-text mode (the untagged-PDF downgrade included), so the step releases nothing", async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce(null);
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 0, skipped: 0, altTextMode: 'guidance-only', altTextAutoApplyThreshold: 'OFF' } as any);
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(0);
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'OFF', expect.objectContaining({ altTextMode: 'guidance-only' }));
+  });
+
+  it('skips the step when the analysis reports no threshold', async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce(null);
+    mockEmptyRound();
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(reconcileAltTextAutoApplyThreshold).not.toHaveBeenCalled();
+  });
+});
 
 // T6 incident fix (run-corpus.ts's own 2026-11-30 finding): round 1 of a
 // freshly-started loop runs immediately after the job's own upload-time

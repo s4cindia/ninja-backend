@@ -24,6 +24,8 @@ import { notificationService } from '../services/notification/notification.servi
 import { emailService } from '../services/email/email.service';
 import { AppError } from '../utils/app-error';
 import { parseEpubIsbnField } from '../services/epub-from-pdf/epub-settings';
+import { parseAltTextAutoApplyThresholdField } from '../services/pdf/alt-text-threshold-field';
+import type { AltTextAutoApplyThreshold } from '../services/pdf/ai-analysis.service';
 
 /**
  * Fires the "you've been assigned a new title" notification (in-app +
@@ -656,9 +658,25 @@ export class PdfController {
         }
         throw isbnError;
       }
+      // Per-job alt-text auto-apply threshold (OFF/HIGH/HIGH_MEDIUM/NEVER);
+      // omitted or empty inherits the tenant's aiRemediation setting. A value
+      // this code doesn't know is refused here, before any job exists.
+      let altTextAutoApplyThreshold: AltTextAutoApplyThreshold | null;
+      try {
+        altTextAutoApplyThreshold = parseAltTextAutoApplyThresholdField(req.body?.altTextAutoApplyThreshold);
+      } catch (thresholdError) {
+        if (thresholdError instanceof AppError) {
+          return res.status(thresholdError.statusCode).json({
+            success: false,
+            data: {},
+            error: { code: thresholdError.code, message: thresholdError.message },
+          });
+        }
+        throw thresholdError;
+      }
 
       const { jobId: newJobId } = await createAndEnqueuePdfAuditJob(req.file, tenantId, userId, {
-        assignment, fullAutoMode, autoEscalateOnStall, fullQC, produceAccessibleEpub, epubIsbn,
+        assignment, fullAutoMode, autoEscalateOnStall, fullQC, produceAccessibleEpub, epubIsbn, altTextAutoApplyThreshold,
       });
       jobId = newJobId;
       notifyJobAssignment(assignment, tenantId, jobId, req.file.originalname);
@@ -1189,6 +1207,22 @@ export class PdfController {
         }
         throw isbnError;
       }
+      // Per-job alt-text auto-apply threshold -- see auditFromBuffer's own
+      // comment. File status is rolled back on a bad value, as on a bad ISBN.
+      let altTextAutoApplyThreshold: AltTextAutoApplyThreshold | null;
+      try {
+        altTextAutoApplyThreshold = parseAltTextAutoApplyThresholdField(req.body?.altTextAutoApplyThreshold);
+      } catch (thresholdError) {
+        if (thresholdError instanceof AppError) {
+          await prisma.file.update({ where: { id: fileId }, data: { status: FileStatus.UPLOADED } }).catch(() => {});
+          return res.status(thresholdError.statusCode).json({
+            success: false,
+            error: thresholdError.message,
+            code: thresholdError.code,
+          });
+        }
+        throw thresholdError;
+      }
 
       let assignment: JobOwnerAssignment;
       try {
@@ -1231,6 +1265,7 @@ export class PdfController {
           fullQC,
           produceAccessibleEpub,
           epubIsbn,
+          altTextAutoApplyThreshold,
           type: 'PDF_ACCESSIBILITY',
           status: 'QUEUED',
           input: {
@@ -1368,7 +1403,7 @@ export async function createAndEnqueuePdfAuditJob(
   file: { originalname: string; mimetype: string; size: number; buffer?: Buffer },
   tenantId: string,
   userId: string,
-  jobOptions?: { forceAutoTag?: boolean; sourceS3Key?: string; assignment?: JobOwnerAssignment; fullAutoMode?: boolean | null; autoEscalateOnStall?: boolean | null; fullQC?: boolean | null; produceAccessibleEpub?: boolean | null; epubIsbn?: string | null }
+  jobOptions?: { forceAutoTag?: boolean; sourceS3Key?: string; assignment?: JobOwnerAssignment; fullAutoMode?: boolean | null; autoEscalateOnStall?: boolean | null; fullQC?: boolean | null; produceAccessibleEpub?: boolean | null; epubIsbn?: string | null; altTextAutoApplyThreshold?: AltTextAutoApplyThreshold | null }
 ): Promise<{ jobId: string }> {
   // assignment absent (every caller except auditFromBuffer's own
   // Team-Leader-assigns-at-upload path) is a plain self-upload -- ownerId
@@ -1388,6 +1423,7 @@ export async function createAndEnqueuePdfAuditJob(
       fullQC: jobOptions?.fullQC ?? null,
       produceAccessibleEpub: jobOptions?.produceAccessibleEpub ?? null,
       epubIsbn: jobOptions?.epubIsbn ?? null,
+      altTextAutoApplyThreshold: jobOptions?.altTextAutoApplyThreshold ?? null,
       type: 'PDF_ACCESSIBILITY',
       status: 'QUEUED',
       input: {

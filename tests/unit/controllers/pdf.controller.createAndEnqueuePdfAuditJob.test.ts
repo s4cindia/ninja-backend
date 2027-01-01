@@ -128,6 +128,20 @@ describe('createAndEnqueuePdfAuditJob', () => {
     );
   });
 
+  it('persists the alt-text auto-apply threshold override as given, and null (inherit the tenant) when omitted', async () => {
+    (prisma.job.create as any).mockResolvedValue({ id: 'job-14' });
+    await createAndEnqueuePdfAuditJob(FILE, 'tenant-1', 'caller-1', { altTextAutoApplyThreshold: 'HIGH' });
+    expect(prisma.job.create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ altTextAutoApplyThreshold: 'HIGH' }) })
+    );
+
+    (prisma.job.create as any).mockResolvedValue({ id: 'job-15' });
+    await createAndEnqueuePdfAuditJob(FILE, 'tenant-1', 'caller-1');
+    expect(prisma.job.create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ altTextAutoApplyThreshold: null }) })
+    );
+  });
+
   it('owns the job as the assignee, stamping assignedById/assignedAt, when a real assignment is passed', async () => {
     (prisma.job.create as any).mockResolvedValue({ id: 'job-2' });
     const assignedAt = new Date('2026-11-13T00:00:00.000Z');

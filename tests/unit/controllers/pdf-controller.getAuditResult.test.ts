@@ -223,6 +223,7 @@ describe('PdfController.getAuditResult', () => {
         lowConfidenceHeld: 1,
         passes: [],
         source: 'live-rows',
+        appliedBeforeThresholdChange: 0,
         drafts: [
           { issueId: 'a-1', issueFingerprint: 'F:1', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.95, decision: 'applied', reviewCause: null, pass: null, earlier: [], status: 'applied' },
           { issueId: 'a-2', issueFingerprint: 'F:2', suggestionType: 'alt-text', model: 'gemini-flash', confidence: 0.55, decision: 'held', reviewCause: 'LOW_CONFIDENCE', pass: null, earlier: [], status: 'pending' },
