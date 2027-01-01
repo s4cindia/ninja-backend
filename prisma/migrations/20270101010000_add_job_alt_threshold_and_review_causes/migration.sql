@@ -8,9 +8,8 @@
 --    Reverse with:
 --      ALTER TABLE "Job" DROP COLUMN "altTextAutoApplyThreshold";
 --
--- 2. AltTextReviewCause: seven more causes, so a held alt-text draft that is
+-- 2. AltTextReviewCause: six more causes, so a held alt-text draft that is
 --    now recorded as OTHER gets a real one:
---      GROUP_REVIEW    a multi-panel draft, held for approval
 --      NEEDS_EXPERT    a complex chart or diagram that needs a subject expert
 --      NOT_GROUNDED    a draft rejected for sharing no words with its figure's text
 --      OVER_LENGTH     a draft over the alt-text length limits
@@ -25,7 +24,6 @@
 
 ALTER TABLE "Job" ADD COLUMN IF NOT EXISTS "altTextAutoApplyThreshold" TEXT;
 
-ALTER TYPE "AltTextReviewCause" ADD VALUE IF NOT EXISTS 'GROUP_REVIEW';
 ALTER TYPE "AltTextReviewCause" ADD VALUE IF NOT EXISTS 'NEEDS_EXPERT';
 ALTER TYPE "AltTextReviewCause" ADD VALUE IF NOT EXISTS 'NOT_GROUNDED';
 ALTER TYPE "AltTextReviewCause" ADD VALUE IF NOT EXISTS 'OVER_LENGTH';
