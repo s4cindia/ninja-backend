@@ -166,6 +166,7 @@ describe('draftComplexImageBaseline: re-grounding retry + caption-overlap ground
     expect(res.guidance).not.toContain('AWS architecture');
     expect(res.altTextFallbackFailedAfterGuardRejection).toBe(true);
     expect(res.altTextGuardRejected).toBe(true);
+    expect(res.reviewCause).toBe('NOT_GROUNDED');
   });
 
   it('still rejects a genuinely ungrounded hallucination even with both overlaid text and a caption present', async () => {
@@ -191,6 +192,7 @@ describe('draftComplexImageBaseline: re-grounding retry + caption-overlap ground
     expect(fallbackSpy).toHaveBeenCalled();
     expect(res.applyMode).toBe('guidance-only');
     expect(res.altTextGuardRejected).toBe(true);
+    expect(res.reviewCause).toBe('NOT_GROUNDED');
     expect(res.altTextCaptionOverlapRescued).toBeUndefined();
     expect(res.altTextRegroundingRescued).toBeUndefined();
     // The fallback DID produce something here (unlike the previous test) --

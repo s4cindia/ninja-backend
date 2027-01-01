@@ -7,23 +7,33 @@
  * AiAnalysis row, `visionVerdicts`) lets a later round skip that repeat call. It never resolves anything: the issue is
  * still reported and still goes to manual review, with the earlier verdict in its guidance, until a person closes it.
  *
- * OFF for now (complexVisionCarryOverEnabled, default off): the identity below does not yet hold every piece of
- * inherited state that changes how a span looks (stroke styles, for one), so every span gets a fresh vision call and
- * nothing is recorded. The code is kept for when the identity is complete.
+ * OFF unless COMPLEX_VISION_CARRYOVER_ENABLED=true (complexVisionCarryOverEnabled). With it off, every span gets a
+ * fresh vision call and nothing is recorded.
+ *
+ * The identity holds the picture vision judged. A verdict is recorded only when vision judged the span's own-paints
+ * render (span-own-paints.ts), and that render keeps the page's whole graphics state: line width, dash, caps and joins,
+ * the transform, colours, colour spaces and patterns, and any XObject or resource the span draws by name. So every
+ * piece of inherited state that changes how the span looks changes the render's pixels (imageHash), and a span
+ * whose pixels differ from the judged ones is sent to vision again. What that render does not draw faithfully is never
+ * carried at all (below). Annotations are removed from the render, so the annotations over the span's box are held
+ * apart (annotationsOverBoxHash).
  *
  * What is recorded, and when it is reused (matchCarriedVerdict), with the flag on:
  *  - only a real vision answer of "decorative" at CARRY_MIN_CONFIDENCE or more; never a failed call, a span the
  *    path-only rule declined without a call, or a "meaningful" answer (that span is retagged instead);
  *  - reused only for the same page and span key, the identical full content hash, the same colours on every paint
- *    (spanPaintColourHash: a colour inherited from outside the span counts), the same paint count, and the same box
- *    within CARRY_BOX_TOLERANCE_PT on every side. Any difference -- a fix that touched the page included -- means a
- *    fresh vision call. Nothing is matched across pages.
- *  - never for a span under a clipping path set before it (clipInEffectAt), or whose isolated render is not faithful
- *    (isolatedRenderUnfaithful: text before it in a clipping render mode, an ExtGState): such a span is always sent
- *    to vision, and its answer is neither recorded nor reused.
+ *    (spanPaintColourHash: a colour inherited from outside the span counts), the same paint count, the same box
+ *    within CARRY_BOX_TOLERANCE_PT on every side, the identical own-paints pixels (imageHash), and the same
+ *    annotations over the box (annotationsHash). Any difference -- a fix that touched the page included -- means a
+ *    fresh vision call. Nothing is matched across pages. A verdict recorded before imageHash existed never matches.
+ *  - never for a span under a clipping path set before it (clipInEffectAt), whose isolated render is not faithful
+ *    (isolatedRenderUnfaithful: text before it in a clipping render mode, an ExtGState), on a page that may use
+ *    optional content, or whose own-paints picture is near-uniform: such a span is always sent to vision (judged from
+ *    the normal page render where the isolated one is not used), and its answer is neither recorded nor reused.
  */
 
 import { createHash } from 'crypto';
+import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, type PDFDocument, type PDFObject } from 'pdf-lib';
 
 /** Whether decorative verdicts are recorded and reused across rounds: only with COMPLEX_VISION_CARRYOVER_ENABLED=true. */
 export function complexVisionCarryOverEnabled(): boolean {
@@ -44,6 +54,10 @@ export interface ComplexSpanVisionVerdict {
   paints: number;
   /** The span's device box [minX, minY, maxX, maxY], points. */
   box: [number, number, number, number];
+  /** The own-paints picture vision judged (span-own-paints.ts's pixelHash). */
+  imageHash: string;
+  /** annotationsOverBoxHash: the annotations lying over the span's box. */
+  annotationsHash: string;
   decorative: true;
   confidence: number;
   model: string;
@@ -52,7 +66,7 @@ export interface ComplexSpanVisionVerdict {
 }
 
 /** The fields a span is matched on: everything recorded but the verdict itself. */
-export type ComplexSpanIdentity = Pick<ComplexSpanVisionVerdict, 'page' | 'spanKey' | 'contentHash' | 'colourHash' | 'paints' | 'box'>;
+export type ComplexSpanIdentity = Pick<ComplexSpanVisionVerdict, 'page' | 'spanKey' | 'contentHash' | 'colourHash' | 'paints' | 'box' | 'imageHash' | 'annotationsHash'>;
 
 /** The lowest vision confidence in "decorative" that is recorded for carry-over. */
 export const CARRY_MIN_CONFIDENCE = 0.8;
@@ -74,7 +88,8 @@ export function parseVisionVerdicts(raw: unknown): ComplexSpanVisionVerdict[] {
     if (!v || typeof v !== 'object') return false;
     const o = v as Record<string, unknown>;
     return typeof o.page === 'number' && typeof o.spanKey === 'string' && typeof o.contentHash === 'string'
-      && typeof o.colourHash === 'string' && typeof o.paints === 'number' && isBox(o.box) && o.decorative === true
+      && typeof o.colourHash === 'string' && typeof o.paints === 'number' && isBox(o.box)
+      && typeof o.imageHash === 'string' && o.imageHash.length > 0 && typeof o.annotationsHash === 'string' && o.decorative === true
       && typeof o.confidence === 'number' && o.confidence >= CARRY_MIN_CONFIDENCE && typeof o.model === 'string'
       && typeof o.judgedAt === 'string';
   });
@@ -88,6 +103,8 @@ export function matchCarriedVerdict(prior: readonly ComplexSpanVisionVerdict[], 
     && v.contentHash === span.contentHash
     && v.colourHash === span.colourHash
     && v.paints === span.paints
+    && v.imageHash === span.imageHash
+    && v.annotationsHash === span.annotationsHash
     && v.box.every((n, i) => Math.abs(n - span.box[i]) <= CARRY_BOX_TOLERANCE_PT),
   ) ?? null;
 }
@@ -142,4 +159,34 @@ export function isolatedRenderUnfaithful(content: string, range: { start: number
 export function decorativeVerdict(span: ComplexSpanIdentity, confidence: number, model: string, judgedAt: Date): ComplexSpanVisionVerdict | null {
   if (!(confidence >= CARRY_MIN_CONFIDENCE)) return null;
   return { ...span, box: [...span.box] as [number, number, number, number], decorative: true, confidence, model, judgedAt: judgedAt.toISOString() };
+}
+
+const num = (o: PDFObject | undefined): number | null => (o instanceof PDFNumber ? o.asNumber() : null);
+
+/**
+ * sha256 of the annotations on page `pageNumber` whose /Rect meets `box` ([minX, minY, maxX, maxY], the page's user
+ * space): each one's subtype, rectangle, flags, appearance state and normal appearance stream bytes, in page order. The own-paints render
+ * draws no annotation, so a change here is caught only by this. The hash of no annotations when the page has none.
+ */
+export function annotationsOverBoxHash(doc: PDFDocument, pageNumber: number, box: readonly [number, number, number, number]): string {
+  const h = createHash('sha256');
+  const annots = doc.getPage(pageNumber - 1).node.lookup(PDFName.of('Annots'));
+  const list = annots instanceof PDFArray ? annots.asArray() : [];
+  for (const entry of list) {
+    const a = entry instanceof PDFRef ? doc.context.lookup(entry) : entry;
+    if (!(a instanceof PDFDict)) continue;
+    const rect = a.lookup(PDFName.of('Rect'));
+    const r = rect instanceof PDFArray ? rect.asArray().map((o) => num(doc.context.lookup(o) ?? o)) : [];
+    if (r.length !== 4 || r.some((n) => n === null)) {
+      h.update('annot:no-rect;'); // unreadable geometry: counted, so any change to it still shows
+      continue;
+    }
+    const [x1, y1, x2, y2] = r as number[];
+    if (Math.max(x1, x2) < box[0] || Math.min(x1, x2) > box[2] || Math.max(y1, y2) < box[1] || Math.min(y1, y2) > box[3]) continue;
+    const ap = a.lookup(PDFName.of('AP'));
+    const n = ap instanceof PDFDict ? ap.lookup(PDFName.of('N')) : undefined;
+    const apBytes = n instanceof PDFRawStream ? createHash('sha256').update(n.getContents()).digest('hex') : n ? 'ap:other' : 'ap:none';
+    h.update(`annot:${String(a.lookup(PDFName.of('Subtype')) ?? '')}|${[x1, y1, x2, y2].map((v) => v.toFixed(2)).join(',')}|${num(a.lookup(PDFName.of('F'))) ?? ''}|${String(a.lookup(PDFName.of('AS')) ?? '')}|${apBytes};`);
+  }
+  return h.digest('hex');
 }

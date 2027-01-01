@@ -104,7 +104,9 @@ import {
   locateXObjectInvocation, findNearestMcidCandidatesForPosition,
   xObjectInvocationStacks, markedContentStackAt, innermostMcid, markedContentOpenings, effectiveMcid, type OpenMarkedContent,
 } from './figure-content-tagger';
-import { locateTextRun, locateEnclosingTextObject, computeCtmAt, findPrecedingColor, type TextRunMatch } from './contrast-content-stream';
+import { locateTextRun, locateEnclosingTextObject, computeCtmAt, findPrecedingColor, textShowOpStarts, type TextRunMatch } from './contrast-content-stream';
+import { operatorListOf } from './contrast-solid-background';
+import { placeholderOfIssue, planPlaceholderSplit, rewriteForPlan, verifyRewrite, prepareStructSplit, nextFreeMcid, type PlaceholderKind } from './invisible-placeholder-artifact';
 import { MIN_APPLY_CONFIDENCE, resolveSourceColor } from './pdf-contrast-writer.service';
 import { verifyStillNoDetectableInk } from './color-contrast-verification';
 import { tokenize } from '../zone-extractor/seam-c/content-stream';
@@ -12000,6 +12002,13 @@ export class PdfStructureWriterService {
       return { issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Issue has no pageNumber or boundingBox' };
     }
 
+    // A placeholder (a fill-in word, or underscores, dots or dashes) shares
+    // its tagged span, and often its text object, with real text: only its
+    // own show is marked, by splitting the span. It never takes the
+    // relocation path below, which moves the whole text object.
+    const placeholder = placeholderOfIssue(issue);
+    if (placeholder) return this.fixInvisiblePlaceholder(doc, issue, placeholder);
+
     let content: string | null;
     try {
       content = decodePageContent(doc, issue.pageNumber);
@@ -12051,6 +12060,71 @@ export class PdfStructureWriterService {
     }
 
     return this.relocateAndWrapInvisibleText(doc, issue, content, match, enclosingTag);
+  }
+
+  /**
+   * Marks one invisible placeholder show /Artifact by splitting its tagged
+   * span around it (invisible-placeholder-artifact.ts): the span closes
+   * before the placeholder and reopens after it under a new MCID on the
+   * same element, or the span's opening moves after it when nothing comes
+   * before it, or its close moves before it when nothing follows. Declines
+   * (issue left flagged) unless the show is located exactly, is invisible by
+   * page colours and by pixels, and every check after the rewrite holds.
+   */
+  private async fixInvisiblePlaceholder(doc: PDFDocument, issue: AuditIssue, placeholder: { text: string; kind: PlaceholderKind }): Promise<FixResult> {
+    const pageNumber = issue.pageNumber!;
+    const bb = issue.boundingBox!;
+    const fail = (error: string): FixResult => ({
+      issueId: issue.id, success: false, before: 'invisible placeholder text', after: 'unknown',
+      error: `Placeholder left flagged: ${error}.`,
+    });
+    if (doc.getPage(pageNumber - 1).getRotation().angle % 360 !== 0) return fail('the page is rotated');
+    let content: string | null;
+    try {
+      content = decodePageContent(doc, pageNumber);
+    } catch (err) {
+      return fail(`page ${pageNumber} could not be decoded (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (!content || pageContentDecodeIncomplete(doc, pageNumber)) return fail('the page content could not be read in full');
+
+    const before = await this.singlePageBuffer(doc, pageNumber);
+    const ops = before ? await operatorListOf(before) : null;
+    if (!before || !ops) return fail('the page could not be read by the renderer');
+    const planned = planPlaceholderSplit(content, ops, { x: bb.x, y: bb.y, width: bb.width, height: bb.height, pageHeight: bb.pageHeight }, placeholder.text);
+    if (!planned.ok) return fail(planned.reason);
+    const { plan, showIndex } = planned;
+    // Invisible by pixels too: the item's box renders as one flat colour.
+    if ((await verifyStillNoDetectableInk(before, 1, bb)) !== true) return fail('the placeholder\'s box does not render as one flat colour');
+
+    const newMcid = plan.kind === 'middle' ? nextFreeMcid(doc, pageNumber, content) : -1;
+    const struct = plan.kind === 'middle' ? prepareStructSplit(doc, pageNumber, plan.bdc!.mcid, newMcid) : null;
+    if (struct && 'reason' in struct) return fail(struct.reason);
+    const rewritten = rewriteForPlan(content, plan, newMcid);
+    const problem = verifyRewrite(content, rewritten, plan, newMcid, showIndex);
+    if (problem) return fail(problem);
+
+    writePageContent(doc, pageNumber, rewritten);
+    if (struct) struct.apply();
+    const where = plan.kind === 'untagged' ? 'in place' : plan.kind === 'middle' ? 'span split, the text after it under a new MCID' : plan.kind === 'start' ? 'its span now opens after it' : 'its span now closes before it';
+    return {
+      issueId: issue.id,
+      success: true,
+      before: `invisible placeholder (${placeholder.kind}) tagged as real content`,
+      after: `placeholder (${placeholder.kind}) marked as /Artifact, ${where}; the rest of the span keeps its tag`,
+    };
+  }
+
+  /** A one-page copy of `pageNumber` (for pdfjs reading and rendering), or null on failure. */
+  private async singlePageBuffer(doc: PDFDocument, pageNumber: number): Promise<Buffer | null> {
+    try {
+      const one = await PDFDocument.create();
+      const [copied] = await one.copyPages(doc, [pageNumber - 1]);
+      one.addPage(copied);
+      return Buffer.from(await one.save({ useObjectStreams: false }));
+    } catch (err) {
+      logger.warn(`[StructureWriter] Could not copy page ${pageNumber} for reading: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
   }
 
   /**
@@ -12157,6 +12231,12 @@ export class PdfStructureWriterService {
 
     const { etEnd, hasOwnColor } = analysis;
     const btStart = enclosing.btStart;
+    // The whole text object moves, so it must draw only the located run:
+    // a show outside the run would be real text moved out of its tag and
+    // marked Artifact with it.
+    if (textShowOpStarts(content).some((o) => o >= btStart && o < etEnd && (o < match.start || o >= match.end))) {
+      return fail(`${nested} its text object also draws other text, which would be hidden with it.`);
+    }
     const PREAMBLE_COLOR_OPS = new Set(['k', 'K', 'rg', 'RG', 'g', 'G', 'sc', 'SC', 'scn', 'SCN']);
     const preambleHasColor = tokenize(preamble).some((tk) => tk.t === 'op' && PREAMBLE_COLOR_OPS.has(tk.v));
 

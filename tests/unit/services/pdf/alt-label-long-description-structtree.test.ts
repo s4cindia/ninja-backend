@@ -153,5 +153,7 @@ describe('a drawn Figure (no extracted image) whose stored type needs a long des
 
     const row = await dispatch(missing, parsed);
     expect(row).toMatchObject({ applyMode: 'guidance-only', requiresManualReview: true, value: alt, extendedAlt: long });
+    // Waiting to be accepted, not missing: its own cause, not OTHER.
+    expect(altReviewCauseFor(row)).toBe('LONG_DESCRIPTION_REVIEW');
   });
 });

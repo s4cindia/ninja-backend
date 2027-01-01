@@ -36,6 +36,7 @@ import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { classifyPathOnlyFigure, classifyPathOnlyContentRange, readPathOnlyPage, addPathOnlyKindCounts, type PathOnlyFigureKind, type PathOnlyFigureVerdict } from './path-only-figure-classifier';
 import { pdfStructureWriterService, type FixResult, figureHasJoinedFragment, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
+import { placeholderOfIssue, isInvisiblePlaceholderArtifactEnabled } from './invisible-placeholder-artifact';
 import { isNoDataCellsDecline } from './table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
 import { findDuplicateFigureTiles, readAltText, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -110,8 +111,8 @@ import { pagePropertyMcids } from './table-content-tagger';
 import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
 import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys, spanPaintColourHash } from './pdf-artifact-tagger';
-import { pageUsesOptionalContent, renderSpanOwnPaints } from './span-own-paints';
-import { clipInEffectAt, complexVisionCarryOverEnabled, decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
+import { pageUsesOptionalContent, renderSpanOwnPaints, type OwnPaintsPicture } from './span-own-paints';
+import { annotationsOverBoxHash, clipInEffectAt, complexVisionCarryOverEnabled, decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
 import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox, locateMcidBoundingBoxes } from './mcid-bounding-box';
 import { buildLabelLongDescription, type LabelPiece } from './alt-label-long-description';
@@ -4190,9 +4191,23 @@ export function altTextAutoApplySummary(
   return { threshold, cutoff: ALT_TEXT_AUTO_APPLY_CUTOFFS[threshold], lowConfidenceHeld };
 }
 
+/** Opens the guidance of a figure that needs a subject expert: a complex chart or diagram. */
+export const NEEDS_EXPERT_GUIDANCE = 'requires a subject matter expert to write an accurate description';
+/** Opens overLimitDraft's guidance: a draft over the alt-text length limits. */
+export const OVER_LENGTH_GUIDANCE = 'The AI draft is over the length limits';
+/** Named in the guidance of every draft the model's content filter blocked. */
+export const SAFETY_FILTER_GUIDANCE = 'content safety filter';
+/** Open the guidance of a draft that could not be made: a failed call, or one that returned no alt. */
+export const DRAFTING_FAILED_GUIDANCE = 'Automated alt-text generation failed';
+export const NO_SHORT_ALT_DRAFTED_GUIDANCE = 'The AI drafted no short alt text';
+export const NO_ALT_DRAFTED_GUIDANCE = 'No alt text could be drafted';
+
 /**
  * Guidance a held alt-text suggestion carries, and the review cause it
- * stands for -- checked in this order, the first found wins.
+ * stands for -- checked in this order, the first found wins. The last group
+ * names what an item is held for when nothing above it applies: it comes
+ * last so an item keeps any more specific cause its guidance also carries
+ * (a cut or missing long description, say).
  */
 const REVIEW_CAUSE_BY_GUIDANCE: ReadonlyArray<readonly [string, AltTextReviewCause]> = [
   [SIBLING_LABEL_GUIDANCE, 'SIBLING_LABEL'],
@@ -4212,6 +4227,13 @@ const REVIEW_CAUSE_BY_GUIDANCE: ReadonlyArray<readonly [string, AltTextReviewCau
   [CREDIT_ONLY_FIGURE_GUIDANCE, 'CREDIT_ONLY'],
   [PATH_ONLY_FIGURE_GUIDANCE, 'PATH_ONLY'],
   [LOW_CONFIDENCE_GUIDANCE, 'LOW_CONFIDENCE'],
+  [SAFETY_FILTER_GUIDANCE, 'SAFETY_BLOCKED'],
+  [DRAFTING_FAILED_GUIDANCE, 'DRAFT_FAILED'],
+  [NO_SHORT_ALT_DRAFTED_GUIDANCE, 'DRAFT_FAILED'],
+  [NO_ALT_DRAFTED_GUIDANCE, 'DRAFT_FAILED'],
+  [JOINED_FIGURE_RENDER_FAILED_GUIDANCE, 'DRAFT_FAILED'],
+  [OVER_LENGTH_GUIDANCE, 'OVER_LENGTH'],
+  [NEEDS_EXPERT_GUIDANCE, 'NEEDS_EXPERT'],
 ];
 
 /** Suggestion types whose held rows get a review cause. */
@@ -4279,6 +4301,7 @@ async function drawnFigureLongDescriptionReview(
       model: 'rule-based',
       applyMode: 'guidance-only',
       requiresManualReview: true,
+      reviewCause: 'LONG_DESCRIPTION_REVIEW',
     };
   }
   return {
@@ -4422,7 +4445,7 @@ export function overLimitDraft(
     applyMode: shortOver ? 'guidance-only' : mode,
     requiresManualReview: true,
     guidance:
-      `The AI draft is over the length limits (${problems.join('; ')}). It is kept for manual review: ` +
+      `${OVER_LENGTH_GUIDANCE} (${problems.join('; ')}). It is kept for manual review: ` +
       (shortOver
         ? 'shorten it in the Figures panel before applying -- nothing has been written to the PDF.'
         : 'the short alt text is applied; shorten the long description in the Figures panel before applying it.'),
@@ -4593,7 +4616,7 @@ const MAX_SUBJECT_CONTEXT_FIELD_CHARS = 200;
 // actually had something to add (an untitled/subjectless document never
 // attempts one), and this phrasing stays accurate either way rather than
 // claiming a retry happened when it didn't.
-const SAFETY_BLOCK_GUIDANCE_PHRASE = 'content safety filter -- retried with document context where available, still declined';
+const SAFETY_BLOCK_GUIDANCE_PHRASE = `${SAFETY_FILTER_GUIDANCE} -- retried with document context where available, still declined`;
 
 function documentSubjectContext(doc: PDFDocument | undefined): string {
   if (!doc) return '';
@@ -6612,6 +6635,7 @@ class AiAnalysisService {
           model: 'rule-based',
           applyMode: 'guidance-only',
           requiresManualReview: true,
+          reviewCause: 'LONG_DESCRIPTION_REVIEW',
         };
       }
       // The same crop as drafting: the whole Figure over several placements,
@@ -7255,6 +7279,23 @@ class AiAnalysisService {
         // colorContrastMode, same as every other apply-to-pdf contrast
         // path -- an operator who wants zero auto-applied contrast changes
         // still gets that.
+        // Invisible placeholder text (a fill-in word, or underscores, dots or
+        // dashes), on unless INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED=false: the whole
+        // item is a placeholder token, never real text, so it can be marked
+        // Artifact without asking. The writer marks only the placeholder's
+        // own show, by splitting its span, and declines unless it locates
+        // that show exactly and proves it invisible (invisible-placeholder-artifact.ts).
+        const placeholder = placeholderOfIssue(issue);
+        if (placeholder && config.colorContrastMode === 'apply-to-pdf' && isInvisiblePlaceholderArtifactEnabled()) {
+          return {
+            suggestionType: 'invisible-text-artifact-fix',
+            guidance: `This text is a placeholder (${placeholder.kind}) drawn in the same colour as the page under it — marking only it /Artifact excludes it from the accessible tree, matching what every reader already experiences; the text around it keeps its tag.`,
+            confidence: 1.0,
+            rationale: 'The whole item is a placeholder token (a fill-in word, or only underscores, dots or dashes), never real content; the writer splits the tagged span around that one show and verifies nothing drawn changes',
+            model: 'rule-based',
+            applyMode: 'apply-to-pdf',
+          };
+        }
         if (config.colorContrastMode === 'apply-to-pdf' && looksLikePrintProductionSlugLine(issue.context)) {
           return {
             suggestionType: 'invisible-text-artifact-fix',
@@ -8212,7 +8253,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
           return {
             suggestionType: 'alt-text-group',
             extendedAlt: longDescription,
-            guidance: `The AI drafted no short alt text for this multi-panel figure -- it is kept for manual review; write one covering every panel in the Figures panel.${cutNote}`,
+            guidance: `${NO_SHORT_ALT_DRAFTED_GUIDANCE} for this multi-panel figure -- it is kept for manual review; write one covering every panel in the Figures panel.${cutNote}`,
             confidence: 0,
             rationale,
             model: 'gemini-flash',
@@ -8256,7 +8297,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         logger.warn(`[AiAnalysis] Multi-panel group alt-text drafting failed for a ${withImages.length}-panel group: ${err instanceof Error ? err.message : String(err)}`);
         return {
           suggestionType: 'alt-text-group',
-          guidance: 'Automated alt-text generation failed for this multi-panel figure. A subject matter expert should write one description covering every panel manually.',
+          guidance: `${DRAFTING_FAILED_GUIDANCE} for this multi-panel figure. A subject matter expert should write one description covering every panel manually.`,
           confidence: 0,
           rationale: 'Gemini call failed for a non-safety-filter reason.',
           model: 'gemini-flash',
@@ -8325,8 +8366,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
               value: baseline.shortAlt,
               extendedAlt: baselineLong,
               guidance: (overLimit
-                ? `This ${classification.type} requires a subject matter expert to write an accurate description. ${overLimit.guidance}`
-                : `This ${classification.type} requires a subject matter expert to write an accurate description. A short AI-drafted alt text has been applied as a baseline${baselineLong ? '; a fuller draft description is also available for review.' : `. ${NO_LONG_DESCRIPTION_GUIDANCE}`}`) + cutNote,
+                ? `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}. ${overLimit.guidance}`
+                : `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}. A short AI-drafted alt text has been applied as a baseline${baselineLong ? '; a fuller draft description is also available for review.' : `. ${NO_LONG_DESCRIPTION_GUIDANCE}`}`) + cutNote,
               confidence: baseline.confidence,
               rationale: baseline.rationale,
               model: 'gemini-flash',
@@ -8375,8 +8416,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
           guidance: guardRejectedSafetyBlocked
             ? `AI declined to generate alt text for this image (${SAFETY_BLOCK_GUIDANCE_PHRASE}) — needs manual alt.${fallback ? ' AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.' : ' A subject matter expert should write the description manually.'}`
             : fallback
-              ? `This ${classification.type} requires a subject matter expert to write an accurate description. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.`
-              : `This ${classification.type} requires a subject matter expert to write an accurate description.`,
+              ? `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.`
+              : `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}.`,
           confidence: 0,
           rationale: guardRejectedSafetyBlocked
             ? `AI declined (${SAFETY_BLOCK_GUIDANCE_PHRASE}) -- needs manual alt`
@@ -8390,6 +8431,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
           ...(guardRejectedNoOverlap
             ? { altTextGuardRejected: true, guardRejectedAlt, guardRejectedGroundingText }
             : {}),
+          // Rejected for sharing no words with its figure's text: said
+          // directly, as the guidance names only the expert. A safety block
+          // takes priority, as it does in the guidance.
+          ...(guardRejectedNoOverlap && !guardRejectedSafetyBlocked ? { reviewCause: 'NOT_GROUNDED' as const } : {}),
           ...(guardRejectedAndFallbackFailed ? { altTextFallbackFailedAfterGuardRejection: true } : {}),
           ...(guardRejectedSafetyBlocked ? { altTextSafetyBlockedAfterRetry: true } : {}),
         };
@@ -8661,8 +8706,8 @@ markdown code fences. Your response must start with "{" and contain nothing else
         value: genericFallback?.shortAlt,
         extendedAlt: genericFallback?.extendedAlt,
         guidance: genericFallback
-          ? 'Automated alt-text generation failed for this image. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.'
-          : 'Automated alt-text generation failed for this image. A subject matter expert should write the description manually.',
+          ? `${DRAFTING_FAILED_GUIDANCE} for this image. AI-drafted alt text below is a starting point only — review and apply it manually in Acrobat Pro.`
+          : `${DRAFTING_FAILED_GUIDANCE} for this image. A subject matter expert should write the description manually.`,
         confidence: 0,
         rationale: `Automated alt-text generation failed: ${err instanceof Error ? err.message : String(err)}`,
         model: 'gemini-flash',
@@ -9141,7 +9186,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
       if (needsManual) {
         return {
           suggestionType: 'alt-text-improvement',
-          guidance: `This ${classification.type} requires a subject matter expert to write an accurate description.`,
+          guidance: `This ${classification.type} ${NEEDS_EXPERT_GUIDANCE}.`,
           confidence: 0,
           rationale: `Image classified as ${classification.type} (${classification.complexity}) — automated alt text improvement would be inaccurate`,
           model: 'gemini-flash',
@@ -9254,7 +9299,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         return {
           suggestionType: 'alt-text-improvement',
           guidance: existingIsGenericOrEmpty
-            ? 'No alt text could be drafted for this image -- write a description of it.'
+            ? `${NO_ALT_DRAFTED_GUIDANCE} for this image -- write a description of it.`
             : `The existing alt text ("${existingAlt}") was judged to describe the image already, so no replacement is offered. ` +
               'Review the finding, and mark it reviewed if the alt text is right.',
           confidence: data.confidence,
@@ -9286,7 +9331,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         logger.warn(`[AiAnalysis] analyzeAltTextImprovement blocked by safety filter for issue ${issue.id} (finishReason: ${err.finishReason})`);
         return {
           suggestionType: 'alt-text-improvement',
-          guidance: 'Automated alt-text improvement was blocked by a content safety filter for this image. A subject matter expert should review the description manually.',
+          guidance: `Automated alt-text improvement was blocked by a ${SAFETY_FILTER_GUIDANCE} for this image. A subject matter expert should review the description manually.`,
           confidence: 0,
           rationale: `Gemini blocked this request (finishReason: ${err.finishReason})`,
           model: 'gemini-flash',
@@ -11107,27 +11152,12 @@ markdown code fences. Your response must start with "{" and contain nothing else
         continue;
       }
       const normalized = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
-      const identity: ComplexSpanIdentity = {
-        page: pageNumber,
-        spanKey: artifactSpanKey(content, span),
-        contentHash: spanContentHash(normalized),
-        colourHash: spanPaintColourHash(content, span),
-        paints: span.opCount,
-        box: [box.minX, box.minY, box.maxX, box.maxY],
-      };
-      // Judged decorative by vision in an earlier round, and nothing about the span has changed since: no repeat
-      // call. The issue still goes to manual review below. Carry-over is off by default (complexVisionCarryOverEnabled);
-      // with it on, nothing is carried either way for a span under a clip or one whose isolated render is not faithful.
       // The isolated render is used only when it is faithful (no clipping text, no ExtGState, no optional content);
       // otherwise the span is judged from a crop of the normal page render, never from an unfaithful picture.
       let ownPaints = !isolatedRenderUnfaithful(content, range) && !pageUsesOptionalContent(parsedPdf.pdfLibDoc, content);
-      const uncarried = !complexVisionCarryOverEnabled() || !ownPaints || clipInEffectAt(content, span.contentStart);
-      const earlier = uncarried ? null : matchCarriedVerdict(priorVerdicts, identity);
-      if (earlier) {
-        verdicts.push(earlier);
-        carried++;
-        continue;
-      }
+      // Carry-over is off by default (complexVisionCarryOverEnabled); with it on, nothing is carried either way for a
+      // span under a clip, one whose isolated render is not faithful, or one whose own-paints picture is near-uniform.
+      const carriable = complexVisionCarryOverEnabled() && ownPaints && !clipInEffectAt(content, span.contentStart);
       // Device (bottom-left) -> top-left PDF-point region, the same flip as
       // pdf-figure-structtree.validator.ts's own boundingBox assignment (that
       // method's own doc comment has the /Rotate 0 + zero-origin-MediaBox
@@ -11148,10 +11178,39 @@ markdown code fences. Your response must start with "{" and contain nothing else
       // crop of the normal page render it replaced, with that render's own prompt. The same when the own-paints picture
       // comes out blank or near-uniform (light art whose backdrop lay outside the span): vision never judges a blank.
       let base64: string | null = null;
+      let pixelHash: string | null = null;
       if (ownPaints) {
-        const own = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region);
+        // The picture's hash is worked out only when the span may be carried (carriable): with carry-over off, this
+        // is the same render, and the same work, as before carry-over had an identity.
+        const own = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region, carriable);
         if (own?.nearUniform) ownPaints = false;
-        else base64 = own?.base64 ?? null;
+        else {
+          base64 = own?.base64 ?? null;
+          pixelHash = own?.pixelHash ?? null;
+        }
+      }
+      // The span's identity includes the exact picture vision would judge now (complex-vision-carryover.ts): a verdict
+      // is reused only when that picture is pixel-for-pixel the one judged, so any inherited state that changes how
+      // the span looks means a fresh call. Null when nothing may be carried or recorded for this span.
+      const identity: ComplexSpanIdentity | null = carriable && ownPaints && pixelHash
+        ? {
+          page: pageNumber,
+          spanKey: artifactSpanKey(content, span),
+          contentHash: spanContentHash(normalized),
+          colourHash: spanPaintColourHash(content, span),
+          paints: span.opCount,
+          box: [box.minX, box.minY, box.maxX, box.maxY],
+          imageHash: pixelHash,
+          annotationsHash: annotationsOverBoxHash(parsedPdf.pdfLibDoc, pageNumber, [box.minX, box.minY, box.maxX, box.maxY]),
+        }
+        : null;
+      // Judged decorative by vision in an earlier round, and nothing about the span has changed since: no repeat
+      // call. The issue still goes to manual review below.
+      const earlier = identity ? matchCarriedVerdict(priorVerdicts, identity) : null;
+      if (earlier) {
+        verdicts.push(earlier);
+        carried++;
+        continue;
       }
       if (!ownPaints) base64 = await this.renderRegionToBase64(parsedPdf, pageNumber, region);
       if (!base64) {
@@ -11212,7 +11271,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         lowestConfidence = Math.min(lowestConfidence, confidence);
       } else {
         visionNotes.push(data.description ?? 'appears to be decorative, not a meaningful diagram');
-        const verdict = uncarried || !ownPaints ? null : decorativeVerdict(identity, confidence, 'gemini-flash', new Date());
+        const verdict = identity ? decorativeVerdict(identity, confidence, 'gemini-flash', new Date()) : null;
         if (verdict) verdicts.push(verdict);
       }
     }
@@ -11253,16 +11312,17 @@ markdown code fences. Your response must start with "{" and contain nothing else
     };
   }
 
-  /** renderSpanOwnPaints under this service's render timeout: the picture and whether it is near-uniform; null on any failure or timeout. */
+  /** renderSpanOwnPaints under this service's render timeout: the picture, whether it is near-uniform, and (withPixelHash) its pixel hash; null on any failure or timeout. */
   private async renderSpanOwnPaintsToBase64(
     parsedPdf: ParsedPDF,
     pageNumber: number,
     range: { start: number; end: number },
     region: { x: number; y: number; width: number; height: number },
-  ): Promise<{ base64: string; nearUniform: boolean } | null> {
+    withPixelHash = false,
+  ): Promise<OwnPaintsPicture | null> {
     try {
       return await this.withRenderTimeout(pageNumber, (registerCancel) =>
-        renderSpanOwnPaints(parsedPdf.pdfLibDoc, pageNumber, range, region, { registerCancel }));
+        renderSpanOwnPaints(parsedPdf.pdfLibDoc, pageNumber, range, region, { registerCancel, withPixelHash }));
     } catch (err) {
       logger.warn(`[AiAnalysis] Failed to render a span's own paints on page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);
       return null;

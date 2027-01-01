@@ -105,6 +105,43 @@ describe('renderSpanOwnPaints', () => {
   });
 });
 
+describe('renderSpanOwnPaints pixelHash', () => {
+  const region = { x: 190, y: 792 - 330, width: 120, height: 40 };
+  async function hashOf(content: string): Promise<string> {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    writePageContent(doc, 1, content);
+    const start = content.indexOf('/Artifact');
+    const pic = await renderSpanOwnPaints(doc, 1, { start, end: content.indexOf('EMC') }, region, { scale: 1, withPixelHash: true });
+    expect(pic).not.toBeNull();
+    return pic!.pixelHash!;
+  }
+  const art = (state: string) => `q 1 0 0 1 200 300 cm ${state}\n/Artifact BMC\n0 0 0 RG 0 0 m 100 0 l S 0 0 m 0 20 l S\nEMC\nQ\n`;
+
+  it('is not worked out unless asked for', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]);
+    const content = art('3 w');
+    writePageContent(doc, 1, content);
+    const pic = await renderSpanOwnPaints(doc, 1, { start: content.indexOf('/Artifact'), end: content.indexOf('EMC') }, region, { scale: 1 });
+    expect(pic).toMatchObject({ nearUniform: false, pixelHash: null });
+  });
+
+  it('is the same for the same page drawn twice', async () => {
+    expect(await hashOf(art('3 w'))).toBe(await hashOf(art('3 w')));
+  });
+
+  it('changes with inherited state the span\'s own operators never set', async () => {
+    const base = await hashOf(art('3 w'));
+    expect(await hashOf(art('6 w'))).not.toBe(base);
+    expect(await hashOf(art('3 w [4 3] 0 d'))).not.toBe(base);
+  });
+
+  it('ignores paints outside the span', async () => {
+    expect(await hashOf(`0 0 1 rg 400 600 50 50 re f\n${art('3 w')}`)).toBe(await hashOf(art('3 w')));
+  });
+});
+
 describe('isNearUniform', () => {
   const pixels = (n: number, dark: number) => {
     const data = new Uint8ClampedArray(n * 4).fill(255);
