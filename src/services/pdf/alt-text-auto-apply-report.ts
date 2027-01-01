@@ -164,6 +164,14 @@ export interface AltTextDraftReportEntry {
   earlier: AltTextDraftDecision[];
   /** The live suggestion's status, or null once its row was pruned (its issue resolved). */
   status: string | null;
+  /**
+   * True when the draft was already applied when the job's threshold
+   * changed to one that would have held it: it stays in the PDF, listed as
+   * applied before the threshold change. Set by the reconcile step
+   * (alt-text-threshold-reconcile.ts) on its decision, and kept here when a
+   * later pass has since moved that decision into `earlier`.
+   */
+  appliedBeforeThresholdChange?: boolean;
   [extra: string]: unknown;
 }
 
@@ -178,6 +186,8 @@ export interface AltTextAutoApplyReport {
   drafts: AltTextDraftReportEntry[];
   /** 'recorded': from the log; 'live-rows': a job analysed before the log existed. */
   source: 'recorded' | 'live-rows';
+  /** How many drafts were applied before the threshold change (appliedBeforeThresholdChange). */
+  appliedBeforeThresholdChange: number;
   [extra: string]: unknown;
 }
 
@@ -228,12 +238,17 @@ export function buildAltTextAutoApplyReport(
   const latest = log.passes.length > 0 ? log.passes[log.passes.length - 1] : null;
 
   const statusByFingerprint = new Map(aiRows.filter((r) => r.issueFingerprint).map((r) => [r.issueFingerprint!, r.status]));
-  const fromLog: AltTextDraftReportEntry[] = recorded.map(({ fingerprint, earlier, ...rest }) => ({
-    ...rest,
-    issueFingerprint: fingerprint,
-    earlier: Array.isArray(earlier) ? earlier : [],
-    status: statusByFingerprint.get(fingerprint) ?? null,
-  }) as AltTextDraftReportEntry);
+  const fromLog: AltTextDraftReportEntry[] = recorded.map(({ fingerprint, earlier, ...rest }) => {
+    const history = Array.isArray(earlier) ? earlier : [];
+    const appliedBefore = rest.appliedBeforeThresholdChange === true || history.some((e) => e?.appliedBeforeThresholdChange === true);
+    return {
+      ...rest,
+      issueFingerprint: fingerprint,
+      earlier: history,
+      status: statusByFingerprint.get(fingerprint) ?? null,
+      ...(appliedBefore ? { appliedBeforeThresholdChange: true } : {}),
+    } as AltTextDraftReportEntry;
+  });
   const fromRows: AltTextDraftReportEntry[] = aiRows
     .filter((r) => !r.issueFingerprint || !(r.issueFingerprint in log.drafts))
     .map((r) => ({
@@ -267,5 +282,6 @@ export function buildAltTextAutoApplyReport(
     passes: log.passes,
     drafts,
     source,
+    appliedBeforeThresholdChange: drafts.filter((d) => d.appliedBeforeThresholdChange === true).length,
   };
 }

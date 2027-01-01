@@ -24,6 +24,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { aiAnalysisService } from './ai-analysis.service';
+import { reconcileAltTextAutoApplyThreshold } from './alt-text-threshold-reconcile';
 import { pdfReauditService } from './pdf-reaudit.service';
 import { remediationCycleLockService, STALE_LOCK_MS } from './remediation-cycle-lock.service';
 import { remediationCycleHistoryService, computeStuckSuggestionTypes } from './remediation-cycle-history.service';
@@ -2472,6 +2473,18 @@ class AutoRemediationLoopService {
           suggestionType: { in: BOOKMARK_RECONCILE_TYPES },
           status: { in: ['pending', 'approved'] },
         },
+      });
+    }
+
+    // Same stale-row reconciliation, for the alt-text auto-apply threshold
+    // this round's analysis ran under (the job's own override, else the
+    // tenant's): a draft kept from an earlier pass, or decided before the
+    // threshold changed, is held or released before anything is approved.
+    // Skipped when the analysis reports no threshold.
+    if (analysis.altTextAutoApplyThreshold) {
+      await reconcileAltTextAutoApplyThreshold(jobId, analysis.altTextAutoApplyThreshold, {
+        trigger: 'auto-mode-round',
+        thresholdChanged: false,
       });
     }
 

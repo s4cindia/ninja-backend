@@ -4024,6 +4024,31 @@ export function resolveAltTextAutoApplyThreshold(value: unknown): AltTextAutoApp
   return value === 'HIGH' || value === 'HIGH_MEDIUM' || value === 'NEVER' ? value : 'OFF';
 }
 
+/** The values a job's own threshold override can take. */
+export const ALT_TEXT_AUTO_APPLY_THRESHOLDS: readonly AltTextAutoApplyThreshold[] = ['OFF', 'HIGH', 'HIGH_MEDIUM', 'NEVER'];
+
+/**
+ * A job's own threshold override (Job.altTextAutoApplyThreshold), or null
+ * when it inherits the tenant's: unset, or a value this code doesn't know.
+ * OFF is an override like the others.
+ */
+export function jobAltTextAutoApplyThreshold(value: unknown): AltTextAutoApplyThreshold | null {
+  return typeof value === 'string' && (ALT_TEXT_AUTO_APPLY_THRESHOLDS as readonly string[]).includes(value)
+    ? (value as AltTextAutoApplyThreshold)
+    : null;
+}
+
+/** The threshold a job runs under: its own override, else the tenant's. */
+export function effectiveAltTextAutoApplyThreshold(jobValue: unknown, tenantValue: unknown): AltTextAutoApplyThreshold {
+  return jobAltTextAutoApplyThreshold(jobValue) ?? resolveAltTextAutoApplyThreshold(tenantValue);
+}
+
+/** The config a job's own overrides set, layered over the tenant's settings. */
+export function jobAiRemediationOverrides(job: { altTextAutoApplyThreshold?: string | null } | null | undefined): Partial<AiRemediationConfig> {
+  const threshold = jobAltTextAutoApplyThreshold(job?.altTextAutoApplyThreshold);
+  return threshold ? { altTextAutoApplyThreshold: threshold } : {};
+}
+
 /** Added to an alt draft held by holdBelowAltAutoApplyThreshold. */
 export const LOW_CONFIDENCE_GUIDANCE =
   "Held for review: this alt text was drafted by AI with less confidence than this organisation's auto-apply threshold -- check it, then apply or edit it.";
@@ -4050,19 +4075,37 @@ export function holdBelowAltAutoApplyThreshold<T extends AiSuggestionResult | nu
   if (!suggestion || threshold === 'OFF') return suggestion;
   if (suggestion.applyMode !== 'apply-to-pdf') return suggestion;
   if (suggestion.model === 'rule-based' || !AUTO_APPLY_THRESHOLD_TYPES.has(suggestion.suggestionType)) return suggestion;
-  const cutoff = ALT_TEXT_AUTO_APPLY_CUTOFFS[threshold];
-  if (threshold !== 'NEVER' && cutoff !== null && suggestion.confidence >= cutoff) return suggestion;
-  // Below a cut-off, say why (the scored reason); under NEVER every draft is
-  // held whatever its score, so no reason is given.
-  const reason = threshold !== 'NEVER' ? suggestion.confidenceSignals?.reason : null;
-  const held = reason ? `${LOW_CONFIDENCE_GUIDANCE} Low confidence: ${reason}.` : LOW_CONFIDENCE_GUIDANCE;
+  if (!altTextThresholdHolds(threshold, suggestion.confidence)) return suggestion;
   return {
     ...suggestion,
     applyMode: 'guidance-only',
     requiresManualReview: true,
     reviewCause: 'LOW_CONFIDENCE',
-    guidance: suggestion.guidance ? `${suggestion.guidance} ${held}` : held,
+    guidance: lowConfidenceHeldGuidance(suggestion.guidance, threshold, suggestion.confidenceSignals?.reason),
   };
+}
+
+/**
+ * `guidance` with the threshold's hold appended. Below a cut-off it says
+ * why (the scored reason); under NEVER every draft is held whatever its
+ * score, so no reason is given.
+ */
+export function lowConfidenceHeldGuidance(
+  guidance: string | null | undefined,
+  threshold: AltTextAutoApplyThreshold,
+  reason: string | null | undefined,
+): string {
+  const why = threshold !== 'NEVER' ? reason : null;
+  const held = why ? `${LOW_CONFIDENCE_GUIDANCE} Low confidence: ${why}.` : LOW_CONFIDENCE_GUIDANCE;
+  return guidance ? `${guidance} ${held}` : held;
+}
+
+/** True when `threshold` would hold an AI alt draft scored `confidence`: always under NEVER, never under OFF. */
+export function altTextThresholdHolds(threshold: AltTextAutoApplyThreshold, confidence: number): boolean {
+  if (threshold === 'OFF') return false;
+  if (threshold === 'NEVER') return true;
+  const cutoff = ALT_TEXT_AUTO_APPLY_CUTOFFS[threshold];
+  return cutoff !== null && confidence < cutoff;
 }
 
 /** Text-only drafts: no image, so no classifier ran, and the draft must share the figure's words. */
@@ -5143,6 +5186,8 @@ class AiAnalysisService {
     linkTextMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
     bookmarkMode: 'guidance-only' | 'disabled' | 'apply-to-pdf';
     tableFixMode: 'apply-to-pdf' | 'guidance-only' | 'summaries-to-pdf-headers-as-guidance';
+    /** The alt-text auto-apply threshold the reused rows were decided under. */
+    altTextAutoApplyThreshold?: AltTextAutoApplyThreshold;
   } | null> {
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job || job.status !== 'COMPLETED') {
@@ -5151,7 +5196,9 @@ class AiAnalysisService {
     }
 
     const tenantSettings = await this.getTenantConfig(tenantId);
-    const config: AiRemediationConfig = { ...DEFAULT_CONFIG, ...tenantSettings, ...sessionOverrides };
+    // The job's own threshold, when set, wins over the tenant's, so a job
+    // whose override changed is not reused under the old one.
+    const config: AiRemediationConfig = { ...DEFAULT_CONFIG, ...tenantSettings, ...jobAiRemediationOverrides(job), ...sessionOverrides };
 
     const output = job.output as Record<string, unknown>;
     const auditReport = output?.auditReport as Record<string, unknown> | undefined;
@@ -5339,6 +5386,7 @@ class AiAnalysisService {
       linkTextMode: config.linkTextMode,
       bookmarkMode: config.bookmarkMode,
       tableFixMode: config.tableFixMode,
+      altTextAutoApplyThreshold: resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold),
     };
   }
 
@@ -5372,6 +5420,8 @@ class AiAnalysisService {
     /** Same rationale as colorContrastMode above, for tableFixMode -- also
      * reflects the untagged-PDF force-downgrade to 'guidance-only' below. */
     tableFixMode: 'apply-to-pdf' | 'guidance-only' | 'summaries-to-pdf-headers-as-guidance';
+    /** The alt-text auto-apply threshold this call ran under: the job's own override, else the tenant's. */
+    altTextAutoApplyThreshold?: AltTextAutoApplyThreshold;
     /** The alt-text items this analysis held for a person, capped (reviewItemsJsonFor), for the ai_analysis history event. */
     reviewItemsJson?: { items: AltReviewItem[]; totalItems: number; truncated: boolean };
   }> {
@@ -5387,7 +5437,9 @@ class AiAnalysisService {
     // computed before the zero-issues check below so that early return can
     // still report the true effective colorContrastMode, not a guess.
     const tenantSettings = await this.getTenantConfig(tenantId);
-    const config: AiRemediationConfig = { ...DEFAULT_CONFIG, ...tenantSettings, ...sessionOverrides };
+    // The job's own alt-text threshold (Job.altTextAutoApplyThreshold), when
+    // set, wins over the tenant's.
+    const config: AiRemediationConfig = { ...DEFAULT_CONFIG, ...tenantSettings, ...jobAiRemediationOverrides(job), ...sessionOverrides };
 
     // Extract issues from job output
     const output = job.output as Record<string, unknown>;
@@ -5426,7 +5478,7 @@ class AiAnalysisService {
       await appendAltTextAutoApplyPass(jobId, { at: new Date().toISOString(), ...zeroPassSummary }, []).catch((err) => {
         logger.warn(`[AiAnalysis] Failed to record the alt-text auto-apply pass for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       });
-      return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode };
+      return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode, altTextAutoApplyThreshold: resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold) };
     }
 
     // Load PDF from storage — prefer the remediated (Adobe-tagged) file if available
@@ -6102,6 +6154,7 @@ class AiAnalysisService {
         linkTextMode: config.linkTextMode,
         bookmarkMode: config.bookmarkMode,
         tableFixMode: config.tableFixMode,
+        altTextAutoApplyThreshold,
         reviewItemsJson: reviewItemsJsonFor(reviewItems),
       };
     } finally {

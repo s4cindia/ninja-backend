@@ -33,10 +33,11 @@ export const startAutoModeSchema = {
 export type StartAutoModeBody = z.infer<typeof startAutoModeSchema['body']>;
 
 /**
- * PATCH /pdf/:jobId/settings -- per-job overrides for fullAutoMode and
- * auto-escalate-on-stall, visible/editable any time (not just at upload).
- * `null` explicitly resets to "inherit the tenant default"; omitting a
- * field leaves its current value untouched.
+ * PATCH /pdf/:jobId/settings -- per-job overrides for fullAutoMode,
+ * auto-escalate-on-stall and the alt-text auto-apply threshold,
+ * visible/editable any time (not just at upload). `null` explicitly resets
+ * to "inherit the tenant default"; omitting a field leaves its current
+ * value untouched. OFF is an override like the other thresholds.
  */
 export const updateJobSettingsSchema = {
   params: z.object({
@@ -45,6 +46,7 @@ export const updateJobSettingsSchema = {
   body: z.object({
     fullAutoMode: z.boolean().nullable().optional(),
     autoEscalateOnStall: z.boolean().nullable().optional(),
+    altTextAutoApplyThreshold: z.enum(['OFF', 'HIGH', 'HIGH_MEDIUM', 'NEVER']).nullable().optional(),
   }).strict(),
 };
 

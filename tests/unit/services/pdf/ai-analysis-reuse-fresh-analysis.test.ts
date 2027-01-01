@@ -312,6 +312,32 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
       const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
 
       expect(result).not.toBeNull();
+      expect(result?.altTextAutoApplyThreshold).toBe('HIGH');
+    });
+
+    it("returns null when the job's own threshold override differs from the one the stored rows were drafted under", async () => {
+      // Tenant OFF, as stored; the job was since set to NEVER.
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+        altTextAutoApplyThreshold: 'NEVER',
+        output: { fileName: 'doc.pdf', auditReport: { issues }, effectiveAiRemediationModes: DEFAULT_MODES },
+      }) as any);
+
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+      expect(result).toBeNull();
+    });
+
+    it("still reuses when the job's own override matches the stored threshold, whatever the tenant's", async () => {
+      vi.mocked(prisma.tenant.findUnique).mockResolvedValue({ settings: { aiRemediation: { altTextAutoApplyThreshold: 'HIGH' } } } as any);
+      vi.mocked(prisma.job.findUnique).mockResolvedValue(jobRow({
+        altTextAutoApplyThreshold: 'HIGH_MEDIUM',
+        output: { fileName: 'doc.pdf', auditReport: { issues }, effectiveAiRemediationModes: { ...DEFAULT_MODES, altTextAutoApplyThreshold: 'HIGH_MEDIUM' } },
+      }) as any);
+
+      const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+      expect(result).not.toBeNull();
+      expect(result?.altTextAutoApplyThreshold).toBe('HIGH_MEDIUM');
     });
 
     it('still reuses when every mode matches exactly, including tableFixMode', async () => {

@@ -67,6 +67,11 @@ vi.mock('../../../src/services/pdf/ai-remediation-tenant-config.service', () => 
 vi.mock('../../../src/services/epub-from-pdf/epub-generation.service', () => ({
   requestEpubGenerationSafely: vi.fn().mockResolvedValue(undefined),
 }));
+// The threshold reconcile step reads and writes AiAnalysis rows; its own
+// tests cover it. Here only its inputs and the response are checked.
+vi.mock('../../../src/services/pdf/alt-text-threshold-reconcile', () => ({
+  reconcileAltTextAutoApplyThreshold: vi.fn(),
+}));
 
 import prisma from '../../../src/lib/prisma';
 import { pdfAutoModeController } from '../../../src/controllers/pdf-auto-mode.controller';
@@ -76,6 +81,8 @@ import { areQueuesAvailable, getAutoRemediationQueue } from '../../../src/queues
 import { estimateBudgetForJob } from '../../../src/services/pdf/auto-mode-budget-estimate.service';
 import { requestEpubGenerationSafely } from '../../../src/services/epub-from-pdf/epub-generation.service';
 import { autoModeResumeService } from '../../../src/services/pdf/auto-mode-resume.service';
+import { reconcileAltTextAutoApplyThreshold } from '../../../src/services/pdf/alt-text-threshold-reconcile';
+import { remediationCycleLockService } from '../../../src/services/pdf/remediation-cycle-lock.service';
 
 const mockQueueAdd = vi.fn();
 
@@ -936,6 +943,7 @@ describe('PdfAutoModeController', () => {
     it('getJobSettings reports override/tenantDefault/effective for all three per-job overrides', async () => {
       vi.mocked(prisma.job.findUnique).mockResolvedValue({
         fullAutoMode: true, autoEscalateOnStall: null, fullQC: true, produceAccessibleEpub: true, epubIsbn: '9780306406157',
+        altTextAutoApplyThreshold: 'HIGH',
       } as any);
       const res = makeRes();
 
@@ -946,6 +954,7 @@ describe('PdfAutoModeController', () => {
         data: {
           fullAutoMode: { override: true, tenantDefault: false, effective: true },
           autoEscalateOnStall: { override: null, tenantDefault: false, effective: false },
+          altTextAutoApplyThreshold: { override: 'HIGH', tenantDefault: 'OFF', effective: 'HIGH' },
           fullQC: { override: true, tenantDefault: false, effective: true },
           produceAccessibleEpub: { override: true, tenantDefault: false, effective: true },
           epubIsbn: '9780306406157',
@@ -956,12 +965,14 @@ describe('PdfAutoModeController', () => {
     it('getJobSettings resolves a null override against the tenant default', async () => {
       vi.mocked(prisma.job.findUnique).mockResolvedValue({
         fullAutoMode: null, autoEscalateOnStall: null, fullQC: null, produceAccessibleEpub: null, epubIsbn: null,
+        altTextAutoApplyThreshold: null,
       } as any);
       vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({
         fullAutoModeDefault: true,
         autoEscalateOnStallDefault: true,
         fullQCDefault: true,
         epubFromPdfDefault: true,
+        altTextAutoApplyThreshold: 'HIGH_MEDIUM',
       } as any);
       const res = makeRes();
 
@@ -972,6 +983,7 @@ describe('PdfAutoModeController', () => {
         data: {
           fullAutoMode: { override: null, tenantDefault: true, effective: true },
           autoEscalateOnStall: { override: null, tenantDefault: true, effective: true },
+          altTextAutoApplyThreshold: { override: null, tenantDefault: 'HIGH_MEDIUM', effective: 'HIGH_MEDIUM' },
           fullQC: { override: null, tenantDefault: true, effective: true },
           produceAccessibleEpub: { override: null, tenantDefault: true, effective: true },
           epubIsbn: null,
@@ -998,15 +1010,18 @@ describe('PdfAutoModeController', () => {
       expect(prisma.job.update).toHaveBeenCalledWith({
         where: { id: 'job-1' },
         data: { fullAutoMode: true },
-        select: { fullAutoMode: true, autoEscalateOnStall: true },
+        select: { fullAutoMode: true, autoEscalateOnStall: true, altTextAutoApplyThreshold: true },
       });
       expect(res.json).toHaveBeenCalledWith({
         success: true,
         data: {
           fullAutoMode: { override: true, tenantDefault: false, effective: true },
           autoEscalateOnStall: { override: null, tenantDefault: false, effective: false },
+          altTextAutoApplyThreshold: { override: null, tenantDefault: 'OFF', effective: 'OFF' },
         },
       });
+      // The threshold was not sent: nothing to reconcile.
+      expect(reconcileAltTextAutoApplyThreshold).not.toHaveBeenCalled();
     });
 
     it('updateJobSettings can explicitly reset an override back to null (inherit tenant default), distinct from omitting it', async () => {
@@ -1022,7 +1037,103 @@ describe('PdfAutoModeController', () => {
       expect(prisma.job.update).toHaveBeenCalledWith({
         where: { id: 'job-1' },
         data: { fullAutoMode: null, autoEscalateOnStall: true },
-        select: { fullAutoMode: true, autoEscalateOnStall: true },
+        select: { fullAutoMode: true, autoEscalateOnStall: true, altTextAutoApplyThreshold: true },
+      });
+    });
+
+    describe('the alt-text auto-apply threshold override', () => {
+      const reconciled = { held: 2, released: 0, appliedBefore: 1, deferred: false };
+      beforeEach(() => {
+        vi.mocked(reconcileAltTextAutoApplyThreshold).mockResolvedValue(reconciled);
+        vi.spyOn(remediationCycleLockService, 'getLockStatus').mockResolvedValue({ inProgress: false } as any);
+        vi.mocked(getEffectiveAiRemediationConfig).mockResolvedValue({
+          fullAutoModeDefault: false,
+          autoEscalateOnStallDefault: false,
+          altTextAutoApplyThreshold: 'HIGH_MEDIUM',
+        } as any);
+      });
+
+      it('saves a new override, reconciles the drafts under it, and reports what changed', async () => {
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: 'HIGH' } as any);
+        const res = makeRes();
+
+        await pdfAutoModeController.updateJobSettings(makeReq({ body: { altTextAutoApplyThreshold: 'HIGH' } as any }), res, next);
+
+        expect(prisma.job.update).toHaveBeenCalledWith(expect.objectContaining({ data: { altTextAutoApplyThreshold: 'HIGH' } }));
+        expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'HIGH', {
+          trigger: 'settings', thresholdChanged: true, deferRowChanges: false,
+        });
+        const data = (res.json as any).mock.calls[0][0].data;
+        expect(data.altTextAutoApplyThreshold).toEqual({ override: 'HIGH', tenantDefault: 'HIGH_MEDIUM', effective: 'HIGH' });
+        expect(data.altTextReconcile).toEqual(reconciled);
+      });
+
+      it('clears the override with null, reconciling under the tenant setting again', async () => {
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: null } as any);
+        const req = makeReq({ body: { altTextAutoApplyThreshold: null } as any });
+        (req.job as any).altTextAutoApplyThreshold = 'NEVER';
+        const res = makeRes();
+
+        await pdfAutoModeController.updateJobSettings(req, res, next);
+
+        expect(prisma.job.update).toHaveBeenCalledWith(expect.objectContaining({ data: { altTextAutoApplyThreshold: null } }));
+        expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'HIGH_MEDIUM', expect.objectContaining({ thresholdChanged: true }));
+        expect((res.json as any).mock.calls[0][0].data.altTextAutoApplyThreshold).toEqual({ override: null, tenantDefault: 'HIGH_MEDIUM', effective: 'HIGH_MEDIUM' });
+      });
+
+      it('treats OFF as an override of its own, not as clearing it', async () => {
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: 'OFF' } as any);
+        const res = makeRes();
+
+        await pdfAutoModeController.updateJobSettings(makeReq({ body: { altTextAutoApplyThreshold: 'OFF' } as any }), res, next);
+
+        expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'OFF', expect.objectContaining({ thresholdChanged: true }));
+        expect((res.json as any).mock.calls[0][0].data.altTextAutoApplyThreshold).toEqual({ override: 'OFF', tenantDefault: 'HIGH_MEDIUM', effective: 'OFF' });
+      });
+
+      it('does not count applied drafts when the threshold the job runs under is unchanged', async () => {
+        // Override set to the tenant's own value: the override changed, the effective threshold did not.
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: 'HIGH_MEDIUM' } as any);
+        const res = makeRes();
+
+        await pdfAutoModeController.updateJobSettings(makeReq({ body: { altTextAutoApplyThreshold: 'HIGH_MEDIUM' } as any }), res, next);
+
+        expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'HIGH_MEDIUM', expect.objectContaining({ thresholdChanged: false }));
+      });
+
+      it('does not reconcile when the override sent is the one already set', async () => {
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: 'HIGH' } as any);
+        const req = makeReq({ body: { altTextAutoApplyThreshold: 'HIGH' } as any });
+        (req.job as any).altTextAutoApplyThreshold = 'HIGH';
+        const res = makeRes();
+
+        await pdfAutoModeController.updateJobSettings(req, res, next);
+
+        expect(reconcileAltTextAutoApplyThreshold).not.toHaveBeenCalled();
+        expect((res.json as any).mock.calls[0][0].data.altTextReconcile).toBeUndefined();
+      });
+
+      it('defers the row changes while Auto Mode is running', async () => {
+        vi.mocked(remediationCycleLockService.getLockStatus).mockResolvedValue({ inProgress: true } as any);
+        vi.mocked(reconcileAltTextAutoApplyThreshold).mockResolvedValue({ held: 3, released: 0, appliedBefore: 0, deferred: true });
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: 'NEVER' } as any);
+        const res = makeRes();
+
+        await pdfAutoModeController.updateJobSettings(makeReq({ body: { altTextAutoApplyThreshold: 'NEVER' } as any }), res, next);
+
+        expect(reconcileAltTextAutoApplyThreshold).toHaveBeenCalledWith('job-1', 'NEVER', expect.objectContaining({ deferRowChanges: true }));
+        expect((res.json as any).mock.calls[0][0].data.altTextReconcile).toEqual({ held: 3, released: 0, appliedBefore: 0, deferred: true });
+      });
+
+      it('still saves the override and reports the step deferred when the reconcile fails', async () => {
+        vi.mocked(reconcileAltTextAutoApplyThreshold).mockRejectedValue(new Error('db down'));
+        vi.mocked(prisma.job.update).mockResolvedValue({ fullAutoMode: null, autoEscalateOnStall: null, altTextAutoApplyThreshold: 'HIGH' } as any);
+        const res = makeRes();
+
+        await pdfAutoModeController.updateJobSettings(makeReq({ body: { altTextAutoApplyThreshold: 'HIGH' } as any }), res, next);
+
+        expect(next).not.toHaveBeenCalled();
+        expect((res.json as any).mock.calls[0][0].data.altTextReconcile).toEqual({ held: 0, released: 0, appliedBefore: 0, deferred: true });
       });
     });
 

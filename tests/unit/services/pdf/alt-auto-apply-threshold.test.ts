@@ -331,6 +331,52 @@ describe('analyzeJob with an alt-text auto-apply threshold', () => {
     expect(reportEntry()).toEqual({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 0 });
   });
 
+  /** The job row analyzeJob reads first, with its own threshold override. */
+  const jobWithOverride = (altTextAutoApplyThreshold: string | null) =>
+    vi.mocked(prisma.job.findUnique).mockResolvedValueOnce({
+      id: 'job-1',
+      status: 'COMPLETED',
+      altTextAutoApplyThreshold,
+      output: { fileName: 'synthetic.pdf', auditReport: { issues: db.state.issues } },
+    } as any);
+
+  it("holds under the job's own override when the tenant's threshold would apply", async () => {
+    tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH_MEDIUM' };
+    jobWithOverride('HIGH');
+    storePhoto();
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 0.2 }));
+
+    const result = await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
+
+    expect(row()).toMatchObject({ applyMode: 'guidance-only', altReviewCause: 'LOW_CONFIDENCE', confidence: 0.771 });
+    expect(reportEntry()).toEqual({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 1 });
+    expect(result.altTextAutoApplyThreshold).toBe('HIGH');
+  });
+
+  it("applies under a job override of OFF, whatever the tenant's threshold", async () => {
+    tenant.aiRemediation = { altTextAutoApplyThreshold: 'NEVER' };
+    jobWithOverride('OFF');
+    storePhoto();
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 0.2 }));
+
+    const result = await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
+
+    expect(row()).toMatchObject({ applyMode: 'apply-to-pdf', altReviewCause: null });
+    expect(result.altTextAutoApplyThreshold).toBe('OFF');
+  });
+
+  it("uses the tenant's threshold when the job's override is null", async () => {
+    tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH' };
+    jobWithOverride(null);
+    storePhoto();
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 0.2 }));
+
+    const result = await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
+
+    expect(row()).toMatchObject({ applyMode: 'guidance-only', altReviewCause: 'LOW_CONFIDENCE' });
+    expect(result.altTextAutoApplyThreshold).toBe('HIGH');
+  });
+
   it('holds an unclassified figure\'s draft under HIGH, whatever the model says: image type uncertain', async () => {
     tenant.aiRemediation = { altTextAutoApplyThreshold: 'HIGH' };
     vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft({ confidence: 1 }));
