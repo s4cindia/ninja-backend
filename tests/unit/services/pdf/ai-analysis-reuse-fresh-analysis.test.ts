@@ -90,6 +90,8 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
       linkTextMode: expect.any(String),
       bookmarkMode: expect.any(String),
       tableFixMode: expect.any(String),
+      // The threshold the reused rows were decided under (no tenant setting, no job override).
+      altTextAutoApplyThreshold: 'OFF',
     });
     expect(prisma.job.update).toHaveBeenCalledWith({
       where: { id: 'job-1' },
