@@ -36,6 +36,7 @@ import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
 import { buildPageByRef, extractStructureTagsForPage, resolveElementRef } from './structure-tag-inventory.service';
 import { classifyPathOnlyFigure, classifyPathOnlyContentRange, readPathOnlyPage, addPathOnlyKindCounts, type PathOnlyFigureKind, type PathOnlyFigureVerdict } from './path-only-figure-classifier';
 import { pdfStructureWriterService, type FixResult, figureHasJoinedFragment, isDecorativeFigureHasText, isDecorativeFigurePlacedPdfOrigin, isLinkFixDeclined, LINK_FIX_DECLINED_MARKER } from './pdf-structure-writer.service';
+import { placeholderOfIssue, isInvisiblePlaceholderArtifactEnabled } from './invisible-placeholder-artifact';
 import { isNoDataCellsDecline } from './table-header-decline';
 import { isNestedMcidDecline, formatTableManualReview, isTableReviewHandoffType, TABLE_REVIEW_HANDOFF_TYPES, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
 import { findDuplicateFigureTiles, readAltText, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -7225,6 +7226,23 @@ class AiAnalysisService {
         // colorContrastMode, same as every other apply-to-pdf contrast
         // path -- an operator who wants zero auto-applied contrast changes
         // still gets that.
+        // Invisible placeholder text (a fill-in word, or underscores, dots or
+        // dashes), on unless INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED=false: the whole
+        // item is a placeholder token, never real text, so it can be marked
+        // Artifact without asking. The writer marks only the placeholder's
+        // own show, by splitting its span, and declines unless it locates
+        // that show exactly and proves it invisible (invisible-placeholder-artifact.ts).
+        const placeholder = placeholderOfIssue(issue);
+        if (placeholder && config.colorContrastMode === 'apply-to-pdf' && isInvisiblePlaceholderArtifactEnabled()) {
+          return {
+            suggestionType: 'invisible-text-artifact-fix',
+            guidance: `This text is a placeholder (${placeholder.kind}) drawn in the same colour as the page under it — marking only it /Artifact excludes it from the accessible tree, matching what every reader already experiences; the text around it keeps its tag.`,
+            confidence: 1.0,
+            rationale: 'The whole item is a placeholder token (a fill-in word, or only underscores, dots or dashes), never real content; the writer splits the tagged span around that one show and verifies nothing drawn changes',
+            model: 'rule-based',
+            applyMode: 'apply-to-pdf',
+          };
+        }
         if (config.colorContrastMode === 'apply-to-pdf' && looksLikePrintProductionSlugLine(issue.context)) {
           return {
             suggestionType: 'invisible-text-artifact-fix',

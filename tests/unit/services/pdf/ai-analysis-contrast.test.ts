@@ -123,6 +123,46 @@ describe('dispatchIssue: COLOR-CONTRAST without contrastData routes to invisible
     expect(res.requiresManualReview).toBeUndefined();
   });
 
+  describe('an invisible placeholder (INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED)', () => {
+    const placeholderIssue: AuditIssue = { ...NO_CONTRAST_DATA_ISSUE, context: 'Text: "blank", rendered as a single uniform color (#ffffff)' };
+    const parsed = { isTagged: true, pages: [] } as unknown as import('../../../../src/services/pdf/pdf-comprehensive-parser.service').PdfParseResult;
+    const config = (mode: string) => ({ colorContrastMode: mode }) as unknown as import('../../../../src/services/pdf/ai-analysis.service').AiRemediationConfig;
+    const withFlag = async <T>(value: string | undefined, fn: () => Promise<T>): Promise<T> => {
+      const prev = process.env.INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED;
+      if (value === undefined) delete process.env.INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED;
+      else process.env.INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED = value;
+      try { return await fn(); } finally {
+        if (prev === undefined) delete process.env.INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED;
+        else process.env.INVISIBLE_PLACEHOLDER_ARTIFACT_ENABLED = prev;
+      }
+    };
+
+    it('is applied by default (flag unset) when colorContrastMode is apply-to-pdf', async () => {
+      const res = await withFlag(undefined, () => svc.dispatchIssue(placeholderIssue, parsed, config('apply-to-pdf'), new Map(), new Map(), new Map(), new Map()));
+      expect(res.suggestionType).toBe('invisible-text-artifact-fix');
+      expect(res.applyMode).toBe('apply-to-pdf');
+      expect(res.confidence).toBe(1);
+      expect(res.requiresManualReview).toBeUndefined();
+    });
+
+    it('stays guidance-only with the flag set to false', async () => {
+      const res = await withFlag('false', () => svc.dispatchIssue(placeholderIssue, parsed, config('apply-to-pdf'), new Map(), new Map(), new Map(), new Map()));
+      expect(res.applyMode).toBe('guidance-only');
+      expect(res.requiresManualReview).toBe(true);
+    });
+
+    it('stays guidance-only with the flag on when colorContrastMode is guidance-only', async () => {
+      const res = await withFlag('true', () => svc.dispatchIssue(placeholderIssue, parsed, config('guidance-only'), new Map(), new Map(), new Map(), new Map()));
+      expect(res.applyMode).toBe('guidance-only');
+    });
+
+    it('stays guidance-only with the flag on for invisible text that is not a placeholder token', async () => {
+      const prose = { ...NO_CONTRAST_DATA_ISSUE, context: 'Text: "a blank line", rendered as a single uniform color (#ffffff)' };
+      const res = await withFlag('true', () => svc.dispatchIssue(prose, parsed, config('apply-to-pdf'), new Map(), new Map(), new Map(), new Map()));
+      expect(res.applyMode).toBe('guidance-only');
+    });
+  });
+
   it('does NOT auto-apply a slug-line-shaped text when colorContrastMode is guidance-only', async () => {
     // The slug-line exception is still gated on colorContrastMode, same as
     // every other apply-to-pdf contrast path.
