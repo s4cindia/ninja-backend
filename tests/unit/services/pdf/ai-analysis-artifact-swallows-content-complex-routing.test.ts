@@ -53,7 +53,7 @@ const GRID_LINE_V = '0 0 m\n0 20 l\nS\n';
 const PATH_FILLER_2D = Array.from({ length: 9 }, () => GRID_LINE + GRID_LINE_V).join(''); // 18 path-paint ops, non-zero width AND height
 
 /** What the mocked own-paints render returns: a picture that shows something (not near-uniform). */
-const OWN = { base64: 'ZmFrZQ==', nearUniform: false };
+const OWN = { base64: 'ZmFrZQ==', nearUniform: false, pixelHash: 'a'.repeat(64) };
 
 function complexArtifactIssue(): AuditIssue {
   return {
@@ -271,18 +271,45 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
     it('skips the repeat call for the identical span, and the issue still goes to manual review', async () => {
       const prior = await priorRound();
       const parsed = await buildParsed(content);
-      const render = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64');
+      // The span is still drawn (its picture is part of its identity); only the vision call is skipped.
+      const render = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
       const vision = vi.spyOn(geminiService, 'analyzeImage');
 
       const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, prior);
 
-      expect(render).not.toHaveBeenCalled();
+      expect(render).toHaveBeenCalledTimes(1);
       expect(vision).not.toHaveBeenCalled();
       expect(res.suggestionType).toBe('artifact-unwrap-review');
       expect(res.applyMode).toBe('guidance-only');
       expect(res.requiresManualReview).toBe(true);
       expect(res.guidance).toContain('judged decorative by AI vision in an earlier round');
       expect(res.visionVerdicts).toEqual(prior);
+    });
+
+    it('asks vision again when its own-paints picture differs, though nothing else the identity holds changed', async () => {
+      const prior = await priorRound();
+      const parsed = await buildParsed(content);
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue({ ...OWN, pixelHash: 'b'.repeat(64) });
+      const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+        text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
+      } as never);
+
+      await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, prior);
+
+      expect(vision).toHaveBeenCalledTimes(1);
+    });
+
+    it('never reuses a verdict recorded without a picture hash', async () => {
+      const prior = (await priorRound()).map(({ imageHash: _drop, ...v }) => v) as unknown as ComplexSpanVisionVerdict[];
+      const parsed = await buildParsed(content);
+      vi.spyOn(svc, 'renderSpanOwnPaintsToBase64').mockResolvedValue(OWN);
+      const vision = vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+        text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
+      } as never);
+
+      await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, prior);
+
+      expect(vision).toHaveBeenCalledTimes(1);
     });
 
     it.each([
@@ -451,5 +478,74 @@ describe('dispatchIssue: ARTIFACT-SWALLOWS-CONTENT-COMPLEX routing', () => {
       expect(vision.mock.calls[0][0]).toBe(own.base64);
       expect(String(vision.mock.calls[0][2])).toContain('drawn on its own');
     });
+  });
+});
+
+describe('carry-over identity: the picture vision judged, drawn for real (flag on)', () => {
+  beforeEach(() => vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', 'true'));
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+  // The span's art sits at (200, 300) with 3 pt black strokes, and draws the form /X0 inside its own box.
+  const FORM_A = '10 5 20 10 re f\n';
+  const FORM_B = '60 5 20 10 re f\n';
+  const span = (state = '') => `q 1 0 0 1 200 300 cm 3 w ${state}\n/Artifact BMC\n0 0 0 RG 0 0 0 rg\n${PATH_FILLER_2D}/X0 Do\nEMC\nQ\n`;
+
+  async function page(content: string, form = FORM_A, annot?: [number, number, number, number]): Promise<PdfParseResult> {
+    const doc = await PDFDocument.create();
+    const p = doc.addPage([612, 792]);
+    const ctx = doc.context;
+    const formRef = ctx.register(ctx.stream(form, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 100, 20] }));
+    p.node.set(PDFName.of('Resources'), ctx.obj({ XObject: { X0: formRef } }));
+    if (annot) p.node.set(PDFName.of('Annots'), ctx.obj([ctx.obj({ Type: 'Annot', Subtype: 'Square', Rect: annot })]));
+    writePageContent(doc, 1, content);
+    return { isTagged: true, pages: [{}], parsedPdf: { pdfLibDoc: doc } } as unknown as PdfParseResult;
+  }
+  const decorative = () => vi.spyOn(geminiService, 'analyzeImage').mockResolvedValue({
+    text: '{"isMeaningfulDiagram": false, "description": "a grid of ruling lines", "confidence": 0.9}',
+  } as never);
+  async function round(parsed: PdfParseResult, content: string, prior: ComplexSpanVisionVerdict[]) {
+    const vision = decorative();
+    const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(content), parsed.parsedPdf, prior);
+    const calls = vision.mock.calls.length;
+    vi.restoreAllMocks();
+    return { res, calls };
+  }
+  async function firstRound(): Promise<ComplexSpanVisionVerdict[]> {
+    const { res, calls } = await round(await page(span()), span(), []);
+    expect(calls).toBe(1);
+    expect(res.visionVerdicts).toHaveLength(1);
+    expect(res.visionVerdicts[0].imageHash).toMatch(/^[0-9a-f]{64}$/);
+    return res.visionVerdicts;
+  }
+
+  it('an identical page carries the verdict: no repeat call', async () => {
+    const prior = await firstRound();
+    const { calls, res } = await round(await page(span()), span(), prior);
+    expect(calls).toBe(0);
+    expect(res.visionVerdicts).toEqual(prior);
+  });
+
+  it('an annotation away from the span does not stop the carry', async () => {
+    const prior = await firstRound();
+    expect((await round(await page(span(), FORM_A, [10, 10, 30, 30]), span(), prior)).calls).toBe(0);
+  });
+
+  it.each([
+    ['an inherited line width', span().replace(' 3 w ', ' 6 w ')],
+    ['an inherited dash pattern', span('[4 3] 0 d')],
+    ['an inherited line cap and join', span('2 J 1 j')],
+  ])('%s changed: vision is asked again', async (_label, next) => {
+    const prior = await firstRound();
+    expect((await round(await page(next), next, prior)).calls).toBe(1);
+  });
+
+  it('the form it draws by name was replaced under the same name: vision is asked again', async () => {
+    const prior = await firstRound();
+    expect((await round(await page(span(), FORM_B), span(), prior)).calls).toBe(1);
+  });
+
+  it('an annotation now lies over the span (the picture leaves annotations out): vision is asked again', async () => {
+    const prior = await firstRound();
+    expect((await round(await page(span(), FORM_A, [220, 305, 260, 315]), span(), prior)).calls).toBe(1);
   });
 });

@@ -110,8 +110,8 @@ import { pagePropertyMcids } from './table-content-tagger';
 import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
 import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys, spanPaintColourHash } from './pdf-artifact-tagger';
-import { pageUsesOptionalContent, renderSpanOwnPaints } from './span-own-paints';
-import { clipInEffectAt, complexVisionCarryOverEnabled, decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
+import { pageUsesOptionalContent, renderSpanOwnPaints, type OwnPaintsPicture } from './span-own-paints';
+import { annotationsOverBoxHash, clipInEffectAt, complexVisionCarryOverEnabled, decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
 import { paginationShowStarts } from './artifact-pagination';
 import { locateByteRangeBoundingBox, locateMcidBoundingBoxes } from './mcid-bounding-box';
 import { buildLabelLongDescription, type LabelPiece } from './alt-label-long-description';
@@ -11054,27 +11054,12 @@ markdown code fences. Your response must start with "{" and contain nothing else
         continue;
       }
       const normalized = content.slice(span.contentStart, span.closeOpStart).replace(/\s+/g, ' ').trim();
-      const identity: ComplexSpanIdentity = {
-        page: pageNumber,
-        spanKey: artifactSpanKey(content, span),
-        contentHash: spanContentHash(normalized),
-        colourHash: spanPaintColourHash(content, span),
-        paints: span.opCount,
-        box: [box.minX, box.minY, box.maxX, box.maxY],
-      };
-      // Judged decorative by vision in an earlier round, and nothing about the span has changed since: no repeat
-      // call. The issue still goes to manual review below. Carry-over is off by default (complexVisionCarryOverEnabled);
-      // with it on, nothing is carried either way for a span under a clip or one whose isolated render is not faithful.
       // The isolated render is used only when it is faithful (no clipping text, no ExtGState, no optional content);
       // otherwise the span is judged from a crop of the normal page render, never from an unfaithful picture.
       let ownPaints = !isolatedRenderUnfaithful(content, range) && !pageUsesOptionalContent(parsedPdf.pdfLibDoc, content);
-      const uncarried = !complexVisionCarryOverEnabled() || !ownPaints || clipInEffectAt(content, span.contentStart);
-      const earlier = uncarried ? null : matchCarriedVerdict(priorVerdicts, identity);
-      if (earlier) {
-        verdicts.push(earlier);
-        carried++;
-        continue;
-      }
+      // Carry-over is off by default (complexVisionCarryOverEnabled); with it on, nothing is carried either way for a
+      // span under a clip, one whose isolated render is not faithful, or one whose own-paints picture is near-uniform.
+      const carriable = complexVisionCarryOverEnabled() && ownPaints && !clipInEffectAt(content, span.contentStart);
       // Device (bottom-left) -> top-left PDF-point region, the same flip as
       // pdf-figure-structtree.validator.ts's own boundingBox assignment (that
       // method's own doc comment has the /Rotate 0 + zero-origin-MediaBox
@@ -11095,10 +11080,37 @@ markdown code fences. Your response must start with "{" and contain nothing else
       // crop of the normal page render it replaced, with that render's own prompt. The same when the own-paints picture
       // comes out blank or near-uniform (light art whose backdrop lay outside the span): vision never judges a blank.
       let base64: string | null = null;
+      let pixelHash: string | null = null;
       if (ownPaints) {
         const own = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region);
         if (own?.nearUniform) ownPaints = false;
-        else base64 = own?.base64 ?? null;
+        else {
+          base64 = own?.base64 ?? null;
+          pixelHash = own?.pixelHash ?? null;
+        }
+      }
+      // The span's identity includes the exact picture vision would judge now (complex-vision-carryover.ts): a verdict
+      // is reused only when that picture is pixel-for-pixel the one judged, so any inherited state that changes how
+      // the span looks means a fresh call. Null when nothing may be carried or recorded for this span.
+      const identity: ComplexSpanIdentity | null = carriable && ownPaints && pixelHash
+        ? {
+          page: pageNumber,
+          spanKey: artifactSpanKey(content, span),
+          contentHash: spanContentHash(normalized),
+          colourHash: spanPaintColourHash(content, span),
+          paints: span.opCount,
+          box: [box.minX, box.minY, box.maxX, box.maxY],
+          imageHash: pixelHash,
+          annotationsHash: annotationsOverBoxHash(parsedPdf.pdfLibDoc, pageNumber, [box.minX, box.minY, box.maxX, box.maxY]),
+        }
+        : null;
+      // Judged decorative by vision in an earlier round, and nothing about the span has changed since: no repeat
+      // call. The issue still goes to manual review below.
+      const earlier = identity ? matchCarriedVerdict(priorVerdicts, identity) : null;
+      if (earlier) {
+        verdicts.push(earlier);
+        carried++;
+        continue;
       }
       if (!ownPaints) base64 = await this.renderRegionToBase64(parsedPdf, pageNumber, region);
       if (!base64) {
@@ -11159,7 +11171,7 @@ markdown code fences. Your response must start with "{" and contain nothing else
         lowestConfidence = Math.min(lowestConfidence, confidence);
       } else {
         visionNotes.push(data.description ?? 'appears to be decorative, not a meaningful diagram');
-        const verdict = uncarried || !ownPaints ? null : decorativeVerdict(identity, confidence, 'gemini-flash', new Date());
+        const verdict = identity ? decorativeVerdict(identity, confidence, 'gemini-flash', new Date()) : null;
         if (verdict) verdicts.push(verdict);
       }
     }
@@ -11200,13 +11212,13 @@ markdown code fences. Your response must start with "{" and contain nothing else
     };
   }
 
-  /** renderSpanOwnPaints under this service's render timeout: the picture and whether it is near-uniform; null on any failure or timeout. */
+  /** renderSpanOwnPaints under this service's render timeout: the picture, whether it is near-uniform, and its pixel hash; null on any failure or timeout. */
   private async renderSpanOwnPaintsToBase64(
     parsedPdf: ParsedPDF,
     pageNumber: number,
     range: { start: number; end: number },
     region: { x: number; y: number; width: number; height: number },
-  ): Promise<{ base64: string; nearUniform: boolean } | null> {
+  ): Promise<OwnPaintsPicture | null> {
     try {
       return await this.withRenderTimeout(pageNumber, (registerCancel) =>
         renderSpanOwnPaints(parsedPdf.pdfLibDoc, pageNumber, range, region, { registerCancel }));
