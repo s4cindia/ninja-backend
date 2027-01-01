@@ -10,7 +10,12 @@ import { textExtractorService } from '../services/pdf/text-extractor.service';
 import { imageExtractorService } from '../services/pdf/image-extractor.service';
 import { structureAnalyzerService } from '../services/pdf/structure-analyzer.service';
 import { pdfAuditService } from '../services/pdf/pdf-audit.service';
-import { AUTO_APPLY_THRESHOLD_TYPES, buildIssueFingerprint } from '../services/pdf/ai-analysis.service';
+import {
+  AUTO_APPLY_THRESHOLD_TYPES,
+  buildIssueFingerprint,
+  resolveAltTextAutoApplyThreshold,
+  type AltTextAutoApplyThreshold,
+} from '../services/pdf/ai-analysis.service';
 import { buildAltTextAutoApplyReport } from '../services/pdf/alt-text-auto-apply-report';
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -1001,7 +1006,14 @@ export class PdfController {
         // instead of adding a new field: firstPass is the upload-time
         // analysis's own modes, lastPass only appears when a later pass
         // (escalation, a tenant-config change mid-job) actually changed it.
-        // altTextAutoApplyThreshold joins this block once M4 merges.
+        // altTextAutoApplyThreshold: M4 added Job.altTextAutoApplyThreshold
+        // (override) and the tenant default (aiRemediationConfig), but no
+        // code reads the per-job column yet -- the job-level override isn't
+        // wired into the analysis pass or GET/PATCH /pdf/:jobId/settings.
+        // "effective" here is our own override-over-default computation,
+        // the same resolveAltTextAutoApplyThreshold the analysis pass uses
+        // for the tenant default, so it'll read correctly even before that
+        // wiring lands.
         const aiRemediationConfig = await getEffectiveAiRemediationConfig(job.tenantId);
         const firstPassModes = output?.effectiveAiRemediationModesFirstPass as
           { colorContrastMode?: string; linkTextMode?: string } | undefined;
@@ -1033,6 +1045,13 @@ export class PdfController {
             lastPass: contrastOrLinkModeChanged
               ? { colorContrastMode: lastPassModes!.colorContrastMode, linkTextMode: lastPassModes!.linkTextMode }
               : null,
+          },
+          altTextAutoApplyThreshold: {
+            override: job.altTextAutoApplyThreshold as AltTextAutoApplyThreshold | null,
+            tenantDefault: resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
+            effective: job.altTextAutoApplyThreshold
+              ? resolveAltTextAutoApplyThreshold(job.altTextAutoApplyThreshold)
+              : resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
           },
         };
 

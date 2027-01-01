@@ -19,6 +19,11 @@ vi.mock('../../../src/lib/prisma', () => ({
   default: {
     teamReview: { findMany: vi.fn() },
     aiAnalysis: { findMany: vi.fn().mockResolvedValue([]) },
+    // getEffectiveAiRemediationConfig (ai-remediation-tenant-config.service.ts)
+    // reads this for the COMPLETED branch's jobOptions block -- an empty
+    // settings bucket resolves to DEFAULT_AI_REMEDIATION_CONFIG, same as any
+    // tenant that has never touched settings.aiRemediation.
+    tenant: { findUnique: vi.fn().mockResolvedValue({ settings: {} }) },
   },
 }));
 
