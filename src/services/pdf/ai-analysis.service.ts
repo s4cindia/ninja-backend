@@ -5547,10 +5547,44 @@ class AiAnalysisService {
       });
       // This pass still counts in the alt-text auto-apply record: nothing
       // held, under the current threshold. Earlier drafts' records are kept.
-      const zeroPassSummary = altTextAutoApplySummary(resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold), 0);
+      const resolvedAltTextAutoApplyThreshold = resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold);
+      const zeroPassSummary = altTextAutoApplySummary(resolvedAltTextAutoApplyThreshold, 0);
       await appendAltTextAutoApplyPass(jobId, { at: new Date().toISOString(), ...zeroPassSummary }, []).catch((err) => {
         logger.warn(`[AiAnalysis] Failed to record the alt-text auto-apply pass for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
       });
+      // CodeRabbit finding: a zero-issue job still ran a real pass under a
+      // real effective config -- without these, its Job options card/report
+      // would show no contrastAndLinkAutoApply data and fall back to a live
+      // tenant-settings recompute (fromLiveTenantSettings) instead of what
+      // this pass actually ran under. Same shape/fields as the main dispatch
+      // path below (effectiveAiRemediationModes, resolveFirstPassModes,
+      // writeJobOptionsSnapshot) -- output here is this job's own current
+      // row, already loaded above, so no extra read is needed first.
+      const effectiveAiRemediationModes = {
+        colorContrastMode: config.colorContrastMode,
+        altTextMode: config.altTextMode,
+        linkTextMode: config.linkTextMode,
+        bookmarkMode: config.bookmarkMode,
+        tableFixMode: config.tableFixMode,
+        linkAutoUri: config.linkAutoUri ?? false,
+        linkAutoPlacement: config.linkAutoPlacement ?? false,
+        altTextAutoApplyThreshold: resolvedAltTextAutoApplyThreshold,
+        altConfidenceScoringVersion: ALT_CONFIDENCE_SCORING_VERSION,
+      };
+      const effectiveAiRemediationModesFirstPass = resolveFirstPassModes(
+        output.effectiveAiRemediationModesFirstPass as typeof effectiveAiRemediationModes | undefined,
+        output.effectiveAiRemediationModes as typeof effectiveAiRemediationModes | undefined,
+        effectiveAiRemediationModes,
+      );
+      try {
+        await prisma.job.update({
+          where: { id: jobId },
+          data: { output: { ...output, effectiveAiRemediationModes, effectiveAiRemediationModesFirstPass } as Prisma.InputJsonObject },
+        });
+      } catch (err) {
+        logger.warn(`[AiAnalysis] Failed to save effective modes for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      await writeJobOptionsSnapshot(jobId, job, resolvedAltTextAutoApplyThreshold);
       return { analyzed: 0, skipped: 0, colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode };
     }
 

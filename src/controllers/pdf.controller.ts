@@ -14,6 +14,7 @@ import {
   AUTO_APPLY_THRESHOLD_TYPES,
   buildIssueFingerprint,
   resolveAltTextAutoApplyThreshold,
+  resolveFirstPassModes,
   type AltTextAutoApplyThreshold,
   type JobOptionSnapshotField,
   type JobOptionsSnapshot,
@@ -1024,12 +1025,17 @@ export class PdfController {
           { colorContrastMode?: string; linkTextMode?: string } | undefined;
         const lastPassModes = output?.effectiveAiRemediationModes as
           { colorContrastMode?: string; linkTextMode?: string } | undefined;
-        const contrastOrLinkModeChanged = !!firstPassModes && !!lastPassModes &&
-          (firstPassModes.colorContrastMode !== lastPassModes.colorContrastMode ||
-            firstPassModes.linkTextMode !== lastPassModes.linkTextMode);
+        // CodeRabbit finding: a job analysed before effectiveAiRemediationModesFirstPass
+        // existed has lastPassModes but no firstPassModes -- same fallback as
+        // resolveFirstPassModes's write-time backfill, applied here for jobs whose
+        // stored output was never rewritten by a later pass to pick it up.
+        const displayedFirstPassModes = resolveFirstPassModes(firstPassModes, lastPassModes, lastPassModes);
+        const contrastOrLinkModeChanged = !!displayedFirstPassModes && !!lastPassModes &&
+          (displayedFirstPassModes.colorContrastMode !== lastPassModes.colorContrastMode ||
+            displayedFirstPassModes.linkTextMode !== lastPassModes.linkTextMode);
         const contrastAndLinkAutoApply = {
-          firstPass: firstPassModes
-            ? { colorContrastMode: firstPassModes.colorContrastMode, linkTextMode: firstPassModes.linkTextMode }
+          firstPass: displayedFirstPassModes
+            ? { colorContrastMode: displayedFirstPassModes.colorContrastMode, linkTextMode: displayedFirstPassModes.linkTextMode }
             : null,
           lastPass: contrastOrLinkModeChanged
             ? { colorContrastMode: lastPassModes!.colorContrastMode, linkTextMode: lastPassModes!.linkTextMode }

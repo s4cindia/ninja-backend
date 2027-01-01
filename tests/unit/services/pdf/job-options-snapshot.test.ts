@@ -12,7 +12,6 @@
  *      the EXISTING effectiveAiRemediationModes, not the freshly computed
  *      one, or the real first pass's modes are silently lost.
  */
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockExecuteRaw, mockGetEffectiveAiRemediationConfig } = vi.hoisted(() => ({

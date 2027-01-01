@@ -202,6 +202,42 @@ describe('PdfController.getAuditResult', () => {
       ]);
     });
 
+    // PR #1186 round-2 CodeRabbit finding: a job analysed before
+    // effectiveAiRemediationModesFirstPass existed as its own field has
+    // effectiveAiRemediationModes (its one and only real pass) but no
+    // ...FirstPass companion -- jobOptions.contrastAndLinkAutoApply.firstPass
+    // must report those stored modes, not null, via the same
+    // resolveFirstPassModes fallback as the write-time backfill.
+    it('reports the stored effectiveAiRemediationModes as contrastAndLinkAutoApply.firstPass when there is no ...FirstPass companion', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      const job = {
+        ...baseJob,
+        output: {
+          ...baseJob.output,
+          effectiveAiRemediationModes: { colorContrastMode: 'apply-to-pdf', linkTextMode: 'guidance-only' },
+        },
+      };
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(job, { id: 'owner-1' }), res);
+
+      const data = (res.json as any).mock.calls[0][0].data;
+      expect(data.jobOptions.contrastAndLinkAutoApply).toEqual({
+        firstPass: { colorContrastMode: 'apply-to-pdf', linkTextMode: 'guidance-only' },
+        lastPass: null,
+      });
+    });
+
+    it('reports contrastAndLinkAutoApply.firstPass as null for a job with neither effectiveAiRemediationModes nor ...FirstPass recorded', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(baseJob, { id: 'owner-1' }), res);
+
+      const data = (res.json as any).mock.calls[0][0].data;
+      expect(data.jobOptions.contrastAndLinkAutoApply).toEqual({ firstPass: null, lastPass: null });
+    });
+
     it('reports the alt-text auto-apply threshold from the live rows for a job with no recorded decisions', async () => {
       vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
       vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValueOnce([
