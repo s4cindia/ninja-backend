@@ -12,7 +12,7 @@
  * history) live in pdf-figures.controller.ts, not here.
  */
 
-import { PDFDocument, PDFDict, PDFName, PDFString, PDFHexString } from 'pdf-lib';
+import { PDFDocument, PDFDict, PDFName, PDFString, PDFHexString, PDFArray, PDFNumber, PDFRef, type PDFObject } from 'pdf-lib';
 import {
   extractStructureTagsForPage,
   resolveElementRef,
@@ -38,6 +38,30 @@ export interface FigureReviewItem {
    * "figure_p12_mc34") for the onManualReviewList flag and extendedAlt,
    * without a second struct-tree walk. */
   mcids: number[];
+  /** The MCIDs this Figure owns directly: its leaf MCIDs, leaving out any
+   * nested Figure's (whose content is that Figure's, not this one's). */
+  ownMcids: number[];
+}
+
+/**
+ * The leaf MCIDs (bare integers and MCR dicts) of `el`'s subtree, not
+ * descending into a nested Figure: a nested Figure's MCIDs are its own.
+ * Depth-bounded like collectLeafMcids.
+ */
+export function ownFigureMcids(doc: PDFDocument, el: PDFDict, isFigure: (d: PDFDict) => boolean, maxDepth = 8, out: number[] = []): number[] {
+  if (maxDepth <= 0) return out;
+  const k = el.get(PDFName.of('K'));
+  const items: PDFObject[] = k instanceof PDFArray ? k.asArray() : k ? [k] : [];
+  for (const item of items) {
+    const resolved = item instanceof PDFRef ? doc.context.lookup(item) : item;
+    if (resolved instanceof PDFNumber) out.push(resolved.asNumber());
+    else if (resolved instanceof PDFDict) {
+      const mcid = resolved.get(PDFName.of('MCID'));
+      if (mcid instanceof PDFNumber) out.push(mcid.asNumber());
+      else if (!isFigure(resolved)) ownFigureMcids(doc, resolved, isFigure, maxDepth - 1, out);
+    }
+  }
+  return out;
 }
 
 function readAlt(dict: PDFDict): string | null {
@@ -57,26 +81,32 @@ function readAlt(dict: PDFDict): string | null {
  * documents.
  */
 export function listFiguresInDoc(doc: PDFDocument): FigureReviewItem[] {
-  const results: FigureReviewItem[] = [];
+  const found: Array<{ el: ReturnType<typeof extractStructureTagsForPage>[number]; dict: PDFDict }> = [];
   const pageCount = doc.getPageCount();
   for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
     const elements = extractStructureTagsForPage(doc, pageNumber).filter((el) => el.tag === 'Figure');
     for (const el of elements) {
       const ref = resolveElementRef(doc, el.elementId);
       const dict = ref ? doc.context.lookup(ref) : null;
-      if (!(dict instanceof PDFDict)) continue;
-
-      results.push({
-        ref: el.elementId,
-        pageNumber: el.pageNumber,
-        bbox: el.bbox,
-        alt: readAlt(dict),
-        caption: findNearbyCaptionText(doc, el.pageNumber, el.bbox),
-        mcids: pdfStructureWriterService.collectLeafMcids(doc, dict),
-      });
+      if (dict instanceof PDFDict) found.push({ el, dict });
     }
   }
-  return results;
+  // A nested Figure is any listed Figure, or any element tagged /Figure.
+  const figureDicts = new Set<PDFDict>(found.map((f) => f.dict));
+  const isFigure = (d: PDFDict): boolean => {
+    if (figureDicts.has(d)) return true;
+    const s = d.get(PDFName.of('S'));
+    return s instanceof PDFName && s.decodeText() === 'Figure';
+  };
+  return found.map(({ el, dict }) => ({
+    ref: el.elementId,
+    pageNumber: el.pageNumber,
+    bbox: el.bbox,
+    alt: readAlt(dict),
+    caption: findNearbyCaptionText(doc, el.pageNumber, el.bbox),
+    mcids: pdfStructureWriterService.collectLeafMcids(doc, dict),
+    ownMcids: ownFigureMcids(doc, dict, isFigure),
+  }));
 }
 
 export interface FigureAltWriteResult {

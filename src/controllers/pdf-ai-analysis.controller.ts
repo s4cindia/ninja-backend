@@ -127,21 +127,23 @@ function auditIssueForRow(
   return row.issueFingerprint ? issues.find((i) => buildIssueFingerprint(i) === row.issueFingerprint) : undefined;
 }
 
-/** An image id's page, from the extractor's `img_p<page>_...` shape; null for any other id. */
+/** A figure element id's page, from the image extractor's `img_p<page>_...` or the struct-tree validator's `figure_p<page>_...` shape; null for any other id. */
 function imagePageOf(imageId: string): number | null {
-  const m = /^img_p(\d+)_/.exec(imageId);
+  const m = /^(?:img|figure)_p(\d+)_/.exec(imageId);
   return m ? Number(m[1]) : null;
 }
 
 /**
  * The other panels of element's multi-panel group whose stored review
- * matches `pick`. A held group item opens a review on every panel
- * (ai-analysis records each of its groupElementIds), so whatever closes or
- * reopens the item's review does the same for each panel. groupElementIds is
- * not stored on the AiAnalysis row, so the group is re-derived from the
- * job's PDF -- only when another figure on the same page has a matching
- * review, so an ungrouped figure costs one database read. Best effort: on
- * any failure, none (logged).
+ * matches `pick`, plus every other image placement that shares element's
+ * Figure. A held group item opens a review on every panel (ai-analysis
+ * records each of its groupElementIds), and a shared Figure is validated
+ * once while each placement can hold its own review: whatever closes or
+ * reopens the item's review does the same for each. groupElementIds is not
+ * stored on the AiAnalysis row, so both are re-derived from the job's PDF --
+ * only when another figure on the same page has a matching review, so an
+ * ungrouped figure costs one database read. Best effort: each part that
+ * fails gives none (logged); the other still counts.
  */
 async function otherGroupPanelsWithReview(
   jobId: string,
@@ -160,12 +162,31 @@ async function otherGroupPanelsWithReview(
     const pdfBuffer = (await fileStorageService.getRemediatedFile(jobId, fileName).catch(() => null))
       ?? (await fileStorageService.getFile(jobId, fileName));
     if (!pdfBuffer) return [];
-    const panels = new Set(await otherGroupPanelIds(pdfBuffer, fileName, element));
-    return candidates.filter((id) => panels.has(id));
+    const related = new Set<string>();
+    try {
+      for (const id of await otherGroupPanelIds(pdfBuffer, fileName, element)) related.add(id);
+    } catch (err) {
+      logger.warn(`[AI Analysis] job ${jobId}: could not find the group panels of ${element}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      for (const id of await sameFigurePlacements(pdfBuffer, element, candidates)) related.add(id);
+    } catch (err) {
+      logger.warn(`[AI Analysis] job ${jobId}: could not find the placements sharing the Figure of ${element}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return candidates.filter((id) => related.has(id));
   } catch (err) {
     logger.warn(`[AI Analysis] job ${jobId}: could not find the group panels of ${element}; only its own review changes: ${err instanceof Error ? err.message : String(err)}`);
     return [];
   }
+}
+
+/** Those of candidateIds that resolve to the same Figure as element. */
+async function sameFigurePlacements(pdfBuffer: Buffer, element: string, candidateIds: string[]): Promise<string[]> {
+  const doc = await pdfModifierService.loadPDF(pdfBuffer);
+  const figures = pdfModifierService.getAllFigureElements(doc);
+  const target = pdfModifierService.resolveFigureForImage(doc, element, figures);
+  if (!target) return [];
+  return candidateIds.filter((id) => pdfModifierService.resolveFigureForImage(doc, id, figures) === target);
 }
 
 const isOpenReview = (s: FigureReviewState): boolean => !s.reviewDecision;
