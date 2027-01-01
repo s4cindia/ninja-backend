@@ -101,6 +101,51 @@ function figureLookup<T extends { imageId: string }>(jobId: string, doc: PDFDocu
 }
 
 /**
+ * Every row stored for a Figure, under either id shape (see figureLookup),
+ * in stored order without repeats. Several image placements can share one
+ * Figure, and each can carry its own row: the alt-text reviews need all of
+ * them, not just the first. An MCID-form row matches only an MCID the Figure
+ * owns directly (ownMcids): a nested Figure's MCIDs are that Figure's, so
+ * deciding the outer one never closes the inner one's review.
+ */
+function figureLookupAll<T extends { imageId: string }>(jobId: string, doc: PDFDocument, rows: T[], what: string) {
+  const byPageMcid = new Map<string, T[]>();
+  const byFigure = new Map<PDFDict, T[]>();
+  let allFigures: PDFDict[] | undefined;
+  const add = <K>(map: Map<K, T[]>, key: K, row: T) => {
+    const list = map.get(key);
+    if (list) list.push(row);
+    else map.set(key, [row]);
+  };
+  for (const row of rows) {
+    const parsed = parseFigurePageMcid(row.imageId);
+    if (parsed) {
+      add(byPageMcid, `${parsed.page}:${parsed.mcid}`, row);
+      continue;
+    }
+    try {
+      allFigures ??= pdfModifierService.getAllFigureElements(doc);
+      const figure = pdfModifierService.resolveFigureForImage(doc, row.imageId, allFigures);
+      if (figure) add(byFigure, figure, row);
+    } catch (err) {
+      logger.debug(`[PdfFigures] job ${jobId}: could not resolve ${what} ${row.imageId} to a Figure: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return (figure: ListedFigure): T[] => {
+    const found = new Set<T>();
+    for (const mcid of figure.ownMcids) {
+      for (const row of byPageMcid.get(`${figure.pageNumber}:${mcid}`) ?? []) found.add(row);
+    }
+    if (byFigure.size > 0) {
+      const ref = resolveElementRef(doc, figure.ref);
+      const dict = ref ? doc.context.lookup(ref) : undefined;
+      if (dict instanceof PDFDict) for (const row of byFigure.get(dict) ?? []) found.add(row);
+    }
+    return [...found];
+  };
+}
+
+/**
  * AiAnalysis rows by "{page}:{mcid}" (for onManualReviewList and the AI's
  * long description) and the latest FigureAltEdit per ref -- joined by
  * (page, mcid), the same fingerprint->issue enrichment pattern
@@ -143,7 +188,14 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
   const draftOf = figureLookup<FigureAltDraft>(jobId, doc, await loadFigureAltDrafts(jobId), 'draft');
   const classificationOf = figureLookup<FigureClassificationRecord>(jobId, doc, await loadFigureClassifications(jobId), 'classification');
   const reviewStates = await loadFigureReviewStates(jobId);
-  const reviewOf = figureLookup<FigureReviewState>(jobId, doc, reviewStates, 'review');
+  // All of a Figure's reviews: one per image placement that opened one. The
+  // Figure shows an open one while any is open (the audits keep the pending
+  // issue open until every placement's review is decided).
+  const reviewsOf = figureLookupAll<FigureReviewState>(jobId, doc, reviewStates, 'review');
+  const reviewOf = (figure: ListedFigure): FigureReviewState | undefined => {
+    const all = reviewsOf(figure);
+    return all.find((r) => !r.reviewDecision) ?? all[0];
+  };
   // Each scored AI alt draft's reason, by its issue's element id (either id
   // shape), so a held figure can say why it scored low.
   const reasonRows = analysisRows.flatMap((row) => {
@@ -180,6 +232,8 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
       classification: classificationOf(figure),
       /** The figure's alt-text review (open or decided), null when none is recorded. */
       review: reviewOf(figure) ?? null,
+      /** Every open review on the figure, one per image placement that opened one. */
+      openReviews: reviewsOf(figure).filter((r) => !r.reviewDecision),
       /** Why the figure's AI alt draft scored as it did, null when not scored or nothing pulled it down. */
       confidenceReason: confidenceReasonFor(figure)?.reason ?? null,
     };
@@ -193,8 +247,7 @@ async function loadFigureContext(jobId: string, output: JobOutput, doc: PDFDocum
   const orphanedReviews = (figures: readonly ListedFigure[]): FigureReviewState[] => {
     const matched = new Set<FigureReviewState>();
     for (const figure of figures) {
-      const r = reviewOf(figure);
-      if (r) matched.add(r);
+      for (const r of reviewsOf(figure)) matched.add(r);
     }
     return reviewStates.filter((r) => !r.reviewDecision && !matched.has(r));
   };
@@ -365,7 +418,7 @@ class PdfFiguresController {
       // when the alt written is the held draft, 'edited' when it is the
       // person's own.
       const before = await openReviewBeforeEdit(jobId, output, doc, ref);
-      const openReview = before?.review && !before.review.reviewDecision ? before.review : undefined;
+      const openReviews = before?.openReviews ?? [];
 
       // The long description, when present, IS the real accessible
       // description that ends up in /Alt -- same precedent as "Approve &
@@ -412,17 +465,20 @@ class PdfFiguresController {
         },
       });
 
-      if (openReview) {
+      if (openReviews.length > 0) {
         const wroteDraft = altTrimmed === before?.draftShortAlt?.trim() &&
           (!longDescriptionTrimmed || longDescriptionTrimmed === before?.longDescription?.trim());
         // Best effort: the PDF, the job and the edit history are already
         // saved, so a failure is logged and leaves the review open, rather
         // than reporting a saved edit as failed (and inviting a retry that
         // appends a duplicate edit).
-        try {
-          await recordFigureReviewDecision(jobId, openReview.imageId, wroteDraft ? 'applied' : 'edited', req.user.id);
-        } catch (err) {
-          logger.warn(`[PdfFigures] job ${jobId}: alt edit of ${ref} saved, but its review decision could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
+        // The edit decides the Figure, so every placement's open review.
+        for (const review of openReviews) {
+          try {
+            await recordFigureReviewDecision(jobId, review.imageId, wroteDraft ? 'applied' : 'edited', req.user.id);
+          } catch (err) {
+            logger.warn(`[PdfFigures] job ${jobId}: alt edit of ${ref} saved, but its review decision could not be recorded (${review.imageId}): ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
       }
 
@@ -545,7 +601,10 @@ async function decideFigureReview(req: Request, res: Response, next: NextFunctio
     const { doc } = await loadJobPdf(jobId, output);
     const figures = listFiguresInDoc(doc);
     const { altsOf, orphanedReviews } = await loadFigureContext(jobId, output, doc);
-    const live = figures.map((f) => altsOf(f).review).find((r) => r?.imageId === imageId && !r.reviewDecision);
+    // The open reviews of the Figure this review belongs to: a Figure shared
+    // by several image placements carries one per placement.
+    const figureReviews = figures.map((f) => altsOf(f).openReviews).find((rs) => rs.some((r) => r.imageId === imageId)) ?? [];
+    const live = figureReviews.find((r) => r.imageId === imageId);
     const orphan = orphanedReviews(figures).find((r) => r.imageId === imageId);
     if (!live && !orphan) throw AppError.notFound('No open alt-text review for this figure');
     if (decision === 'dismissed' && !orphan) {
@@ -557,8 +616,19 @@ async function decideFigureReview(req: Request, res: Response, next: NextFunctio
 
     await assertNotLocked(jobId);
     await recordFigureReviewDecision(jobId, imageId, decision, req.user.id);
-    logger.info(`[PdfFigures] Recorded review decision '${decision}' for ${imageId} in job ${jobId}`);
-    res.json({ success: true, data: { imageId, decision } });
+    // Keeping the Figure's alt decides it for every placement; each other
+    // open review is closed too, best effort, only while still open.
+    const decidedImageIds = [imageId];
+    for (const other of figureReviews) {
+      if (other.imageId === imageId) continue;
+      try {
+        if (await recordFigureReviewDecision(jobId, other.imageId, decision, req.user.id, { onlyIfOpen: true })) decidedImageIds.push(other.imageId);
+      } catch (err) {
+        logger.warn(`[PdfFigures] job ${jobId}: could not also record '${decision}' for ${other.imageId}, which shares the Figure of ${imageId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    logger.info(`[PdfFigures] Recorded review decision '${decision}' for ${decidedImageIds.join(', ')} in job ${jobId}`);
+    res.json({ success: true, data: { imageId, decision, decidedImageIds } });
   } catch (error) {
     next(error);
   }

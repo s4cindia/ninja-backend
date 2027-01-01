@@ -38,6 +38,8 @@ vi.mock('../../../src/services/pdf/pdf-modifier.service', () => ({
   pdfModifierService: {
     loadPDF: vi.fn().mockResolvedValue({ fake: 'doc' } as any),
     savePDF: vi.fn().mockResolvedValue(Buffer.from('new-pdf-bytes')),
+    getAllFigureElements: vi.fn().mockReturnValue([]),
+    resolveFigureForImage: vi.fn().mockReturnValue(null),
   },
 }));
 vi.mock('../../../src/services/pdf/figure-review.service', () => ({
@@ -61,6 +63,7 @@ import prisma from '../../../src/lib/prisma';
 import { logger } from '../../../src/lib/logger';
 import { assertNotLocked } from '../../../src/services/pdf/remediation-cycle-lock.service';
 import { listFiguresInDoc, writeFigureAlt } from '../../../src/services/pdf/figure-review.service';
+import { pdfModifierService } from '../../../src/services/pdf/pdf-modifier.service';
 import {
   loadFigureAltDrafts,
   loadFigureReviewStates,
@@ -72,10 +75,16 @@ import { AppError } from '../../../src/utils/app-error';
 
 const BBOX = { x: 0, y: 0, width: 1, height: 1, pageWidth: 1, pageHeight: 1 };
 /** One figure in the PDF (page 5, MCID 42); its review is stored under its MCID-form id. */
-const FIGURE = { ref: '10-0', pageNumber: 5, bbox: BBOX, alt: 'A square.', caption: null, mcids: [42] };
+const FIGURE = { ref: '10-0', pageNumber: 5, bbox: BBOX, alt: 'A square.', caption: null, mcids: [42], ownMcids: [42] };
 const OPEN = { imageId: 'figure_p5_mc42', reviewCause: 'SIBLING_LABEL', reviewOpenedAt: new Date('2026-12-20T00:00:00Z'), reviewDecision: null, reviewDecidedAt: null, reviewDecidedBy: null };
 /** A review whose figure (page 9) is no longer in the PDF. */
 const ORPHAN = { imageId: 'figure_p9_mc3', reviewCause: 'PARTIAL_REGION', reviewOpenedAt: new Date('2026-12-19T00:00:00Z'), reviewDecision: null, reviewDecidedAt: null, reviewDecidedBy: null };
+/** One Figure shared by two image placements (MCIDs 42 and 43), each with its own review. */
+const SHARED_FIGURE = { ...FIGURE, mcids: [42, 43], ownMcids: [42, 43] };
+/** A Figure (/K [42 child]) with a nested Figure (/K 43): each owns one MCID; the parent's leaf MCIDs include the child's. */
+const PARENT_FIGURE = { ...FIGURE, mcids: [42, 43], ownMcids: [42] };
+const CHILD_FIGURE = { ...FIGURE, ref: '11-0', mcids: [43], ownMcids: [43] };
+const OPEN_SECOND = { ...OPEN, imageId: 'figure_p5_mc43' };
 
 function makeRes(): Response {
   const res: any = {};
@@ -105,6 +114,7 @@ beforeEach(() => {
   vi.mocked(loadFigureAltDrafts).mockResolvedValue([{ imageId: 'figure_p5_mc42', shortAlt: 'A square beside a circle.', longDescription: null }] as any);
   vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, ORPHAN] as any);
   vi.mocked(assertNotLocked).mockResolvedValue(undefined);
+  vi.mocked(pdfModifierService.resolveFigureForImage).mockReturnValue(null);
 });
 
 describe('GET /pdf/:jobId/figures', () => {
@@ -139,6 +149,122 @@ describe('GET /pdf/:jobId/figures', () => {
   });
 });
 
+describe('a Figure shared by several image placements', () => {
+  beforeEach(() => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([SHARED_FIGURE] as any);
+  });
+
+  it('matches every placement\'s review to the Figure: none is listed as orphaned', async () => {
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, OPEN_SECOND] as any);
+    const res = makeRes();
+
+    await pdfFiguresController.listFigures(makeReq(), res, next);
+
+    const { figures, orphanedReviews } = (res.json as any).mock.calls[0][0].data;
+    expect(figures[0].flags.reviewPending).toBe(true);
+    expect(orphanedReviews).toEqual([]);
+  });
+
+  it('shows the Figure pending while any placement\'s review is open, even after the first is decided', async () => {
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([{ ...OPEN, reviewDecision: 'kept', reviewDecidedBy: 'user-2' }, OPEN_SECOND] as any);
+    const res = makeRes();
+
+    await pdfFiguresController.listFigures(makeReq(), res, next);
+
+    const { figures, orphanedReviews } = (res.json as any).mock.calls[0][0].data;
+    expect(figures[0].review).toMatchObject({ imageId: 'figure_p5_mc43', pending: true });
+    expect(figures[0].flags.reviewPending).toBe(true);
+    expect(orphanedReviews).toEqual([]);
+  });
+
+  it('keeps the Figure from a later placement\'s review, and decides every placement\'s open review', async () => {
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, OPEN_SECOND] as any);
+    const res = makeRes();
+
+    await pdfFiguresController.decideFigureReview(makeReq({ params: { jobId: 'job-1', imageId: 'figure_p5_mc43' }, body: { decision: 'kept' } }), res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc43', 'kept', 'user-1');
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1', { onlyIfOpen: true });
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: { imageId: 'figure_p5_mc43', decision: 'kept', decidedImageIds: ['figure_p5_mc43', 'figure_p5_mc42'] } });
+  });
+
+  it('refuses to dismiss a later placement\'s review while its Figure is in the PDF (409)', async () => {
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, OPEN_SECOND] as any);
+
+    await pdfFiguresController.decideFigureReview(makeReq({ params: { jobId: 'job-1', imageId: 'figure_p5_mc43' }, body: { decision: 'dismissed' } }), makeRes(), next);
+
+    expect(vi.mocked(next).mock.calls[0]?.[0]).toMatchObject({ statusCode: 409, code: 'REVIEW_FIGURE_PRESENT' });
+    expect(recordFigureReviewDecision).not.toHaveBeenCalled();
+  });
+
+  it('an alt edit decides every placement\'s open review', async () => {
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, OPEN_SECOND, { ...OPEN, imageId: 'figure_p5_mc44' }] as any);
+    vi.mocked(writeFigureAlt).mockReturnValue({ success: true, before: 'A square.' });
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
+    vi.mocked(prisma.figureAltEdit.create).mockResolvedValue({ editedAt: new Date('2026-12-22T00:00:00Z') } as any);
+
+    await pdfFiguresController.updateFigureAlt(makeReq({ body: { alt: 'A small square to the left of a circle.' } }), makeRes(), next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'edited', 'user-1');
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc43', 'edited', 'user-1');
+    // MCID 44 is not one of this Figure's: its review is not touched.
+    expect(recordFigureReviewDecision).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('a Figure with a nested Figure', () => {
+  beforeEach(() => {
+    vi.mocked(listFiguresInDoc).mockReturnValue([PARENT_FIGURE, CHILD_FIGURE] as any);
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, OPEN_SECOND] as any);
+  });
+  const decide = async (imageId: string) => {
+    const res = makeRes();
+    await pdfFiguresController.decideFigureReview(makeReq({ params: { jobId: 'job-1', imageId }, body: { decision: 'kept' } }), res, next);
+    return res;
+  };
+
+  it('lists each review on the Figure that owns its MCID, none orphaned', async () => {
+    const res = makeRes();
+    await pdfFiguresController.listFigures(makeReq(), res, next);
+
+    const { figures, orphanedReviews } = (res.json as any).mock.calls[0][0].data;
+    expect(figures.map((f: any) => [f.ref, f.review?.imageId])).toEqual([['10-0', 'figure_p5_mc42'], ['11-0', 'figure_p5_mc43']]);
+    expect(orphanedReviews).toEqual([]);
+  });
+
+  it('deciding the parent closes only its own review', async () => {
+    const res = await decide('figure_p5_mc42');
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledTimes(1);
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1');
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: { imageId: 'figure_p5_mc42', decision: 'kept', decidedImageIds: ['figure_p5_mc42'] } });
+  });
+
+  it('deciding the child closes only its own review', async () => {
+    const res = await decide('figure_p5_mc43');
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledTimes(1);
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc43', 'kept', 'user-1');
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: { imageId: 'figure_p5_mc43', decision: 'kept', decidedImageIds: ['figure_p5_mc43'] } });
+  });
+
+  it('an alt edit of the parent decides only the parent\'s review', async () => {
+    vi.mocked(writeFigureAlt).mockReturnValue({ success: true, before: 'A square.' });
+    vi.mocked(prisma.job.findUnique).mockResolvedValue({ id: 'job-1', output: {} } as any);
+    vi.mocked(prisma.figureAltEdit.create).mockResolvedValue({ editedAt: new Date('2026-12-22T00:00:00Z') } as any);
+
+    await pdfFiguresController.updateFigureAlt(makeReq({ body: { alt: 'A small square to the left of a circle.' } }), makeRes(), next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledTimes(1);
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'edited', 'user-1');
+  });
+});
+
 describe('PUT /pdf/:jobId/figure-reviews/:imageId/decision', () => {
   const decide = async (imageId: string, decision: string) => {
     const res = makeRes();
@@ -152,7 +278,7 @@ describe('PUT /pdf/:jobId/figure-reviews/:imageId/decision', () => {
 
     expect(next).not.toHaveBeenCalled();
     expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1');
-    expect(res.json).toHaveBeenCalledWith({ success: true, data: { imageId: 'figure_p5_mc42', decision: 'kept' } });
+    expect(res.json).toHaveBeenCalledWith({ success: true, data: { imageId: 'figure_p5_mc42', decision: 'kept', decidedImageIds: ['figure_p5_mc42'] } });
   });
 
   it('records "dismissed" for an orphaned review', async () => {
@@ -255,6 +381,20 @@ describe('Mark reviewed on ALT-TEXT-REVIEW-PENDING', () => {
     expect(next).not.toHaveBeenCalled();
     expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1', { onlyIfOpen: true });
     expect(prisma.aiAnalysis.create).toHaveBeenCalled(); // the usual review row too
+  });
+
+  it('also decides the open review of another placement sharing the Figure, but not another Figure\'s on the page', async () => {
+    const shared = { figure: 'A' };
+    vi.mocked(loadFigureReviewStates).mockResolvedValue([OPEN, OPEN_SECOND, { ...OPEN, imageId: 'figure_p5_mc50' }] as any);
+    vi.mocked(pdfModifierService.resolveFigureForImage).mockImplementation(((_doc: unknown, id: string) =>
+      (id === 'figure_p5_mc42' || id === 'figure_p5_mc43' ? shared : { figure: 'B' })) as any);
+
+    await pdfAiAnalysisController.markReviewed(markReq('ALT-TEXT-REVIEW-PENDING'), makeRes(), next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc42', 'kept', 'user-1', { onlyIfOpen: true });
+    expect(recordFigureReviewDecision).toHaveBeenCalledWith('job-1', 'figure_p5_mc43', 'kept', 'user-1', { onlyIfOpen: true });
+    expect(recordFigureReviewDecision).not.toHaveBeenCalledWith('job-1', 'figure_p5_mc50', expect.anything(), expect.anything(), expect.anything());
   });
 
   it('records no figure decision for another guidance-only code', async () => {

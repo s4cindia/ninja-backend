@@ -88,7 +88,12 @@ vi.mock('../../../../src/services/storage/file-storage.service', () => ({
   },
 }));
 
+vi.mock('../../../../src/services/pdf/alt-text-auto-apply-log-store', () => ({
+  appendAltTextAutoApplyPass: vi.fn(async () => null),
+}));
+
 import prisma from '../../../../src/lib/prisma';
+import { appendAltTextAutoApplyPass } from '../../../../src/services/pdf/alt-text-auto-apply-log-store';
 import {
   aiAnalysisService,
   holdBelowAltAutoApplyThreshold,
@@ -293,6 +298,14 @@ describe('analyzeJob with an alt-text auto-apply threshold', () => {
     expect(row()!.confidenceSignals).toMatchObject({ version: 1, score: 0.771, band: 'MEDIUM', modelScore: 0.2, reason: 'the AI was unsure' });
     expect(figure()).toMatchObject({ reviewCause: 'LOW_CONFIDENCE' });
     expect(reportEntry()).toEqual({ threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 1 });
+    // The pass records the breakdown and reason with its decision, so the report keeps them once the row is pruned.
+    const decisions = vi.mocked(appendAltTextAutoApplyPass).mock.calls.at(-1)![2];
+    expect(decisions).toEqual([expect.objectContaining({
+      decision: 'held',
+      reviewCause: 'LOW_CONFIDENCE',
+      confidenceSignals: expect.objectContaining({ score: 0.771, band: 'MEDIUM' }),
+      confidenceReason: 'the AI was unsure',
+    })]);
   });
 
   it('applies the same Medium draft under HIGH_MEDIUM', async () => {

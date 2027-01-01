@@ -1045,7 +1045,7 @@ export class PdfController {
           where: { jobId: job.id, suggestionType: { in: [...AUTO_APPLY_THRESHOLD_TYPES] } },
           select: {
             issueId: true, issueFingerprint: true, suggestionType: true, model: true,
-            confidence: true, applyMode: true, status: true, altReviewCause: true,
+            confidence: true, applyMode: true, status: true, altReviewCause: true, confidenceSignals: true,
           },
           orderBy: { issueId: 'asc' },
         });
