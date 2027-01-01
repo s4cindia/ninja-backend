@@ -518,6 +518,23 @@ describe('carry-over identity: the picture vision judged, drawn for real (flag o
     return res.visionVerdicts;
   }
 
+  it('with the flag off, the same as before carry-over: an identical page with a matching verdict gets its vision call, nothing is recorded, and no picture hash is worked out', async () => {
+    const prior = await firstRound();
+    vi.stubEnv('COMPLEX_VISION_CARRYOVER_ENABLED', 'false');
+    const parsed = await page(span());
+    const render = vi.spyOn(svc, 'renderSpanOwnPaintsToBase64');
+    const vision = decorative();
+
+    const res = await svc.analyzeComplexArtifactAsFigure(listedIssue(span()), parsed.parsedPdf, prior);
+
+    expect(vision).toHaveBeenCalledTimes(1);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(render.mock.calls[0][4]).toBe(false);
+    expect(await render.mock.results[0].value).toMatchObject({ nearUniform: false, pixelHash: null });
+    expect(res.guidance).not.toContain('earlier round');
+    expect(res.visionVerdicts).toEqual([]);
+  });
+
   it('an identical page carries the verdict: no repeat call', async () => {
     const prior = await firstRound();
     const { calls, res } = await round(await page(span()), span(), prior);

@@ -11082,7 +11082,9 @@ markdown code fences. Your response must start with "{" and contain nothing else
       let base64: string | null = null;
       let pixelHash: string | null = null;
       if (ownPaints) {
-        const own = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region);
+        // The picture's hash is worked out only when the span may be carried (carriable): with carry-over off, this
+        // is the same render, and the same work, as before carry-over had an identity.
+        const own = await this.renderSpanOwnPaintsToBase64(parsedPdf, pageNumber, range, region, carriable);
         if (own?.nearUniform) ownPaints = false;
         else {
           base64 = own?.base64 ?? null;
@@ -11212,16 +11214,17 @@ markdown code fences. Your response must start with "{" and contain nothing else
     };
   }
 
-  /** renderSpanOwnPaints under this service's render timeout: the picture, whether it is near-uniform, and its pixel hash; null on any failure or timeout. */
+  /** renderSpanOwnPaints under this service's render timeout: the picture, whether it is near-uniform, and (withPixelHash) its pixel hash; null on any failure or timeout. */
   private async renderSpanOwnPaintsToBase64(
     parsedPdf: ParsedPDF,
     pageNumber: number,
     range: { start: number; end: number },
     region: { x: number; y: number; width: number; height: number },
+    withPixelHash = false,
   ): Promise<OwnPaintsPicture | null> {
     try {
       return await this.withRenderTimeout(pageNumber, (registerCancel) =>
-        renderSpanOwnPaints(parsedPdf.pdfLibDoc, pageNumber, range, region, { registerCancel }));
+        renderSpanOwnPaints(parsedPdf.pdfLibDoc, pageNumber, range, region, { registerCancel, withPixelHash }));
     } catch (err) {
       logger.warn(`[AiAnalysis] Failed to render a span's own paints on page ${pageNumber}: ${err instanceof Error ? err.message : String(err)}`);
       return null;

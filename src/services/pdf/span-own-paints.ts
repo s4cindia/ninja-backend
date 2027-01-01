@@ -121,14 +121,14 @@ export const OWN_PAINTS_RENDER_VERSION = 'own-paints-1';
 export interface OwnPaintsPicture {
   base64: string;
   nearUniform: boolean;
-  /** sha256 of OWN_PAINTS_RENDER_VERSION, the scale, the crop size and the crop's RGBA pixels. */
-  pixelHash: string;
+  /** sha256 of OWN_PAINTS_RENDER_VERSION, the scale, the crop size and the crop's RGBA pixels; null unless asked for (withPixelHash). */
+  pixelHash: string | null;
 }
 
 /**
  * A PNG (base64) of `range`'s own paints on page `pageNumber`, cropped to `region` (top-left PDF points, as
  * AuditIssue.boundingBox) with a small pad, on white, and whether it is near-uniform (isNearUniform). Null when the
- * page can't be decoded or rendered. Never throws. The picture's pixelHash identifies it exactly, for complex-vision-carryover.ts.
+ * page can't be decoded or rendered. Never throws. With `withPixelHash`, the picture's pixelHash identifies it exactly, for complex-vision-carryover.ts (only carry-over needs it).
  * `registerCancel` receives a function that cancels the render, for a caller's timeout.
  */
 export async function renderSpanOwnPaints(
@@ -136,7 +136,7 @@ export async function renderSpanOwnPaints(
   pageNumber: number,
   range: { start: number; end: number },
   region: { x: number; y: number; width: number; height: number },
-  options: { scale?: number; registerCancel?: (cancel: () => void) => void } = {},
+  options: { scale?: number; registerCancel?: (cancel: () => void) => void; withPixelHash?: boolean } = {},
 ): Promise<OwnPaintsPicture | null> {
   const scale = options.scale ?? 2;
   let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
@@ -175,10 +175,9 @@ export async function renderSpanOwnPaints(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       cctx.drawImage(full as any, sx, sy, sw, sh, 0, 0, sw, sh);
       const pixels = cctx.getImageData(0, 0, sw, sh).data;
-      const pixelHash = createHash('sha256')
-        .update(`${OWN_PAINTS_RENDER_VERSION}|${scale}|${sw}x${sh}|`)
-        .update(pixels)
-        .digest('hex');
+      const pixelHash = options.withPixelHash
+        ? createHash('sha256').update(`${OWN_PAINTS_RENDER_VERSION}|${scale}|${sw}x${sh}|`).update(pixels).digest('hex')
+        : null;
       return { base64: crop.toBuffer('image/png').toString('base64'), nearUniform: isNearUniform(pixels), pixelHash };
     } finally {
       page.cleanup();
