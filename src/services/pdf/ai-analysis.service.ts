@@ -4434,6 +4434,44 @@ const REVIEW_CAUSE_BY_GUIDANCE: ReadonlyArray<readonly [string, AltTextReviewCau
   [NEEDS_EXPERT_GUIDANCE, 'NEEDS_EXPERT'],
 ];
 
+/** The guidance of a missing-alt Figure held because no usable draft came back. */
+export const NO_USABLE_DRAFT_GUIDANCE = `${NO_ALT_DRAFTED_GUIDANCE} for this figure -- write its alt text, or mark it decorative if it carries no information.`;
+
+/** A missing-alt Figure held for a person (DRAFT_FAILED): nothing to apply, the reason in its rationale. */
+export function draftFailedHold(reason: string, from?: Pick<AiSuggestionResult, 'model' | 'usage'>): AiSuggestionResult {
+  return {
+    suggestionType: 'alt-text',
+    guidance: NO_USABLE_DRAFT_GUIDANCE,
+    confidence: 0,
+    rationale: reason,
+    model: from?.model ?? 'rule-based',
+    applyMode: 'guidance-only',
+    requiresManualReview: true,
+    reviewCause: 'DRAFT_FAILED',
+    ...(from?.usage ? { usage: from.usage } : {}),
+  };
+}
+
+/**
+ * A Figure with no alt (ALT_TEXT_MISSING_CODES) never ends with nothing: no
+ * suggestion at all (nothing to draft from, or no answer), or an alt draft
+ * with no text that nothing else holds, becomes a DRAFT_FAILED hold for a
+ * person. Every other outcome (a draft, a decorative verdict, a structural
+ * fix, a hold for another cause) passes through unchanged, as does every
+ * other code.
+ */
+export function guaranteeMissingAltOutcome(
+  issue: Pick<AuditIssue, 'code'>,
+  suggestion: AiSuggestionResult | null | undefined,
+): AiSuggestionResult | null {
+  if (!ALT_TEXT_MISSING_CODES.has(issue.code)) return suggestion ?? null;
+  if (!suggestion) return draftFailedHold('No usable draft: the drafting step returned nothing (no image or page render to draft from, or no answer from the model).');
+  if (ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(suggestion.suggestionType) && !suggestion.value?.trim() && !suggestion.requiresManualReview) {
+    return draftFailedHold('No usable draft: the drafting step returned an empty alt text.', suggestion);
+  }
+  return suggestion;
+}
+
 /** Suggestion types whose held rows get a review cause. */
 const ALT_REVIEW_CAUSE_TYPES = new Set([...ALT_TEXT_DRAFT_SUGGESTION_TYPES, 'alt-text-decorative', 'alt-text-improvement']);
 
@@ -5966,7 +6004,14 @@ class AiAnalysisService {
               getDocumentLanguageResolution,
               imagesByGroupKey,
               priorVisionVerdictsByFingerprint.get(buildIssueFingerprint(issue)) ?? []
-            ).then(async (drafted) => {
+            ).catch((err: unknown) => {
+              // A missing-alt Figure whose drafting threw is held, not dropped.
+              if (!ALT_TEXT_MISSING_CODES.has(issue.code)) throw err;
+              const message = err instanceof Error ? err.message : String(err);
+              logger.warn(`[AiAnalysis] Alt drafting failed for issue ${issue.id} (${issue.code}), held for review: ${message}`);
+              return draftFailedHold(`No usable draft: drafting failed (${message.slice(0, 200)}).`);
+            }).then(async (dispatched) => {
+              const drafted = guaranteeMissingAltOutcome(issue, dispatched);
               // Every route that drafted a short alt and no long description:
               // build one from the figure's own labels, for a person to accept.
               if (!drafted || drafted.extendedAlt || !issue.element || !ALT_TEXT_DRAFT_SUGGESTION_TYPES.has(drafted.suggestionType)) return drafted;
