@@ -142,4 +142,26 @@ describe('buildAltTextAutoApplyReport', () => {
   it('is null for a job with no summary, no record and no AI alt drafts', () => {
     expect(buildAltTextAutoApplyReport(undefined, undefined, [])).toBeNull();
   });
+
+  it('lists a draft applied before the threshold change, and keeps it listed after a later pass decides it again', () => {
+    let log: unknown = mergeAltTextAutoApplyLog(undefined, { ...PASS, lowConfidenceHeld: 0 }, [draft('A'), draft('B')]);
+    log = mergeAltTextAutoApplyLog(log, { ...PASS, threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 0, kind: 'threshold-reconcile', appliedBeforeThresholdChange: 1 }, [
+      draft('A', { confidence: 0.8, appliedBeforeThresholdChange: true }),
+      draft('B'),
+    ]);
+    let report = buildAltTextAutoApplyReport(undefined, log, []);
+    expect(report?.appliedBeforeThresholdChange).toBe(1);
+    expect(report?.drafts.map((d) => [d.issueFingerprint, d.appliedBeforeThresholdChange ?? false])).toEqual([['A', true], ['B', false]]);
+    expect(report?.passes.at(-1)).toMatchObject({ kind: 'threshold-reconcile', appliedBeforeThresholdChange: 1 });
+
+    log = mergeAltTextAutoApplyLog(log, { ...PASS, threshold: 'HIGH', cutoff: 0.9, lowConfidenceHeld: 0 }, [draft('A', { confidence: 0.8 })]);
+    report = buildAltTextAutoApplyReport(undefined, log, []);
+    expect(report?.drafts.find((d) => d.issueFingerprint === 'A')?.appliedBeforeThresholdChange).toBe(true);
+    expect(report?.appliedBeforeThresholdChange).toBe(1);
+  });
+
+  it('counts none applied before a change for a job whose threshold never changed', () => {
+    const log = mergeAltTextAutoApplyLog(undefined, { ...PASS, lowConfidenceHeld: 0 }, [draft('A')]);
+    expect(buildAltTextAutoApplyReport(undefined, log, [])?.appliedBeforeThresholdChange).toBe(0);
+  });
 });

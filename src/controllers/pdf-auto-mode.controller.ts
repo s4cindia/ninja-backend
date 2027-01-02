@@ -44,6 +44,12 @@ import {
   JobAutoRemediationDriver,
 } from '../services/pdf/auto-remediation-loop.service';
 import { getEffectiveAiRemediationConfig } from '../services/pdf/ai-remediation-tenant-config.service';
+import {
+  effectiveAltTextAutoApplyThreshold,
+  jobAltTextAutoApplyThreshold,
+  resolveAltTextAutoApplyThreshold,
+} from '../services/pdf/ai-analysis.service';
+import { reconcileAltTextAutoApplyThreshold } from '../services/pdf/alt-text-threshold-reconcile';
 import { estimateBudgetForJob } from '../services/pdf/auto-mode-budget-estimate.service';
 import { remediationCycleLockService, lockHeldError } from '../services/pdf/remediation-cycle-lock.service';
 import type { StartAutoModeBody, UpdateJobSettingsBody, UpdateJobEpubSettingsBody } from '../schemas/pdf-auto-mode.schemas';
@@ -152,6 +158,36 @@ export function reportedAutoStatus(row: {
     autoStopReason: interrupted ? 'interrupted' : row.autoStopReason,
     autoInterruptedAt: interrupted ? row.autoInterruptedAt ?? null : null,
     autoInterruptedStage: interrupted ? row.autoInterruptedStage ?? null : null,
+  };
+}
+
+/**
+ * The alt-text mode the job's last analysis ran under
+ * (Job.output.effectiveAiRemediationModes.altTextMode, after the
+ * untagged-PDF downgrade), or null when none is stored.
+ */
+export function storedAltTextMode(output: unknown): string | null {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return null;
+  const modes = (output as Record<string, unknown>).effectiveAiRemediationModes;
+  if (!modes || typeof modes !== 'object' || Array.isArray(modes)) return null;
+  const mode = (modes as Record<string, unknown>).altTextMode;
+  return typeof mode === 'string' ? mode : null;
+}
+
+/**
+ * The job's alt-text auto-apply threshold as the settings endpoints report
+ * it: its own override (null = inherit), the tenant's setting, and the one
+ * the job runs under.
+ */
+export function altTextThresholdSetting(jobValue: unknown, tenantValue: unknown): {
+  override: string | null;
+  tenantDefault: string;
+  effective: string;
+} {
+  return {
+    override: jobAltTextAutoApplyThreshold(jobValue),
+    tenantDefault: resolveAltTextAutoApplyThreshold(tenantValue),
+    effective: effectiveAltTextAutoApplyThreshold(jobValue, tenantValue),
   };
 }
 
@@ -529,7 +565,7 @@ export class PdfAutoModeController {
       const [job, aiRemediationConfig] = await Promise.all([
         prisma.job.findUnique({
           where: { id: jobId },
-          select: { fullAutoMode: true, autoEscalateOnStall: true, fullQC: true, produceAccessibleEpub: true, epubIsbn: true },
+          select: { fullAutoMode: true, autoEscalateOnStall: true, fullQC: true, produceAccessibleEpub: true, epubIsbn: true, altTextAutoApplyThreshold: true },
         }),
         getEffectiveAiRemediationConfig(req.job!.tenantId),
       ]);
@@ -548,6 +584,7 @@ export class PdfAutoModeController {
             tenantDefault: aiRemediationConfig.autoEscalateOnStallDefault,
             effective: resolveEscalateOnStall(job.autoEscalateOnStall, aiRemediationConfig.autoEscalateOnStallDefault),
           },
+          altTextAutoApplyThreshold: altTextThresholdSetting(job.altTextAutoApplyThreshold, aiRemediationConfig.altTextAutoApplyThreshold),
           // Read-only here, unlike the two above -- fullQC is set once at
           // upload time and deliberately has no PATCH support (see the Full
           // QC design decision, 2026-11-16).
@@ -572,16 +609,27 @@ export class PdfAutoModeController {
 
   /**
    * PATCH /pdf/:jobId/settings
-   * Updates either or both overrides; omitted fields are left untouched. A
+   * Updates any of the overrides; omitted fields are left untouched. A
    * field set to `null` explicitly resets that override back to "inherit
    * the tenant default" (distinct from omitting it, which leaves whatever
    * value was already there).
+   *
+   * When the alt-text threshold override changes, the job's stored AI alt
+   * drafts are reconciled with the threshold it now runs under
+   * (reconcileAltTextAutoApplyThreshold) and the response carries
+   * `altTextReconcile: { held, released, appliedBefore, deferred }`. While
+   * Auto Mode is running, no draft is changed under it (deferred: true):
+   * applied drafts are still counted, and the next round's approve step
+   * holds and releases the rest.
    */
   async updateJobSettings(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       if (!req.user) throw AppError.unauthorized('Not authenticated');
       const jobId = req.job!.id;
       const body = (req.body ?? {}) as NonNullable<UpdateJobSettingsBody>;
+      const previousThresholdOverride = jobAltTextAutoApplyThreshold(req.job!.altTextAutoApplyThreshold);
+      const thresholdOverrideChanged =
+        body.altTextAutoApplyThreshold !== undefined && body.altTextAutoApplyThreshold !== previousThresholdOverride;
 
       const [job, aiRemediationConfig] = await Promise.all([
         prisma.job.update({
@@ -589,11 +637,40 @@ export class PdfAutoModeController {
           data: {
             ...(body.fullAutoMode !== undefined && { fullAutoMode: body.fullAutoMode }),
             ...(body.autoEscalateOnStall !== undefined && { autoEscalateOnStall: body.autoEscalateOnStall }),
+            ...(body.altTextAutoApplyThreshold !== undefined && { altTextAutoApplyThreshold: body.altTextAutoApplyThreshold }),
           },
-          select: { fullAutoMode: true, autoEscalateOnStall: true },
+          select: { fullAutoMode: true, autoEscalateOnStall: true, altTextAutoApplyThreshold: true },
         }),
         getEffectiveAiRemediationConfig(req.job!.tenantId),
       ]);
+
+      let altTextReconcile: Awaited<ReturnType<typeof reconcileAltTextAutoApplyThreshold>> | undefined;
+      if (thresholdOverrideChanged) {
+        const tenantThreshold = aiRemediationConfig.altTextAutoApplyThreshold;
+        const before = effectiveAltTextAutoApplyThreshold(previousThresholdOverride, tenantThreshold);
+        const after = effectiveAltTextAutoApplyThreshold(job.altTextAutoApplyThreshold, tenantThreshold);
+        try {
+          const lock = await remediationCycleLockService.getLockStatus(jobId);
+          altTextReconcile = await reconcileAltTextAutoApplyThreshold(jobId, after, {
+            trigger: 'settings',
+            thresholdChanged: before !== after,
+            // Releases only under the alt-text mode the job's last analysis
+            // ran under (effectiveAiRemediationModes, which includes the
+            // untagged-PDF downgrade); none stored releases nothing.
+            altTextMode: storedAltTextMode(req.job!.output),
+            deferRowChanges: lock.inProgress,
+          });
+        } catch (reconcileError) {
+          // The override is saved; a retry would see no change and skip
+          // this. Report it deferred: the next Auto Mode round's approve
+          // step reconciles the drafts.
+          logger.warn(
+            `[PdfAutoMode] job ${jobId}: alt-text threshold reconcile failed after the override was saved: ` +
+            `${reconcileError instanceof Error ? reconcileError.message : String(reconcileError)}`,
+          );
+          altTextReconcile = { held: 0, released: 0, appliedBefore: 0, deferred: true };
+        }
+      }
 
       res.json({
         success: true,
@@ -608,6 +685,8 @@ export class PdfAutoModeController {
             tenantDefault: aiRemediationConfig.autoEscalateOnStallDefault,
             effective: resolveEscalateOnStall(job.autoEscalateOnStall, aiRemediationConfig.autoEscalateOnStallDefault),
           },
+          altTextAutoApplyThreshold: altTextThresholdSetting(job.altTextAutoApplyThreshold, aiRemediationConfig.altTextAutoApplyThreshold),
+          ...(altTextReconcile && { altTextReconcile }),
         },
       });
     } catch (error) {

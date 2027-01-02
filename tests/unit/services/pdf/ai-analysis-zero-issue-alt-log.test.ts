@@ -54,18 +54,19 @@ describe('analyzeJob with zero issues: alt-text auto-apply pass', () => {
   it('also records effectiveAiRemediationModes (with its first-pass companion) and the job options snapshot, not just the alt-text log', async () => {
     await aiAnalysisService.analyzeJob('job-1', 'tenant-1');
 
-    expect(mockJobUpdate).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: 'job-1' },
-      data: expect.objectContaining({
-        output: expect.objectContaining({
-          effectiveAiRemediationModes: expect.objectContaining({ altTextAutoApplyThreshold: 'HIGH_MEDIUM' }),
-          effectiveAiRemediationModesFirstPass: expect.objectContaining({ altTextAutoApplyThreshold: 'HIGH_MEDIUM' }),
-        }),
-      }),
-    }));
-    const [strings, payload] = mockExecuteRaw.mock.calls[0] as [string[], string];
-    expect(strings.join('?')).toContain("'{jobOptionsSnapshot}'");
-    expect(JSON.parse(payload).altTextAutoApplyThreshold).toEqual(expect.objectContaining({ effective: 'HIGH_MEDIUM' }));
+    // Codex/CodeRabbit round-2 finding: these are their own jsonb_set
+    // keys now, not a whole-output prisma.job.update -- see
+    // ai-analysis-zero-issue-keeps-alt-log.test.ts for why.
+    expect(mockJobUpdate).not.toHaveBeenCalled();
+    const [modesStrings, modesPayload, firstPassPayload] = mockExecuteRaw.mock.calls[0] as [string[], string, string];
+    expect(modesStrings.join('?')).toContain("'{effectiveAiRemediationModes}'");
+    expect(modesStrings.join('?')).toContain("'{effectiveAiRemediationModesFirstPass}'");
+    expect(JSON.parse(modesPayload)).toEqual(expect.objectContaining({ altTextAutoApplyThreshold: 'HIGH_MEDIUM' }));
+    expect(JSON.parse(firstPassPayload)).toEqual(expect.objectContaining({ altTextAutoApplyThreshold: 'HIGH_MEDIUM' }));
+
+    const [snapshotStrings, snapshotPayload] = mockExecuteRaw.mock.calls[1] as [string[], string];
+    expect(snapshotStrings.join('?')).toContain("'{jobOptionsSnapshot}'");
+    expect(JSON.parse(snapshotPayload).altTextAutoApplyThreshold).toEqual(expect.objectContaining({ effective: 'HIGH_MEDIUM' }));
   });
 
   it('still finishes the pass when recording it fails', async () => {
