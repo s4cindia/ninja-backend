@@ -12,11 +12,26 @@ import prisma from '../../lib/prisma';
 import { pdfAuditService } from './pdf-audit.service';
 import { fileStorageService } from '../storage/file-storage.service';
 import { AuditIssue, AuditReport } from '../audit/base-audit.service';
+import { ALT_TEXT_REVIEW_PENDING_CODE } from './figure-image-classification-store';
 import {
   ReauditComparisonResult,
   IssueComparison,
   SuccessMetrics,
 } from '../../types/pdf-reaudit.types';
+
+/**
+ * code -> code: when a `target` code's new-audit issue has no match among
+ * `key`'s original issues (see compareAuditResults' relabel pass), but the
+ * SAME figure (location/bounding box, not code) had a `key`-coded issue
+ * that just disappeared, nothing about the PDF changed -- a validator
+ * reported the same figure under a different code. Real case: a person
+ * held an ALT-TEXT-QUALITY draft for review, so the next audit reports
+ * ALT_TEXT_REVIEW_PENDING_CODE for that figure instead -- not a fix, and
+ * not a new problem either.
+ */
+const RELABEL_SOURCE_CODE_BY_TARGET: ReadonlyMap<string, string> = new Map([
+  [ALT_TEXT_REVIEW_PENDING_CODE, 'ALT-TEXT-QUALITY'],
+]);
 
 /**
  * pdfjs-dist's own raw error text for PDFDocumentProxy.getPage()/getDestination()
@@ -516,9 +531,9 @@ class PdfReauditService {
   ): IssueComparison {
     logger.info(`[PdfReaudit] Comparing ${originalIssues.length} original vs ${newIssues.length} new issues`);
 
-    const resolved: AuditIssue[] = [];
+    let resolved: AuditIssue[] = [];
     const remaining: AuditIssue[] = [];
-    const regressions: AuditIssue[] = [];
+    let regressions: AuditIssue[] = [];
 
     // Track which new issues have been matched
     const matchedNewIssueIds = new Set<string>();
@@ -540,6 +555,44 @@ class PdfReauditService {
     for (const newIssue of newIssues) {
       if (!matchedNewIssueIds.has(newIssue.id)) {
         regressions.push(newIssue);
+      }
+    }
+
+    // A relabel (see RELABEL_PAIRS' own doc comment) is neither a fix nor
+    // a new problem -- the PDF never changed, a validator just reported
+    // the same figure under a different code. Real bug: an ALT-TEXT-
+    // QUALITY issue that became ALT-TEXT-REVIEW-PENDING (same figure, a
+    // person just held the draft for review) counted as "resolved" this
+    // round and, since its new code has no match among originalIssues
+    // either, as a regression/newly-revealed problem too -- double
+    // counted, and wrong both ways. Pulled out of resolved/regressions
+    // here, before the trueRegressions/newlyRevealed split below, so
+    // neither side ever sees it.
+    const movedToReview: AuditIssue[] = [];
+    const movedToReviewFrom: Array<{ message: string; pageNumber: number | null }> = [];
+    if (regressions.length > 0 && resolved.length > 0) {
+      const relabeledResolvedIds = new Set<string>();
+      const relabeledRegressionIds = new Set<string>();
+      for (const regressionIssue of regressions) {
+        const fromCode = RELABEL_SOURCE_CODE_BY_TARGET.get(regressionIssue.code);
+        if (!fromCode) continue;
+        const matchedResolved = resolved.find(
+          (r) => !relabeledResolvedIds.has(r.id) && r.code === fromCode && this.isSameFigure(r, regressionIssue)
+        );
+        if (matchedResolved) {
+          relabeledResolvedIds.add(matchedResolved.id);
+          relabeledRegressionIds.add(regressionIssue.id);
+          movedToReview.push(regressionIssue);
+          movedToReviewFrom.push({ message: matchedResolved.message, pageNumber: matchedResolved.pageNumber ?? null });
+        }
+      }
+      if (relabeledResolvedIds.size > 0) {
+        resolved = resolved.filter((r) => !relabeledResolvedIds.has(r.id));
+        regressions = regressions.filter((r) => !relabeledRegressionIds.has(r.id));
+        logger.info(
+          `[PdfReaudit] Relabeled (moved to review, not resolved or a regression): ` +
+          movedToReview.map((i) => `${i.code}@p${i.pageNumber ?? '?'}${i.location ? `:${i.location}` : ''}`).join(', ')
+        );
       }
     }
 
@@ -591,7 +644,16 @@ class PdfReauditService {
       );
     }
 
-    return { resolved, remaining, regressions, trueRegressions, newlyRevealed, trueRegressionPriors };
+    return {
+      resolved,
+      remaining,
+      regressions,
+      trueRegressions,
+      newlyRevealed,
+      trueRegressionPriors,
+      movedToReview,
+      movedToReviewFrom,
+    };
   }
 
   /**
@@ -652,18 +714,75 @@ class PdfReauditService {
   }
 
   /**
+   * Figure-identity check for a relabel (see compareAuditResults' own
+   * doc comment): stricter than isSameLocation/isSameBoundingBox's normal
+   * tiers, which deliberately tolerate a page-reflow shift -- a real
+   * relabel means the PDF, including its pagination, never changed at
+   * all, so two issues only count as the same figure when either (a)
+   * `element` (the struct reference or MCID owner a validator set, see
+   * AuditIssue's own field) matches exactly -- image ids already bake the
+   * page number in (`img_p<page>_<occurrence>_<xObject>`, see
+   * image-extractor.service.ts), so this alone already rules out a
+   * cross-page collision -- or (b) they're on the EXACT same page number
+   * (both present and equal; two issues that both simply omit a page
+   * number are not treated as "the same page") AND match by location
+   * string or bounding box. Real bug this replaces (Codex/CodeRabbit,
+   * PR #1192): isSameBoundingBox alone ignores page entirely by design,
+   * so two unrelated figures on different pages that happen to land at
+   * the same on-page (x, y) coordinates -- e.g. a figure at the top of
+   * p.4 and an unrelated one at the top of p.9 -- would wrongly count as
+   * one figure relabeled, rather than the true resolved-on-p.4 +
+   * regression-on-p.9.
+   */
+  private isSameFigure(issue1: AuditIssue, issue2: AuditIssue): boolean {
+    if (issue1.element && issue2.element && issue1.element === issue2.element) return true;
+    const samePage = issue1.pageNumber !== undefined && issue2.pageNumber !== undefined
+      && issue1.pageNumber === issue2.pageNumber;
+    if (!samePage) return false;
+    return this.isSameLocation(issue1, issue2) || this.isSameBoundingBox(issue1, issue2);
+  }
+
+  /**
    * Calculate remediation success metrics
    *
    * @param comparison - Issue comparison data
    * @returns Success metrics (% resolved, severity breakdown, etc.)
    */
   private calculateSuccessMetrics(comparison: IssueComparison): SuccessMetrics {
-    const { resolved, remaining, regressions, trueRegressions, newlyRevealed } = comparison;
+    const { resolved, remaining, regressions, trueRegressions, newlyRevealed, movedToReview } = comparison;
 
-    const totalOriginal = resolved.length + remaining.length;
-    const totalNew = remaining.length + regressions.length;
+    // Real bug: remainingCount used to be `remaining.length` alone --
+    // `remaining` is only issues matched between original and new (still
+    // open, already known about), so a newly-revealed issue (a different
+    // problem this round's fixes exposed, matched against no earlier
+    // issue at all) wasn't counted as open until the FOLLOWING round, once
+    // it became part of that round's own "original" set. That made
+    // "remaining" silently jump upward a round later with nothing having
+    // come back -- it was always open, just not counted yet. Folded in
+    // here, at the round it's actually found; still reported separately
+    // via newlyRevealedCount below, unchanged.
+    //
+    // A relabel (movedToReview) is neither resolved nor a regression, but
+    // it's just as un-fixed as either of the above -- the PDF never
+    // changed, so it belongs in the same "still needs attention" total
+    // (existing consumers, e.g. remediation-cycle-history.service.ts's
+    // issuesGuidanceOnly, already read remainingCount as exactly that:
+    // the guidance-only backlog size, not "matched-to-original" in
+    // particular). Reported separately via movedToReviewCount below too.
+    const movedToReviewCount = movedToReview?.length ?? 0;
+    const stillOpen = [...remaining, ...(newlyRevealed ?? []), ...(movedToReview ?? [])];
+
+    // `resolved`/`regressions` already exclude a relabel (compareAuditResults
+    // pulls it out of both before returning), so totalOriginal/totalNew --
+    // meant to be the TRUE total issue count at each point in time -- add
+    // movedToReviewCount back in: one issue existed under the old code
+    // (counts toward the original total) and, separately, one exists under
+    // the new code (counts toward the new total), even though neither is a
+    // fix or a regression.
+    const totalOriginal = resolved.length + remaining.length + movedToReviewCount;
+    const totalNew = remaining.length + regressions.length + movedToReviewCount;
     const resolvedCount = resolved.length;
-    const remainingCount = remaining.length;
+    const remainingCount = stillOpen.length;
     const regressionCount = regressions.length;
     const trueRegressionCount = trueRegressions?.length;
     const newlyRevealedCount = newlyRevealed?.length;
@@ -689,8 +808,10 @@ class PdfReauditService {
       }
     }
 
-    // Single pass through remaining issues
-    for (const issue of remaining) {
+    // Single pass through still-open issues (remaining + newly revealed --
+    // see stillOpen's own comment above), so criticalRemaining/
+    // severityBreakdown stay consistent with the same fix.
+    for (const issue of stillOpen) {
       const severity = issue.severity as keyof typeof severityBreakdown;
       if (severityBreakdown[severity]) {
         severityBreakdown[severity].remaining++;
@@ -713,6 +834,7 @@ class PdfReauditService {
       regressionCount,
       trueRegressionCount,
       newlyRevealedCount,
+      movedToReviewCount,
       resolutionRate,
       criticalResolved,
       criticalRemaining,
