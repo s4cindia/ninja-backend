@@ -9,6 +9,7 @@
 
 import { AuditIssue } from '../../audit/base-audit.service';
 import { structureAnalyzerService, TableInfo, TABLE_SUMMARY_NOTE } from '../structure-analyzer.service';
+import { tableShapeFromTags } from '../table-struct-check';
 import { pdfParserService, ParsedPDF } from '../pdf-parser.service';
 import { logger } from '../../../lib/logger';
 
@@ -454,7 +455,10 @@ class PDFTableValidator {
     pageSize: { width: number; height: number }
   ): AuditIssue[] {
     const issues: AuditIssue[] = [];
-    const tableDimensions = `${table.rowCount}×${table.columnCount}`;
+    // Rows x columns from the tags when the table was matched to a /Table
+    // element: the layout clustering can merge or split its columns.
+    const shape = tableShapeFromTags(table);
+    const tableDimensions = `${shape.rowCount}×${shape.columnCount}`;
     const location = `Page ${table.pageNumber}, Table ${table.id}`;
     const boundingBox = {
       x: table.position.x,
@@ -648,7 +652,10 @@ class PDFTableValidator {
     pageSize: { width: number; height: number }
   ): AuditIssue[] {
     const issues: AuditIssue[] = [];
-    const tableDimensions = `${table.rowCount}×${table.columnCount}`;
+    // Rows x columns from the tags when the table was matched to a /Table
+    // element: the layout clustering can merge or split its columns.
+    const shape = tableShapeFromTags(table);
+    const tableDimensions = `${shape.rowCount}×${shape.columnCount}`;
     const location = `Page ${table.pageNumber}, Table ${table.id}`;
     const reasons = layoutDetection.reasons.join(', ');
 

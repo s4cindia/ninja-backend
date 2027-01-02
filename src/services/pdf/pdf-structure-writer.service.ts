@@ -36,7 +36,7 @@ import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { pdfModifierService, isFilenameLikeTitle } from './pdf-modifier.service';
 import { imageExtractorService } from './image-extractor.service';
-import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
+import { buildTableRowContext, collectRows, pickHeaderRowIndex, pickHeaderColumn, logicalWidth, resolveRole, parseTableStructElementId, isRegularGridWithLabelledFirstRow, type StructTableCell, type Ctx as TableRowCtx } from './table-struct-check';
 import { NO_DATA_CELLS_ERROR } from './table-header-decline';
 import { nestedMcidDeclineError, emptyCellDeclineError, tableRebuildDeclineError, TABLE_REBUILD_DECLINE_KIND, type DeclineKind, type TableManualReview } from './table-nested-mcid-decline';
 import { PdfReferenceIndex } from './pdf-reference-index';
@@ -992,6 +992,25 @@ export class PdfStructureWriterService {
     if (!target) return false;
     const detection = this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc));
     return detection.ok && detection.width <= maxColumns && tdsLeftAfterRowFix(detection.rows, detection.headerRowIndex) > 0;
+  }
+
+  /**
+   * True when the tagged table has no TH and is a regular grid (same cells
+   * in every row, no spans) with a labelled first row: fixSimpleTableHeaders
+   * then promotes row 0, since in a regular grid row 0 is the first
+   * full-width row it picks. No column limit: a regular grid is not the
+   * case the simple-table limit guards against. Read-only.
+   */
+  regularGridFirstRowFixable(doc: PDFDocument, elementId: string | undefined): boolean {
+    const structRoot = this.getStructTreeRoot(doc);
+    if (!structRoot) return false;
+    const target = this.findTargetTable(doc, structRoot, elementId);
+    if (!target) return false;
+    const detection = this.detectTableHeaderRow(doc, target.dict, buildTableRowContext(doc));
+    return detection.ok
+      && detection.headerRowIndex === 0
+      && isRegularGridWithLabelledFirstRow(doc, detection.rows)
+      && tdsLeftAfterRowFix(detection.rows, 0) > 0;
   }
 
   /**

@@ -362,6 +362,48 @@ export function logicalWidth(row: StructTableCell[]): number {
 }
 
 /**
+ * True when the tagged table is a regular grid whose first row can be
+ * promoted to headers: at least two rows, the same number of cells in every
+ * row, no cell spanning rows or columns, no TH anywhere yet, and a letter in
+ * every first-row cell (a row of numbers or blanks is data, not labels).
+ * Read-only.
+ */
+export function isRegularGridWithLabelledFirstRow(doc: PDFDocument, rows: StructTableCell[][]): boolean {
+  if (rows.length < 2) return false;
+  const width = rows[0].length;
+  if (width === 0) return false;
+  const spans = (cell: StructTableCell, key: 'RowSpan' | 'ColSpan'): boolean => {
+    const v = lookup(doc, getTableAttribute(doc, cell.dict, key));
+    return v instanceof PDFNumber && v.asNumber() > 1;
+  };
+  for (const row of rows) {
+    if (row.length !== width) return false;
+    for (const cell of row) {
+      if (cell.role !== 'TD' || cell.colSpan !== 1 || spans(cell, 'RowSpan') || spans(cell, 'ColSpan')) return false;
+    }
+  }
+  return rows[0].every((c) => /\p{L}/u.test(c.text));
+}
+
+/**
+ * A layout-detected table's rows and columns, taken from its tags when it
+ * was matched to a /Table element (the layout clustering can merge or split
+ * columns), else from the layout.
+ */
+export function tableShapeFromTags(table: {
+  rowCount: number;
+  columnCount: number;
+  structureMatched?: boolean;
+  structureEffectiveRowCount?: number;
+  structureEffectiveColumnCount?: number;
+}): { rowCount: number; columnCount: number; fromTags: boolean } {
+  if (table.structureMatched && table.structureEffectiveRowCount != null && table.structureEffectiveColumnCount != null) {
+    return { rowCount: table.structureEffectiveRowCount, columnCount: table.structureEffectiveColumnCount, fromTags: true };
+  }
+  return { rowCount: table.rowCount, columnCount: table.columnCount, fromTags: false };
+}
+
+/**
  * Picks the header-row index for a table with no TH, by span-adjusted
  * (ColSpan-aware) width rather than raw per-row cell count -- a row's
  * logicalWidth can disagree with its raw cell count whenever an EARLIER

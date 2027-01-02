@@ -98,6 +98,7 @@ import { TABLE_LIKELY_FORMULA_CODE } from './validators/pdf-table.validator';
 import { PDFX_CLAIM_CODE, stripPdfXClaims } from './pdfx-claim';
 import { LIST_NESTED_L_IN_LI_CODE, repairNestedListsInItems } from './list-structure-legality';
 import {
+  tableShapeFromTags,
   applyTableStructHeaders,
   applyTableStructSummary,
   applyTrailingSourceNoteMove,
@@ -7199,7 +7200,9 @@ class AiAnalysisService {
       if (
         parsed.isTagged &&
         TABLE_HEADER_AUTO_FIX_CODES.has(code) &&
-        (table.pageReassigned || table.columnCount <= SIMPLE_TABLE_MAX_COLUMNS)
+        // Columns from the tags when the table was matched to one: the
+        // layout clustering can split a narrow tagged table into many columns.
+        (table.pageReassigned || tableShapeFromTags(table).columnCount <= SIMPLE_TABLE_MAX_COLUMNS)
       ) {
         // summaries-to-pdf-headers-as-guidance is intentionally treated as
         // automatic for header fixes (matches this mode's own pre-existing
@@ -7218,7 +7221,7 @@ class AiAnalysisService {
             suggestionType: 'table-header-fix-column',
             guidance: `First-column cells will be promoted to TH with scope="Row" in the PDF structure tree.`,
             confidence: 0.88,
-            rationale: `PDF is tagged — bold formatting confirms column 0 as the real header (key-value table shape); simple table (${table.columnCount} columns) first-column cells can be renamed TD→TH algorithmically`,
+            rationale: `PDF is tagged — bold formatting confirms column 0 as the real header (key-value table shape); simple table (${tableShapeFromTags(table).columnCount} columns) first-column cells can be renamed TD→TH algorithmically`,
             model: 'rule-based',
             applyMode: headerApplyMode,
           };
@@ -7253,11 +7256,35 @@ class AiAnalysisService {
             confidence: 0.85,
             rationale: table.pageReassigned
               ? 'PDF is tagged — the tagged table is simple and has a regular-shaped row that can be renamed TD→TH algorithmically'
-              : `PDF is tagged — simple table (${table.columnCount} columns) has a regular-shaped row that can be renamed TD→TH algorithmically`,
+              : `PDF is tagged — simple table (${tableShapeFromTags(table).columnCount} columns) has a regular-shaped row that can be renamed TD→TH algorithmically`,
             model: 'rule-based',
             applyMode: headerApplyMode,
           };
         }
+      }
+      // A tagged table with no TH that is a regular grid (the same cells in
+      // every row, no spans) and a labelled first row: its first row is the
+      // header. Not when the layout reads a header column too ('column' or
+      // 'ambiguous'): a row-only fix would close the issue with the column
+      // headers still untagged. Anything else stays with the guidance below
+      // (manual).
+      const gridOrientation = classifyTableHeaderOrientation(table);
+      if (
+        parsed.isTagged &&
+        TABLE_HEADER_AUTO_FIX_CODES.has(code) &&
+        gridOrientation !== 'column' &&
+        gridOrientation !== 'ambiguous' &&
+        parsed.parsedPdf &&
+        pdfStructureWriterService.regularGridFirstRowFixable(parsed.parsedPdf.pdfLibDoc, table.id)
+      ) {
+        return {
+          suggestionType: 'table-header-fix',
+          guidance: 'The table is a regular grid with the same cells in every row: its first row will be promoted to TH with scope="Column" in the PDF structure tree.',
+          confidence: 0.85,
+          rationale: 'PDF is tagged — the tagged table has no header cells and is a regular grid (no spans) whose first row holds labels, so row 0 can be renamed TD→TH algorithmically',
+          model: 'rule-based',
+          applyMode: config.tableFixMode === 'guidance-only' ? 'guidance-only' : 'apply-to-pdf',
+        };
       }
       return this.analyzeTableHeaders(issue, table);
     }
