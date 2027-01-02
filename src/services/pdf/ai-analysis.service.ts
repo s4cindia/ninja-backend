@@ -5646,8 +5646,8 @@ class AiAnalysisService {
         altConfidenceScoringVersion: ALT_CONFIDENCE_SCORING_VERSION,
       };
       const effectiveAiRemediationModesFirstPass = resolveFirstPassModes(
-        output.effectiveAiRemediationModesFirstPass as typeof effectiveAiRemediationModes | undefined,
-        output.effectiveAiRemediationModes as typeof effectiveAiRemediationModes | undefined,
+        output?.effectiveAiRemediationModesFirstPass as typeof effectiveAiRemediationModes | undefined,
+        output?.effectiveAiRemediationModes as typeof effectiveAiRemediationModes | undefined,
         effectiveAiRemediationModes,
       );
       // Codex/CodeRabbit review finding: this used to be a whole-output
