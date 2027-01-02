@@ -11,7 +11,10 @@ import { PDFDocument } from 'pdf-lib';
 
 const db = vi.hoisted(() => {
   type R = Record<string, any>;
-  const state = { rows: [] as R[], figures: [] as R[], issues: [] as R[], modes: null as R | null, stats: null as R | null };
+  const state = {
+    rows: [] as R[], figures: [] as R[], issues: [] as R[], modes: null as R | null, stats: null as R | null,
+    budgetRefused: null as R | null, failRefusedWrite: false,
+  };
   const isNullSentinel = (v: unknown) => !!v && typeof v === 'object' && /DbNull|JsonNull/.test((v as object).constructor?.name ?? '');
   const applyUpdate = (row: R, data: R): void => {
     for (const [key, value] of Object.entries(data)) {
@@ -81,6 +84,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
           auditReport: { issues: db.state.issues },
           ...(db.state.modes ? { effectiveAiRemediationModes: db.state.modes } : {}),
           ...(db.state.stats ? { aiAnalysisStats: db.state.stats } : {}),
+          ...(db.state.budgetRefused ? { analysisBudgetRefused: db.state.budgetRefused } : {}),
         },
       })),
       update: vi.fn(async () => ({})),
@@ -88,7 +92,14 @@ vi.mock('../../../../src/lib/prisma', () => ({
     tenant: { findUnique: vi.fn(async () => null) },
     aiAnalysis: db.table('rows'),
     figureImageClassification: db.table('figures'),
-    $executeRaw: vi.fn(async () => 1),
+    // writeJobOutputKey's jsonb_set: (key path, JSON value, job id).
+    $executeRaw: vi.fn(async (_sql: TemplateStringsArray, ...values: unknown[]) => {
+      if (values[0] === '{analysisBudgetRefused}') {
+        if (db.state.failRefusedWrite) throw new Error('write failed');
+        db.state.budgetRefused = JSON.parse(values[1] as string);
+      }
+      return 1;
+    }),
   },
 }));
 
@@ -105,7 +116,8 @@ vi.mock('../../../../src/services/pdf/alt-text-auto-apply-log-store', () => ({
 }));
 
 import prisma from '../../../../src/lib/prisma';
-import { aiAnalysisService, priorUploadAnalysisFields, buildIssueFingerprint } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, priorUploadAnalysisFields, buildIssueFingerprint, reusableIssueIds } from '../../../../src/services/pdf/ai-analysis.service';
+import { hashIssueFingerprint, budgetRefusedHashes } from '../../../../src/services/pdf/round1-reuse';
 import { ALT_CONFIDENCE_SCORING_VERSION } from '../../../../src/services/pdf/alt-confidence-score';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
@@ -147,7 +159,7 @@ const CURRENT_MODES = {
 /** A row an earlier pass left for `i`, matching its current fingerprint. */
 const keptRow = (i: AuditIssue, overrides: Record<string, unknown> = {}) => ({
   jobId: 'job-1', issueId: i.id, issueFingerprint: buildIssueFingerprint(i),
-  suggestionType: 'alt-text', applyMode: 'apply-to-pdf', status: 'pending', ...overrides,
+  suggestionType: 'alt-text', applyMode: 'apply-to-pdf', status: 'pending', reviewedAt: null, ...overrides,
 });
 
 /** The aiAnalysisStats analyzeJob wrote to Job.output. */
@@ -167,9 +179,59 @@ describe('analyzeJob with a cost guard', () => {
     db.state.figures = [];
     db.state.modes = null;
     db.state.stats = null;
+    db.state.budgetRefused = null;
+    db.state.failRefusedWrite = false;
     vi.mocked(prisma.job.update).mockClear();
   });
   afterEach(() => vi.restoreAllMocks());
+
+  it('analyses a refused issue under the new modes when Auto Mode is started again', async () => {
+    // The kept row was made under the old table mode.
+    db.state.modes = { ...CURRENT_MODES, tableFixMode: 'apply-to-pdf' };
+    db.state.rows = [keptRow(issues[2], { value: 'An old draft.' })];
+    const dispatch = vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft());
+
+    const first = await aiAnalysisService.analyzeJob('job-1', 'tenant-1', undefined, { costGuard: { remainingUsd: 1, fallbackPerIssueUsd: 0.6 } });
+    expect(first.budgetStopped?.notAnalysed).toBe(2);
+    expect(budgetRefusedHashes({ analysisBudgetRefused: db.state.budgetRefused })).toEqual(
+      new Set([issues[1], issues[2]].map((i) => hashIssueFingerprint(buildIssueFingerprint(i)))),
+    );
+
+    // The pass stamps the job with its own modes, as the real stats write does.
+    const stamped = (vi.mocked(prisma.job.update).mock.calls as any[])
+      .map((c) => c[0]?.data?.output?.effectiveAiRemediationModes).filter(Boolean).at(-1);
+    expect(stamped).toMatchObject({ tableFixMode: 'guidance-only' });
+    db.state.modes = stamped;
+
+    // Restart with a bigger budget: round 1 reuses only the analysed issue.
+    const reuse = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+    expect(reuse).toMatchObject({ kind: 'partial-reuse', total: 3 });
+    expect([...(reuse as any).reuseIssueIds]).toEqual([issues[0].id]);
+
+    dispatch.mockClear();
+    dispatch.mockResolvedValue(draft({ value: 'A draft under the new modes.' }));
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1', undefined, {
+      reuseIssueIds: (reuse as any).reuseIssueIds, costGuard: { remainingUsd: 100 },
+    });
+
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(rowFor(issues[2])).toMatchObject({ value: 'A draft under the new modes.' });
+    // Nothing refused this time: the list is cleared.
+    expect(db.state.budgetRefused).toBeNull();
+  });
+
+  it("removes a refused issue's unreviewed row when the refused list can't be written", async () => {
+    db.state.modes = CURRENT_MODES;
+    db.state.failRefusedWrite = true;
+    db.state.rows = [keptRow(issues[2]), keptRow(issues[1], { reviewedAt: new Date('2026-01-01T00:00:00Z') })];
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft());
+
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1', undefined, { costGuard: { remainingUsd: 1, fallbackPerIssueUsd: 0.6 } });
+
+    expect(rowFor(issues[2])).toBeUndefined();
+    // A reviewed row is kept.
+    expect(rowFor(issues[1])).toBeDefined();
+  });
 
   it('stops sending issues once the next would go past what is left, keeping what was analysed', async () => {
     const dispatch = vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft());
@@ -258,6 +320,22 @@ describe('analyzeJob with a cost guard', () => {
   });
 });
 
+describe('reusableIssueIds and the budget-refused list', () => {
+  it('skips a row whose finding the last pass refused for budget', () => {
+    const rows = issues.map((i) => ({ issueId: i.id, issueFingerprint: buildIssueFingerprint(i), suggestionType: 'alt-text' }));
+    const refused = new Set([hashIssueFingerprint(buildIssueFingerprint(issues[1]))]);
+    expect([...reusableIssueIds(issues, rows, refused)]).toEqual([issues[0].id, issues[2].id]);
+    expect(reusableIssueIds(issues, rows).size).toBe(3);
+  });
+
+  it('reads an absent or malformed list as empty', () => {
+    expect(budgetRefusedHashes(undefined).size).toBe(0);
+    expect(budgetRefusedHashes({ analysisBudgetRefused: null }).size).toBe(0);
+    expect(budgetRefusedHashes({ analysisBudgetRefused: { fingerprintHashes: 'x' } }).size).toBe(0);
+    expect(budgetRefusedHashes({ analysisBudgetRefused: { fingerprintHashes: ['a', 1] } })).toEqual(new Set(['a']));
+  });
+});
+
 describe("the upload-time pass's cost in the job's stats", () => {
   beforeEach(async () => {
     const doc = await PDFDocument.create();
@@ -269,6 +347,8 @@ describe("the upload-time pass's cost in the job's stats", () => {
     db.state.figures = [];
     db.state.modes = null;
     db.state.stats = null;
+    db.state.budgetRefused = null;
+    db.state.failRefusedWrite = false;
     vi.mocked(prisma.job.update).mockClear();
   });
   afterEach(() => vi.restoreAllMocks());

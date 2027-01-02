@@ -22,7 +22,8 @@ import { Prisma, type AltTextReviewCause, type Job } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { writeJobOutputKey } from './job-output-key';
-import type { AnalysisReuseRecord, Round1PartialReuse } from './round1-reuse';
+import type { AnalysisBudgetRefusedRecord, AnalysisReuseRecord, Round1PartialReuse } from './round1-reuse';
+import { budgetRefusedHashes, hashIssueFingerprint } from './round1-reuse';
 import { AnalysisBudgetTracker, type AnalysisCostGuard } from './analysis-cost-guard';
 import { geminiService } from '../ai/gemini.service';
 import { GeminiBlockedResponseError } from '../ai/gemini-errors';
@@ -4220,6 +4221,7 @@ export function storedModesMismatch(stored: StoredEffectiveModes | undefined, co
 export function reusableIssueIds(
   issues: readonly AuditIssue[],
   rows: ReadonlyArray<{ issueId: string; issueFingerprint: string | null; suggestionType: string }>,
+  budgetRefused: ReadonlySet<string> = new Set<string>(),
 ): Set<string> {
   const rowById = new Map(rows.map((row) => [row.issueId, row]));
   const reusable = new Set<string>();
@@ -4227,6 +4229,9 @@ export function reusableIssueIds(
     const row = rowById.get(issue.id);
     if (!row || !row.issueFingerprint || row.issueFingerprint !== buildIssueFingerprint(issue)) continue;
     if (row.suggestionType === 'manual-review-only' && !isIssueCodeOutsideAiCoverage(issue.code)) continue;
+    // Refused for budget by the last pass: its row was not made under the
+    // modes that pass stored (budgetRefusedHashes).
+    if (budgetRefused.size > 0 && budgetRefused.has(hashIssueFingerprint(row.issueFingerprint))) continue;
     reusable.add(issue.id);
   }
   return reusable;
@@ -4239,6 +4244,28 @@ export function priorUploadAnalysisFields(stats: unknown): { uploadAnalysisCostU
     ...(typeof s.uploadAnalysisCostUsd === 'number' ? { uploadAnalysisCostUsd: s.uploadAnalysisCostUsd } : {}),
     ...(typeof s.uploadAnalysisIssueCount === 'number' ? { uploadAnalysisIssueCount: s.uploadAnalysisIssueCount } : {}),
   };
+}
+
+/**
+ * Job.output.analysisBudgetRefused for this pass: the issues it refused for
+ * budget, replacing the last pass's list (every issue this pass did not
+ * reuse was either analysed, so it drops off, or refused again). Skipped
+ * when there is nothing to write or clear. If the write fails, the refused
+ * issues' unreviewed, unapplied rows are removed instead, so a later round 1
+ * analyses them rather than reusing them.
+ */
+async function recordBudgetRefused(jobId: string, refused: readonly AuditIssue[], output: Record<string, unknown> | undefined): Promise<void> {
+  if (refused.length === 0 && output?.analysisBudgetRefused == null) return;
+  const record: AnalysisBudgetRefusedRecord | null = refused.length > 0
+    ? { version: 1, at: new Date().toISOString(), fingerprintHashes: [...new Set(refused.map((i) => hashIssueFingerprint(buildIssueFingerprint(i))))] }
+    : null;
+  if (await writeJobOutputKey(jobId, 'analysisBudgetRefused', record)) return;
+  if (refused.length === 0) return;
+  await prisma.aiAnalysis.deleteMany({
+    where: { jobId, issueId: { in: refused.map((i) => i.id) }, status: { in: ['pending', 'approved'] }, reviewedAt: null },
+  }).catch((err) => {
+    logger.warn(`[AiAnalysis] Failed to remove budget-refused rows for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  });
 }
 
 async function recordAnalysisReuse(jobId: string, total: number, reused: number, refusedReason: string | null): Promise<void> {
@@ -5524,7 +5551,7 @@ class AiAnalysisService {
       where: { jobId },
       select: { issueId: true, issueFingerprint: true, suggestionType: true },
     });
-    const reuseIssueIds = reusableIssueIds(issues, existingRows);
+    const reuseIssueIds = reusableIssueIds(issues, existingRows, budgetRefusedHashes(output));
     if (reuseIssueIds.size === 0) {
       logger.info(
         `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: none of the ${issues.length} issue(s) has a usable stored row ` +
@@ -5982,6 +6009,8 @@ class AiAnalysisService {
       const retainedRowModeMismatch = budget
         ? storedModesMismatch(output?.effectiveAiRemediationModes as StoredEffectiveModes | undefined, config)
         : null;
+      // Refused issues, for Job.output.analysisBudgetRefused (written after the loop).
+      const budgetRefusedIssues: AuditIssue[] = [];
 
       // Process up to aiConfig.suggestionConcurrency issues concurrently
       // (AI_SUGGESTION_CONCURRENCY, default 10 -- see that config field's
@@ -5997,6 +6026,7 @@ class AiAnalysisService {
           // sharing an already-sent cache key costs nothing more.
           if (budget && !suggestionCache.has(cacheKey)) {
             if (!budget.admit()) {
+              budgetRefusedIssues.push(issue);
               // Not analysed: a row at this id for another finding must not
               // be applied as if it were this issue's (clearStaleRowForReusedId).
               await clearStaleRowForReusedId(jobId, issue).catch((err) => {
@@ -6328,6 +6358,8 @@ class AiAnalysisService {
           await new Promise<void>(resolve => setImmediate(resolve));
         }
       })));
+
+      await recordBudgetRefused(jobId, budgetRefusedIssues, output);
 
       // Reused rows still belong to this pass's results: their held alt
       // drafts count in its summary and their review items in its list, as

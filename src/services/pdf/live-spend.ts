@@ -56,7 +56,7 @@ export class LiveSpendRecorder {
     this.lastUsd = spentUsd;
     this.lastAt = at;
     const value: AutoModeLiveSpend = { roundUsd: roundUsd(spentUsd), cycleNumber: this.cycleNumber, at: new Date(at).toISOString() };
-    this.chain = this.chain.then(() => writeJobOutputKey(this.jobId, 'autoModeLiveSpend', value));
+    this.chain = this.chain.then(async () => { await writeJobOutputKey(this.jobId, 'autoModeLiveSpend', value); });
   }
 }
 
