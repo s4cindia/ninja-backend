@@ -1010,6 +1010,10 @@ export class PdfAiAnalysisController {
         modification = value
           ? await pdfModifierService.setDocumentTitle(doc, value)
           : { success: false, description: 'No title to set', error: 'document-title-fix has no value' };
+      } else if (suggestionType === 'document-title-label-fix') {
+        modification = value
+          ? await pdfModifierService.setDocumentTitle(doc, value)
+          : { success: false, description: 'No title to set', error: 'document-title-label-fix has no value' };
       } else if (suggestionType === 'display-doc-title-fix') {
         modification = await pdfModifierService.setDisplayDocTitle(doc, true);
       } else if (suggestionType === 'font-tounicode-synthesis-fix') {

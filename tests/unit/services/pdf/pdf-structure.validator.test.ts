@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { PDFDocument, PDFName, PDFRef, PDFNumber } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFRef, PDFNumber, PDFString } from 'pdf-lib';
 import { pdfStructureValidator } from '../../../../src/services/pdf/validators/pdf-structure.validator';
 import { structureAnalyzerService, DocumentStructure, TableCell } from '../../../../src/services/pdf/structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
@@ -188,6 +188,139 @@ describe('PDFStructureValidator', () => {
       const result = await pdfStructureValidator.validateFromFile('/path/to/test.pdf');
 
       expect(result.issues.find(i => i.code === 'WCAG-2.4.2')).toBeUndefined();
+    });
+  });
+
+  // Found on a real title (U1): Info /Title and XMP dc:title both read
+  // "Description: <the actual title>" -- a metadata-entry tool left its own
+  // field label in front of the real title.
+  describe('title metadata checks (XMP dc:title, field label, Info/XMP mismatch, content mismatch)', () => {
+    async function setXmpTitle(doc: PDFDocument, title: string): Promise<void> {
+      const xml = `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title>
+        <rdf:Alt>
+          <rdf:li xml:lang="x-default">${title}</rdf:li>
+        </rdf:Alt>
+      </dc:title>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>`;
+      const bytes = Buffer.from(xml, 'utf8');
+      const stream = doc.context.stream(bytes, {
+        Type: PDFName.of('Metadata'),
+        Subtype: PDFName.of('XML'),
+        Length: bytes.length,
+      });
+      doc.catalog.set(PDFName.of('Metadata'), doc.context.register(stream));
+    }
+
+    function setFirstH1(doc: PDFDocument, actualText: string): void {
+      const h1Ref = doc.context.register(doc.context.obj({ S: PDFName.of('H1'), ActualText: PDFString.of(actualText) }));
+      const structTreeRootRef = doc.context.register(doc.context.obj({ Type: 'StructTreeRoot', K: [h1Ref] }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), structTreeRootRef);
+    }
+
+    async function validateWithDoc(
+      options: { hasTitle: boolean; title?: string },
+      build: (doc: PDFDocument) => void | Promise<void>
+    ) {
+      const doc = await PDFDocument.create();
+      doc.addPage([612, 792]);
+      if (options.hasTitle && options.title) doc.setTitle(options.title);
+      await build(doc);
+
+      const mockParsedPdf = { ...createMockParsedPdf({ isTagged: true, hasLanguage: true, ...options }), pdfLibDoc: doc };
+      const mockStructure = createMockStructure({
+        isTaggedPDF: true,
+        hasProperHeadingHierarchy: true,
+        hasDocumentLanguage: true,
+        hasLogicalReadingOrder: true,
+      });
+
+      vi.mocked(pdfParserService.parse).mockResolvedValue(mockParsedPdf);
+      vi.mocked(pdfParserService.close).mockResolvedValue(undefined);
+      vi.mocked(structureAnalyzerService.analyzeStructure).mockResolvedValue(mockStructure);
+
+      return pdfStructureValidator.validateFromFile('/path/to/test.pdf');
+    }
+
+    it('does not flag a missing title when Info /Title is empty but XMP dc:title has a real title', async () => {
+      const result = await validateWithDoc({ hasTitle: false }, async (doc) => {
+        await setXmpTitle(doc, 'The Silent Orchard');
+      });
+
+      expect(result.issues.find(i => i.code === 'WCAG-2.4.2')).toBeUndefined();
+    });
+
+    it('flags a field-label prefix left in front of the real title in both Info /Title and XMP dc:title', async () => {
+      const result = await validateWithDoc({ hasTitle: true, title: 'Description: The Silent Orchard' }, async (doc) => {
+        await setXmpTitle(doc, 'Description: The Silent Orchard');
+      });
+
+      const issue = result.issues.find(i => i.code === 'PDF-TITLE-FIELD-LABEL');
+      expect(issue).toBeDefined();
+      expect(issue?.severity).toBe('serious');
+      expect(issue?.message).toContain('Info /Title ("Description:")');
+      expect(issue?.message).toContain('XMP dc:title ("Description:")');
+      // Same value in both, once normalized for the label -- not a mismatch.
+      expect(result.issues.find(i => i.code === 'PDF-TITLE-METADATA-MISMATCH')).toBeUndefined();
+    });
+
+    it('flags Info /Title and XMP dc:title disagreeing', async () => {
+      const result = await validateWithDoc({ hasTitle: true, title: 'The Silent Orchard' }, async (doc) => {
+        await setXmpTitle(doc, 'A Field Guide to Rivers');
+      });
+
+      const issue = result.issues.find(i => i.code === 'PDF-TITLE-METADATA-MISMATCH');
+      expect(issue).toBeDefined();
+      expect(issue?.severity).toBe('moderate');
+      expect(issue?.message).toContain('The Silent Orchard');
+      expect(issue?.message).toContain('A Field Guide to Rivers');
+      expect(result.issues.find(i => i.code === 'PDF-TITLE-FIELD-LABEL')).toBeUndefined();
+    });
+
+    it("flags a title that doesn't match the first H1", async () => {
+      const result = await validateWithDoc({ hasTitle: true, title: 'A Field Guide to Rivers' }, (doc) => {
+        setFirstH1(doc, 'The Silent Orchard');
+      });
+
+      const issue = result.issues.find(i => i.code === 'PDF-TITLE-CONTENT-MISMATCH');
+      expect(issue).toBeDefined();
+      expect(issue?.severity).toBe('moderate');
+      expect(issue?.message).toContain('A Field Guide to Rivers');
+      expect(issue?.message).toContain('The Silent Orchard');
+    });
+
+    it('does not flag a title that matches the first H1', async () => {
+      const result = await validateWithDoc({ hasTitle: true, title: 'The Silent Orchard' }, (doc) => {
+        setFirstH1(doc, 'The Silent Orchard');
+      });
+
+      expect(result.issues.find(i => i.code === 'PDF-TITLE-CONTENT-MISMATCH')).toBeUndefined();
+    });
+
+    // The label-prefix issue (above) is its own finding -- a title that's
+    // otherwise correct shouldn't also fail the content-match check just
+    // because of the label in front of it.
+    it('does not flag content mismatch when the field-label prefix is the only difference from the first H1', async () => {
+      const result = await validateWithDoc({ hasTitle: true, title: 'Description: The Silent Orchard' }, (doc) => {
+        setFirstH1(doc, 'The Silent Orchard');
+      });
+
+      expect(result.issues.find(i => i.code === 'PDF-TITLE-FIELD-LABEL')).toBeDefined();
+      expect(result.issues.find(i => i.code === 'PDF-TITLE-CONTENT-MISMATCH')).toBeUndefined();
+    });
+
+    it('skips the content-match check when neither a first H1 nor a cover title is available', async () => {
+      const result = await validateWithDoc({ hasTitle: true, title: 'A Field Guide to Rivers' }, () => {
+        // No StructTreeRoot, no title page -- nothing to compare against.
+      });
+
+      expect(result.issues.find(i => i.code === 'PDF-TITLE-CONTENT-MISMATCH')).toBeUndefined();
     });
   });
 
