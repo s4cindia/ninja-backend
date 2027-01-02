@@ -30,6 +30,7 @@ import { pdfFormulaValidator } from './validators/pdf-formula.validator';
 import { pdfFigureStructTreeValidator } from './validators/pdf-figure-structtree.validator';
 import { pdfFigureCaptionTreeValidator } from './validators/pdf-figure-caption-tree.validator';
 import { pdfInlineFigureTreeValidator } from './validators/pdf-inline-figure-tree.validator';
+import { pdfNestedAltValidator } from './validators/pdf-nested-alt.validator';
 import { pdfMcidPageMismatchValidator } from './validators/pdf-mcid-page-mismatch.validator';
 import { pdfNestedMarkedContentValidator } from './validators/pdf-nested-marked-content.validator';
 import { pdfTableTextOutsideCellsValidator } from './validators/pdf-table-text-outside-cells.validator';
@@ -491,6 +492,21 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
             const errorMessage = error instanceof Error ? error.message : 'Unknown error';
             logger.error(`[PdfAudit] PdfInlineFigureTreeValidator failed:`, error);
             result.validatorErrors.push({ validator: 'PdfInlineFigureTreeValidator', error: errorMessage });
+          }
+        }
+
+        // 1c-1. Nested alternate text: an /Alt, /ActualText or /E on an
+        // element inside one whose /Alt replaces it is never read
+        // (pdf-nested-alt.validator.ts).
+        if (willRunStructure) {
+          try {
+            const nestedAltResult = await pdfNestedAltValidator.validate(parsedPdf);
+            result.structureIssues.push(...nestedAltResult.issues);
+            result.issues.push(...nestedAltResult.issues);
+          } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            logger.error(`[PdfAudit] PdfNestedAltValidator failed:`, error);
+            result.validatorErrors.push({ validator: 'PdfNestedAltValidator', error: errorMessage });
           }
         }
 

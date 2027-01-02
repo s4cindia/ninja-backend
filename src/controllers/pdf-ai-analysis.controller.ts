@@ -928,6 +928,9 @@ export class PdfAiAnalysisController {
         const results = pdfStructureWriterService.reattachFigureCaption(doc, [originalIssue]);
         const r = results[0];
         modification = { success: r.success, description: r.after, error: r.error };
+      } else if (suggestionType === 'nested-alt-text-fix') {
+        const r = pdfStructureWriterService.fixNestedAltText(doc, originalIssue);
+        modification = { success: r.success, description: r.after, error: r.error };
       } else if (suggestionType === 'inline-figure-reattach-fix') {
         const results = pdfStructureWriterService.reattachInlineFigure(doc, [originalIssue]);
         const r = results[0];

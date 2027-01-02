@@ -60,6 +60,7 @@ import { findVaryingHeaderFooterCandidates, occurrenceWithinBand, type VaryingHe
 import { normalizeForComparison } from './validators/pdf-header-footer-content.validator';
 import { findStructureParentMismatches } from './structure-parent-mismatch';
 import { findSpanIllegalNestingViolations } from './span-illegal-nesting';
+import { nestedAltLinkFixPlan, type McidTextReader, type NestedAltFixPlan } from './nested-alt-text';
 import { findTablesInParagraphs, type TableInParagraph } from './table-in-paragraph';
 import { findHeadingsInParagraphs, type HeadingInParagraph } from './heading-in-paragraph';
 import { findDuplicateFigureTiles, type DuplicateFigureTileGroup } from './duplicate-figure-tiles';
@@ -13365,6 +13366,53 @@ export class PdfStructureWriterService {
       throw new Error('insertIntoKidsAfterMcid: afterMcid not found as a bare MCID entry in container /K array');
     }
     k.insert(idx + 1, newRef);
+  }
+
+  /**
+   * nested-alt-text-fix (NESTED-ALT-TEXT, nested-alt-text.ts): removes a
+   * Link's /Alt that hides an inner /ActualText, only when its annotations'
+   * /Contents all say the same as the /Alt and the Link's own text (each
+   * inner /ActualText read in place of its content) reads the same, so
+   * nothing a reader hears is lost. The inner /ActualText is kept. Anything
+   * else declines and stays manual. A second issue on a Link whose /Alt is
+   * already gone is a no-op (skipped).
+   */
+  fixNestedAltText(doc: PDFDocument, issue: AuditIssue): FixResult {
+    const base = { issueId: issue.id, before: 'a Link /Alt hides replacement text inside it' };
+    try {
+      const plan = this.nestedAltFixPlan(doc, issue.element);
+      if ('alreadyFixed' in plan) return { ...base, success: true, skipped: true, after: 'the Link no longer has an /Alt' };
+      if ('decline' in plan) return { ...base, success: false, after: base.before, error: `Nested alt text left for review: ${plan.decline}` };
+      plan.outer.delete(PDFName.of('Alt'));
+      return { ...base, success: true, after: 'removed the Link\'s /Alt: its annotations\' /Contents carry the same description and its own text, with the inner /ActualText, reads the same' };
+    } catch (err) {
+      return { ...base, success: false, after: base.before, error: `Nested alt text fix failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  /** Whether fixNestedAltText would remove the /Alt (or find it already gone). Read-only. */
+  nestedAltTextFixable(doc: PDFDocument, elementId: string | undefined): boolean {
+    try {
+      return !('decline' in this.nestedAltFixPlan(doc, elementId));
+    } catch {
+      return false;
+    }
+  }
+
+  private nestedAltFixPlan(doc: PDFDocument, elementId: string | undefined): NestedAltFixPlan {
+    const pages = new Map<number, { content: string | null; resolve: GlyphTextResolver }>();
+    const read: McidTextReader = (pageNumber, mcid) => {
+      if (pageNumber < 1 || pageNumber > doc.getPageCount()) return null;
+      let page = pages.get(pageNumber);
+      if (!page) {
+        page = { content: pageContentDecodeIncomplete(doc, pageNumber) ? null : decodePageContent(doc, pageNumber), resolve: this.buildGlyphTextResolver(doc, pageNumber) };
+        pages.set(pageNumber, page);
+      }
+      if (page.content === null) return null;
+      const span = this.findMarkedContentSpanForMcid(page.content, mcid);
+      return span ? extractDecodedTextInRange(page.content, span.start, span.end, page.resolve) : null;
+    };
+    return nestedAltLinkFixPlan(doc, elementId, read);
   }
 
   /**
