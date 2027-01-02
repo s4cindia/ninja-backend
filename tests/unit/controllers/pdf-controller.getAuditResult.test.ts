@@ -19,6 +19,11 @@ vi.mock('../../../src/lib/prisma', () => ({
   default: {
     teamReview: { findMany: vi.fn() },
     aiAnalysis: { findMany: vi.fn().mockResolvedValue([]) },
+    // getEffectiveAiRemediationConfig (ai-remediation-tenant-config.service.ts)
+    // reads this for the COMPLETED branch's jobOptions block -- an empty
+    // settings bucket resolves to DEFAULT_AI_REMEDIATION_CONFIG, same as any
+    // tenant that has never touched settings.aiRemediation.
+    tenant: { findUnique: vi.fn().mockResolvedValue({ settings: {} }) },
   },
 }));
 
@@ -195,6 +200,42 @@ describe('PdfController.getAuditResult', () => {
         { id: 'bookmark-1', code: 'BOOKMARK-MISSING-FRONT-MATTER', element: undefined, pageNumber: 1, fingerprint: 'BOOKMARK-MISSING-FRONT-MATTER:1' },
         { id: 'alt-7', code: 'MATTERHORN-13-001', element: 'img_p82_0_Im0', pageNumber: 82, fingerprint: 'MATTERHORN-13-001:img_p82_0_Im0' },
       ]);
+    });
+
+    // PR #1186 round-2 CodeRabbit finding: a job analysed before
+    // effectiveAiRemediationModesFirstPass existed as its own field has
+    // effectiveAiRemediationModes (its one and only real pass) but no
+    // ...FirstPass companion -- jobOptions.contrastAndLinkAutoApply.firstPass
+    // must report those stored modes, not null, via the same
+    // resolveFirstPassModes fallback as the write-time backfill.
+    it('reports the stored effectiveAiRemediationModes as contrastAndLinkAutoApply.firstPass when there is no ...FirstPass companion', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      const job = {
+        ...baseJob,
+        output: {
+          ...baseJob.output,
+          effectiveAiRemediationModes: { colorContrastMode: 'apply-to-pdf', linkTextMode: 'guidance-only' },
+        },
+      };
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(job, { id: 'owner-1' }), res);
+
+      const data = (res.json as any).mock.calls[0][0].data;
+      expect(data.jobOptions.contrastAndLinkAutoApply).toEqual({
+        firstPass: { colorContrastMode: 'apply-to-pdf', linkTextMode: 'guidance-only' },
+        lastPass: null,
+      });
+    });
+
+    it('reports contrastAndLinkAutoApply.firstPass as null for a job with neither effectiveAiRemediationModes nor ...FirstPass recorded', async () => {
+      vi.mocked(prisma.teamReview.findMany).mockResolvedValueOnce([]);
+      const res = makeRes();
+
+      await pdfController.getAuditResult(makeReq(baseJob, { id: 'owner-1' }), res);
+
+      const data = (res.json as any).mock.calls[0][0].data;
+      expect(data.jobOptions.contrastAndLinkAutoApply).toEqual({ firstPass: null, lastPass: null });
     });
 
     it('reports the alt-text auto-apply threshold from the live rows for a job with no recorded decisions', async () => {

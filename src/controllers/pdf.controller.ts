@@ -10,7 +10,15 @@ import { textExtractorService } from '../services/pdf/text-extractor.service';
 import { imageExtractorService } from '../services/pdf/image-extractor.service';
 import { structureAnalyzerService } from '../services/pdf/structure-analyzer.service';
 import { pdfAuditService } from '../services/pdf/pdf-audit.service';
-import { AUTO_APPLY_THRESHOLD_TYPES, buildIssueFingerprint } from '../services/pdf/ai-analysis.service';
+import {
+  AUTO_APPLY_THRESHOLD_TYPES,
+  buildIssueFingerprint,
+  resolveAltTextAutoApplyThreshold,
+  resolveFirstPassModes,
+  type AltTextAutoApplyThreshold,
+  type JobOptionSnapshotField,
+  type JobOptionsSnapshot,
+} from '../services/pdf/ai-analysis.service';
 import { buildAltTextAutoApplyReport } from '../services/pdf/alt-text-auto-apply-report';
 import type { AuditIssue } from '../services/audit/base-audit.service';
 import { fileStorageService } from '../services/storage/file-storage.service';
@@ -23,9 +31,10 @@ import { resolveAssignedOwner, JobOwnerAssignment } from '../utils/team-roster';
 import { notificationService } from '../services/notification/notification.service';
 import { emailService } from '../services/email/email.service';
 import { AppError } from '../utils/app-error';
-import { parseEpubIsbnField } from '../services/epub-from-pdf/epub-settings';
+import { parseEpubIsbnField, resolveProduceAccessibleEpub } from '../services/epub-from-pdf/epub-settings';
+import { resolveFullAutoMode, resolveEscalateOnStall } from '../services/pdf/auto-remediation-loop.service';
+import { getEffectiveAiRemediationConfig } from '../services/pdf/ai-remediation-tenant-config.service';
 import { parseAltTextAutoApplyThresholdField } from '../services/pdf/alt-text-threshold-field';
-import type { AltTextAutoApplyThreshold } from '../services/pdf/ai-analysis.service';
 
 /**
  * Fires the "you've been assigned a new title" notification (in-app +
@@ -1006,6 +1015,97 @@ export class PdfController {
         // both in sync if that gate's definition of "blocked" ever changes.
         const reviewBlocked = teamReviews.length > 0 && teamReviews[0].outcome === 'NEEDS_CORRECTION';
 
+        // Job options recorded at upload (release item 1, 2026-12-31 scope
+        // note) -- override/tenantDefault/effective for the three per-job
+        // override columns that already exist (fullAutoMode/
+        // autoEscalateOnStall/produceAccessibleEpub use the same resolvers
+        // as GET/PATCH /pdf/:jobId/settings, so this always matches that
+        // endpoint's own numbers). Contrast/link auto-apply have no per-job
+        // column -- effectiveAiRemediationModes is already frozen per
+        // analysis pass (ai-analysis.service.ts), so this reads that
+        // instead of adding a new field: firstPass is the upload-time
+        // analysis's own modes, lastPass only appears when a later pass
+        // (escalation, a tenant-config change mid-job) actually changed it.
+        //
+        // PR #1186 review finding: tenantDefault/effective below used to be
+        // recomputed from the tenant's settings at REQUEST time, so a
+        // tenant config change after this job finished silently rewrote
+        // what it's shown to have run under. writeJobOptionsSnapshot
+        // (ai-analysis.service.ts) now freezes all four fields at the same
+        // moment effectiveAiRemediationModes itself is frozen, onto
+        // Job.output.jobOptionsSnapshot; read that first. Only a job whose
+        // last pass predates this snapshot existing falls back to the old
+        // live recompute, marked with fromLiveTenantSettings so the caller
+        // can tell the difference.
+        const jobOptionsSnapshot = output?.jobOptionsSnapshot as JobOptionsSnapshot | undefined;
+        const firstPassModes = output?.effectiveAiRemediationModesFirstPass as
+          { colorContrastMode?: string; linkTextMode?: string } | undefined;
+        const lastPassModes = output?.effectiveAiRemediationModes as
+          { colorContrastMode?: string; linkTextMode?: string } | undefined;
+        // CodeRabbit finding: a job analysed before effectiveAiRemediationModesFirstPass
+        // existed has lastPassModes but no firstPassModes -- same fallback as
+        // resolveFirstPassModes's write-time backfill, applied here for jobs whose
+        // stored output was never rewritten by a later pass to pick it up.
+        const displayedFirstPassModes = resolveFirstPassModes(firstPassModes, lastPassModes, lastPassModes);
+        const contrastOrLinkModeChanged = !!displayedFirstPassModes && !!lastPassModes &&
+          (displayedFirstPassModes.colorContrastMode !== lastPassModes.colorContrastMode ||
+            displayedFirstPassModes.linkTextMode !== lastPassModes.linkTextMode);
+        const contrastAndLinkAutoApply = {
+          firstPass: displayedFirstPassModes
+            ? { colorContrastMode: displayedFirstPassModes.colorContrastMode, linkTextMode: displayedFirstPassModes.linkTextMode }
+            : null,
+          lastPass: contrastOrLinkModeChanged
+            ? { colorContrastMode: lastPassModes!.colorContrastMode, linkTextMode: lastPassModes!.linkTextMode }
+            : null,
+        };
+        let jobOptions: {
+          fullAutoMode: JobOptionSnapshotField<boolean>;
+          autoEscalateOnStall: JobOptionSnapshotField<boolean>;
+          produceAccessibleEpub: JobOptionSnapshotField<boolean>;
+          contrastAndLinkAutoApply: typeof contrastAndLinkAutoApply;
+          altTextAutoApplyThreshold: JobOptionSnapshotField<AltTextAutoApplyThreshold>;
+          fromLiveTenantSettings?: true;
+        };
+        if (jobOptionsSnapshot) {
+          jobOptions = {
+            fullAutoMode: jobOptionsSnapshot.fullAutoMode,
+            autoEscalateOnStall: jobOptionsSnapshot.autoEscalateOnStall,
+            produceAccessibleEpub: jobOptionsSnapshot.produceAccessibleEpub,
+            contrastAndLinkAutoApply,
+            altTextAutoApplyThreshold: jobOptionsSnapshot.altTextAutoApplyThreshold,
+          };
+        } else {
+          // Predates the snapshot: the only source left is today's tenant
+          // settings, which may not be what this job actually ran under.
+          const aiRemediationConfig = await getEffectiveAiRemediationConfig(job.tenantId);
+          jobOptions = {
+            fullAutoMode: {
+              override: job.fullAutoMode,
+              tenantDefault: aiRemediationConfig.fullAutoModeDefault,
+              effective: resolveFullAutoMode(job.fullAutoMode, aiRemediationConfig.fullAutoModeDefault),
+            },
+            autoEscalateOnStall: {
+              override: job.autoEscalateOnStall,
+              tenantDefault: aiRemediationConfig.autoEscalateOnStallDefault,
+              effective: resolveEscalateOnStall(job.autoEscalateOnStall, aiRemediationConfig.autoEscalateOnStallDefault),
+            },
+            produceAccessibleEpub: {
+              override: job.produceAccessibleEpub,
+              tenantDefault: aiRemediationConfig.epubFromPdfDefault,
+              effective: resolveProduceAccessibleEpub(job.produceAccessibleEpub, aiRemediationConfig.epubFromPdfDefault),
+            },
+            contrastAndLinkAutoApply,
+            altTextAutoApplyThreshold: {
+              override: job.altTextAutoApplyThreshold as AltTextAutoApplyThreshold | null,
+              tenantDefault: resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
+              effective: job.altTextAutoApplyThreshold
+                ? resolveAltTextAutoApplyThreshold(job.altTextAutoApplyThreshold)
+                : resolveAltTextAutoApplyThreshold(aiRemediationConfig.altTextAutoApplyThreshold),
+            },
+            fromLiveTenantSettings: true,
+          };
+        }
+
         // The alt-text auto-apply threshold and every AI alt draft's
         // confidence and decision (alt-text-auto-apply-report.ts): from the
         // decisions each pass recorded, with the live rows giving each one's
@@ -1089,6 +1189,7 @@ export class PdfController {
             isOwner,
             teamReviews,
             reviewBlocked,
+            jobOptions,
           },
         });
       }
