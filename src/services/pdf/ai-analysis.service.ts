@@ -1709,16 +1709,27 @@ export function carriedPendingTableReview(
 }
 
 /**
+ * Suggestion types whose pending review (requiresManualReview, not yet
+ * completed) outlives the issue its apply resolved: a table rebuild's
+ * handoff, and a disconnected Figure reattached by content order, whose
+ * "check reading order" review the issue's disappearance never answers
+ * (inline-figure-reattach-fix sets requiresManualReview only for a
+ * content-order placement).
+ */
+const PENDING_REVIEW_OUTLIVES_ISSUE_TYPES: readonly string[] = [...TABLE_REVIEW_HANDOFF_TYPES, 'inline-figure-reattach-fix'];
+
+/**
  * The stale-row prune after an analysis pass: rows whose issue is no longer
- * current, except a pending table review, which outlives the 15-001 issue
- * its rebuild resolved until a reviewer completes it. (Issue-id reuse by a
- * later finding is not handled here.)
+ * current, except a pending review of a PENDING_REVIEW_OUTLIVES_ISSUE_TYPES
+ * type (a table rebuild's, a content-order Figure placement's), which stays
+ * until a reviewer completes it. (Issue-id reuse by a later finding is not
+ * handled here.)
  */
 export function staleSuggestionPruneWhere(jobId: string, currentIssueIds: Iterable<string>) {
   return {
     jobId,
     issueId: { notIn: [...currentIssueIds] },
-    NOT: { suggestionType: { in: [...TABLE_REVIEW_HANDOFF_TYPES] }, requiresManualReview: true, manualReviewCompletedAt: null },
+    NOT: { suggestionType: { in: [...PENDING_REVIEW_OUTLIVES_ISSUE_TYPES] }, requiresManualReview: true, manualReviewCompletedAt: null },
   };
 }
 

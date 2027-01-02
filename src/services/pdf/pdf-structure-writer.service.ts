@@ -121,7 +121,7 @@ import type { TableStructFixOutcome } from './table-struct-check';
 import { GENERIC_TITLE_RE } from './validators/pdf-bookmark.validator';
 import { parentTreePageArray } from './struct-parent-tree';
 import { findHiddenDrawings, matchHiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
-import { contentOrderAnchorForFigure, figureMcidsOnPage, type ContentOrderAnchor } from './disconnected-figure-anchor';
+import { contentOrderAnchorForFigure, figureMcidsOnPage, reachableFromStructRoot, type ContentOrderAnchor } from './disconnected-figure-anchor';
 import { classifyPathOnlyContentRange, classifyPathOnlyFigure, countPathOnlyKinds as countKinds, readPathOnlyPage, type PathOnlyFigureKind, type PathOnlyPage } from './path-only-figure-classifier';
 import {
   findUrlOperatorRun,
@@ -13535,13 +13535,25 @@ export class PdfStructureWriterService {
 
         if (contentAnchor) {
           const parentDict = doc.context.lookup(contentAnchor.parentRef, PDFDict);
-          const parentK = parentDict?.get(PDFName.of('K'));
+          // /K may be an indirect reference to the array: insert into the array itself.
+          const parentKRaw = parentDict?.get(PDFName.of('K'));
+          const parentK = parentKRaw instanceof PDFRef ? doc.context.lookup(parentKRaw) : parentKRaw;
           if (!(parentK instanceof PDFArray)) {
             results.push({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Container /K is not an array' });
             continue;
           }
+          const previousP = figureDict!.get(PDFName.of('P'));
           parentK.insert(contentAnchor.insertIndex, figureEntry);
           figureDict!.set(PDFName.of('P'), contentAnchor.parentRef);
+          // Success only when the Figure is now reachable from the root;
+          // otherwise undo the insert and say so.
+          if (!reachableFromStructRoot(doc, figureEntry)) {
+            parentK.remove(contentAnchor.insertIndex);
+            if (previousP === undefined) figureDict!.delete(PDFName.of('P'));
+            else figureDict!.set(PDFName.of('P'), previousP);
+            results.push({ issueId: issue.id, success: false, before: 'disconnected from the structure tree', after: 'unchanged', error: 'Reattached by content order, but the Figure was still not reachable from the structure tree root -- undone' });
+            continue;
+          }
           results.push({
             issueId: issue.id,
             success: true,

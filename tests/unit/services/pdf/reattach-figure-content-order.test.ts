@@ -8,8 +8,8 @@ import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFRef, PDFDict, PDFArray, PDFNumber } from 'pdf-lib';
 import { pdfStructureWriterService } from '../../../../src/services/pdf/pdf-structure-writer.service';
 import { pdfInlineFigureTreeValidator } from '../../../../src/services/pdf/validators/pdf-inline-figure-tree.validator';
-import { contentOrderAnchorForFigure } from '../../../../src/services/pdf/disconnected-figure-anchor';
-import { aiAnalysisService, CONTENT_ORDER_PLACEMENT_GUIDANCE } from '../../../../src/services/pdf/ai-analysis.service';
+import { contentOrderAnchorForFigure, figureMcidsOnPage } from '../../../../src/services/pdf/disconnected-figure-anchor';
+import { aiAnalysisService, CONTENT_ORDER_PLACEMENT_GUIDANCE, staleSuggestionPruneWhere } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AiRemediationConfig } from '../../../../src/services/pdf/ai-analysis.service';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 import type { ParsedPDF } from '../../../../src/services/pdf/pdf-parser.service';
@@ -45,13 +45,27 @@ interface Built {
  * names). `orphan` elements get no /P and are listed in no /K. `pageArr`
  * maps each MCID to the element that owns it.
  */
+/** A marked-content reference in /K: an MCID, its own /Pg (a page number; omitted: none), and /Stm (a Form XObject) when set. */
+interface Mcr { mcr: number; page?: number; stm?: boolean }
+
 interface Spec {
   content: string;
-  elements: Array<{ name: string; role: string; parent?: string; k: Array<number | string>; orphan?: boolean; page?: number }>;
+  /**
+   * `indirectK`: /K is an indirect reference to its array. `p`: sets /P to
+   * this element (or 'root') whatever lists it -- a stale /P.
+   */
+  elements: Array<{ name: string; role: string; parent?: string; k: Array<number | string | Mcr>; orphan?: boolean; page?: number; indirectK?: boolean; p?: string }>;
   pageArr: string[];
   /** Pages 2, 3, ... after the first (content and MCID owners, as above). */
   morePages?: Array<{ content: string; pageArr: string[] }>;
   roleMap?: Record<string, string>;
+  /**
+   * Page 1's /Resources /Properties: name to property list (a number value
+   * becomes a number, a string a name). `inherited`: put them on the page
+   * tree root instead, with page 1 carrying no /Resources of its own.
+   */
+  properties?: Record<string, Record<string, number | string>>;
+  inherited?: boolean;
 }
 
 async function buildDoc(spec: Spec): Promise<Built> {
@@ -64,6 +78,20 @@ async function buildDoc(spec: Spec): Promise<Built> {
     return page;
   });
 
+  if (spec.properties) {
+    const props = doc.context.obj(Object.fromEntries(Object.entries(spec.properties).map(([name, list]) => [
+      name,
+      doc.context.obj(Object.fromEntries(Object.entries(list).map(([k, v]) => [k, typeof v === 'number' ? PDFNumber.of(v) : PDFName.of(v)]))),
+    ])));
+    const resources = doc.context.obj({ Properties: props });
+    if (spec.inherited) {
+      pages[0].node.delete(PDFName.of('Resources'));
+      doc.catalog.Pages().set(PDFName.of('Resources'), resources);
+    } else {
+      pages[0].node.set(PDFName.of('Resources'), resources);
+    }
+  }
+
   const refs = new Map<string, PDFRef>();
   for (const el of spec.elements) {
     refs.set(el.name, doc.context.register(doc.context.obj({ S: PDFName.of(el.role), Pg: pages[(el.page ?? 1) - 1].ref })));
@@ -72,15 +100,25 @@ async function buildDoc(spec: Spec): Promise<Built> {
   const rootKids: PDFRef[] = [];
   for (const el of spec.elements) {
     const dict = doc.context.lookup(refs.get(el.name)!, PDFDict);
-    const k = el.k.map(item => (typeof item === 'number' ? PDFNumber.of(item) : refs.get(item)!));
-    dict.set(PDFName.of('K'), doc.context.obj(k));
-    if (el.orphan) continue;
-    if (!el.parent || el.parent === 'root') {
-      dict.set(PDFName.of('P'), rootRef);
-      rootKids.push(refs.get(el.name)!);
-    } else {
-      dict.set(PDFName.of('P'), refs.get(el.parent)!);
+    const k = el.k.map((item) => {
+      if (typeof item === 'number') return PDFNumber.of(item);
+      if (typeof item === 'string') return refs.get(item)!;
+      const mcr = doc.context.obj({ Type: PDFName.of('MCR'), MCID: item.mcr });
+      if (item.page !== undefined) mcr.set(PDFName.of('Pg'), pages[item.page - 1].ref);
+      if (item.stm) mcr.set(PDFName.of('Stm'), doc.context.register(doc.context.stream('')));
+      return mcr;
+    });
+    const kArray = doc.context.obj(k);
+    dict.set(PDFName.of('K'), el.indirectK ? doc.context.register(kArray) : kArray);
+    if (!el.orphan) {
+      if (!el.parent || el.parent === 'root') {
+        dict.set(PDFName.of('P'), rootRef);
+        rootKids.push(refs.get(el.name)!);
+      } else {
+        dict.set(PDFName.of('P'), refs.get(el.parent)!);
+      }
     }
+    if (el.p) dict.set(PDFName.of('P'), el.p === 'root' ? rootRef : refs.get(el.p)!);
   }
   const root = doc.context.lookup(rootRef, PDFDict);
   root.set(PDFName.of('K'), doc.context.obj(rootKids));
@@ -96,7 +134,8 @@ async function buildDoc(spec: Spec): Promise<Built> {
     doc,
     ref: (name) => refs.get(name)!,
     kids: (name) => {
-      const k = doc.context.lookup(refs.get(name)!, PDFDict).get(PDFName.of('K'));
+      const raw = doc.context.lookup(refs.get(name)!, PDFDict).get(PDFName.of('K'));
+      const k = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
       return k instanceof PDFArray ? k.asArray() : [];
     },
   };
@@ -104,6 +143,13 @@ async function buildDoc(spec: Spec): Promise<Built> {
 
 const isRef = (x: unknown, r: PDFRef) => x instanceof PDFRef && x.objectNumber === r.objectNumber;
 const numbersOf = (kids: unknown[]) => kids.map(x => (x instanceof PDFNumber ? x.asNumber() : 'ref'));
+
+/** The page's /ParentTree array (index = MCID), for the read-only anchor calls. */
+function parentTreeArray(doc: PDFDocument, pageIndex: number): PDFArray {
+  const root = doc.context.lookup(doc.catalog.get(PDFName.of('StructTreeRoot')) as PDFRef, PDFDict);
+  const nums = (root.get(PDFName.of('ParentTree')) as PDFDict).get(PDFName.of('Nums')) as PDFArray;
+  return nums.get(pageIndex * 2 + 1) as PDFArray;
+}
 
 async function disconnectedCount(doc: PDFDocument): Promise<number> {
   const r = await pdfInlineFigureTreeValidator.validate({ pdfLibDoc: doc } as unknown as ParsedPDF);
@@ -466,7 +512,7 @@ describe('reattachInlineFigure: content-order fallback', () => {
     const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc2')]);
 
     expect(r.success).toBe(false);
-    expect(r.error).toContain('inline BDC');
+    expect(r.error).toContain('named property lists');
   });
 
   it('keeps the numeric-neighbour anchor when it works, without reading content order', async () => {
@@ -567,5 +613,210 @@ describe('the reattach suggestion', () => {
       pageArr: ['p1', 'p2', 'fig'],
     });
     expect(pdfStructureWriterService.inlineFigureAnchorKind(b.doc, 'figure_p1_mc2')).toBeNull();
+  });
+});
+
+describe('review findings: content order the fallback cannot read, MCR pages, reachability, indirect /K', () => {
+  const namedText = (mcid: number) => `/P /MC${mcid} BDC BT /F1 12 Tf 72 ${700 - mcid * 20} Td (y) Tj ET EMC\n`;
+
+  it('declines when a neighbour on the page is opened through a named property list (drawn P0, P2 named, Figure, P1)', async () => {
+    const b = await buildDoc({
+      content: text(0) + namedText(2) + drawing(3) + text(1),
+      elements: [
+        { name: 'doc', role: 'Document', k: ['p0', 'p2', 'p1'] },
+        { name: 'p0', role: 'P', parent: 'doc', k: [0] },
+        { name: 'p2', role: 'P', parent: 'doc', k: [2] },
+        { name: 'p1', role: 'P', parent: 'doc', k: [1] },
+        { name: 'fig', role: 'Figure', k: [3], orphan: true },
+      ],
+      pageArr: ['p0', 'p1', 'p2', 'fig'],
+    });
+
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc3')]);
+
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('named property lists');
+    expect(b.kids('doc')).toHaveLength(3);
+  });
+
+  it('declines for a named neighbour before the Figure too (drawn 0, 1 named, Figure, 2)', async () => {
+    const b = await buildDoc({
+      content: text(0) + namedText(1) + drawing(3) + text(2),
+      elements: [
+        { name: 'doc', role: 'Document', k: ['p0', 'p1', 'p2'] },
+        { name: 'p0', role: 'P', parent: 'doc', k: [0] },
+        { name: 'p1', role: 'P', parent: 'doc', k: [1] },
+        { name: 'p2', role: 'P', parent: 'doc', k: [2] },
+        { name: 'fig', role: 'Figure', k: [3], orphan: true },
+      ],
+      pageArr: ['p0', 'p1', 'p2', 'fig'],
+    });
+    const res = contentOrderAnchorForFigure(b.doc, 1, b.ref('fig'), [3], parentTreeArray(b.doc, 0));
+    expect(res).toEqual({ decline: expect.stringContaining('named property lists') });
+  });
+
+  it('declines when the neighbouring page it would read marks content with named property lists', async () => {
+    const b = await buildDoc({
+      content: text(0) + namedText(1),
+      pageArr: ['p0', 'p1'],
+      morePages: [{ content: drawing(0) + text(1), pageArr: ['fig', 'p2'] }],
+      elements: [
+        { name: 'doc', role: 'Document', k: ['p0', 'p1', 'p2'] },
+        { name: 'p0', role: 'P', parent: 'doc', k: [0] },
+        { name: 'p1', role: 'P', parent: 'doc', k: [1] },
+        { name: 'p2', role: 'P', parent: 'doc', k: [1], page: 2 },
+        { name: 'fig', role: 'Figure', k: [0], orphan: true, page: 2 },
+      ],
+    });
+
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p2_mc0')]);
+
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('neighbouring page marks content with named property lists');
+  });
+
+  it('never matches an MCR into a Form XObject (/Stm) as a page MCID (/K [MCR(form, 0), 0, 1])', async () => {
+    const b = await buildDoc({
+      content: '/Fm0 Do\n' + text(0) + drawing(3) + text(1),
+      elements: [
+        { name: 'doc', role: 'Document', k: ['p'] },
+        { name: 'p', role: 'P', parent: 'doc', k: [{ mcr: 0, stm: true }, 0, 1] },
+        { name: 'fig', role: 'Figure', k: [3], orphan: true },
+      ],
+      pageArr: ['p', 'p', 'p', 'fig'],
+    });
+
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc3')]);
+
+    expect(r.success).toBe(true);
+    const kids = b.kids('p');
+    expect(kids).toHaveLength(4);
+    expect(isRef(kids[2], b.ref('fig'))).toBe(true);
+  });
+
+  it('leaves a Figure\'s /Stm MCRs out of its page MCIDs', async () => {
+    const b = await buildDoc({
+      content: drawing(3),
+      elements: [{ name: 'fig', role: 'Figure', k: [{ mcr: 0, stm: true }, 3, { mcr: 5 }], orphan: true }],
+      pageArr: ['fig', 'fig', 'fig', 'fig', 'fig', 'fig'],
+    });
+    const figure = b.doc.context.lookup(b.ref('fig'), PDFDict);
+    expect(figureMcidsOnPage(b.doc, figure, b.doc.getPage(0).ref)).toEqual([3, 5]);
+  });
+
+  it('reads an MCR with no /Pg as on its owner\'s page, not on every page', async () => {
+    // Owner on page 1 with /K [MCR(0), MCR(0, page 2), MCR(1, page 2)]; page 2 draws 0, Figure(3), 1.
+    const b = await buildDoc({
+      content: text(0),
+      pageArr: ['p'],
+      morePages: [{ content: text(0) + drawing(3) + text(1), pageArr: ['p', 'p', 'p', 'fig'] }],
+      elements: [
+        { name: 'doc', role: 'Document', k: ['p'] },
+        { name: 'p', role: 'P', parent: 'doc', k: [{ mcr: 0 }, { mcr: 0, page: 2 }, { mcr: 1, page: 2 }] },
+        { name: 'fig', role: 'Figure', k: [3], orphan: true, page: 2 },
+      ],
+    });
+
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p2_mc3')]);
+
+    expect(r.success).toBe(true);
+    const kids = b.kids('p');
+    expect(kids).toHaveLength(4);
+    expect(isRef(kids[2], b.ref('fig'))).toBe(true);
+  });
+
+  it('declines an ancestor the root does not reach (both owners\' /P name an unlisted element), and reports no success', async () => {
+    const b = await buildDoc({
+      content: text(0) + drawing(2) + text(1),
+      elements: [
+        // /P names the root, but the root's /K does not list it.
+        { name: 'a', role: 'Div', k: ['l', 'r'], orphan: true, p: 'root' },
+        { name: 'l', role: 'P', parent: 'root', k: [0], p: 'a' },
+        { name: 'r', role: 'P', parent: 'root', k: [1], p: 'a' },
+        { name: 'fig', role: 'Figure', k: [2], orphan: true },
+      ],
+      pageArr: ['l', 'r', 'fig'],
+    });
+
+    expect(contentOrderAnchorForFigure(b.doc, 1, b.ref('fig'), [2], parentTreeArray(b.doc, 0)))
+      .toEqual({ decline: expect.stringContaining('nearest element holding the content on both sides is not reachable') });
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc2')]);
+
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('not reachable from the structure tree root');
+    expect(b.kids('a')).toHaveLength(2);
+    expect(await disconnectedCount(b.doc)).toBe(1);
+  });
+
+  it('inserts into an owner whose /K is an indirect reference to its array', async () => {
+    const b = await buildDoc({
+      content: text(0) + drawing(2) + text(1),
+      elements: [
+        { name: 'doc', role: 'Document', k: ['p'] },
+        { name: 'p', role: 'P', parent: 'doc', k: [0, 1], indirectK: true },
+        { name: 'fig', role: 'Figure', k: [2], orphan: true },
+      ],
+      pageArr: ['p', 'p', 'fig'],
+    });
+
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc2')]);
+
+    expect(r.success).toBe(true);
+    expect(numbersOf(b.kids('p'))).toEqual([0, 'ref', 1]);
+    expect(await disconnectedCount(b.doc)).toBe(0);
+  });
+
+  it('keeps a pending "check reading order" review when the disconnected-Figure issue is gone, until a person decides it', () => {
+    const where = staleSuggestionPruneWhere('job-1', ['other-issue']);
+    const pruned = (row: { suggestionType: string; requiresManualReview: boolean; manualReviewCompletedAt: Date | null }) =>
+      !(where.NOT.suggestionType.in.includes(row.suggestionType) && row.requiresManualReview === where.NOT.requiresManualReview && row.manualReviewCompletedAt === where.NOT.manualReviewCompletedAt);
+    expect(pruned({ suggestionType: 'inline-figure-reattach-fix', requiresManualReview: true, manualReviewCompletedAt: null })).toBe(false);
+    expect(pruned({ suggestionType: 'inline-figure-reattach-fix', requiresManualReview: true, manualReviewCompletedAt: new Date() })).toBe(true);
+    // A placement by MCID neighbours carries no review, and is pruned as before.
+    expect(pruned({ suggestionType: 'inline-figure-reattach-fix', requiresManualReview: false, manualReviewCompletedAt: null })).toBe(true);
+  });
+
+  // Named property lists resolved through /Resources /Properties.
+  const namedSpec = (named: string, properties?: Spec['properties'], inherited?: boolean): Spec => ({
+    content: text(0) + named + drawing(3) + text(1),
+    elements: [
+      { name: 'doc', role: 'Document', k: ['p0', 'p1'] },
+      { name: 'p0', role: 'P', parent: 'doc', k: [0] },
+      { name: 'p1', role: 'P', parent: 'doc', k: [1] },
+      { name: 'fig', role: 'Figure', k: [3], orphan: true },
+    ],
+    pageArr: ['p0', 'p1', 'p0', 'fig'],
+    properties,
+    inherited,
+  });
+
+  it('declines when a named property list carries an /MCID', async () => {
+    const b = await buildDoc(namedSpec('/P /MC9 BDC BT /F1 12 Tf 72 500 Td (y) Tj ET EMC\n', { MC9: { MCID: 2 } }));
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc3')]);
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('marks tagged content with named property lists');
+    expect(b.kids('doc')).toHaveLength(2);
+  });
+
+  it('ignores a named property list with no /MCID (an optional-content layer) and reattaches', async () => {
+    const b = await buildDoc(namedSpec('/OC /oc1 BDC 0 0 m 10 10 l S EMC\n', { oc1: { Type: 'OCG' } }));
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc3')]);
+    expect(r.success).toBe(true);
+    expect(isRef(b.kids('doc')[1], b.ref('fig'))).toBe(true);
+    expect(await disconnectedCount(b.doc)).toBe(0);
+  });
+
+  it('declines when a named property list cannot be resolved', async () => {
+    const b = await buildDoc(namedSpec('/OC /missing BDC 0 0 m 10 10 l S EMC\n', { oc1: { Type: 'OCG' } }));
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc3')]);
+    expect(r.success).toBe(false);
+    expect(r.error).toContain('cannot resolve');
+  });
+
+  it('resolves named property lists through resources inherited from the page tree', async () => {
+    const b = await buildDoc(namedSpec('/OC /oc1 BDC 0 0 m 10 10 l S EMC\n', { oc1: { Type: 'OCG' } }, true));
+    expect(b.doc.getPage(0).node.get(PDFName.of('Resources'))).toBeUndefined();
+    const [r] = pdfStructureWriterService.reattachInlineFigure(b.doc, [issueFor('figure_p1_mc3')]);
+    expect(r.success).toBe(true);
   });
 });

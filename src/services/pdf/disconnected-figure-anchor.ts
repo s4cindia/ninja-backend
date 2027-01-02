@@ -20,7 +20,10 @@
  *    between the branch that holds the left side and the branch that holds
  *    the right one, the left branch listed first;
  *  - anything else declines: owners that only meet at the structure tree
- *    root, branches listed in the opposite order to the content, or an
+ *    root, an ancestor the root doesn't reach (a stale /P), a page (this
+ *    one or the neighbour used) that opens tagged content through a named
+ *    property list (one with an /MCID, or one that can't be resolved), which
+ *    the stream-order MCID list leaves out, branches listed in the opposite order to the content, or an
  *    ancestor whose children are fixed by the standard (tables, rows,
  *    lists, TOC, ruby, warichu), where a Figure child would break the
  *    structure.
@@ -83,21 +86,73 @@ function reachableElementKeys(doc: PDFDocument, root: PDFDict): Set<string> {
 }
 
 /**
- * The index of the /K entry that holds `mcid` on `pageRef`: a bare number
- * (which sits on the element's own /Pg, so only when that is this page or
- * unset), or an MCR dict with no other /Pg.
+ * An element's page: its own /Pg, else the nearest ancestor's via /P
+ * (PDF 32000 14.7.4.2), else the only page of a one-page document, else
+ * null -- never "any page". Same rule as the structure writer's effectivePage.
  */
+function effectivePage(doc: PDFDocument, element: PDFDict): PDFRef | null {
+  let node: PDFDict | undefined = element;
+  for (let depth = 0; node && depth < 64; depth++) {
+    const pg = node.get(PDFName.of('Pg'));
+    if (pg instanceof PDFRef) return pg;
+    const next = look(doc, node.get(PDFName.of('P')));
+    node = next instanceof PDFDict ? next : undefined;
+  }
+  return doc.getPageCount() === 1 ? doc.getPage(0).ref : null;
+}
+
+/**
+ * The page-content MCID a /K entry of `owner` holds, with its page: a bare
+ * number sits on the owner's page; an MCR on its own /Pg, else the owner's.
+ * An MCR with /Stm names content in a Form XObject, never the page's own
+ * content stream, so it is no page MCID (null), whatever its number.
+ */
+function pageMcidOfEntry(doc: PDFDocument, owner: PDFDict, raw: PDFObject): { mcid: number; page: PDFRef | null } | null {
+  const item = look(doc, raw);
+  if (item instanceof PDFNumber) return { mcid: item.asNumber(), page: effectivePage(doc, owner) };
+  if (!(item instanceof PDFDict) || item.get(PDFName.of('S')) !== undefined) return null;
+  if (item.get(PDFName.of('Stm')) !== undefined) return null;
+  const m = look(doc, item.get(PDFName.of('MCID')));
+  if (!(m instanceof PDFNumber)) return null;
+  const pg = item.get(PDFName.of('Pg'));
+  return { mcid: m.asNumber(), page: pg instanceof PDFRef ? pg : effectivePage(doc, owner) };
+}
+
+/** A BDC whose property list is a name (/Tag /Name BDC), capturing the tag and the name. */
+const NAMED_PROPERTY_BDC_RE = /\/([^\s/<>()[\]{}%]+)\s+\/([^\s/<>()[\]{}%]+)\s+BDC\b/g;
+
+/**
+ * Why the page's content order can't be read from its inline BDCs alone, or
+ * null when it can. orderedPageContentMcids reads only inline property
+ * lists (<< /MCID n >> BDC); a named one (/Tag /Name BDC) is looked up in
+ * the page's /Resources /Properties (inherited from the page tree when the
+ * page has none). A named list with an /MCID marks tagged content that list
+ * leaves out, and a name that can't be resolved might: either one means the
+ * content order is not fully known. A named list with no /MCID (an
+ * optional-content layer, say) marks no tagged content and is ignored.
+ */
+function namedPropertyListProblem(doc: PDFDocument, pageNumber: number, content: string): string | null {
+  let properties: PDFDict | undefined;
+  let resolved = false;
+  for (const m of content.matchAll(NAMED_PROPERTY_BDC_RE)) {
+    if (!resolved) {
+      resolved = true;
+      const resources = doc.getPage(pageNumber - 1).node.Resources();
+      const p = resources ? look(doc, resources.get(PDFName.of('Properties'))) : undefined;
+      properties = p instanceof PDFDict ? p : undefined;
+    }
+    const list = properties ? look(doc, properties.get(PDFName.of(m[2]))) : undefined;
+    if (!(list instanceof PDFDict)) return 'marks content with named property lists it cannot resolve, so its content order is not fully known';
+    if (list.get(PDFName.of('MCID')) !== undefined) return 'marks tagged content with named property lists, so its content order is not fully known';
+  }
+  return null;
+}
+
+/** The index of the /K entry of `owner` that holds page-content MCID `mcid` on `pageRef`, or -1. */
 function kIndexOfMcid(doc: PDFDocument, owner: PDFDict, kids: PDFObject[], mcid: number, pageRef: PDFRef): number {
-  const ownPg = owner.get(PDFName.of('Pg'));
-  const bareOnPage = !(ownPg instanceof PDFRef) || sameRef(ownPg, pageRef);
-  return kids.findIndex(raw => {
-    const item = look(doc, raw);
-    if (item instanceof PDFNumber) return bareOnPage && item.asNumber() === mcid;
-    if (!(item instanceof PDFDict) || item.get(PDFName.of('S')) !== undefined) return false;
-    const m = item.get(PDFName.of('MCID'));
-    if (!(m instanceof PDFNumber) || m.asNumber() !== mcid) return false;
-    const pg = item.get(PDFName.of('Pg'));
-    return !(pg instanceof PDFRef) || sameRef(pg, pageRef);
+  return kids.findIndex((raw) => {
+    const at = pageMcidOfEntry(doc, owner, raw);
+    return at !== null && at.mcid === mcid && at.page !== null && sameRef(at.page, pageRef);
   });
 }
 
@@ -119,6 +174,11 @@ export function contentOrderAnchorForFigure(
   if (pageContentDecodeIncomplete(doc, pageNumber)) return { decline: 'the page content could not be fully decoded' };
   const content = decodePageContent(doc, pageNumber);
   if (content === null) return { decline: 'the page content could not be read' };
+  // Tagged content opened through a named property list is left out of the
+  // stream-order MCID list, so content order read without it could put the
+  // Figure on the wrong side of that content.
+  const namedProblem = namedPropertyListProblem(doc, pageNumber, content);
+  if (namedProblem) return { decline: `the page ${namedProblem}` };
 
   const ordered = orderedPageContentMcids(content);
   const figureSet = new Set(figureMcids);
@@ -158,20 +218,26 @@ export function contentOrderAnchorForFigure(
     }
     return null;
   };
-  const sideOnAdjacentPage = (page: number, fromEnd: boolean): Side | null | 'unreadable' => {
+  let adjacentNamedProblem = '';
+  const sideOnAdjacentPage = (page: number, fromEnd: boolean): Side | null | 'unreadable' | 'named' => {
     if (page < 1 || page > doc.getPageCount()) return null;
     if (pageContentDecodeIncomplete(doc, page)) return 'unreadable';
     const adjacent = decodePageContent(doc, page);
     if (adjacent === null) return 'unreadable';
+    const problem = namedPropertyListProblem(doc, page, adjacent);
+    if (problem) { adjacentNamedProblem = problem; return 'named'; }
     const mcids = orderedPageContentMcids(adjacent).map((m) => m.mcid);
     return sideOnPage(page, fromEnd ? mcids.reverse() : mcids, parentTreePageArray(doc, page));
   };
-  let left: Side | null | 'unreadable' = sideOnPage(pageNumber, ordered.slice(0, first).map((m) => m.mcid).reverse(), pageArr);
+  let left: Side | null | 'unreadable' | 'named' = sideOnPage(pageNumber, ordered.slice(0, first).map((m) => m.mcid).reverse(), pageArr);
   if (!left) left = sideOnAdjacentPage(pageNumber - 1, true);
-  let right: Side | null | 'unreadable' = sideOnPage(pageNumber, ordered.slice(last + 1).map((m) => m.mcid), pageArr);
+  let right: Side | null | 'unreadable' | 'named' = sideOnPage(pageNumber, ordered.slice(last + 1).map((m) => m.mcid), pageArr);
   if (!right) right = sideOnAdjacentPage(pageNumber + 1, false);
   if (left === 'unreadable' || right === 'unreadable') {
     return { decline: 'the neighbouring page\'s content could not be fully decoded' };
+  }
+  if (left === 'named' || right === 'named') {
+    return { decline: `the neighbouring page ${adjacentNamedProblem}` };
   }
   if (!left || !right) {
     return { decline: 'no tagged content owned by a connected element is drawn before and after the Figure, on this page or the next one over' };
@@ -210,6 +276,9 @@ export function contentOrderAnchorForFigure(
   const ri = rightChain.findIndex((x) => leftChain.some((y) => sameRef(x, y)));
   if (ri < 0) return { decline: 'the elements that own the content before and after the Figure only meet at the structure tree root' };
   const ancestor = rightChain[ri];
+  // A stale /P can name an element no /K lists: the Figure put there would
+  // still be unreachable.
+  if (!reachable.has(ancestor.toString())) return { decline: 'the nearest element holding the content on both sides is not reachable from the structure tree root' };
   const li = leftChain.findIndex((y) => sameRef(y, ancestor));
   const ancestorDict = look(doc, ancestor) as PDFDict;
   const fixed = fixedChildren(ancestorDict);
@@ -239,19 +308,24 @@ export function contentOrderAnchorForFigure(
   };
 }
 
-/** The Figure's own MCIDs on `pageRef`: bare numbers in /K, and MCR dicts with no other /Pg. */
+/**
+ * The Figure's own page-content MCIDs on `pageRef`: bare numbers on its
+ * page, and MCRs on their own /Pg or its page. MCRs into a Form XObject
+ * (/Stm) are left out.
+ */
 export function figureMcidsOnPage(doc: PDFDocument, figure: PDFDict, pageRef: PDFRef): number[] {
   const k = look(doc, figure.get(PDFName.of('K')));
   const items = k instanceof PDFArray ? k.asArray() : k === undefined ? [] : [k];
   const out: number[] = [];
   for (const raw of items) {
-    const item = look(doc, raw);
-    if (item instanceof PDFNumber) { out.push(item.asNumber()); continue; }
-    if (item instanceof PDFDict && item.get(PDFName.of('S')) === undefined) {
-      const m = item.get(PDFName.of('MCID'));
-      const pg = item.get(PDFName.of('Pg'));
-      if (m instanceof PDFNumber && (!(pg instanceof PDFRef) || sameRef(pg, pageRef))) out.push(m.asNumber());
-    }
+    const at = pageMcidOfEntry(doc, figure, raw);
+    if (at !== null && at.page !== null && sameRef(at.page, pageRef)) out.push(at.mcid);
   }
   return out;
+}
+
+/** Whether the element `ref` names is reachable from the structure tree root by a top-down /K walk. */
+export function reachableFromStructRoot(doc: PDFDocument, ref: PDFRef): boolean {
+  const root = structTreeRootOf(doc);
+  return !!root && reachableElementKeys(doc, root).has(ref.toString());
 }
