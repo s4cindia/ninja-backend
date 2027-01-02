@@ -1204,4 +1204,249 @@ describe('PdfReauditService', () => {
       });
     });
   });
+
+  describe('remainingCount includes newly-revealed issues (U1 bug a)', () => {
+    // Real bug: a newly-revealed issue (no match in the original audit, no
+    // match in this run's resolved history either) is genuinely open the
+    // moment it's found, but the old remainingCount formula only counted
+    // `remaining` (matched-to-original) issues -- so it stayed open without
+    // being counted until the FOLLOWING round, once it became part of that
+    // round's own "original" set. That made remainingCount jump upward a
+    // round later with nothing having come back.
+    it('folds a newly-revealed issue into remainingCount the round it is found, while still reporting newlyRevealedCount separately', async () => {
+      const originalIssues: AuditIssue[] = [
+        { id: 'orig-1', source: 'test', severity: 'serious', code: 'SYNTH-A', message: 'still open', wcagCriteria: ['1.1.1'], pageNumber: 1, location: 'Page 1, Element A', category: 'test' },
+      ];
+      const newIssues: AuditIssue[] = [
+        // orig-1 still present -> remaining
+        originalIssues[0],
+        // Brand new, no match anywhere -> newlyRevealed (default empty resolvedHistory)
+        { id: 'new-1', source: 'test', severity: 'moderate', code: 'SYNTH-B', message: 'just surfaced', wcagCriteria: ['1.3.1'], pageNumber: 2, location: 'Page 2, Element B', category: 'test' },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: originalIssues } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      // The raw comparison arrays keep their own, narrower meanings.
+      expect(result.comparison.remaining).toHaveLength(1);
+      expect(result.comparison.newlyRevealed).toHaveLength(1);
+      // remainingCount -- the count shown as "still open this round" -- must
+      // include the newly-revealed issue too.
+      expect(result.metrics.remainingCount).toBe(2);
+      expect(result.metrics.newlyRevealedCount).toBe(1);
+      expect(result.metrics.resolvedCount).toBe(0);
+    });
+
+    it('carries the newly-revealed issue\'s severity into severityBreakdown.remaining, consistent with remainingCount', async () => {
+      const originalIssues: AuditIssue[] = [
+        { id: 'orig-1', source: 'test', severity: 'critical', code: 'SYNTH-A', message: '', wcagCriteria: ['1.1.1'], pageNumber: 1, location: 'Page 1, Element A', category: 'test' },
+      ];
+      const newIssues: AuditIssue[] = [
+        originalIssues[0],
+        { id: 'new-1', source: 'test', severity: 'moderate', code: 'SYNTH-B', message: '', wcagCriteria: ['1.3.1'], pageNumber: 2, location: 'Page 2, Element B', category: 'test' },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: originalIssues } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.metrics.severityBreakdown.critical).toEqual({ resolved: 0, remaining: 1 });
+      expect(result.metrics.severityBreakdown.moderate).toEqual({ resolved: 0, remaining: 1 });
+    });
+
+    it('does not change remainingCount when every regression matches resolvedHistory (true regressions only, no newly-revealed)', async () => {
+      const newIssues: AuditIssue[] = [
+        { id: 'new-1', source: 'test', severity: 'serious', code: 'SYNTH-LINK-NO-TEXT', message: '', wcagCriteria: ['2.4.4'], pageNumber: 3, location: 'Page 3, Link A', category: 'test' },
+      ];
+      const resolvedHistory: AuditIssue[] = [
+        { id: 'hist-1', source: 'test', severity: 'serious', code: 'SYNTH-LINK-NO-TEXT', message: '', wcagCriteria: ['2.4.4'], pageNumber: 3, location: 'Page 3, Link A', category: 'test' },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: [] } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName, resolvedHistory);
+
+      expect(result.comparison.trueRegressions).toHaveLength(1);
+      expect(result.comparison.newlyRevealed).toHaveLength(0);
+      expect(result.metrics.remainingCount).toBe(0);
+    });
+  });
+
+  describe('Relabel detection (U1 bug b): same figure, no PDF change', () => {
+    // Real bug: an ALT-TEXT-QUALITY issue that becomes ALT-TEXT-REVIEW-
+    // PENDING for the same figure (a person held the draft for review --
+    // nothing in the PDF changed) disappeared from the original audit's
+    // codes (counted "resolved") and appeared under a new, unmatched code
+    // (counted a regression/newly-revealed) -- double counted, and wrong
+    // both ways. Neither a fix nor a regression: "moved to review".
+    it('counts a same-figure ALT-TEXT-QUALITY -> ALT-TEXT-REVIEW-PENDING relabel as moved to review, not resolved or a regression', async () => {
+      const originalIssues: AuditIssue[] = [
+        {
+          id: 'orig-1', source: 'pdf-alttext', severity: 'moderate', code: 'ALT-TEXT-QUALITY',
+          message: 'Image on page 4 has alt text quality issues: too generic', wcagCriteria: ['1.1.1'],
+          pageNumber: 4, location: 'Page 4, Image 2', category: 'alt-text',
+          boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+      const newIssues: AuditIssue[] = [
+        {
+          id: 'new-1', source: 'pdf-alttext', severity: 'minor', code: 'ALT-TEXT-REVIEW-PENDING',
+          message: 'An alt-text item for the Figure on page 4 is waiting for a review decision', wcagCriteria: ['1.1.1'],
+          pageNumber: 4, location: 'Page 4, Image 2', category: 'alt-text',
+          boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: originalIssues } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.comparison.resolved).toHaveLength(0);
+      expect(result.comparison.regressions).toHaveLength(0);
+      expect(result.comparison.movedToReview).toHaveLength(1);
+      expect(result.comparison.movedToReview?.[0].id).toBe('new-1');
+      expect(result.comparison.movedToReviewFrom).toEqual([
+        { message: originalIssues[0].message, pageNumber: 4 },
+      ]);
+
+      expect(result.metrics.resolvedCount).toBe(0);
+      expect(result.metrics.regressionCount).toBe(0);
+      expect(result.metrics.movedToReviewCount).toBe(1);
+      // Folded into remainingCount too -- neither resolved nor a
+      // regression, but just as un-fixed (still needs a person's
+      // attention), same as a newly-revealed issue.
+      expect(result.metrics.remainingCount).toBe(1);
+      // Still counted on both sides of the raw totals -- one issue existed
+      // under the old code, one exists under the new code -- even though
+      // neither is a fix.
+      expect(result.metrics.totalOriginal).toBe(1);
+      expect(result.metrics.totalNew).toBe(1);
+      expect(result.metrics.resolutionRate).toBe(0);
+    });
+
+    it('matches a relabel by bounding box alone when location strings differ (page-reflow case)', async () => {
+      const originalIssues: AuditIssue[] = [
+        {
+          id: 'orig-1', source: 'pdf-alttext', severity: 'moderate', code: 'ALT-TEXT-QUALITY',
+          message: 'quality issue', wcagCriteria: ['1.1.1'], pageNumber: 4, location: 'Page 4, Image 2',
+          category: 'alt-text', boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+      const newIssues: AuditIssue[] = [
+        {
+          id: 'new-1', source: 'pdf-alttext', severity: 'minor', code: 'ALT-TEXT-REVIEW-PENDING',
+          message: 'review pending', wcagCriteria: ['1.1.1'], pageNumber: 5, location: 'Page 5, Image 1',
+          category: 'alt-text', boundingBox: { x: 51, y: 59, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: originalIssues } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.comparison.movedToReview).toHaveLength(1);
+      expect(result.comparison.resolved).toHaveLength(0);
+      expect(result.comparison.regressions).toHaveLength(0);
+    });
+
+    it('does not relabel-match an unrelated code pair, even at the same location', async () => {
+      const originalIssues: AuditIssue[] = [
+        { id: 'orig-1', source: 'test', severity: 'critical', code: 'PDF-UNTAGGED', message: '', wcagCriteria: ['1.3.1'], pageNumber: 1, location: 'Page 1, Element A', category: 'structure' },
+      ];
+      const newIssues: AuditIssue[] = [
+        { id: 'new-1', source: 'test', severity: 'serious', code: 'PDF-NO-TITLE', message: '', wcagCriteria: ['2.4.2'], pageNumber: 1, location: 'Page 1, Element A', category: 'structure' },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: originalIssues } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.comparison.movedToReview ?? []).toHaveLength(0);
+      expect(result.comparison.resolved).toHaveLength(1);
+      expect(result.comparison.regressions).toHaveLength(1);
+    });
+
+    it('only relabel-matches the ALT-TEXT-QUALITY issue at the SAME figure, leaving an unrelated one at a different figure as a genuine resolve', async () => {
+      const originalIssues: AuditIssue[] = [
+        {
+          id: 'orig-1', source: 'pdf-alttext', severity: 'moderate', code: 'ALT-TEXT-QUALITY', message: 'figure A',
+          wcagCriteria: ['1.1.1'], pageNumber: 4, location: 'Page 4, Image 2', category: 'alt-text',
+          boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+        {
+          id: 'orig-2', source: 'pdf-alttext', severity: 'moderate', code: 'ALT-TEXT-QUALITY', message: 'figure B (unrelated, genuinely fixed)',
+          wcagCriteria: ['1.1.1'], pageNumber: 9, location: 'Page 9, Image 1', category: 'alt-text',
+          boundingBox: { x: 200, y: 300, width: 40, height: 40, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+      const newIssues: AuditIssue[] = [
+        {
+          id: 'new-1', source: 'pdf-alttext', severity: 'minor', code: 'ALT-TEXT-REVIEW-PENDING', message: 'figure A pending',
+          wcagCriteria: ['1.1.1'], pageNumber: 4, location: 'Page 4, Image 2', category: 'alt-text',
+          boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: originalIssues } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.comparison.movedToReview).toHaveLength(1);
+      expect(result.comparison.resolved).toHaveLength(1);
+      expect(result.comparison.resolved[0].id).toBe('orig-2');
+      expect(result.metrics.resolvedCount).toBe(1);
+      expect(result.metrics.movedToReviewCount).toBe(1);
+      expect(result.metrics.totalOriginal).toBe(2);
+    });
+  });
 });

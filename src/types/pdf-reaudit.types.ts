@@ -72,6 +72,20 @@ export interface IssueComparison {
    *  issue it matched (message and page only). Optional, same caveat as
    *  trueRegressions. */
   trueRegressionPriors?: Array<{ message: string; pageNumber: number | null }>;
+
+  /** Issues pulled out of BOTH `resolved` and `regressions` (see
+   *  compareAuditResults' RELABEL_SOURCE_CODE_BY_TARGET): a new-code issue
+   *  at the same figure as an old-code issue that disappeared, where the
+   *  two codes are a known relabel pair (e.g. ALT-TEXT-QUALITY ->
+   *  ALT-TEXT-REVIEW-PENDING) -- nothing in the PDF changed, a validator
+   *  just reported the same figure differently. Neither a fix nor a
+   *  regression. Optional, same caveat as trueRegressions. */
+  movedToReview?: AuditIssue[];
+
+  /** For each of `movedToReview`, in the same order, the old-code issue it
+   *  replaced (message and page only). Optional, same caveat as
+   *  trueRegressions. */
+  movedToReviewFrom?: Array<{ message: string; pageNumber: number | null }>;
 }
 
 /**
@@ -87,7 +101,12 @@ export interface SuccessMetrics {
   /** Number of resolved issues */
   resolvedCount: number;
 
-  /** Number of remaining issues */
+  /** Number of issues still open this round: matched-to-original
+   *  (IssueComparison.remaining) PLUS newly-revealed ones found this same
+   *  round (IssueComparison.newlyRevealed) -- a newly-revealed issue is
+   *  already open the moment it's found, not just once it becomes part of
+   *  the NEXT round's "original" set. newlyRevealedCount still reports
+   *  that subset on its own below. */
   remainingCount: number;
 
   /** Number of regression issues.
@@ -101,6 +120,10 @@ export interface SuccessMetrics {
 
   /** Count of IssueComparison.newlyRevealed. Optional, same caveat. */
   newlyRevealedCount?: number;
+
+  /** Count of IssueComparison.movedToReview -- a relabel, counted as
+   *  neither resolved nor a regression. Optional, same caveat. */
+  movedToReviewCount?: number;
 
   /** Percentage of issues resolved (0-100) */
   resolutionRate: number;
