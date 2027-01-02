@@ -117,6 +117,7 @@ import { computeCompliantColor } from './color-contrast-correction';
 import { pagePropertyMcids } from './table-content-tagger';
 import { findHiddenDrawings, matchHiddenDrawing, hiddenDrawingKey, LABEL_PAD_PT, type HiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
 import { HIDDEN_DRAWING_CODE } from './validators/pdf-structure.validator';
+import { NESTED_ALT_TEXT_CODE } from './validators/pdf-nested-alt.validator';
 import { findOversizedArtifactSpans, pageFormPaints, extractArtifactTextRuns, computeHeuristicBoundaryIndex, findRealTextSegmentsInSpan, isPaginationOnlySpan, artifactSpanKey, listedArtifactSpanKeys, spanPaintColourHash } from './pdf-artifact-tagger';
 import { pageUsesOptionalContent, renderSpanOwnPaints, type OwnPaintsPicture } from './span-own-paints';
 import { annotationsOverBoxHash, clipInEffectAt, complexVisionCarryOverEnabled, decorativeVerdict, isolatedRenderUnfaithful, matchCarriedVerdict, parseVisionVerdicts, spanContentHash, type ComplexSpanIdentity, type ComplexSpanVisionVerdict } from './complex-vision-carryover';
@@ -475,7 +476,7 @@ const VALUELESS_TABLE_DECLINE_TYPES = new Set(['table-from-layout-fix', 'table-s
  * derives the value-less, dispatchable types from this file and fails when
  * one is missing here.
  */
-export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix', 'path-only-figure-artifact-fix', 'hidden-drawing-figure-fix']);
+export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix', 'path-only-figure-artifact-fix', 'hidden-drawing-figure-fix', 'nested-alt-text-fix']);
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
 /**
@@ -951,6 +952,8 @@ const FIGURE_CAPTION_DISCONNECTED_CODES = new Set(['FIGURE-CAPTION-DISCONNECTED'
 // pdf-inline-figure-tree.validator.ts's header comment for the real
 // 8-figure defect this catches on T2.pdf (round 7 PAC report).
 const INLINE_FIGURE_DISCONNECTED_CODES = new Set(['INLINE-FIGURE-DISCONNECTED']);
+// pdf-nested-alt.validator.ts: replacement text inside an element whose /Alt replaces it, never read.
+const NESTED_ALT_TEXT_CODES = new Set([NESTED_ALT_TEXT_CODE]);
 // pdf-structure.validator.ts's validateTaggedContentInsideArtifact: real
 // structure elements (Span/Figure/PlacedPDF/etc.) nested inside an
 // /Artifact marked-content span, so a top-down reader credits them as
@@ -7909,6 +7912,30 @@ class AiAnalysisService {
       };
     }
 
+    if (NESTED_ALT_TEXT_CODES.has(code)) {
+      // Removing a Link's /Alt is safe only when nothing a reader hears is
+      // lost (nested-alt-text.ts); everything else is a person's call.
+      if (parsed.parsedPdf && pdfStructureWriterService.nestedAltTextFixable(parsed.parsedPdf.pdfLibDoc, issue.element)) {
+        return {
+          suggestionType: 'nested-alt-text-fix',
+          guidance: 'This Link\'s /Alt hides its own text and the replacement text inside it. Its annotations already carry the same description, so the /Alt is removed and the Link\'s own text is read.',
+          confidence: 1.0,
+          rationale: 'Deterministic fix -- removes only the Link\'s /Alt, after checking every annotation /Contents equals it and the Link\'s own text (inner /ActualText substituted) has letters; the inner /ActualText is kept',
+          model: 'rule-based',
+          applyMode: 'apply-to-pdf',
+        };
+      }
+      return {
+        suggestionType: 'nested-alt-text-review',
+        guidance: 'An /Alt on this element replaces everything inside it, so the replacement text on the element inside is never read. Decide which text a reader should hear: remove the outer /Alt (keeping the description on any link annotation\'s /Contents), or fold the inner text into it.',
+        confidence: 1.0,
+        rationale: 'The outer /Alt is not a Link /Alt that its annotations already carry over text of its own, so removing it could lose what is read',
+        model: 'rule-based',
+        applyMode: 'guidance-only',
+        requiresManualReview: true,
+      };
+    }
+
     if (INLINE_FIGURE_DISCONNECTED_CODES.has(code)) {
       return {
         suggestionType: 'inline-figure-reattach-fix',
@@ -13197,6 +13224,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
           // content-fix/invisible-text-artifact-fix do.
           const results = pdfStructureWriterService.reattachFigureCaption(doc, [originalIssue]);
           const r = results[0];
+          modification = { success: r.success, description: r.after, error: r.error };
+        } else if (suggestionType === 'nested-alt-text-fix') {
+          // Struct-tree-only: removes one /Alt entry.
+          const r = pdfStructureWriterService.fixNestedAltText(doc, originalIssue);
           modification = { success: r.success, description: r.after, error: r.error };
         } else if (suggestionType === 'inline-figure-reattach-fix') {
           // Struct-tree-only, same as figure-caption-reattach-fix above.
