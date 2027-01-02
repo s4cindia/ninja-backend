@@ -91,6 +91,19 @@ describe('backplate guard: rotated text (writer)', () => {
     expect(decodePageContent(doc, 1)).toBe(before);
   });
 
+  it('upright text under a flipped CTM (flipped CTM and flipped Tm) gets its plate', async () => {
+    // Upright on the page: y flipped by the CTM and flipped back by the text
+    // matrix. The run starts right after BT, before the Tm replaces the
+    // identity; only the matrix the text is drawn with counts.
+    const doc = await page(`1 0 0 -1 0 ${SIZE} cm BT 0.421 0.467 0.523 rg /F1 8 Tf 1 0 0 -1 150 200 Tm (Axis label) Tj ET`);
+
+    const result = await fixWithPlateTierReached(doc, issueAt(150, SIZE - 200, '#aba5aa', '#ffffff', 2.42));
+
+    expect(result.success).toBe(true);
+    expect(result.after).toContain('backplate #000000');
+    expect(decodePageContent(doc, 1)).toContain('NinjaBackplate');
+  });
+
   it('guard: the same grey text set upright still gets its plate', async () => {
     const doc = await page('BT 0.421 0.467 0.523 rg /F1 8 Tf 1 0 0 1 150 100 Tm (Axis label) Tj ET');
 
@@ -109,6 +122,18 @@ describe('textMatricesOverRun', () => {
     const run = content.indexOf('(a)');
     expect(textMatricesOverRun(content, bt, run, content.indexOf('ET'))).toEqual([{ a: 0, b: 8, c: -8, d: 0 }, UPRIGHT]);
     expect(textMatricesOverRun(content, bt, content.indexOf('(b)'), content.indexOf('ET'))).toEqual([UPRIGHT]);
+  });
+
+  it('leaves out a matrix replaced before any text is shown', () => {
+    const content = '1 0 0 -1 0 300 cm BT /F1 8 Tf 1 0 0 -1 150 200 Tm (a) Tj ET';
+    const bt = content.indexOf('BT');
+    expect(textMatricesOverRun(content, bt, bt + 2, content.indexOf('ET'))).toEqual([{ a: 1, b: 0, c: 0, d: -1 }]);
+  });
+
+  it('reads the matrix at each show, after Td and T* (which only translate), once per distinct matrix', () => {
+    const content = 'BT 0 8 -8 0 10 10 Tm (a) Tj 0 -12 Td (b) Tj T* (c) Tj ET';
+    const bt = content.indexOf('BT');
+    expect(textMatricesOverRun(content, bt, bt + 2, content.indexOf('ET'))).toEqual([{ a: 0, b: 8, c: -8, d: 0 }]);
   });
 
   it('is the identity when the text object sets no matrix', () => {
