@@ -68,11 +68,11 @@ import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFNumber, PDFSt
 import { AuditIssue } from '../audit/base-audit.service';
 import { logger } from '../../lib/logger';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
-import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, findRunsInItemBox, findRunsInItemBoxes, textRenderModesInRange, findLabelLines, mergeLabelSpan, LABEL_MAX_LINES, type LabelLine, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
+import { locateTextRun, locateTextRunsForPage, locateEnclosingTextObject, findPrecedingColor, findSiblingRuns, deviceComponentsToRgb, fillColorStateOpsAt, fillColorOpKindAt, fillColorsUnchangedOutside, textShowOpStarts, findRunsInItemBox, findRunsInItemBoxes, textRenderModesInRange, textMatricesOverRun, findLabelLines, mergeLabelSpan, LABEL_MAX_LINES, type LabelLine, type TextRunMatch, type PageContrastTarget, type DeviceColorKind } from './contrast-content-stream';
 import { computeCompliantColor, contrastRatioOfHex } from './color-contrast-correction';
 import { findSolidBackgroundInOperatorList, operatorListOf, pdfjsRenderedFillRgb, textShowFillColors, textItemsOf, type PageOperatorList, type PageTextItem } from './contrast-solid-background';
 import { verifyContrastInRegion, verifyBackplateContrast, measureAgainstSurroundings, type SurroundingsMeasurement } from './color-contrast-verification';
-import { computeBackplateRect, spliceBackplate, findPrecedingBackplate, backplateCoversRun, type BackplateNeighbour } from './pdf-contrast-backplate';
+import { computeBackplateRect, spliceBackplate, findPrecedingBackplate, backplateCoversRun, backplateRefusal, type BackplateNeighbour } from './pdf-contrast-backplate';
 import { BUSY_VARIANCE_THRESHOLD } from './validators/pdf-contrast.validator';
 import { decodeStreamBytes } from './image-extractor.service';
 import { evaluatePostScriptFunction } from './postscript-function-evaluator';
@@ -2047,19 +2047,34 @@ export class PdfContrastWriterService {
         return { issueId, success: false, before, after: 'unknown', error: 'Could not determine the text run\'s true color for backplate contrast' };
       }
       const backplateColorHex = computeCompliantColor(cd.background, unitRgbToHex(trueTextRgb), EXTREME_TARGET_RATIO).color;
+      // Stop-rule guard, before anything is written: never a plate that
+      // would not sit behind upright text, or whose colour is too close to
+      // the text's -- either hides text. See backplateRefusal.
+      const fillMode = textRenderModesInRange(content, match.start, match.end).every((m) => m === 0);
+      const renderedText = enclosing && fillMode ? await this.renderedTextColor(doc, pageNumber, content, match.start, match.end) : null;
+      const refusal = enclosing
+        ? backplateRefusal({
+          ctm: enclosing.ctm,
+          textMatrices: textMatricesOverRun(content, enclosing.btStart, match.start, match.end),
+          plateRgb: hexToUnitRgb(backplateColorHex),
+          textRgbs: [trueTextRgb, renderedText],
+          requiredRatio: cd.requiredRatio,
+        })
+        : null;
+      if (refusal) backplateFailureDetail = `did not draw a backplate: ${refusal}`;
       // A plate clipped short of the run (it stops at text drawn earlier,
       // which it must not paint over) is not drawn: verification samples
       // from the baseline up and would report the run fixed with its
       // descenders still on the original background. The issue stays open.
       const coversRun = backplateCoversRun(rect, boundingBox);
-      if (enclosing && !coversRun) {
+      if (enclosing && !refusal && !coversRun) {
         backplateFailureDetail = 'did not draw a backplate: text drawn earlier sits too close to this run for a plate to ' +
           'cover all of it (its descenders) without painting over that text';
       }
-      const spliced = enclosing && coversRun
+      const spliced = enclosing && !refusal && coversRun
         ? spliceBackplate(content, enclosing, rect, hexToUnitRgb(backplateColorHex), (csName, nums) => resolveSourceColor(doc, pageNumber, csName, nums))
         : null;
-      if (enclosing && coversRun && !spliced) {
+      if (enclosing && !refusal && coversRun && !spliced) {
         backplateFailureDetail = 'also tried a backplate, but the splice itself failed';
       }
 

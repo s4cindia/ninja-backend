@@ -25,6 +25,7 @@ import { RENDER_SCALE } from './color-contrast-verification';
 import { decodePageContent, writePageContent } from './pdf-content-stream-io';
 import { BACKPLATE_BODY_SOURCE, MARKED_BACKPLATE_SOURCE, backplateMarkerOpen } from './contrast-backplate-marker';
 import { markedContentStackAt } from './figure-content-tagger';
+import { contrastRatioOfHex } from './color-contrast-correction';
 
 export interface BackplateRect {
   /** Bottom-left-origin PDF points — the `re` operator's own convention. */
@@ -160,6 +161,61 @@ export function computeBackplateRect(
   };
   if (!neighbours || neighbours.length === 0) return rect;
   return clipToNeighbours(rect, { left: boundingBox.x, right: boundingBox.x + width, baseline, top: baseline + height }, neighbours);
+}
+
+/** The least contrast a plate must have with the text in front of it, whatever the finding's own required ratio. */
+export const MIN_PLATE_TEXT_CONTRAST = 4.5;
+
+// b/c beyond this is a real rotation or skew, not decimal-formatting noise.
+const TEXT_MATRIX_EPSILON = 1e-6;
+
+const unitToHex = ([r, g, b]: [number, number, number]): string =>
+  '#' + [r, g, b].map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0')).join('');
+
+/**
+ * Why a backplate must not be drawn, or null when it may. Checked before
+ * anything is written. A plate is a solid box painted under the run, so a
+ * wrong one hides text instead of revealing it:
+ *
+ * - The text is rotated, skewed or mirrored (a text matrix with b or c
+ *   non-zero, or an axis pointing the other way once the CTM is applied).
+ *   The plate is an upright box at the finding's box, measured as if the
+ *   text ran left to right from its origin; vertical text (a chart's axis
+ *   label, `0 s -s 0 Tm`) runs up from there, so the plate lands beside it,
+ *   over whatever the page drew there. Found live: two axis labels inside
+ *   figures got plates that covered figure art, not the text.
+ * - The plate's colour contrasts with the text's colour by less than
+ *   MIN_PLATE_TEXT_CONTRAST (or the finding's required ratio, when higher).
+ *   Every colour the text is known to be drawn in is checked (the content
+ *   stream's and, when it can be read, the one pdfjs renders); none known
+ *   is a refusal too.
+ */
+export function backplateRefusal(input: {
+  ctm: { a: number; d: number };
+  textMatrices: Array<{ a: number; b: number; c: number; d: number }>;
+  plateRgb: [number, number, number];
+  textRgbs: Array<[number, number, number] | null | undefined>;
+  requiredRatio: number;
+}): string | null {
+  const { ctm, textMatrices, plateRgb, requiredRatio } = input;
+  const turned = textMatrices.find((m) =>
+    Math.abs(m.b) > TEXT_MATRIX_EPSILON || Math.abs(m.c) > TEXT_MATRIX_EPSILON || m.a * ctm.a <= 0 || m.d * ctm.d <= 0);
+  if (turned) {
+    return `the text is rotated or mirrored (text matrix ${turned.a} ${turned.b} ${turned.c} ${turned.d}), so an upright plate at ` +
+      "the finding's box would not sit behind it and could cover other content";
+  }
+  const textRgbs = input.textRgbs.filter((c): c is [number, number, number] => Array.isArray(c));
+  if (textRgbs.length === 0) return "the text's colour is not known, so the plate's contrast with it cannot be checked";
+  const floor = Math.max(MIN_PLATE_TEXT_CONTRAST, requiredRatio);
+  const plateHex = unitToHex(plateRgb);
+  for (const text of textRgbs) {
+    const ratio = contrastRatioOfHex(plateHex, unitToHex(text));
+    if (ratio < floor) {
+      return `the plate (${plateHex}) contrasts with the text (${unitToHex(text)}) by only ${Math.round(ratio * 100) / 100}:1 ` +
+        `(needs ${floor}:1), so it could hide the text`;
+    }
+  }
+  return null;
 }
 
 /**

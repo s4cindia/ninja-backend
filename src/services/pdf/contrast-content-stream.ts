@@ -698,6 +698,52 @@ export function computeCtmAt(content: string, position: number): { a: number; d:
 }
 
 /**
+ * The linear part (a b c d) of every text matrix a run actually draws with:
+ * the one in force at each text-show operator (`Tj`, `TJ`, `'`, `"`) in
+ * [runStart, runEnd), tracked from the enclosing `BT` at `btStart` (the
+ * identity, replaced by each `Tm`). A matrix that is replaced before any
+ * text is shown is never reported: a run often starts right after `BT`, so
+ * the identity `BT` sets would otherwise count even when a `Tm` replaces it
+ * first (upright text under a flipped CTM, `1 0 0 -1 0 H cm` with
+ * `1 0 0 -1 x y Tm`, would then look mirrored). `Td`/`TD`/`T*` only
+ * translate, so they do not change these. With no show in the range, the
+ * matrix in force at `runEnd`. Each distinct matrix is listed once. Read by
+ * the backplate guard (pdf-contrast-backplate.ts's backplateRefusal): a
+ * plate is an upright box at the finding's box, which only sits behind the
+ * glyphs when the text itself is upright.
+ */
+export function textMatricesOverRun(
+  content: string, btStart: number, runStart: number, runEnd: number,
+): Array<{ a: number; b: number; c: number; d: number }> {
+  const tokens = tokenizeContent(content);
+  const operands: Array<{ t: string; v: string; start: number; end: number }> = [];
+  type M = { a: number; b: number; c: number; d: number };
+  let current: M = { a: 1, b: 0, c: 0, d: 1 };
+  const drawnWith: M[] = [];
+  const add = (m: M): void => {
+    if (!drawnWith.some((o) => o.a === m.a && o.b === m.b && o.c === m.c && o.d === m.d)) drawnWith.push(m);
+  };
+  for (const tk of tokens) {
+    if (tk.start < btStart) continue;
+    if (tk.start >= runEnd) break;
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    if (tk.v === 'BT') {
+      current = { a: 1, b: 0, c: 0, d: 1 };
+    } else if (tk.v === 'Tm') {
+      current = {
+        a: num(operands[operands.length - 6]), b: num(operands[operands.length - 5]),
+        c: num(operands[operands.length - 4]), d: num(operands[operands.length - 3]),
+      };
+    } else if ((tk.v === 'Tj' || tk.v === 'TJ' || tk.v === "'" || tk.v === '"') && tk.start >= runStart) {
+      add(current);
+    }
+    operands.length = 0;
+  }
+  if (drawnWith.length === 0) add(current);
+  return drawnWith;
+}
+
+/**
  * Core of locateTextRun, operating on already-tokenized/already-walked
  * state so locateTextRunsForPage can reuse one tokenize()+findTextUnits()
  * pass across every target on a page instead of repeating both per issue.
