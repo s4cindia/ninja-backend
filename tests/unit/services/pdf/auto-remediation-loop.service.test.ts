@@ -283,6 +283,21 @@ describe('round 1 reuses the upload-time analysis instead of re-analyzing (tryRe
     expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(1);
   });
 
+  it('has analyzeJob analyse only the issues without a usable stored row when round 1 reuse is partial', async () => {
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue(makeRun() as any);
+
+    const reuseIssueIds = new Set(['issue-1']);
+    vi.mocked(aiAnalysisService.tryReuseFreshAnalysis).mockResolvedValueOnce({ kind: 'partial-reuse', reuseIssueIds, total: 2 } as any);
+    mockEmptyRound(); // round 1's own analyzeJob call over the rest, converges
+
+    await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(aiAnalysisService.analyzeJob).mock.calls[0][3]).toEqual({ reuseIssueIds });
+  });
+
   it('never attempts tryReuseFreshAnalysis past round 1, even across multiple rounds', async () => {
     mockLockAcquired();
     mockJobFound();

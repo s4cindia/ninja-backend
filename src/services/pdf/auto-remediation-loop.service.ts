@@ -24,6 +24,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { aiAnalysisService } from './ai-analysis.service';
+import { isRound1PartialReuse } from './round1-reuse';
 import { reconcileAltTextAutoApplyThreshold } from './alt-text-threshold-reconcile';
 import { pdfReauditService } from './pdf-reaudit.service';
 import { remediationCycleLockService, STALE_LOCK_MS } from './remediation-cycle-lock.service';
@@ -2308,11 +2309,16 @@ class AutoRemediationLoopService {
     // run-corpus incident this closes the cost side of). Every later round
     // has a genuine reason to re-analyze (this round's own apply+reaudit
     // changed the issue set), so this is never even attempted past round 1.
+    // A partial reuse (some issues have no usable stored row) analyses only
+    // those issues; the stored rows for the rest are kept as they are.
     // [drain] Safe point: the analysis is abandoned if the drain starts (it
     // commits nothing the next round relies on; a resume re-analyzes).
     let analysis: Awaited<ReturnType<typeof aiAnalysisService.analyzeJob>>;
     const analysisWork = (async () => {
       const reused = isFirstRound ? await aiAnalysisService.tryReuseFreshAnalysis(jobId, tenantId, sessionOverrides) : null;
+      if (isRound1PartialReuse(reused)) {
+        return aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides, { reuseIssueIds: reused.reuseIssueIds });
+      }
       return reused ?? await aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
     })();
     try {

@@ -21,6 +21,8 @@ import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { Prisma, type AltTextReviewCause, type Job } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
+import { writeJobOutputKey } from './job-output-key';
+import type { AnalysisReuseRecord, Round1PartialReuse } from './round1-reuse';
 import { geminiService } from '../ai/gemini.service';
 import { GeminiBlockedResponseError } from '../ai/gemini-errors';
 import { getModelPricing } from '../../config/pricing.config';
@@ -4150,6 +4152,77 @@ export async function writeJobOptionsSnapshot(
   }
 }
 
+/**
+ * The modes an analysis pass stored with its rows
+ * (Job.output.effectiveAiRemediationModes). Every field is optional: a pass
+ * from before a field existed did not store it.
+ */
+export type StoredEffectiveModes = Partial<{
+  colorContrastMode: AiRemediationConfig['colorContrastMode'];
+  altTextMode: AiRemediationConfig['altTextMode'];
+  linkTextMode: AiRemediationConfig['linkTextMode'];
+  bookmarkMode: AiRemediationConfig['bookmarkMode'];
+  tableFixMode: AiRemediationConfig['tableFixMode'];
+  linkAutoUri: boolean;
+  linkAutoPlacement: boolean;
+  altTextAutoApplyThreshold: AltTextAutoApplyThreshold;
+  altConfidenceScoringVersion: number;
+}>;
+
+/**
+ * Why rows stored under `stored` can't be reused under `config`: the first
+ * setting that differs, 'none-stored' when the pass stored no modes, or null
+ * when every one matches. A fingerprint match only says the issue itself is
+ * unchanged, never the mode its suggestion was made under, so a row made
+ * under another mode (a guidance-only contrast row reused as an apply-to-pdf
+ * fix, a draft held by another threshold, or scored by another confidence
+ * version) is never reused.
+ */
+export function storedModesMismatch(stored: StoredEffectiveModes | undefined, config: AiRemediationConfig): string | null {
+  if (!stored) return 'none-stored';
+  if (stored.colorContrastMode !== config.colorContrastMode) return 'colorContrastMode';
+  if (stored.altTextMode !== config.altTextMode) return 'altTextMode';
+  if (stored.linkTextMode !== config.linkTextMode) return 'linkTextMode';
+  if (stored.bookmarkMode !== config.bookmarkMode) return 'bookmarkMode';
+  if (stored.tableFixMode !== config.tableFixMode) return 'tableFixMode';
+  // The link switches decide guidance vs apply for whole code families; a
+  // pass from before they existed counts as off.
+  if ((stored.linkAutoUri ?? false) !== (config.linkAutoUri ?? false)) return 'linkAutoUri';
+  if ((stored.linkAutoPlacement ?? false) !== (config.linkAutoPlacement ?? false)) return 'linkAutoPlacement';
+  if (resolveAltTextAutoApplyThreshold(stored.altTextAutoApplyThreshold) !== resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold)) {
+    return 'altTextAutoApplyThreshold';
+  }
+  if (stored.altConfidenceScoringVersion !== ALT_CONFIDENCE_SCORING_VERSION) return 'altConfidenceScoringVersion';
+  return null;
+}
+
+/**
+ * The current issues whose stored row can be reused as it is: a row under
+ * the same issue id with the same fingerprint, that is a real suggestion. A
+ * manual-review-only row on a code the AI covers only kept a review decision
+ * (carryForwardReviewOnlyRow), so that issue is analysed again; on a code
+ * the AI never covers, that row is the issue's final state and is reused.
+ */
+export function reusableIssueIds(
+  issues: readonly AuditIssue[],
+  rows: ReadonlyArray<{ issueId: string; issueFingerprint: string | null; suggestionType: string }>,
+): Set<string> {
+  const rowById = new Map(rows.map((row) => [row.issueId, row]));
+  const reusable = new Set<string>();
+  for (const issue of issues) {
+    const row = rowById.get(issue.id);
+    if (!row || !row.issueFingerprint || row.issueFingerprint !== buildIssueFingerprint(issue)) continue;
+    if (row.suggestionType === 'manual-review-only' && !isIssueCodeOutsideAiCoverage(issue.code)) continue;
+    reusable.add(issue.id);
+  }
+  return reusable;
+}
+
+async function recordAnalysisReuse(jobId: string, total: number, reused: number, refusedReason: string | null): Promise<void> {
+  const record: AnalysisReuseRecord = { round: 1, at: new Date().toISOString(), total, reused, analysed: total - reused, refusedReason };
+  await writeJobOutputKey(jobId, 'analysisReuse', record);
+}
+
 /** The values a job's own threshold override can take. */
 export const ALT_TEXT_AUTO_APPLY_THRESHOLDS: readonly AltTextAutoApplyThreshold[] = ['OFF', 'HIGH', 'HIGH_MEDIUM', 'NEVER'];
 
@@ -5314,8 +5387,17 @@ class AiAnalysisService {
    * apply+reaudit changed the issue set), so this always returns null once
    * anything has actually changed.
    *
+   * Partial reuse (2027-01-02): a gap no longer refuses the whole round.
+   * When the whole-job checks pass (status, file, parse, modes, threshold,
+   * scoring version) but only some issues have a usable row
+   * (reusableIssueIds), this returns a Round1PartialReuse and the caller
+   * passes its reuseIssueIds to analyzeJob, which analyses only the rest.
+   * Nothing reusable at all still returns null. Each outcome is recorded in
+   * Job.output.analysisReuse (reused/analysed counts, or why nothing was
+   * reused), for the audit report.
+   *
    * Resets job.output.aiAnalysisStats to a zero-cost snapshot on a
-   * successful reuse (preserving altTextGuardRejections' own cumulative
+   * successful full reuse (preserving altTextGuardRejections' own cumulative
    * total, same as a real analyzeJob write would) so the existing,
    * already-correct per-round cost accounting
    * (AutoRemediationLoopService.getRoundAiCostUsd and the outer loop's own
@@ -5336,7 +5418,7 @@ class AiAnalysisService {
     tableFixMode: 'apply-to-pdf' | 'guidance-only' | 'summaries-to-pdf-headers-as-guidance';
     /** The alt-text auto-apply threshold the reused rows were decided under. */
     altTextAutoApplyThreshold?: AltTextAutoApplyThreshold;
-  } | null> {
+  } | Round1PartialReuse | null> {
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job || job.status !== 'COMPLETED') {
       logger.info(`[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: job ${!job ? 'not found' : `status is ${job.status}, expected COMPLETED`}`);
@@ -5366,6 +5448,7 @@ class AiAnalysisService {
     const buffer = remediatedBuffer ?? await fileStorageService.getFile(jobId, fileName);
     if (!buffer) {
       logger.info(`[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: no remediated or original file found in storage for "${fileName}"`);
+      await recordAnalysisReuse(jobId, issues.length, 0, 'file-missing');
       return null;
     }
     let parsedLight: ParsedPDF | null = null;
@@ -5378,6 +5461,7 @@ class AiAnalysisService {
     } catch (err) {
       // can't confirm isTagged safely -- fall back to a real analyzeJob call
       logger.info(`[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: lightweight parse failed (${err instanceof Error ? err.message : String(err)})`);
+      await recordAnalysisReuse(jobId, issues.length, 0, 'parse-failed');
       return null;
     } finally {
       if (parsedLight) await pdfParserService.close(parsedLight).catch(() => {});
@@ -5394,81 +5478,45 @@ class AiAnalysisService {
     // is written by analyzeJob itself (see its own write site) alongside
     // aiAnalysisStats, so it always reflects the SAME pass that actually
     // produced the AiAnalysis rows being considered for reuse here.
-    const storedModes = output?.effectiveAiRemediationModes as Partial<{
-      colorContrastMode: AiRemediationConfig['colorContrastMode'];
-      altTextMode: AiRemediationConfig['altTextMode'];
-      linkTextMode: AiRemediationConfig['linkTextMode'];
-      bookmarkMode: AiRemediationConfig['bookmarkMode'];
-      tableFixMode: AiRemediationConfig['tableFixMode'];
-      linkAutoUri: boolean;
-      linkAutoPlacement: boolean;
-      altTextAutoApplyThreshold: AltTextAutoApplyThreshold;
-      altConfidenceScoringVersion: number;
-    }> | undefined;
-    if (
-      !storedModes ||
-      storedModes.colorContrastMode !== config.colorContrastMode ||
-      storedModes.altTextMode !== config.altTextMode ||
-      storedModes.linkTextMode !== config.linkTextMode ||
-      storedModes.bookmarkMode !== config.bookmarkMode ||
-      storedModes.tableFixMode !== config.tableFixMode ||
-      // The link switches decide guidance vs apply for whole code families;
-      // a stored row from before a switch flipped (or before the switches
-      // existed -- undefined counts as off) must not be reused.
-      (storedModes.linkAutoUri ?? false) !== (config.linkAutoUri ?? false) ||
-      (storedModes.linkAutoPlacement ?? false) !== (config.linkAutoPlacement ?? false) ||
-      // Rows drafted under another threshold were held (or not) by it.
-      resolveAltTextAutoApplyThreshold(storedModes.altTextAutoApplyThreshold) !== resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold) ||
-      // Rows scored by another confidence version (or none) would be held by the old score.
-      storedModes.altConfidenceScoringVersion !== ALT_CONFIDENCE_SCORING_VERSION
-    ) {
+    const storedModes = output?.effectiveAiRemediationModes as StoredEffectiveModes | undefined;
+    const modeMismatch = storedModesMismatch(storedModes, config);
+    if (modeMismatch) {
       // modes differ (or predate this field entirely) -- fall back to a real analyzeJob call
       logger.info(
-        `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: mode mismatch -- ` +
+        `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: mode mismatch on ${modeMismatch} -- ` +
         `stored=${storedModes ? JSON.stringify(storedModes) : 'none (predates effectiveAiRemediationModes)'} ` +
-        `current=${JSON.stringify({ colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode, bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode })}`
+        `current=${JSON.stringify({
+          colorContrastMode: config.colorContrastMode, altTextMode: config.altTextMode, linkTextMode: config.linkTextMode,
+          bookmarkMode: config.bookmarkMode, tableFixMode: config.tableFixMode,
+          linkAutoUri: config.linkAutoUri ?? false, linkAutoPlacement: config.linkAutoPlacement ?? false,
+          altTextAutoApplyThreshold: resolveAltTextAutoApplyThreshold(config.altTextAutoApplyThreshold),
+          altConfidenceScoringVersion: ALT_CONFIDENCE_SCORING_VERSION,
+        })}`
       );
+      await recordAnalysisReuse(jobId, issues.length, 0, `mode-mismatch:${modeMismatch}`);
       return null;
     }
 
     const existingRows = await prisma.aiAnalysis.findMany({
       where: { jobId },
-      select: { issueFingerprint: true, suggestionType: true },
+      select: { issueId: true, issueFingerprint: true, suggestionType: true },
     });
-    const suggestionTypeByFingerprint = new Map<string, string>();
-    for (const row of existingRows) {
-      if (row.issueFingerprint) suggestionTypeByFingerprint.set(row.issueFingerprint, row.suggestionType);
+    const reuseIssueIds = reusableIssueIds(issues, existingRows);
+    if (reuseIssueIds.size === 0) {
+      logger.info(
+        `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: none of the ${issues.length} issue(s) has a usable stored row ` +
+        `(${existingRows.length} stored row(s))`
+      );
+      await recordAnalysisReuse(jobId, issues.length, 0, 'no-reusable-rows');
+      return null;
     }
-
-    for (const issue of issues) {
-      const issueFingerprint = buildIssueFingerprint(issue);
-      // has()/get() deliberately kept separate: a row can legitimately
-      // carry an undefined/falsy suggestionType, which must not read the
-      // same as "no row at all" below.
-      if (!suggestionTypeByFingerprint.has(issueFingerprint)) {
-        // one gap disqualifies the whole round
-        logger.info(
-          `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: issue "${issue.id}" (code=${issue.code}) ` +
-          `has no matching AiAnalysis row -- ${suggestionTypeByFingerprint.size} stored fingerprint(s), ${issues.length} issue(s) on the audit report`
-        );
-        return null;
-      }
-      const storedType = suggestionTypeByFingerprint.get(issueFingerprint);
-      // A manual-review-only row on an otherwise AI-covered code means the
-      // last analysis pass's own dispatch returned null for this issue --
-      // carryForwardReviewOnlyRow created the row purely to preserve the
-      // review, not because generation is done (CodeRabbit finding on PR
-      // #1109: without this check, reusing stale analysis here meant Auto
-      // Mode never retried generating the real suggestion). A permanently
-      // uncovered code's manual-review-only row IS its correct terminal
-      // state, so it still counts as fresh there.
-      if (storedType === 'manual-review-only' && !isIssueCodeOutsideAiCoverage(issue.code)) {
-        logger.info(
-          `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: issue "${issue.id}" (code=${issue.code}) ` +
-          `has only a manual-review-only placeholder, not a real suggestion -- retry needed`
-        );
-        return null;
-      }
+    if (reuseIssueIds.size < issues.length) {
+      // Some gaps: analyzeJob analyses only those (and records the final counts).
+      logger.info(
+        `[AiAnalysis] Round 1 for job ${jobId}: reusing ${reuseIssueIds.size} of ${issues.length} stored suggestion(s), ` +
+        `analysing ${issues.length - reuseIssueIds.size}`
+      );
+      return { kind: 'partial-reuse', reuseIssueIds, total: issues.length };
     }
 
     try {
@@ -5526,6 +5574,7 @@ class AiAnalysisService {
     }
 
     logger.info(`[AiAnalysis] Reusing ${issues.length} fresh suggestion(s) from the upload-time analysis for job ${jobId} -- skipping a redundant analyzeJob call for round 1`);
+    await recordAnalysisReuse(jobId, issues.length, issues.length, null);
     return {
       analyzed: issues.length,
       skipped: 0,
@@ -5540,14 +5589,22 @@ class AiAnalysisService {
 
   /**
    * Analyze all eligible issues for a completed audit job and store AI suggestions.
+   *
+   * options.reuseIssueIds (round 1 partial reuse, from tryReuseFreshAnalysis):
+   * those issues' stored rows are kept as they are and only the other issues
+   * are analysed. Ignored (everything is analysed) when this pass's own
+   * modes, after its own untagged-PDF check, differ from the stored ones.
    */
   async analyzeJob(
     jobId: string,
     tenantId: string,
-    sessionOverrides?: Partial<AiRemediationConfig>
+    sessionOverrides?: Partial<AiRemediationConfig>,
+    options?: { reuseIssueIds?: ReadonlySet<string> },
   ): Promise<{
     analyzed: number;
     skipped: number;
+    /** Issues whose stored row was reused rather than analysed (options.reuseIssueIds). */
+    reused?: number;
     serviceDegraded?: boolean;
     serviceError?: string | null;
     /** The colorContrastMode this call actually resolved to (DEFAULT_CONFIG
@@ -5704,6 +5761,21 @@ class AiAnalysisService {
         config.altTextMode = 'guidance-only';
         config.tableFixMode = 'guidance-only';
       }
+
+      // Round 1 partial reuse: checked again here, against this pass's own
+      // config (this parser decides isTagged, which the caller's lighter
+      // parse only estimated), so a row is never reused under another mode.
+      let reuseIssueIds: ReadonlySet<string> = options?.reuseIssueIds ?? new Set<string>();
+      let reuseRefusedReason: string | null = null;
+      if (reuseIssueIds.size > 0) {
+        const mismatch = storedModesMismatch(output?.effectiveAiRemediationModes as StoredEffectiveModes | undefined, config);
+        if (mismatch) {
+          logger.info(`[AiAnalysis] Job ${jobId}: not reusing ${reuseIssueIds.size} stored suggestion(s) -- this pass's ${mismatch} differs from the stored one; analysing every issue`);
+          reuseIssueIds = new Set<string>();
+          reuseRefusedReason = `analysis-mode-mismatch:${mismatch}`;
+        }
+      }
+      const issuesToAnalyze = reuseIssueIds.size > 0 ? issues.filter((i) => !reuseIssueIds.has(i.id)) : issues;
 
       // Build image lookup map (includes base64 data)
       const imageById = new Map<string, ImageInfo>();
@@ -5865,7 +5937,7 @@ class AiAnalysisService {
       // own doc comment for why raising it is low-risk).
       const limit = pLimit(aiConfig.suggestionConcurrency);
 
-      await Promise.all(issues.map(issue => limit(async () => {
+      await Promise.all(issuesToAnalyze.map(issue => limit(async () => {
         try {
           const cacheKey = buildSuggestionCacheKey(issue);
 
@@ -6180,6 +6252,31 @@ class AiAnalysisService {
         }
       })));
 
+      // Reused rows still belong to this pass's results: their held alt
+      // drafts count in its summary and their review items in its list, as
+      // they would had they been analysed again (same modes, same threshold).
+      if (reuseIssueIds.size > 0) {
+        const issueById = new Map(issues.map((i) => [i.id, i]));
+        const reusedRows = await prisma.aiAnalysis.findMany({
+          where: { jobId, issueId: { in: [...reuseIssueIds] } },
+          select: { issueId: true, suggestionType: true, altReviewCause: true, applyMode: true },
+        });
+        for (const row of reusedRows) {
+          if (!row.altReviewCause) continue;
+          if (row.altReviewCause === 'LOW_CONFIDENCE') altTextLowConfidenceHeld++;
+          const issue = issueById.get(row.issueId);
+          reviewItems.push({
+            issueId: row.issueId,
+            code: issue?.code ?? '',
+            ...(issue?.pageNumber != null ? { page: issue.pageNumber } : {}),
+            ...(issue?.element ? { element: issue.element } : {}),
+            suggestionType: row.suggestionType,
+            reviewCause: row.altReviewCause,
+            applied: row.applyMode === 'apply-to-pdf',
+          });
+        }
+      }
+
       // Prune AiAnalysis rows for issues that no longer exist in the current
       // audit -- e.g. one genuinely fixed via a manually-uploaded, re-verified
       // PDF (pdf-remediation.controller.ts's reauditPdf) or via applyAll's
@@ -6366,16 +6463,22 @@ class AiAnalysisService {
         }
       }
 
+      if (options?.reuseIssueIds) {
+        await recordAnalysisReuse(jobId, issues.length, reuseIssueIds.size, reuseIssueIds.size > 0 ? null : reuseRefusedReason);
+      }
+
+      const reusedNote = reuseIssueIds.size > 0 ? `, ${reuseIssueIds.size} reused from the upload-time analysis` : '';
       if (geminiStatus.open) {
         logger.error(
-          `[AiAnalysis] Job ${jobId} complete: ${analyzed} analyzed, ${skipped} skipped — AI SERVICE DEGRADED: ${geminiStatus.reason}`
+          `[AiAnalysis] Job ${jobId} complete: ${analyzed} analyzed, ${skipped} skipped${reusedNote} — AI SERVICE DEGRADED: ${geminiStatus.reason}`
         );
       } else {
-        logger.info(`[AiAnalysis] Job ${jobId} complete: ${analyzed} analyzed, ${skipped} skipped`);
+        logger.info(`[AiAnalysis] Job ${jobId} complete: ${analyzed} analyzed, ${skipped} skipped${reusedNote}`);
       }
       return {
         analyzed,
         skipped,
+        ...(reuseIssueIds.size > 0 ? { reused: reuseIssueIds.size } : {}),
         serviceDegraded: geminiStatus.open,
         serviceError: geminiStatus.reason,
         colorContrastMode: config.colorContrastMode,
