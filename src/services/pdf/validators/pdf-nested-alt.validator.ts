@@ -11,7 +11,7 @@
  * One issue per inner element, naming it and its nearest /Alt ancestor
  * (nested-alt-text.ts). The fix (nested-alt-text-fix) removes the outer
  * /Alt only for a Link whose annotations already carry the same text and
- * whose own text reads the same; everything else stays manual.
+ * whose own text has letters of its own; everything else stays manual.
  */
 import { AuditIssue } from '../../audit/base-audit.service';
 import { ParsedPDF } from '../pdf-parser.service';

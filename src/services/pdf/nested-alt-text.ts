@@ -7,11 +7,14 @@
  * findNestedAltText lists each such inner element with its nearest /Alt
  * ancestor (the audit rule, pdf-nested-alt.validator.ts). nestedAltLinkFixPlan
  * decides whether the outer /Alt can go without losing anything, for one
- * shape only: a Link whose /Alt says what its annotations' /Contents already
- * say and what its own text reads, with each inner /ActualText read in
- * place of its content. Every other case stays manual. The inner
- * /ActualText is never touched (it replaces a glyph's text; removing it
- * would change what is read).
+ * shape only: a Link whose /Alt every annotation's /Contents already
+ * carries, and whose own text (each inner /ActualText read in place of its
+ * content) has letters of its own. The description stays on the
+ * annotations, and a reader hears the Link's real text in place of the
+ * label that hid it -- a "go to page N" /Alt over a whole table-of-contents
+ * entry, say. Every other case stays manual. The inner /ActualText is never
+ * touched (it replaces a glyph's text; removing it would change what is
+ * read).
  */
 import { PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFString, type PDFDocument, type PDFObject } from 'pdf-lib';
 import { structTreeRootOf } from './struct-parent-tree';
@@ -147,7 +150,9 @@ export type NestedAltFixPlan =
  * every element below it that carries replacement text carries /ActualText
  * (read in place of its content); the Link's annotations (at least one) all
  * have /Contents equal to the /Alt; and the Link's own text, read that way,
- * equals the /Alt. Read-only. alreadyFixed when the /Alt is already gone.
+ * has a letter in it (not only leaders, digits or punctuation, which would
+ * say less than the /Alt). Read-only. alreadyFixed when the /Alt is already
+ * gone.
  */
 export function nestedAltLinkFixPlan(doc: PDFDocument, elementId: string | undefined, readMcidText: McidTextReader): NestedAltFixPlan {
   const ids = parseNestedAltElementId(elementId);
@@ -220,6 +225,6 @@ export function nestedAltLinkFixPlan(doc: PDFDocument, elementId: string | undef
   if (!contents.every((c) => c !== undefined && normalizeReadText(c) === want)) {
     return { decline: 'not every link annotation\'s /Contents says what the Link\'s /Alt says' };
   }
-  if (normalizeReadText(text) !== want) return { decline: 'the Link\'s own text reads differently from its /Alt, so removing the /Alt would change what is read' };
+  if (!/\p{L}/u.test(text)) return { decline: 'the Link\'s own text has no letters (only leaders, digits or punctuation), so it would say less than its /Alt' };
   return { ok: true, outer };
 }

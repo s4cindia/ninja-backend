@@ -7769,9 +7769,9 @@ class AiAnalysisService {
       if (parsed.parsedPdf && pdfStructureWriterService.nestedAltTextFixable(parsed.parsedPdf.pdfLibDoc, issue.element)) {
         return {
           suggestionType: 'nested-alt-text-fix',
-          guidance: 'This Link\'s /Alt hides replacement text inside it. Its annotations already carry the same description and its own text reads the same, so the /Alt is removed and the text inside is read.',
+          guidance: 'This Link\'s /Alt hides its own text and the replacement text inside it. Its annotations already carry the same description, so the /Alt is removed and the Link\'s own text is read.',
           confidence: 1.0,
-          rationale: 'Deterministic fix -- removes only the Link\'s /Alt, after checking every annotation /Contents and the Link\'s own text (inner /ActualText substituted) equal it; the inner /ActualText is kept',
+          rationale: 'Deterministic fix -- removes only the Link\'s /Alt, after checking every annotation /Contents equals it and the Link\'s own text (inner /ActualText substituted) has letters; the inner /ActualText is kept',
           model: 'rule-based',
           applyMode: 'apply-to-pdf',
         };
@@ -7780,7 +7780,7 @@ class AiAnalysisService {
         suggestionType: 'nested-alt-text-review',
         guidance: 'An /Alt on this element replaces everything inside it, so the replacement text on the element inside is never read. Decide which text a reader should hear: remove the outer /Alt (keeping the description on any link annotation\'s /Contents), or fold the inner text into it.',
         confidence: 1.0,
-        rationale: 'The outer /Alt is not a Link /Alt that its annotations and its own text already match, so removing it could change what is read',
+        rationale: 'The outer /Alt is not a Link /Alt that its annotations already carry over text of its own, so removing it could lose what is read',
         model: 'rule-based',
         applyMode: 'guidance-only',
         requiresManualReview: true,

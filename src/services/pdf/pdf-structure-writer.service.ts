@@ -13371,9 +13371,9 @@ export class PdfStructureWriterService {
   /**
    * nested-alt-text-fix (NESTED-ALT-TEXT, nested-alt-text.ts): removes a
    * Link's /Alt that hides an inner /ActualText, only when its annotations'
-   * /Contents all say the same as the /Alt and the Link's own text (each
-   * inner /ActualText read in place of its content) reads the same, so
-   * nothing a reader hears is lost. The inner /ActualText is kept. Anything
+   * /Contents all say the same as the /Alt (the description stays there)
+   * and the Link's own text (each inner /ActualText read in place of its
+   * content) has letters of its own, so a reader hears that text instead. The inner /ActualText is kept. Anything
    * else declines and stays manual. A second issue on a Link whose /Alt is
    * already gone is a no-op (skipped).
    */
@@ -13384,7 +13384,7 @@ export class PdfStructureWriterService {
       if ('alreadyFixed' in plan) return { ...base, success: true, skipped: true, after: 'the Link no longer has an /Alt' };
       if ('decline' in plan) return { ...base, success: false, after: base.before, error: `Nested alt text left for review: ${plan.decline}` };
       plan.outer.delete(PDFName.of('Alt'));
-      return { ...base, success: true, after: 'removed the Link\'s /Alt: its annotations\' /Contents carry the same description and its own text, with the inner /ActualText, reads the same' };
+      return { ...base, success: true, after: 'removed the Link\'s /Alt: its annotations\' /Contents carry the same description, and its own text, with the inner /ActualText, is read in its place' };
     } catch (err) {
       return { ...base, success: false, after: base.before, error: `Nested alt text fix failed: ${err instanceof Error ? err.message : String(err)}` };
     }

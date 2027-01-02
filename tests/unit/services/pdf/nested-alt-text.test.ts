@@ -149,8 +149,8 @@ describe('fixNestedAltText', () => {
     expect(await issuesOf(b.doc)).toHaveLength(0);
   });
 
-  it('compares the way text is read: case, spacing and a hyphen at a wrap', async () => {
-    const b = await buildLinkDoc({ alt: 'Alpha  Beta', contents: ['alpha beta'], before: 'al- ph' });
+  it('compares the /Alt with the annotations the way text is read: case, spacing and a hyphen at a wrap', async () => {
+    const b = await buildLinkDoc({ alt: 'Alpha  Beta', contents: ['al- pha beta'] });
     expect(normalizeReadText('al- pha  Beta')).toBe('alpha beta');
     expect(pdfStructureWriterService.fixNestedAltText(b.doc, await issue(b)).success).toBe(true);
   });
@@ -163,11 +163,19 @@ describe('fixNestedAltText', () => {
     expect(again).toMatchObject({ success: true, skipped: true });
   });
 
-  it('declines, changing nothing, when the Link text reads differently from the /Alt (a navigation label)', async () => {
-    const b = await buildLinkDoc({ alt: 'go to page 4', contents: ['go to page 4'] });
+  it('removes a navigation-label /Alt that hides the Link\'s own text, when the annotations carry the label', async () => {
+    const b = await buildLinkDoc({ alt: 'go to page 4', contents: ['go to page 4', 'Go to page 4'], before: 'Sect', after: 'ion one . . . . . 3' });
+    const r = pdfStructureWriterService.fixNestedAltText(b.doc, await issue(b));
+    expect(r.success).toBe(true);
+    expect(hasAlt(b.doc, b.outer)).toBe(false);
+    expect(actualTextOf(b.doc, b.span)).toBe('a');
+  });
+
+  it('declines, changing nothing, when the Link text is only leaders and digits', async () => {
+    const b = await buildLinkDoc({ alt: 'go to page 4', contents: ['go to page 4'], before: '. . . ', after: ' 4', spanActualText: '.' });
     const r = pdfStructureWriterService.fixNestedAltText(b.doc, await issue(b));
     expect(r.success).toBe(false);
-    expect(r.error).toContain('reads differently');
+    expect(r.error).toContain('no letters');
     expect(hasAlt(b.doc, b.outer)).toBe(true);
   });
 
@@ -225,7 +233,7 @@ describe('the nested alt text suggestion', () => {
   });
 
   it('leaves it for review when the fix would decline', async () => {
-    const b = await buildLinkDoc({ alt: 'go to page 4', contents: ['go to page 4'] });
+    const b = await buildLinkDoc({ alt: 'go to page 4', contents: ['something else'] });
     const res = await dispatch((await issuesOf(b.doc))[0], b.doc);
     expect(res).toMatchObject({ suggestionType: 'nested-alt-text-review', applyMode: 'guidance-only', requiresManualReview: true });
   });
