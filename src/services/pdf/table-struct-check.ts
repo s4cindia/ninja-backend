@@ -20,7 +20,7 @@
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObject, PDFRef } from 'pdf-lib';
 import { decodePageContent, extractMcidText } from './pdf-content-stream-io';
 import { isValidStructureTag } from './structure-tag-inventory.service';
-import { getTableAttribute, getTableTextAttribute, setTableAttribute, setTableSummaryAttribute } from './table-attributes';
+import { getResolvedTableAttribute, getTableAttribute, getTableTextAttribute, setTableAttribute, setTableSummaryAttribute } from './table-attributes';
 
 export const TABLE_STRUCT_NO_HEADERS_CODE = 'TABLE-STRUCT-NO-HEADERS';
 export const TABLE_STRUCT_SUMMARY_MISSING_CODE = 'TABLE-STRUCT-SUMMARY-MISSING';
@@ -359,6 +359,54 @@ export function findStructTables(doc: PDFDocument): StructTable[] {
 
 export function logicalWidth(row: StructTableCell[]): number {
   return row.reduce((w, c) => w + c.colSpan, 0);
+}
+
+/**
+ * True when the tagged table is a regular grid whose first row can be
+ * promoted to headers: at least two rows, the same number of cells in every
+ * row, no cell spanning rows or columns (through its /A or a /ClassMap
+ * class; an unreadable class declines), no TH anywhere yet, and a letter in
+ * every first-row cell (a row of numbers or blanks is data, not labels).
+ * Read-only.
+ */
+export function isRegularGridWithLabelledFirstRow(doc: PDFDocument, rows: StructTableCell[][]): boolean {
+  if (rows.length < 2) return false;
+  const width = rows[0].length;
+  if (width === 0) return false;
+  // A span may come from the cell's own /A or from a class its /C names
+  // (the root /ClassMap). A class that can't be read counts as a span: the
+  // grid is then not known to be regular, and the table stays manual.
+  const spans = (cell: StructTableCell, key: 'RowSpan' | 'ColSpan'): boolean => {
+    const { value, unresolved } = getResolvedTableAttribute(doc, cell.dict, key);
+    if (unresolved) return true;
+    const v = lookup(doc, value);
+    return v instanceof PDFNumber && v.asNumber() > 1;
+  };
+  for (const row of rows) {
+    if (row.length !== width) return false;
+    for (const cell of row) {
+      if (cell.role !== 'TD' || cell.colSpan !== 1 || spans(cell, 'RowSpan') || spans(cell, 'ColSpan')) return false;
+    }
+  }
+  return rows[0].every((c) => /\p{L}/u.test(c.text));
+}
+
+/**
+ * A layout-detected table's rows and columns, taken from its tags when it
+ * was matched to a /Table element (the layout clustering can merge or split
+ * columns), else from the layout.
+ */
+export function tableShapeFromTags(table: {
+  rowCount: number;
+  columnCount: number;
+  structureMatched?: boolean;
+  structureEffectiveRowCount?: number;
+  structureEffectiveColumnCount?: number;
+}): { rowCount: number; columnCount: number; fromTags: boolean } {
+  if (table.structureMatched && table.structureEffectiveRowCount != null && table.structureEffectiveColumnCount != null) {
+    return { rowCount: table.structureEffectiveRowCount, columnCount: table.structureEffectiveColumnCount, fromTags: true };
+  }
+  return { rowCount: table.rowCount, columnCount: table.columnCount, fromTags: false };
 }
 
 /**

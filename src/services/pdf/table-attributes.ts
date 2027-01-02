@@ -17,7 +17,7 @@
  *   BBox, for instance, which InDesign writes on every table).
  */
 
-import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFObject, PDFRef, PDFString } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFObject, PDFRef, PDFString } from 'pdf-lib';
 
 function resolve(doc: PDFDocument, obj: PDFObject | undefined): PDFObject | undefined {
   return obj instanceof PDFRef ? doc.context.lookup(obj) : obj;
@@ -48,6 +48,47 @@ export function getTableAttribute(doc: PDFDocument, elem: PDFDict, key: string):
     if (v !== undefined) return v;
   }
   return undefined;
+}
+
+/**
+ * A /Table-owner attribute the way a reader resolves it: the element's own
+ * /A first (it overrides its classes, ISO 32000-1 14.7.6.2), then each class
+ * its /C names (a name, or an array of names each optionally followed by a
+ * revision number) through the structure tree root's /ClassMap. `unresolved`
+ * when the element names a class that can't be read -- no /ClassMap, a
+ * class missing from it, or a /C of the wrong type -- so a caller that must
+ * not miss a value (a span) can decline instead of guessing.
+ */
+export function getResolvedTableAttribute(doc: PDFDocument, elem: PDFDict, key: string): { value?: PDFObject; unresolved: boolean } {
+  const own = getTableAttribute(doc, elem, key);
+  if (own !== undefined) return { value: own, unresolved: false };
+  const c = resolve(doc, elem.get(PDFName.of('C')));
+  if (c === undefined) return { unresolved: false };
+  const classNames: PDFName[] = [];
+  if (c instanceof PDFName) classNames.push(c);
+  else if (c instanceof PDFArray) {
+    for (const item of c.asArray()) {
+      const v = resolve(doc, item);
+      if (v instanceof PDFName) classNames.push(v);
+      else if (!(v instanceof PDFNumber)) return { unresolved: true }; // revision numbers are allowed, nothing else
+    }
+  } else return { unresolved: true };
+  if (classNames.length === 0) return { unresolved: false };
+  const rootRaw = resolve(doc, doc.catalog.get(PDFName.of('StructTreeRoot')));
+  const classMap = rootRaw instanceof PDFDict ? resolve(doc, rootRaw.get(PDFName.of('ClassMap'))) : undefined;
+  if (!(classMap instanceof PDFDict)) return { unresolved: true };
+  for (const name of classNames) {
+    const entry = resolve(doc, classMap.get(name));
+    const dicts = entry instanceof PDFDict ? [entry] : entry instanceof PDFArray ? entry.asArray().map((x) => resolve(doc, x)) : null;
+    if (!dicts) return { unresolved: true };
+    for (const d of dicts) {
+      if (!(d instanceof PDFDict)) continue; // a revision number
+      if (!isTableOwner(d)) continue;
+      const v = d.get(PDFName.of(key));
+      if (v !== undefined) return { value: v, unresolved: false };
+    }
+  }
+  return { unresolved: false };
 }
 
 /** A /Table-owner text attribute (e.g. Summary) decoded to a trimmed string, or null when absent/empty. */
