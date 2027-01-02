@@ -48,8 +48,9 @@ const ISSUE: AuditIssue = {
  * { text, tag?, rowSpan?, colSpan? } or a bare string (a TD). Every cell
  * gets its own MCID and a text-show in the page content.
  */
-type CellSpec = string | { text: string; tag?: 'TD' | 'TH'; rowSpan?: number; colSpan?: number };
-async function buildTable(rows: CellSpec[][]): Promise<{ doc: PDFDocument; tableRef: PDFRef; rowRefs: PDFRef[] }> {
+type CellSpec = string | { text: string; tag?: 'TD' | 'TH'; rowSpan?: number; colSpan?: number; cls?: string | string[] };
+/** `classMap`: the root /ClassMap, class name to its attribute dictionaries' entries (undefined: no /ClassMap). */
+async function buildTable(rows: CellSpec[][], classMap?: Record<string, Record<string, unknown>>): Promise<{ doc: PDFDocument; tableRef: PDFRef; rowRefs: PDFRef[] }> {
   const doc = await PDFDocument.create();
   const page = doc.addPage([400, 600]);
   page.node.set(PDFName.of('StructParents'), PDFNumber.of(0));
@@ -65,6 +66,7 @@ async function buildTable(rows: CellSpec[][]): Promise<{ doc: PDFDocument; table
       if (cell.rowSpan) attrs.RowSpan = cell.rowSpan;
       if (cell.colSpan) attrs.ColSpan = cell.colSpan;
       if (Object.keys(attrs).length > 0) dict.A = doc.context.obj({ O: PDFName.of('Table'), ...attrs });
+      if (cell.cls) dict.C = Array.isArray(cell.cls) ? doc.context.obj(cell.cls.map((n) => PDFName.of(n))) : PDFName.of(cell.cls);
       const ref = doc.context.register(doc.context.obj(dict as never));
       content += `/${cell.tag ?? 'TD'} <</MCID ${mcid}>> BDC BT /F1 10 Tf ${20 + c * 60} ${560 - r * 20} Td (${cell.text}) Tj ET EMC\n`;
       owners.push(ref);
@@ -77,6 +79,9 @@ async function buildTable(rows: CellSpec[][]): Promise<{ doc: PDFDocument; table
   const tableRef = doc.context.register(doc.context.obj({ S: PDFName.of('Table'), Pg: page.ref, K: rowRefs }));
   const documentRef = doc.context.register(doc.context.obj({ S: PDFName.of('Document'), K: [tableRef] }));
   const root = doc.context.obj({ Type: PDFName.of('StructTreeRoot'), K: [documentRef], ParentTree: doc.context.obj({ Nums: [0, doc.context.obj(owners)] }) });
+  if (classMap) {
+    root.set(PDFName.of('ClassMap'), doc.context.obj(Object.fromEntries(Object.entries(classMap).map(([name, entries]) => [name, doc.context.obj({ O: PDFName.of('Table'), ...entries } as never)]))));
+  }
   doc.catalog.set(PDFName.of('StructTreeRoot'), doc.context.register(root));
   return { doc, tableRef, rowRefs };
 }
@@ -86,8 +91,8 @@ function tagsOfRow(doc: PDFDocument, rowRef: PDFRef): string[] {
   return k.asArray().map((ref) => doc.context.lookup(ref as PDFRef, PDFDict).get(PDFName.of('S'))!.toString());
 }
 
-async function rowsOf(rows: CellSpec[][]) {
-  const { doc, tableRef } = await buildTable(rows);
+async function rowsOf(rows: CellSpec[][], classMap?: Record<string, Record<string, unknown>>) {
+  const { doc, tableRef } = await buildTable(rows, classMap);
   return { doc, rows: collectRows(buildTableRowContext(doc), doc.context.lookup(tableRef, PDFDict), 1) };
 }
 
@@ -145,6 +150,45 @@ describe('isRegularGridWithLabelledFirstRow', () => {
     expect(isRegularGridWithLabelledFirstRow(doc, rows)).toBe(false);
   });
 
+  it('rejects a 7-cell-per-row grid where one cell spans two columns through a /ClassMap class', async () => {
+    const header = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+    const rows: CellSpec[][] = grid(header, 3);
+    rows[1][2] = { text: '12', cls: 'Wide' };
+    const { doc, rows: cells } = await rowsOf(rows, { Wide: { ColSpan: 2 } });
+    expect(cells.every((r) => r.length === 7)).toBe(true);
+    expect(isRegularGridWithLabelledFirstRow(doc, cells)).toBe(false);
+  });
+
+  it('rejects a row span from a class listed in a /C array', async () => {
+    const rows: CellSpec[][] = grid(['A', 'B', 'C'], 3);
+    rows[2][0] = { text: '20', cls: ['Plain', 'Tall'] };
+    const { doc, rows: cells } = await rowsOf(rows, { Plain: { Scope: PDFName.of('Row') }, Tall: { RowSpan: 2 } });
+    expect(isRegularGridWithLabelledFirstRow(doc, cells)).toBe(false);
+  });
+
+  it('declines when a cell names a class it cannot resolve (no /ClassMap, or a missing class)', async () => {
+    const rows: CellSpec[][] = grid(['A', 'B', 'C'], 3);
+    rows[1][1] = { text: '11', cls: 'Unknown' };
+    const noMap = await rowsOf(rows);
+    expect(isRegularGridWithLabelledFirstRow(noMap.doc, noMap.rows)).toBe(false);
+    const withMap = await rowsOf(rows, { Other: { ColSpan: 1 } });
+    expect(isRegularGridWithLabelledFirstRow(withMap.doc, withMap.rows)).toBe(false);
+  });
+
+  it('still accepts a grid whose classes carry no span', async () => {
+    const rows: CellSpec[][] = grid(['A', 'B', 'C'], 3);
+    rows[1][1] = { text: '11', cls: 'Plain' };
+    const { doc, rows: cells } = await rowsOf(rows, { Plain: { ColSpan: 1 } });
+    expect(isRegularGridWithLabelledFirstRow(doc, cells)).toBe(true);
+  });
+
+  it('lets the cell\'s own /A override its class', async () => {
+    const rows: CellSpec[][] = grid(['A', 'B', 'C'], 3);
+    rows[1][1] = { text: '11', cls: 'Wide', colSpan: 1 };
+    const { doc, rows: cells } = await rowsOf(rows, { Wide: { ColSpan: 2 } });
+    expect(isRegularGridWithLabelledFirstRow(doc, cells)).toBe(true);
+  });
+
   it('rejects a single-row table', async () => {
     const { doc, rows } = await rowsOf([['A', 'B', 'C']]);
     expect(isRegularGridWithLabelledFirstRow(doc, rows)).toBe(false);
@@ -167,6 +211,19 @@ describe('regularGridFirstRowFixable and the row fix', () => {
     const header = Array.from({ length: 12 }, (_, i) => `H${i}`);
     const { doc } = await buildTable(grid(header, 3));
     expect(pdfStructureWriterService.regularGridFirstRowFixable(doc, 'table_p1_0')).toBe(true);
+  });
+
+  it('is false for the class-defined column span, and the 15-002 dispatch leaves it manual', async () => {
+    const header = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+    const rows: CellSpec[][] = grid(header, 3);
+    rows[1][2] = { text: '12', cls: 'Wide' };
+    const { doc } = await buildTable(rows, { Wide: { ColSpan: 2 } });
+    expect(pdfStructureWriterService.regularGridFirstRowFixable(doc, 'table_p1_0')).toBe(false);
+    const analyzeSpy = vi.spyOn(analysis, 'analyzeTableHeaders').mockResolvedValue(null);
+    const res = await analysis.dispatchIssue(ISSUE, { isTagged: true, pages: [], parsedPdf: { pdfLibDoc: doc } }, CONFIG, new Map(), new Map([['table_p1_0', layoutTable(14)]]), new Map());
+    expect(res?.suggestionType === 'table-header-fix' && res?.model === 'rule-based').toBe(false);
+    expect(analyzeSpy).toHaveBeenCalled();
+    analyzeSpy.mockRestore();
   });
 
   it('is false for an irregular grid, and for a missing table', async () => {
