@@ -1794,6 +1794,19 @@ export async function clearStaleRowForReusedId(jobId: string, issue: Pick<AuditI
  * chance to read it. The snapshot is immune: every issue this round reads
  * the SAME consistent, pre-mutation view, regardless of processing order.
  */
+/**
+ * Budget refusal, when the stored modes differ from the current ones: the
+ * row kept at this issue id was made under another mode, so an unapplied
+ * apply-to-pdf row there becomes guidance-only. It stays visible for review
+ * and is never applied under a mode that no longer allows it.
+ */
+export async function downgradeRetainedRowOnBudgetRefusal(jobId: string, issueId: string): Promise<void> {
+  await prisma.aiAnalysis.updateMany({
+    where: { jobId, issueId, applyMode: 'apply-to-pdf', status: { in: ['pending', 'approved'] } },
+    data: { applyMode: 'guidance-only' },
+  });
+}
+
 export async function carryForwardReviewOnlyRow(
   jobId: string,
   issue: Pick<AuditIssue, 'id' | 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>,
@@ -5962,6 +5975,13 @@ class AiAnalysisService {
         (statsAcc.geminiPrompt * guardGeminiPricing.input + statsAcc.geminiCompletion * guardGeminiPricing.output +
           statsAcc.claudePrompt * CLAUDE_HAIKU_INPUT_USD_PER_M + statsAcc.claudeCompletion * CLAUDE_HAIKU_OUTPUT_USD_PER_M) / 1_000_000;
       const budget = options?.costGuard ? new AnalysisBudgetTracker(options.costGuard, passSpentUsd) : null;
+      // A row kept for an issue the budget refused was made under the stored
+      // modes. When those differ from this pass's (or none were stored), it
+      // must not be applied under a mode that no longer allows it, so it is
+      // kept for review as guidance-only (downgradeRetainedRowOnBudgetRefusal).
+      const retainedRowModeMismatch = budget
+        ? storedModesMismatch(output?.effectiveAiRemediationModes as StoredEffectiveModes | undefined, config)
+        : null;
 
       // Process up to aiConfig.suggestionConcurrency issues concurrently
       // (AI_SUGGESTION_CONCURRENCY, default 10 -- see that config field's
@@ -5982,6 +6002,16 @@ class AiAnalysisService {
               await clearStaleRowForReusedId(jobId, issue).catch((err) => {
                 logger.warn(`[AiAnalysis] Failed to clear a stale row for reused issue id ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
               });
+              // A review made under an earlier id moves to this one before
+              // the post-loop prune removes the old row (carryForwardReviewOnlyRow).
+              await carryForwardReviewOnlyRow(jobId, issue, reviewedRowsByFingerprint).catch((err) => {
+                logger.warn(`[AiAnalysis] Failed to carry forward a review-only row for issue ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+              });
+              if (retainedRowModeMismatch) {
+                await downgradeRetainedRowOnBudgetRefusal(jobId, issue.id).catch((err) => {
+                  logger.warn(`[AiAnalysis] Failed to downgrade the kept row for issue ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+                });
+              }
               return;
             }
             admitted = true;

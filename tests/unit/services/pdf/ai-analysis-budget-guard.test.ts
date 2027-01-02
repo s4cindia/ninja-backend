@@ -50,7 +50,17 @@ const db = vi.hoisted(() => {
       applyUpdate(found, data);
       return found;
     },
-    updateMany: async () => ({ count: 0 }),
+    updateMany: async ({ where, data }: R) => {
+      const found = state[name].filter((r) => matches(r, where));
+      for (const row of found) applyUpdate(row, data);
+      return { count: found.length };
+    },
+    create: async ({ data }: R) => {
+      const row: R = {};
+      applyUpdate(row, data);
+      state[name].push(row);
+      return row;
+    },
     deleteMany: async ({ where }: R) => {
       const before = state[name].length;
       state[name] = state[name].filter((r) => !matches(r, where));
@@ -95,7 +105,8 @@ vi.mock('../../../../src/services/pdf/alt-text-auto-apply-log-store', () => ({
 }));
 
 import prisma from '../../../../src/lib/prisma';
-import { aiAnalysisService, priorUploadAnalysisFields } from '../../../../src/services/pdf/ai-analysis.service';
+import { aiAnalysisService, priorUploadAnalysisFields, buildIssueFingerprint } from '../../../../src/services/pdf/ai-analysis.service';
+import { ALT_CONFIDENCE_SCORING_VERSION } from '../../../../src/services/pdf/alt-confidence-score';
 import type { AuditIssue } from '../../../../src/services/audit/base-audit.service';
 
 const svc = aiAnalysisService as any;
@@ -119,6 +130,25 @@ const draft = (overrides: Record<string, unknown> = {}): any => ({
 });
 
 const rowFor = (i: AuditIssue) => db.state.rows.find((r) => r.issueId === i.id);
+
+/** The modes this pass runs under (no tenant settings: the defaults). */
+const CURRENT_MODES = {
+  colorContrastMode: 'guidance-only',
+  altTextMode: 'guidance-only',
+  linkTextMode: 'guidance-only',
+  bookmarkMode: 'guidance-only',
+  tableFixMode: 'guidance-only',
+  linkAutoUri: false,
+  linkAutoPlacement: false,
+  altTextAutoApplyThreshold: 'OFF',
+  altConfidenceScoringVersion: ALT_CONFIDENCE_SCORING_VERSION,
+};
+
+/** A row an earlier pass left for `i`, matching its current fingerprint. */
+const keptRow = (i: AuditIssue, overrides: Record<string, unknown> = {}) => ({
+  jobId: 'job-1', issueId: i.id, issueFingerprint: buildIssueFingerprint(i),
+  suggestionType: 'alt-text', applyMode: 'apply-to-pdf', status: 'pending', ...overrides,
+});
 
 /** The aiAnalysisStats analyzeJob wrote to Job.output. */
 const writtenStats = () => {
@@ -164,6 +194,47 @@ describe('analyzeJob with a cost guard', () => {
     await aiAnalysisService.analyzeJob('job-1', 'tenant-1', undefined, { costGuard: { remainingUsd: 1, fallbackPerIssueUsd: 0.6 } });
 
     expect(rowFor(issues[2])).toBeUndefined();
+  });
+
+  it('keeps an unapplied row for a refused issue as guidance-only when the stored modes differ', async () => {
+    db.state.modes = { ...CURRENT_MODES, tableFixMode: 'apply-to-pdf' };
+    db.state.rows = [keptRow(issues[1], { status: 'applied' }), keptRow(issues[2])];
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft());
+
+    const result = await aiAnalysisService.analyzeJob('job-1', 'tenant-1', undefined, { costGuard: { remainingUsd: 1, fallbackPerIssueUsd: 0.6 } });
+
+    expect(result.budgetStopped?.notAnalysed).toBe(2);
+    expect(rowFor(issues[2])).toMatchObject({ applyMode: 'guidance-only', status: 'pending' });
+    // Already applied: left as it is.
+    expect(rowFor(issues[1])).toMatchObject({ applyMode: 'apply-to-pdf', status: 'applied' });
+  });
+
+  it('leaves a kept row alone when the stored modes match', async () => {
+    db.state.modes = CURRENT_MODES;
+    db.state.rows = [keptRow(issues[2])];
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft());
+
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1', undefined, { costGuard: { remainingUsd: 1, fallbackPerIssueUsd: 0.6 } });
+
+    expect(rowFor(issues[2])).toMatchObject({ applyMode: 'apply-to-pdf', status: 'pending' });
+  });
+
+  it('moves a review made under an earlier id to a refused issue before the old row is pruned', async () => {
+    db.state.modes = CURRENT_MODES;
+    const reviewedAt = new Date('2026-01-01T00:00:00Z');
+    db.state.rows = [keptRow(issues[2], {
+      issueId: 'pdf-alttext-old', status: 'rejected', applyMode: 'guidance-only',
+      reviewedAt, reviewedBy: 'user-a', reviewReason: 'reason-a', reviewDecision: 'decision-a',
+    })];
+    vi.spyOn(svc, 'dispatchIssue').mockResolvedValue(draft());
+
+    await aiAnalysisService.analyzeJob('job-1', 'tenant-1', undefined, { costGuard: { remainingUsd: 1, fallbackPerIssueUsd: 0.6 } });
+
+    expect(db.state.rows.find((r) => r.issueId === 'pdf-alttext-old')).toBeUndefined();
+    expect(rowFor(issues[2])).toMatchObject({
+      suggestionType: 'manual-review-only', applyMode: 'guidance-only',
+      reviewedAt, reviewedBy: 'user-a', reviewReason: 'reason-a', reviewDecision: 'decision-a',
+    });
   });
 
   it('sends everything when the budget covers it, and reports no stop', async () => {
