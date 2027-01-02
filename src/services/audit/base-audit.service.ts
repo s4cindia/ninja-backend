@@ -290,6 +290,17 @@ export interface ScoreBreakdown {
     pageCount: number;
     affectedPageRatios: { critical: number; serious: number; moderate: number; minor: number };
   };
+  /**
+   * Present only when a conformance-blocking issue capped the score below
+   * what the raw deduction formula would otherwise give (pdf-score-cap.ts;
+   * PDF audits only -- EPUB has no Matterhorn-checkpoint concept). `score`
+   * above is already the capped value; `reason` is shown in the report and
+   * on the score card.
+   */
+  capped?: {
+    at: number;
+    reason: string;
+  };
 }
 
 /**
