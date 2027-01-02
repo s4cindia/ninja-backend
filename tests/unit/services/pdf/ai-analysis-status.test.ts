@@ -606,11 +606,11 @@ describe('pending table rebuild review across re-analysis (QC D-24)', () => {
     expect(carriedPendingTableReview(held, s, 'fp-c')).toEqual({ guidance: held.guidance });
     expect(carriedPendingTableReview({ ...held, manualReviewCompletedAt: new Date() }, s, 'fp-c')).toBeNull();
   });
-  it('the stale-row prune spares a pending table review whose issue resolved', () => {
+  it('the stale-row prune spares a pending table review, and a pending content-order Figure review, whose issue resolved', () => {
     expect(staleSuggestionPruneWhere('job-1', new Set(['i-1', 'i-2']))).toEqual({
       jobId: 'job-1',
       issueId: { notIn: ['i-1', 'i-2'] },
-      NOT: { suggestionType: { in: ['table-from-layout-fix'] }, requiresManualReview: true, manualReviewCompletedAt: null },
+      NOT: { suggestionType: { in: ['table-from-layout-fix', 'inline-figure-reattach-fix'] }, requiresManualReview: true, manualReviewCompletedAt: null },
     });
   });
 });

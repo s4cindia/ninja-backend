@@ -164,7 +164,7 @@ class PdfInlineFigureTreeValidator {
               message: `Inline figure "${element}" on page ${page} is tagged in the content stream and cross-referenced in the ParentTree, but is not reachable from the structure tree root -- invisible to assistive technology and compliance checkers that read the document top-down`,
               wcagCriteria: ['1.3.1'],
               location: `Page ${page}`,
-              suggestion: 'Reattach the figure into its enclosing caption\'s own /K array at its natural reading-order position.',
+              suggestion: 'Reattach the figure into its enclosing element\'s /K array at its natural reading-order position.',
               category: 'structure',
               element,
               pageNumber: page,

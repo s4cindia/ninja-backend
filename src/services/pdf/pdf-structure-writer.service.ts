@@ -121,6 +121,7 @@ import type { TableStructFixOutcome } from './table-struct-check';
 import { GENERIC_TITLE_RE } from './validators/pdf-bookmark.validator';
 import { parentTreePageArray } from './struct-parent-tree';
 import { findHiddenDrawings, matchHiddenDrawing, type HiddenDrawingKey } from './hidden-drawing';
+import { contentOrderAnchorForFigure, figureMcidsOnPage, reachableFromStructRoot, type ContentOrderAnchor } from './disconnected-figure-anchor';
 import { classifyPathOnlyContentRange, classifyPathOnlyFigure, countPathOnlyKinds as countKinds, readPathOnlyPage, type PathOnlyFigureKind, type PathOnlyPage } from './path-only-figure-classifier';
 import {
   findUrlOperatorRun,
@@ -13387,6 +13388,74 @@ export class PdfStructureWriterService {
   }
 
   /**
+   * The anchor reattachInlineFigure uses for a disconnected Figure: its
+   * numeric MCID neighbours (mcid - 1 and mcid + 1 owned by one element)
+   * first; when they give none, content order (disconnected-figure-anchor.ts).
+   * Read-only. neighborError carries both reasons when neither gives one.
+   */
+  private deriveInlineFigureAnchor(
+    doc: PDFDocument,
+    pageNumber: number,
+    figureMcid: number,
+    figureEntry: PDFRef,
+    figureDict: PDFDict,
+    pageArr: PDFArray,
+  ): { containerRef: PDFRef | null; contentAnchor: ContentOrderAnchor | null; neighborError: string | null } {
+    const pageArrRaw = pageArr.asArray();
+    let containerRef: PDFRef | null = null;
+    let neighborError: string | null = null;
+    if (figureMcid === 0 || figureMcid + 1 >= pageArrRaw.length) {
+      neighborError = 'No left and/or right MCID neighbor on this page to anchor reattachment';
+    } else {
+      const leftEntry = pageArrRaw[figureMcid - 1];
+      const rightEntry = pageArrRaw[figureMcid + 1];
+      if (!(leftEntry instanceof PDFRef) || !(rightEntry instanceof PDFRef)) {
+        neighborError = 'Left or right MCID neighbor does not resolve to a real struct element';
+      } else if (leftEntry.objectNumber !== rightEntry.objectNumber) {
+        neighborError = 'Left and right MCID neighbors belong to different containers -- ambiguous reattachment point';
+      } else {
+        containerRef = leftEntry;
+      }
+    }
+    if (!neighborError) return { containerRef, contentAnchor: null, neighborError: null };
+
+    // The numeric neighbours only mean something when the Figure's MCID was
+    // numbered in reading order. When they give no anchor, read content
+    // order instead: same owner, else the nearest shared ancestor, looking
+    // one page over when this page has nothing on a side; else decline.
+    const pageRef = doc.getPage(pageNumber - 1).ref;
+    const byOrder = contentOrderAnchorForFigure(doc, pageNumber, figureEntry, figureMcidsOnPage(doc, figureDict, pageRef), pageArr);
+    if ('anchor' in byOrder) return { containerRef: byOrder.anchor.parentRef, contentAnchor: byOrder.anchor, neighborError: null };
+    return { containerRef: null, contentAnchor: null, neighborError: `${neighborError}; by content order: ${byOrder.decline}` };
+  }
+
+  /**
+   * Which anchor reattachInlineFigure would use for the disconnected Figure
+   * an element id names: 'mcid-neighbours', 'content-order', or null (it
+   * would decline, or the id doesn't name a disconnected Figure). Read-only;
+   * lets the suggestion flag a content-order placement for review.
+   */
+  inlineFigureAnchorKind(doc: PDFDocument, elementId: string | undefined): 'mcid-neighbours' | 'content-order' | null {
+    try {
+      const m = /^figure_p(\d+)_mc(\d+)$/.exec(elementId ?? '');
+      if (!m) return null;
+      const pageNumber = parseInt(m[1], 10);
+      const figureMcid = parseInt(m[2], 10);
+      const pageArr = this.resolveParentTreePageArray(doc, pageNumber);
+      if (!pageArr) return null;
+      const figureEntry = pageArr.asArray()[figureMcid];
+      if (!(figureEntry instanceof PDFRef)) return null;
+      const figureDict = doc.context.lookup(figureEntry, PDFDict);
+      if (!figureDict) return null;
+      const derived = this.deriveInlineFigureAnchor(doc, pageNumber, figureMcid, figureEntry, figureDict, pageArr);
+      if (derived.contentAnchor) return 'content-order';
+      return derived.containerRef ? 'mcid-neighbours' : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Reattaches a small inline /Figure struct element (e.g. an inline math
    * or symbol glyph embedded mid-caption) that's correctly MCID-tagged and
    * ParentTree-cross-referenced but was never linked into any parent's /K
@@ -13406,6 +13475,12 @@ export class PdfStructureWriterService {
    * missing, the two neighbors belong to different containers, or the
    * container's own /K array doesn't have the expected bare MCID entry to
    * anchor on.
+   *
+   * When the numeric neighbours give no anchor (the Figure's MCID was
+   * appended after the page's other MCIDs, so mcid - 1 and mcid + 1 say
+   * nothing about its position), the anchor comes from content order
+   * instead: see disconnected-figure-anchor.ts. That path also declines
+   * rather than guesses.
    */
   reattachInlineFigure(doc: PDFDocument, issues: AuditIssue[]): FixResult[] {
     const results: FixResult[] = [];
@@ -13434,21 +13509,10 @@ export class PdfStructureWriterService {
         // independently verified target (CodeRabbit finding on PR #594,
         // confirmed real: the original version only ever consulted /P in
         // isolation).
-        let containerRef: PDFRef | null = null;
-        let neighborError: string | null = null;
-        if (figureMcid === 0 || figureMcid + 1 >= pageArrRaw.length) {
-          neighborError = 'No left and/or right MCID neighbor on this page to anchor reattachment';
-        } else {
-          const leftEntry = pageArrRaw[figureMcid - 1];
-          const rightEntry = pageArrRaw[figureMcid + 1];
-          if (!(leftEntry instanceof PDFRef) || !(rightEntry instanceof PDFRef)) {
-            neighborError = 'Left or right MCID neighbor does not resolve to a real struct element';
-          } else if (leftEntry.objectNumber !== rightEntry.objectNumber) {
-            neighborError = 'Left and right MCID neighbors belong to different containers -- ambiguous reattachment point';
-          } else {
-            containerRef = leftEntry;
-          }
-        }
+        const derived = this.deriveInlineFigureAnchor(doc, pageNumber, figureMcid, figureEntry, figureDict!, pageArr);
+        const containerRef = derived.containerRef;
+        const contentAnchor = derived.contentAnchor;
+        const neighborError = derived.neighborError;
 
         const existingP = figureDict!.get(PDFName.of('P'));
         if (existingP instanceof PDFRef) {
@@ -13485,6 +13549,38 @@ export class PdfStructureWriterService {
           }
         } else if (!containerRef) {
           results.push({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: neighborError! });
+          continue;
+        }
+
+        if (contentAnchor) {
+          const parentDict = doc.context.lookup(contentAnchor.parentRef, PDFDict);
+          // /K may be an indirect reference to the array: insert into the array itself.
+          const parentKRaw = parentDict?.get(PDFName.of('K'));
+          const parentK = parentKRaw instanceof PDFRef ? doc.context.lookup(parentKRaw) : parentKRaw;
+          if (!(parentK instanceof PDFArray)) {
+            results.push({ issueId: issue.id, success: false, before: 'unknown', after: 'unknown', error: 'Container /K is not an array' });
+            continue;
+          }
+          const previousP = figureDict!.get(PDFName.of('P'));
+          parentK.insert(contentAnchor.insertIndex, figureEntry);
+          figureDict!.set(PDFName.of('P'), contentAnchor.parentRef);
+          // Success only when the Figure is now reachable from the root;
+          // otherwise undo the insert and say so.
+          if (!reachableFromStructRoot(doc, figureEntry)) {
+            parentK.remove(contentAnchor.insertIndex);
+            if (previousP === undefined) figureDict!.delete(PDFName.of('P'));
+            else figureDict!.set(PDFName.of('P'), previousP);
+            results.push({ issueId: issue.id, success: false, before: 'disconnected from the structure tree', after: 'unchanged', error: 'Reattached by content order, but the Figure was still not reachable from the structure tree root -- undone' });
+            continue;
+          }
+          results.push({
+            issueId: issue.id,
+            success: true,
+            before: 'disconnected from the structure tree',
+            after: contentAnchor.kind === 'same-owner'
+              ? `reattached by content order into ${contentAnchor.parentRef.toString()}'s own /K array, between MCIDs ${contentAnchor.leftMcid} and ${contentAnchor.rightMcid}`
+              : `reattached by content order into ${contentAnchor.parentRef.toString()}'s own /K array, between the branches holding MCID ${contentAnchor.leftMcid} (page ${contentAnchor.leftPage}) and MCID ${contentAnchor.rightMcid} (page ${contentAnchor.rightPage})`,
+          });
           continue;
         }
 
