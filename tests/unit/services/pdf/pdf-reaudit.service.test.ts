@@ -1353,17 +1353,62 @@ describe('PdfReauditService', () => {
       expect(result.metrics.resolutionRate).toBe(0);
     });
 
-    it('matches a relabel by bounding box alone when location strings differ (page-reflow case)', async () => {
+    // Real bug (Codex/CodeRabbit, PR #1192): isSameBoundingBox deliberately
+    // ignores page number, for legitimate page-reflow tolerance elsewhere
+    // -- but a genuine relabel means the PDF, including its pagination,
+    // never changed at all, so two DIFFERENT figures on different pages
+    // that happen to share on-page (x, y) coordinates must NOT be treated
+    // as one figure relabeled.
+    it("does not relabel-match two different figures on different pages (Codex's p.4/p.9 case) -- stays a genuine resolve + regression", async () => {
       const originalIssues: AuditIssue[] = [
         {
           id: 'orig-1', source: 'pdf-alttext', severity: 'moderate', code: 'ALT-TEXT-QUALITY',
-          message: 'quality issue', wcagCriteria: ['1.1.1'], pageNumber: 4, location: 'Page 4, Image 2',
+          message: 'figure on page 4', wcagCriteria: ['1.1.1'], pageNumber: 4, location: 'Page 4, Image 2',
           category: 'alt-text', boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
         },
       ];
       const newIssues: AuditIssue[] = [
         {
           id: 'new-1', source: 'pdf-alttext', severity: 'minor', code: 'ALT-TEXT-REVIEW-PENDING',
+          message: 'unrelated figure on page 9', wcagCriteria: ['1.1.1'], pageNumber: 9, location: 'Page 9, Image 1',
+          // Coincidentally the same on-page (x, y) as orig-1, but a
+          // genuinely different figure -- no element match, different page.
+          category: 'alt-text', boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        id: mockJobId,
+        output: { auditReport: { ...mockOriginalAuditReport, issues: originalIssues } },
+      } as any);
+      vi.mocked(pdfAuditService.runAuditFromBuffer).mockResolvedValue({
+        ...mockOriginalAuditReport, jobId: `${mockJobId}-reaudit`, issues: newIssues,
+      });
+      vi.mocked(fileStorageService.saveRemediatedFile).mockResolvedValue('/path/to/remediated.pdf');
+
+      const result = await pdfReauditService.reauditAndCompare(mockJobId, mockBuffer, mockFileName);
+
+      expect(result.comparison.movedToReview ?? []).toHaveLength(0);
+      expect(result.comparison.resolved).toHaveLength(1);
+      expect(result.comparison.resolved[0].id).toBe('orig-1');
+      expect(result.comparison.regressions).toHaveLength(1);
+      expect(result.comparison.regressions[0].id).toBe('new-1');
+    });
+
+    it('still relabel-matches across a page shift when `element` (struct reference/MCID owner) matches exactly -- the verified-identity escape valve', async () => {
+      const originalIssues: AuditIssue[] = [
+        {
+          id: 'orig-1', source: 'pdf-alttext', severity: 'moderate', code: 'ALT-TEXT-QUALITY', element: 'img_p4_0_Im3',
+          message: 'quality issue', wcagCriteria: ['1.1.1'], pageNumber: 4, location: 'Page 4, Image 2',
+          category: 'alt-text', boundingBox: { x: 50, y: 60, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
+        },
+      ];
+      const newIssues: AuditIssue[] = [
+        {
+          // Same element id as orig-1 (the validator's own stable
+          // reference for this figure), even though an earlier fix this
+          // round reflowed the document and shifted its page number.
+          id: 'new-1', source: 'pdf-alttext', severity: 'minor', code: 'ALT-TEXT-REVIEW-PENDING', element: 'img_p4_0_Im3',
           message: 'review pending', wcagCriteria: ['1.1.1'], pageNumber: 5, location: 'Page 5, Image 1',
           category: 'alt-text', boundingBox: { x: 51, y: 59, width: 100, height: 80, pageWidth: 612, pageHeight: 792 },
         },

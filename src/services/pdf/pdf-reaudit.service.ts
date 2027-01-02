@@ -577,10 +577,7 @@ class PdfReauditService {
         const fromCode = RELABEL_SOURCE_CODE_BY_TARGET.get(regressionIssue.code);
         if (!fromCode) continue;
         const matchedResolved = resolved.find(
-          (r) =>
-            !relabeledResolvedIds.has(r.id) &&
-            r.code === fromCode &&
-            (this.isSameLocation(r, regressionIssue) || this.isSameBoundingBox(r, regressionIssue))
+          (r) => !relabeledResolvedIds.has(r.id) && r.code === fromCode && this.isSameFigure(r, regressionIssue)
         );
         if (matchedResolved) {
           relabeledResolvedIds.add(matchedResolved.id);
@@ -714,6 +711,35 @@ class PdfReauditService {
       Math.abs(b1.width - b2.width) <= TOLERANCE_PT &&
       Math.abs(b1.height - b2.height) <= TOLERANCE_PT
     );
+  }
+
+  /**
+   * Figure-identity check for a relabel (see compareAuditResults' own
+   * doc comment): stricter than isSameLocation/isSameBoundingBox's normal
+   * tiers, which deliberately tolerate a page-reflow shift -- a real
+   * relabel means the PDF, including its pagination, never changed at
+   * all, so two issues only count as the same figure when either (a)
+   * `element` (the struct reference or MCID owner a validator set, see
+   * AuditIssue's own field) matches exactly -- image ids already bake the
+   * page number in (`img_p<page>_<occurrence>_<xObject>`, see
+   * image-extractor.service.ts), so this alone already rules out a
+   * cross-page collision -- or (b) they're on the EXACT same page number
+   * (both present and equal; two issues that both simply omit a page
+   * number are not treated as "the same page") AND match by location
+   * string or bounding box. Real bug this replaces (Codex/CodeRabbit,
+   * PR #1192): isSameBoundingBox alone ignores page entirely by design,
+   * so two unrelated figures on different pages that happen to land at
+   * the same on-page (x, y) coordinates -- e.g. a figure at the top of
+   * p.4 and an unrelated one at the top of p.9 -- would wrongly count as
+   * one figure relabeled, rather than the true resolved-on-p.4 +
+   * regression-on-p.9.
+   */
+  private isSameFigure(issue1: AuditIssue, issue2: AuditIssue): boolean {
+    if (issue1.element && issue2.element && issue1.element === issue2.element) return true;
+    const samePage = issue1.pageNumber !== undefined && issue2.pageNumber !== undefined
+      && issue1.pageNumber === issue2.pageNumber;
+    if (!samePage) return false;
+    return this.isSameLocation(issue1, issue2) || this.isSameBoundingBox(issue1, issue2);
   }
 
   /**
