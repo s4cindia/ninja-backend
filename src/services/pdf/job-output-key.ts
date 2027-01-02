@@ -14,7 +14,7 @@ import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 
 /** The keys written through this helper. */
-export type JobOutputKey = 'analysisReuse';
+export type JobOutputKey = 'analysisReuse' | 'autoModeLiveSpend';
 
 /** Writes `value` at `output[key]`, leaving every other key as it is. */
 export async function writeJobOutputKey(jobId: string, key: JobOutputKey, value: unknown): Promise<void> {

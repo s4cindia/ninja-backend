@@ -509,7 +509,9 @@ describe('PdfAutoModeController', () => {
           autoRoundsCompleted: 0,
           autoMaxRounds: 10,
           autoCostSpentUsd: 0,
+          autoCostInRoundUsd: 0,
           autoCostLimitUsd: 2.0,
+          uploadAnalysisCostUsd: null,
           autoColorContrastMode: null,
           autoAltTextMode: null,
           autoLinkTextMode: null,
@@ -575,7 +577,9 @@ describe('PdfAutoModeController', () => {
           autoRoundsCompleted: 0,
           autoMaxRounds: 7,
           autoCostSpentUsd: 0,
+          autoCostInRoundUsd: 0,
           autoCostLimitUsd: 1.5,
+          uploadAnalysisCostUsd: null,
           autoColorContrastMode: null,
           autoAltTextMode: null,
           autoLinkTextMode: null,
@@ -646,7 +650,9 @@ describe('PdfAutoModeController', () => {
           autoRoundsCompleted: 2,
           autoMaxRounds: 5,
           autoCostSpentUsd: 0.1,
+          autoCostInRoundUsd: 0,
           autoCostLimitUsd: 1.5,
+          uploadAnalysisCostUsd: null,
           autoColorContrastMode: 'disabled',
           autoAltTextMode: null,
           autoLinkTextMode: 'apply-to-pdf',
@@ -657,6 +663,36 @@ describe('PdfAutoModeController', () => {
           autoLoopLastError: null,
         },
       });
+    });
+
+    it("adds the running round's unbilled analysis spend to the total while running, and reports the upload-time analysis's cost apart", async () => {
+      vi.mocked(prisma.pdfAutoRemediationRun.findUnique).mockResolvedValue({
+        id: 'run-1',
+        autoStatus: 'running',
+        autoStopReason: null,
+        autoStartedAt: new Date(),
+        autoRoundsCompleted: 0,
+        autoMaxRounds: 10,
+        autoCostSpentUsd: 0.5,
+        autoCostLimitUsd: 2.0,
+        autoColorContrastMode: null,
+        autoAltTextMode: null,
+        autoLinkTextMode: null,
+        autoBookmarkMode: null,
+        autoStallEscalated: false,
+      } as any);
+      vi.mocked(prisma.job.findUnique).mockResolvedValue({
+        output: {
+          autoModeLiveSpend: { roundUsd: 1.25, cycleNumber: 1, at: 'x' },
+          aiAnalysisStats: { uploadAnalysisCostUsd: 4.8 },
+        },
+      } as any);
+      const res = makeRes();
+
+      await pdfAutoModeController.getStatus(makeReq(), res, next);
+
+      const data = vi.mocked(res.json).mock.calls[0][0].data;
+      expect(data).toMatchObject({ autoCostSpentUsd: 1.75, autoCostInRoundUsd: 1.25, autoCostLimitUsd: 2.0, uploadAnalysisCostUsd: 4.8 });
     });
 
     it('surfaces autoLoopLastError from job.output when the loop\'s last stop was a genuine error (real incident, 2026-11-27: a NUL-byte Postgres rejection only ever visible in CloudWatch before this)', async () => {

@@ -295,7 +295,7 @@ describe('round 1 reuses the upload-time analysis instead of re-analyzing (tryRe
     await autoRemediationLoopService.startAutoLoop(new JobAutoRemediationDriver('run-1'));
 
     expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(aiAnalysisService.analyzeJob).mock.calls[0][3]).toEqual({ reuseIssueIds });
+    expect(vi.mocked(aiAnalysisService.analyzeJob).mock.calls[0][3]).toEqual(expect.objectContaining({ reuseIssueIds }));
   });
 
   it('never attempts tryReuseFreshAnalysis past round 1, even across multiple rounds', async () => {
@@ -447,6 +447,17 @@ describe('describeAutoLoopStop', () => {
     const budgetLimit = describeAutoLoopStop('budget_limit', '"doc.pdf"', 5, 2.0, undefined);
     expect(budgetLimit.type).toBe('SYSTEM_ALERT');
     expect(budgetLimit.title).toContain('budget limit');
+  });
+
+  it('says, for a stop during analysis, what was spent, how many issues were left, where to raise the limit and that the work is kept', () => {
+    const result = describeAutoLoopStop('budget_limit', '"doc.pdf"', 1, 1.97, undefined, false, undefined, undefined, { notAnalysed: 212, limitUsd: 2 });
+    expect(result.type).toBe('SYSTEM_ALERT');
+    expect(result.message).toContain('$1.97 spent of $2.00');
+    expect(result.message).toContain('212 issues were not analysed');
+    expect(result.message).toContain('kept and applied');
+    expect(result.message).toContain('"Cost limit (USD)" in the Start Auto Remediation dialog');
+    expect(describeAutoLoopStop('budget_limit', '"doc.pdf"', 1, 2, undefined, false, undefined, undefined, { notAnalysed: 1, limitUsd: 2 }).message)
+      .toContain('1 issue was not analysed');
   });
 
   it('maps stalled to SYSTEM_ALERT', () => {
@@ -845,7 +856,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
 
     expect(aiAnalysisService.analyzeJob).toHaveBeenCalledWith('job-1', 'tenant-1', {
       colorContrastMode: 'apply-to-pdf',
-    });
+    }, expect.objectContaining({ costGuard: expect.objectContaining({ remainingUsd: expect.any(Number) }) }));
   });
 
   it('passes no override (inherits tenant/default config) when autoColorContrastMode is null -- the default for every trial', async () => {
@@ -862,7 +873,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
 
     await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
 
-    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledWith('job-1', 'tenant-1', {});
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledWith('job-1', 'tenant-1', {}, expect.objectContaining({ costGuard: expect.objectContaining({ remainingUsd: expect.any(Number) }) }));
   });
 
   it('treats an unrecognized stored autoColorContrastMode the same as null -- no override passed', async () => {
@@ -875,7 +886,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
 
     await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
 
-    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledWith('job-1', 'tenant-1', {});
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledWith('job-1', 'tenant-1', {}, expect.objectContaining({ costGuard: expect.objectContaining({ remainingUsd: expect.any(Number) }) }));
   });
 
   it('downgrades a stale pending/approved color-contrast-fix row when analyzeJob resolves guidance-only (Codex finding)', async () => {
@@ -964,7 +975,7 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
 
     await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
 
-    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledWith('job-1', 'tenant-1', {});
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledWith('job-1', 'tenant-1', {}, expect.objectContaining({ costGuard: expect.objectContaining({ remainingUsd: expect.any(Number) }) }));
     expect(prisma.aiAnalysis.deleteMany).toHaveBeenCalledWith({
       where: {
         jobId: 'job-1',
@@ -1259,6 +1270,52 @@ describe('autoRemediationLoopService.startAutoLoop', () => {
     await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
 
     expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(2);
+    expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
+      where: { id: 'trial-1' },
+      data: { autoStatus: 'stopped', autoStopReason: 'budget_limit', autoStopRequested: false, autoStoppedAt: expect.any(Date) },
+    });
+  });
+
+  it("gives each round's analysis what is left of the budget as its cost guard", async () => {
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoCostLimitUsd: 1.0 }) as any);
+    mockLockAcquired();
+    mockProductiveRound(5, 0.3);
+    mockEmptyRound();
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    const guards = vi.mocked(aiAnalysisService.analyzeJob).mock.calls.map((c) => (c[3] as any)?.costGuard?.remainingUsd);
+    expect(guards[0]).toBeCloseTo(1.0);
+    expect(guards[1]).toBeCloseTo(0.7);
+  });
+
+  it("applies and re-audits what was analysed when the analysis stops at the budget, then ends the run with budget_limit", async () => {
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoCostLimitUsd: 1.0 }) as any);
+    mockLockAcquired();
+    mockProductiveRound(5, 0.95);
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 5, skipped: 0, budgetStopped: { notAnalysed: 3, spentUsd: 0.95 } } as any);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.analyzeJob).toHaveBeenCalledTimes(1);
+    expect(aiAnalysisService.applyApprovedSuggestions).toHaveBeenCalledTimes(1);
+    expect(pdfReauditService.reauditAndCompare).toHaveBeenCalledTimes(1);
+    expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
+      where: { id: 'trial-1' },
+      data: { autoStatus: 'stopped', autoStopReason: 'budget_limit', autoStopRequested: false, autoStoppedAt: expect.any(Date) },
+    });
+  });
+
+  it('ends with budget_limit, not converged, when an analysis stopped at the budget finds nothing to apply', async () => {
+    vi.mocked(prisma.comparisonTrial.findUnique).mockResolvedValue(makeTrial({ autoCostLimitUsd: 1.0 }) as any);
+    mockLockAcquired();
+    mockJobFound();
+    vi.mocked(aiAnalysisService.analyzeJob).mockResolvedValueOnce({ analyzed: 0, skipped: 0, budgetStopped: { notAnalysed: 4, spentUsd: 0.99 } } as any);
+    vi.mocked(prisma.aiAnalysis.count).mockResolvedValueOnce(0);
+
+    await autoRemediationLoopService.startAutoLoop(new ComparisonTrialAutoRemediationDriver('trial-1'));
+
+    expect(aiAnalysisService.applyApprovedSuggestions).not.toHaveBeenCalled();
     expect(prisma.comparisonTrial.update).toHaveBeenCalledWith({
       where: { id: 'trial-1' },
       data: { autoStatus: 'stopped', autoStopReason: 'budget_limit', autoStopRequested: false, autoStoppedAt: expect.any(Date) },
