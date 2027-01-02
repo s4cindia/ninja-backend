@@ -12,25 +12,31 @@ describe('detectTitleFieldLabel', () => {
     expect(detectTitleFieldLabel('Document Title: The Silent Orchard')).toEqual({ label: 'Document Title', rest: 'The Silent Orchard' });
   });
 
-  it('does not treat a title with a subtitle colon as a field label', () => {
-    // The part before the colon here is itself plausibly a whole title, not
-    // a short form label -- but the real signal is length/shape, not meaning,
-    // so this documents the 30-char cutoff's actual boundary instead.
-    expect(detectTitleFieldLabel('The Silent Orchard: A Novel')).toEqual({ label: 'The Silent Orchard', rest: 'A Novel' });
+  it('does not treat a real title with a subtitle colon as a field label (Codex finding on #1195)', () => {
+    // "The Silent Orchard" is not in the fixed label list, so this must be
+    // left untouched -- a shape/length-based rule would wrongly strip it
+    // down to "A Novel".
+    expect(detectTitleFieldLabel('The Silent Orchard: A Novel')).toBeNull();
   });
 
   it('returns null for a title with no colon at all', () => {
     expect(detectTitleFieldLabel('The Silent Orchard')).toBeNull();
   });
 
-  it('returns null when the label is longer than the 30-char cutoff', () => {
-    const longLabel = 'A'.repeat(31);
-    expect(detectTitleFieldLabel(`${longLabel}: The Silent Orchard`)).toBeNull();
+  it('returns null for a label-shaped prefix that is not in the fixed list', () => {
+    expect(detectTitleFieldLabel('Subtitle: The Silent Orchard')).toBeNull();
   });
 
-  it('returns null when nothing follows the colon', () => {
+  it('matches case-insensitively and detects the Word PDF-export artifact ("Microsoft Word - ")', () => {
+    expect(detectTitleFieldLabel('description: The Silent Orchard')).toEqual({ label: 'description', rest: 'The Silent Orchard' });
+    expect(detectTitleFieldLabel('MICROSOFT WORD - The Silent Orchard')).toEqual({ label: 'MICROSOFT WORD', rest: 'The Silent Orchard' });
+    expect(detectTitleFieldLabel('Microsoft Word - TheSilentOrchard.doc')).toEqual({ label: 'Microsoft Word', rest: 'TheSilentOrchard.doc' });
+  });
+
+  it('returns null when nothing follows the separator', () => {
     expect(detectTitleFieldLabel('Description:')).toBeNull();
     expect(detectTitleFieldLabel('Description:   ')).toBeNull();
+    expect(detectTitleFieldLabel('Microsoft Word -')).toBeNull();
   });
 });
 

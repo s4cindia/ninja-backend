@@ -8,12 +8,26 @@
  * "the rest matches the first H1 or the cover" means.
  */
 
-// A short word/phrase (not the whole title) immediately followed by a colon
-// and then real content -- "Description: Real Title", "Title: Real Title",
-// "Document Title: Real Title". Capped at 30 chars so a title that merely
-// CONTAINS a colon further in (e.g. a subtitle, "Real Title: A Subtitle")
-// isn't misread as a label -- a field label is always short.
-const FIELD_LABEL_PREFIX_RE = /^\s*([A-Za-z][A-Za-z ''-]{0,29}):\s*(\S.*)$/;
+// Fixed list of known field-label names left by metadata-entry tools or
+// Word's PDF export, never inferred from shape/length -- a length- or
+// shape-based rule (e.g. "any short word before a colon") also catches a
+// real title with a subtitle, such as "The Silent Orchard: A Novel",
+// which must never be split into a label + rest.
+const FIELD_LABEL_NAMES = [
+  'Description',
+  'Title',
+  'Subject',
+  'Keywords',
+  'Author',
+  'Document title',
+  'Untitled',
+  'Microsoft Word',
+];
+
+const FIELD_LABEL_PREFIX_RE = new RegExp(
+  `^\\s*(${FIELD_LABEL_NAMES.map((name) => name.replace(/\s+/g, '\\s+')).join('|')})\\s*[:-]\\s*(\\S.*)$`,
+  'i'
+);
 
 export interface TitleFieldLabelMatch {
   label: string;

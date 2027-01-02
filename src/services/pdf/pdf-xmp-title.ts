@@ -22,9 +22,18 @@ function readXmpXml(catalog: PDFDict): string | null {
   }
 }
 
-/** The XMP dc:title value, or null if there's no XMP metadata stream or no dc:title entry. */
+/**
+ * The XMP dc:title value, or null if there's no XMP metadata stream, no
+ * dc:title entry, or the dc:title element has no rdf:li (e.g. an empty
+ * rdf:Alt). The rdf:li search is bounded to the dc:title element's own
+ * contents so it can never pick up an unrelated rdf:li from elsewhere in
+ * the XMP packet (e.g. dc:creator's rdf:Seq) when dc:title is empty.
+ */
 export function readXmpDocTitle(pdfLibDoc: PDFDocument): string | null {
   const xml = readXmpXml(pdfLibDoc.catalog);
-  const m = xml ? /<dc:title>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/i.exec(xml) : null;
+  if (!xml) return null;
+  const block = /<dc:title>([\s\S]*?)<\/dc:title>/i.exec(xml);
+  if (!block) return null;
+  const m = /<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/i.exec(block[1]);
   return m ? unescapeXml(m[1]) || null : null;
 }
