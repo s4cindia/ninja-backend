@@ -36,6 +36,8 @@ import { sweepEmptyStructuralLeaves } from './empty-leaf-sweep';
 import { PDFArray, PDFDict, PDFName, PDFRef, type PDFDocument } from 'pdf-lib';
 import { pdfModifierService, isGenericOrPlaceholderAlt, isFilenameLikeTitle } from './pdf-modifier.service';
 import { findTitlePageTitle } from './title-page-text';
+import { readXmpDocTitle } from './pdf-xmp-title';
+import { detectTitleFieldLabel, titleLooselyMatches } from './title-field-label';
 import { getHeadingPlan } from './heading-plan-store';
 import { plannedLevel, CHAPTER_LEVEL } from './heading-plan';
 import { reapplyHeadingPlanAndPromotions } from './heading-tag-promote';
@@ -475,7 +477,7 @@ const VALUELESS_TABLE_DECLINE_TYPES = new Set(['table-from-layout-fix', 'table-s
  * derives the value-less, dispatchable types from this file and fails when
  * one is missing here.
  */
-export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix', 'path-only-figure-artifact-fix', 'hidden-drawing-figure-fix']);
+export const STRUCTURE_WRITER_TYPES: ReadonlySet<string> = new Set(['heading-fix', 'list-fix', 'table-header-fix', 'table-header-fix-column', 'table-header-scope-fix', 'table-artifact-fix', 'table-from-layout-fix', 'bookmark-generate', 'heading-multiple-h1-fix', 'pdfua-identifier', 'color-contrast-fix', 'alt-text-decorative', 'untagged-content-fix', 'invisible-text-artifact-fix', 'figure-caption-reattach-fix', 'inline-figure-reattach-fix', 'tagged-content-artifact-split-fix', 'table-cell-reattach-fix', 'table-row-reattach-fix', 'font-tounicode-synthesis-fix', 'font-tounicode-extend-fix', 'artifact-unwrap-complex-fix', 'placedpdf-retag-fix', 'link-missing-annotation-fix', 'artifact-actualtext-fix', 'actualtext-missing-mcid-fix', 'tab-order-fix', 'mcid-page-mismatch-fix', 'display-doc-title-fix', 'document-title-fix', 'document-title-label-fix', 'rolemap-target-fix', 'index-structure-fix', 'footnote-structure-fix', 'bookmark-title-regenerate', 'cross-reference-link-fix', 'reading-order-float-fix', 'toc-link-fix', 'citation-link-fix', 'dead-link-retarget-fix', 'structure-parent-mismatch-fix', 'heading-promote-fix', 'span-illegal-nesting-fix', 'table-in-paragraph-fix', 'heading-in-paragraph-fix', 'duplicate-figure-tiles-fix', 'header-footer-varying-artifact-fix', 'toc-structure-fix', 'drop-empty-figure-fix', 'table-struct-header-fix', 'table-struct-grid-fix', 'table-struct-trailing-note-move', 'pdfx-claim-strip-fix', 'list-nested-l-fix', 'link-annot-placement-fix', 'table-struct-empty-shell-removal', 'table-struct-prose-retag', 'table-struct-list-retag', 'hyphenated-line-break-fix', 'header-footer-fixed-artifact-fix', 'path-only-figure-artifact-fix', 'hidden-drawing-figure-fix']);
 export const ALREADY_TAGGED_REASON = 'Not applicable: the image is already inside tagged content (an existing Figure) -- no second Figure is built for it';
 
 /**
@@ -910,6 +912,9 @@ const DISPLAY_DOC_TITLE_CODES = new Set(['MATTERHORN-07-001', 'MATTERHORN-07-002
 // Missing or filename-like document title (pdf-structure.validator.ts). QC
 // finding F-01: set once after the audit and never revisited in later rounds.
 const DOCUMENT_TITLE_CODES = new Set(['WCAG-2.4.2']);
+// Title starts with a leaked field-label prefix ("Description: ", "Title: ",
+// ...), found on both Info /Title and XMP dc:title (pdf-structure.validator.ts).
+const PDF_TITLE_FIELD_LABEL_CODES = new Set(['PDF-TITLE-FIELD-LABEL']);
 // Suggestion types that change heading levels: a round applying any of them
 // ends by re-applying the job's heading plan (QC Theme C2). Includes
 // 'rolemap-target-fix' (ROLEMAP-HEADING-FLATTENED's retarget, shared with
@@ -6667,6 +6672,55 @@ class AiAnalysisService {
     };
   }
 
+  /**
+   * PDF-TITLE-FIELD-LABEL (pdf-structure.validator.ts): a field-label prefix
+   * ("Description: ", "Title: ", ...) left in front of the real title.
+   * Auto-applies only when stripping the prefix leaves text matching the
+   * first H1 or the title-page/cover text -- a non-matching remainder might
+   * genuinely be the wrong title, not just mislabeled, so that case is held
+   * for manual review instead of guessed at.
+   */
+  private async analyzeTitleFieldLabel(parsed: PdfParseResult): Promise<AiSuggestionResult> {
+    const doc = parsed.parsedPdf?.pdfLibDoc;
+    const infoTitle = doc?.getTitle() || null;
+    const xmpTitle = doc ? readXmpDocTitle(doc) : null;
+    const infoLabel = infoTitle ? detectTitleFieldLabel(infoTitle) : null;
+    const xmpLabel = xmpTitle ? detectTitleFieldLabel(xmpTitle) : null;
+    const candidate = infoLabel?.rest ?? xmpLabel?.rest ?? null;
+    if (!doc || !candidate) {
+      return {
+        suggestionType: 'document-title-label-fix',
+        guidance: 'The issue may be stale (the title was already corrected since the audit); the next audit will clear this issue.',
+        confidence: 1.0,
+        rationale: 'No field-label prefix found on re-read',
+        model: 'rule-based',
+        applyMode: 'guidance-only',
+      };
+    }
+    const titlePage = parsed.parsedPdf?.pdfjsDoc ? await findTitlePageTitle(parsed.parsedPdf.pdfjsDoc) : null;
+    const h1 = pdfModifierService.extractFirstH1Text(doc);
+    const matches = titleLooselyMatches(candidate, h1) || titleLooselyMatches(candidate, titlePage?.title ?? null);
+    if (!matches) {
+      return {
+        suggestionType: 'document-title-label-fix',
+        guidance: `The title has a field-label prefix ("${candidate}" after removing it), which doesn't match the first heading or the cover. Confirm the real title and correct it manually.`,
+        confidence: 0.5,
+        rationale: "Field-label prefix found, but the remainder doesn't match the first H1 or the cover",
+        model: 'rule-based',
+        applyMode: 'guidance-only',
+      };
+    }
+    return {
+      suggestionType: 'document-title-label-fix',
+      value: candidate,
+      guidance: `The field-label prefix will be removed, leaving "${candidate}" as the document title (Info, XMP dc:title).`,
+      confidence: 0.9,
+      rationale: 'Field-label prefix removed; remainder matches the first H1 or the cover',
+      model: 'rule-based',
+      applyMode: 'apply-to-pdf',
+    };
+  }
+
   private async dispatchIssue(
     issue: AuditIssue,
     parsed: PdfParseResult,
@@ -7812,6 +7866,10 @@ class AiAnalysisService {
 
     if (DOCUMENT_TITLE_CODES.has(code)) {
       return this.analyzeDocumentTitle(parsed);
+    }
+
+    if (PDF_TITLE_FIELD_LABEL_CODES.has(code)) {
+      return this.analyzeTitleFieldLabel(parsed);
     }
 
     if (DISPLAY_DOC_TITLE_CODES.has(code)) {
@@ -13392,6 +13450,10 @@ markdown code fences. Your response must start with "{" and contain nothing else
           modification = value
             ? await pdfModifierService.setDocumentTitle(doc, value)
             : { success: false, description: 'No title to set', error: 'document-title-fix has no value' };
+        } else if (suggestionType === 'document-title-label-fix') {
+          modification = value
+            ? await pdfModifierService.setDocumentTitle(doc, value)
+            : { success: false, description: 'No title to set', error: 'document-title-label-fix has no value' };
         } else if (suggestionType === 'display-doc-title-fix') {
           modification = await pdfModifierService.setDisplayDocTitle(doc, true);
         } else if (suggestionType === 'font-tounicode-synthesis-fix') {

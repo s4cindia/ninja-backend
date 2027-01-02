@@ -13,7 +13,10 @@ import { PDFName, PDFDict, PDFArray, PDFRef, PDFNumber, type PDFDocument } from 
 import { AuditIssue, IssueSeverity } from '../../audit/base-audit.service';
 import { structureAnalyzerService, DocumentStructure } from '../structure-analyzer.service';
 import { pdfParserService, ParsedPDF } from '../pdf-parser.service';
-import { isFilenameLikeTitle } from '../pdf-modifier.service';
+import { isFilenameLikeTitle, pdfModifierService } from '../pdf-modifier.service';
+import { readXmpDocTitle } from '../pdf-xmp-title';
+import { findTitlePageTitle } from '../title-page-text';
+import { detectTitleFieldLabel, titleLooselyMatches } from '../title-field-label';
 import { decodePageContent, pageContentDecodeIncomplete } from '../pdf-content-stream-io';
 import { tokenize as tokenizeContentStream } from '../../zone-extractor/seam-c/content-stream';
 import { markedContentBalance, imbalanceOf, MARKED_CONTENT_UNBALANCED_CODE } from '../marked-content-balance';
@@ -135,8 +138,14 @@ class PDFStructureValidator {
 
     logger.info('[PDFStructureValidator] Running structure validations...');
 
+    // Read once here (the caller has the pdfjs document; see
+    // deriveAndSetTitle's own doc comment in pdf-modifier.service.ts for the
+    // same convention) so the title checks below can compare the document's
+    // title against the cover/title-page text.
+    const titlePageTitle = (await findTitlePageTitle(parsedPdf.pdfjsDoc).catch(() => null))?.title ?? null;
+
     // Validate document structure
-    issues.push(...this.validateDocumentStructure(structure, parsedPdf));
+    issues.push(...this.validateDocumentStructure(structure, parsedPdf, titlePageTitle));
 
     // Validate content structure
     issues.push(...this.validateContentStructure(structure));
@@ -241,11 +250,13 @@ class PDFStructureValidator {
    *
    * @param structure - Analyzed document structure
    * @param parsedPdf - Parsed PDF document
+   * @param titlePageTitle - Cover/title-page text (title-page-text.ts), read by the caller
    * @returns Array of issues
    */
   private validateDocumentStructure(
     structure: DocumentStructure,
-    parsedPdf: ParsedPDF
+    parsedPdf: ParsedPDF,
+    titlePageTitle: string | null
   ): AuditIssue[] {
     const issues: AuditIssue[] = [];
 
@@ -381,21 +392,106 @@ class PDFStructureValidator {
     // (Matterhorn 06-001) even though pdfModifierService.deriveAndSetTitle
     // already correctly derives and sets a real title once this issue code
     // reaches it -- the gap was purely detection, not the fix.
+    //
+    // Reads XMP dc:title too, not just the Info dictionary's /Title: a
+    // document can carry a real title in one and nothing (or a leaked
+    // filename) in the other, and checking only /Title would call it
+    // titleless when a perfectly good title exists in XMP.
     const title = parsedPdf.structure.metadata.title;
-    if (!title || isFilenameLikeTitle(title)) {
+    const xmpTitle = readXmpDocTitle(parsedPdf.pdfLibDoc);
+    const infoTitleUsable = !!title && !isFilenameLikeTitle(title);
+    const xmpTitleUsable = !!xmpTitle && !isFilenameLikeTitle(xmpTitle);
+    if (!infoTitleUsable && !xmpTitleUsable) {
+      const leaked = title || xmpTitle;
       issues.push(this.createIssue({
         source: 'pdf-structure',
         severity: 'serious',
         code: 'WCAG-2.4.2',
-        message: title
-          ? `Document title is just a leaked filename ("${title}"), not a real, meaningful title`
-          : 'Document title is not present in metadata',
+        message: leaked
+          ? `Document title is just a leaked filename ("${leaked}"), not a real, meaningful title`
+          : 'Document title is not present in metadata (checked both the Info dictionary and XMP dc:title)',
         wcagCriteria: ['2.4.2'],
         location: 'Document metadata',
         suggestion: 'Add a descriptive title to the PDF document metadata.',
         category: 'metadata',
         pageNumber: 1,
       }));
+    }
+
+    // Found on U1: both Info /Title and XMP dc:title read "Description: <the
+    // actual title>" -- a metadata-entry tool or template left its own field
+    // label in front of the real title, so neither is a meaningful title a
+    // viewer should display (same WCAG 2.4.2 concern as the check above,
+    // just a different, more specific cause). Flags whichever source(s)
+    // carry the prefix. The auto-fix (ai-analysis.service.ts's
+    // analyzeTitleFieldLabel) only strips the label when the remainder
+    // matches the first H1 or the cover; otherwise this stays a
+    // manual-review item.
+    const infoLabel = title ? detectTitleFieldLabel(title) : null;
+    const xmpLabel = xmpTitle ? detectTitleFieldLabel(xmpTitle) : null;
+    if (infoLabel || xmpLabel) {
+      const sources: string[] = [];
+      if (infoLabel) sources.push(`Info /Title ("${infoLabel.label}:")`);
+      if (xmpLabel) sources.push(`XMP dc:title ("${xmpLabel.label}:")`);
+      issues.push(this.createIssue({
+        source: 'pdf-structure',
+        severity: 'serious',
+        code: 'PDF-TITLE-FIELD-LABEL',
+        message: `Document title starts with a field label, not the actual title: ${sources.join(', ')}`,
+        wcagCriteria: ['2.4.2'],
+        location: 'Document metadata',
+        suggestion: 'Remove the field-label prefix so only the real title remains.',
+        category: 'metadata',
+        pageNumber: 1,
+      }));
+    }
+
+    // Info /Title and XMP dc:title disagreeing: a reader or checker that
+    // reads one and one that reads the other would show two different
+    // titles for the same document.
+    if (title && xmpTitle && title.trim() !== xmpTitle.trim()) {
+      issues.push(this.createIssue({
+        source: 'pdf-structure',
+        severity: 'moderate',
+        code: 'PDF-TITLE-METADATA-MISMATCH',
+        message: `Document title disagrees between Info /Title ("${title}") and XMP dc:title ("${xmpTitle}")`,
+        wcagCriteria: ['2.4.2'],
+        location: 'Document metadata',
+        suggestion: 'Set the same title in both the Info dictionary and XMP dc:title.',
+        category: 'metadata',
+        pageNumber: 1,
+      }));
+    }
+
+    // Title content doesn't match the first H1 or the cover/title-page text.
+    // Only checked when at least one of those comparison sources was
+    // actually found -- most H1s carry neither /ActualText nor /Alt, so
+    // extractFirstH1Text often returns null, and a document with no usable
+    // comparison source is skipped here, not flagged. Compared with the
+    // field-label prefix (if any) stripped first: that's already its own
+    // issue above, so a title that's otherwise correct doesn't also fail
+    // this check just because of the label in front of it.
+    const effectiveTitle = (infoTitleUsable ? title : null) ?? (xmpTitleUsable ? xmpTitle : null);
+    const strippedTitle = effectiveTitle
+      ? (detectTitleFieldLabel(effectiveTitle)?.rest ?? effectiveTitle)
+      : null;
+    const h1Text = pdfModifierService.extractFirstH1Text(parsedPdf.pdfLibDoc);
+    if (strippedTitle && (h1Text || titlePageTitle)) {
+      const matchesH1 = titleLooselyMatches(strippedTitle, h1Text);
+      const matchesCover = titleLooselyMatches(strippedTitle, titlePageTitle);
+      if (!matchesH1 && !matchesCover) {
+        issues.push(this.createIssue({
+          source: 'pdf-structure',
+          severity: 'moderate',
+          code: 'PDF-TITLE-CONTENT-MISMATCH',
+          message: `Document title ("${effectiveTitle}") doesn't match the first heading${h1Text ? ` ("${h1Text}")` : ''} or the cover${titlePageTitle ? ` ("${titlePageTitle}")` : ''}`,
+          wcagCriteria: ['2.4.2'],
+          location: 'Document metadata',
+          suggestion: "Confirm the document title reflects the book's actual title and correct it if not.",
+          category: 'metadata',
+          pageNumber: 1,
+        }));
+      }
     }
 
     return issues;
