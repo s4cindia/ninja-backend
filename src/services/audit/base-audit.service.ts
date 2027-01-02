@@ -659,6 +659,17 @@ export abstract class BaseAuditService<TParseResult, TValidationResult> {
   /**
    * Deduplicate issues based on key attributes
    *
+   * The key includes `element`: two issues from the same rule, with the
+   * same message and position, on two different elements are two real
+   * issues, not one. Without it, a rule whose issues carry no page (the
+   * element has no /Pg of its own or inherited) and a fixed message
+   * collapsed every instance into one: a title with dozens of tables
+   * inside paragraphs had them reported as a single issue, so Auto Mode
+   * fixed one table per round and reported the fix as stuck. Two
+   * validators had worked around this by putting the element id into the
+   * message (pdf-figure-structtree, pdf-table-header-scope). An issue
+   * reported twice for the same element still collapses.
+   *
    * @param issues - Array of issues that may contain duplicates
    * @returns Deduplicated array of issues
    */
@@ -678,7 +689,8 @@ export abstract class BaseAuditService<TParseResult, TValidationResult> {
         issue.boundingBox
           ? `${issue.boundingBox.x}:${issue.boundingBox.y}:${issue.boundingBox.width}:${issue.boundingBox.height}`
           : '',
-        issue.message
+        issue.message,
+        issue.element ?? '',
       ]);
 
       if (!seen.has(key)) {
