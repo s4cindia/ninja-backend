@@ -9,10 +9,11 @@
  * already analyzed the exact same issue set, would otherwise re-pay for and
  * recompute the exact same suggestions seconds after they were produced.
  *
- * This is a conservative, exact-match-only check: one issue lacking a
- * fingerprint-matching AiAnalysis row is enough to return null, and the
- * caller (auto-remediation-loop.service.ts) falls back to a real analyzeJob
- * call whenever that happens.
+ * Whole-job checks (status, file, parse, modes, threshold, scoring version)
+ * still refuse everything (null). Per issue, a row is reused only under the
+ * same issue id with the same fingerprint; when only some issues have one,
+ * this returns a partial reuse and the caller (auto-remediation-loop.
+ * service.ts) has analyzeJob analyse only the rest.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -22,6 +23,7 @@ vi.mock('../../../../src/lib/prisma', () => ({
     job: { findUnique: vi.fn(), update: vi.fn() },
     tenant: { findUnique: vi.fn() },
     aiAnalysis: { findMany: vi.fn() },
+    $executeRaw: vi.fn(),
   },
 }));
 vi.mock('../../../../src/services/storage/file-storage.service');
@@ -73,11 +75,20 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
     vi.mocked(pdfParserService.parseBuffer).mockResolvedValue({ structure: { metadata: { isTagged: true } } } as any);
     vi.mocked(pdfParserService.close).mockResolvedValue(undefined as any);
     vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
-      { issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
-      { issueFingerprint: 'FIGURE-NO-ALT:fig-2' },
+      { issueId: 'issue-1', issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
+      { issueId: 'issue-2', issueFingerprint: 'FIGURE-NO-ALT:fig-2' },
     ] as any);
     vi.mocked(prisma.job.update).mockResolvedValue({} as any);
+    vi.mocked(prisma.$executeRaw).mockResolvedValue(1 as any);
   });
+
+  /** The Job.output.analysisReuse record this call wrote, or undefined. */
+  function recordedReuse(): Record<string, unknown> | undefined {
+    const call = vi.mocked(prisma.$executeRaw).mock.calls.find((c) => (c as unknown[]).includes('{analysisReuse}'));
+    if (!call) return undefined;
+    const json = (call as unknown[]).find((v) => typeof v === 'string' && v.startsWith('{"round"')) as string;
+    return JSON.parse(json);
+  }
 
   it('returns the reused result and zeroes aiAnalysisStats when every current issue already has a fresh suggestion', async () => {
     const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
@@ -140,16 +151,56 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
     });
   });
 
-  it('returns null when one current issue has no matching AiAnalysis row -- one gap disqualifies the whole round', async () => {
+  it('records a full reuse: every issue reused, none analysed', async () => {
+    await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(recordedReuse()).toEqual(expect.objectContaining({ round: 1, total: 2, reused: 2, analysed: 0, refusedReason: null }));
+  });
+
+  it('returns a partial reuse when one current issue has no matching row: only that issue is left to analyse', async () => {
     vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
-      { issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
+      { issueId: 'issue-1', issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
       // fig-2's own row is missing entirely.
     ] as any);
 
     const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
 
+    expect(result).toEqual({ kind: 'partial-reuse', reuseIssueIds: new Set(['issue-1']), total: 2 });
+    // Costs are left to analyzeJob, which analyses the rest and records the counts.
+    expect(prisma.job.update).not.toHaveBeenCalled();
+    expect(recordedReuse()).toBeUndefined();
+  });
+
+  it('does not reuse a row stored under another issue id, even with the same fingerprint', async () => {
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'issue-1', issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
+      { issueId: 'issue-9', issueFingerprint: 'FIGURE-NO-ALT:fig-2' },
+    ] as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toEqual({ kind: 'partial-reuse', reuseIssueIds: new Set(['issue-1']), total: 2 });
+  });
+
+  it('does not reuse a row whose fingerprint no longer matches the issue at that id', async () => {
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
+      { issueId: 'issue-1', issueFingerprint: 'FIGURE-NO-ALT:fig-1' },
+      { issueId: 'issue-2', issueFingerprint: 'FIGURE-NO-ALT:fig-7' },
+    ] as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
+    expect(result).toEqual({ kind: 'partial-reuse', reuseIssueIds: new Set(['issue-1']), total: 2 });
+  });
+
+  it('returns null and records why when no issue has a usable row', async () => {
+    vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([] as any);
+
+    const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
+
     expect(result).toBeNull();
     expect(prisma.job.update).not.toHaveBeenCalled();
+    expect(recordedReuse()).toEqual(expect.objectContaining({ total: 2, reused: 0, analysed: 2, refusedReason: 'no-reusable-rows' }));
   });
 
   // CodeRabbit finding on PR #1109: without checking suggestionType, a
@@ -158,15 +209,15 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
   // code -- see carryForwardReviewOnlyRow) looked identical to a real,
   // completed suggestion to this fingerprint-only check, so Auto Mode never
   // retried generating the real suggestion.
-  it('returns null when a covered code\'s only row is a manual-review-only placeholder, not a real suggestion', async () => {
+  it('leaves a covered code\'s manual-review-only placeholder to be analysed again, reusing the rest', async () => {
     vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
-      { issueFingerprint: 'FIGURE-NO-ALT:fig-1', suggestionType: 'manual-review-only' },
-      { issueFingerprint: 'FIGURE-NO-ALT:fig-2', suggestionType: 'add-alt-text' },
+      { issueId: 'issue-1', issueFingerprint: 'FIGURE-NO-ALT:fig-1', suggestionType: 'manual-review-only' },
+      { issueId: 'issue-2', issueFingerprint: 'FIGURE-NO-ALT:fig-2', suggestionType: 'add-alt-text' },
     ] as any);
 
     const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
 
-    expect(result).toBeNull();
+    expect(result).toEqual({ kind: 'partial-reuse', reuseIssueIds: new Set(['issue-2']), total: 2 });
     expect(prisma.job.update).not.toHaveBeenCalled();
   });
 
@@ -179,7 +230,7 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
       },
     }) as any);
     vi.mocked(prisma.aiAnalysis.findMany).mockResolvedValue([
-      { issueFingerprint: 'HEADING-IN-PARAGRAPH-MANUAL:h1_r9', suggestionType: 'manual-review-only' },
+      { issueId: 'issue-3', issueFingerprint: 'HEADING-IN-PARAGRAPH-MANUAL:h1_r9', suggestionType: 'manual-review-only' },
     ] as any);
 
     const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
@@ -209,6 +260,7 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
     const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1');
 
     expect(result).toBeNull();
+    expect(recordedReuse()).toEqual(expect.objectContaining({ reused: 0, analysed: 2, refusedReason: 'file-missing' }));
   });
 
   it('returns null (falls back to a real analyzeJob call) when the lightweight parse itself throws', async () => {
@@ -264,6 +316,8 @@ describe('aiAnalysisService.tryReuseFreshAnalysis', () => {
       // 'guidance-only' (DEFAULT_MODES) -- this override asks for a
       // genuinely different mode.
       const result = await aiAnalysisService.tryReuseFreshAnalysis('job-1', 'tenant-1', { colorContrastMode: 'apply-to-pdf' });
+      // Refused for the whole job, whatever rows exist, and the setting is named.
+      expect(recordedReuse()).toEqual(expect.objectContaining({ reused: 0, analysed: 2, refusedReason: 'mode-mismatch:colorContrastMode' }));
 
       expect(result).toBeNull();
       expect(prisma.job.update).not.toHaveBeenCalled();

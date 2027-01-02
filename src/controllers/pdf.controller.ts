@@ -1168,6 +1168,11 @@ export class PdfController {
             // whether the threshold applied or held it. Null for a job with
             // neither.
             altTextAutoApply,
+            // How round 1 of the last Auto Mode run used the upload-time
+            // analysis: issues reused vs analysed again, or why nothing was
+            // reused (AnalysisReuseRecord, round1-reuse.ts). Null before any
+            // Auto Mode run.
+            analysisReuse: (output?.analysisReuse as unknown) ?? null,
             // Last-known stage + RSS before a hard container kill (the
             // documented OOM class on 377-544 page documents) -- a crash
             // can't log at the moment of death, so this heartbeat's own
