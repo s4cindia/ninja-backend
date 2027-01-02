@@ -62,6 +62,7 @@ import { pdfFormValidator } from './validators/pdf-form.validator';
 import { pdfBookmarkValidator } from './validators/pdf-bookmark.validator';
 import { pdfSupplementalValidator } from './validators/pdf-supplemental.validator';
 import { smartTriageService } from './smart-triage/triage.service';
+import { applyPdfScoreCap } from './pdf-score-cap';
 import { veraPdfService } from './verapdf.service';
 import { mapVeraPdfFailures } from '../../data/verapdf-matterhorn.map';
 import { pdfa11yService } from './pdfa11y.service';
@@ -1553,7 +1554,10 @@ class PdfAuditService extends BaseAuditService<PdfParseResult, PdfValidationResu
       }
     }
 
-    const scoreBreakdown = this.calculateScore(finalIssues, { pageCount: parsed?.metadata.pageCount });
+    const scoreBreakdown = applyPdfScoreCap(
+      this.calculateScore(finalIssues, { pageCount: parsed?.metadata.pageCount }),
+      finalIssues
+    );
     const wcagMappings = this.mapToWcag(finalIssues);
     const summary = this.calculateSummary(finalIssues);
 
