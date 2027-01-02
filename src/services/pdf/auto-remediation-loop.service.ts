@@ -25,6 +25,8 @@ import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { aiAnalysisService } from './ai-analysis.service';
 import { isRound1PartialReuse } from './round1-reuse';
+import { LiveSpendRecorder, clearLiveSpend } from './live-spend';
+import type { AnalysisCostGuard } from './analysis-cost-guard';
 import { reconcileAltTextAutoApplyThreshold } from './alt-text-threshold-reconcile';
 import { pdfReauditService } from './pdf-reaudit.service';
 import { remediationCycleLockService, STALE_LOCK_MS } from './remediation-cycle-lock.service';
@@ -338,6 +340,16 @@ interface AutoLoopStageRef {
   /** The analysis abandoned at 'ai_analysis': resolves to its spend if it
    *  finishes in this (dying) process, null if it fails. */
   abandonedAnalysisSpend: Promise<number | null> | null;
+  /** What is left of the run's budget for this round's analysis (set by the
+   *  loop before each round); null means no cost guard. */
+  analysisBudgetUsd: number | null;
+  /** Set by runRound when the cost guard stopped this round's analysis. */
+  analysisBudgetStop: { notAnalysed: number; spentUsd: number } | null;
+}
+
+/** The cost guard's stop for the round just run (runRound sets it on the shared ref). */
+function analysisBudgetStopOf(stageRef: AutoLoopStageRef): AutoLoopStageRef['analysisBudgetStop'] {
+  return stageRef.analysisBudgetStop;
 }
 
 /** Throws AutoLoopDrainInterrupt at a safe point between steps. */
@@ -445,6 +457,9 @@ export function describeAutoLoopStop(
    *  there's still a manual step waiting. undefined/0 keeps the plain
    *  message. */
   unresolvedManualReviewCount?: number,
+  /** 'budget_limit' only: the round's analysis stopped at the limit before
+   *  every issue was analysed (AnalysisBudgetTracker). */
+  budgetStop?: { notAnalysed: number; limitUsd: number },
 ): { type: NotificationType; title: string; message: string } {
   const spent = `$${costSpentUsd.toFixed(2)}`;
   const rounds = `${roundsCompleted} round${roundsCompleted === 1 ? '' : 's'}`;
@@ -466,6 +481,17 @@ export function describeAutoLoopStop(
         message: `${docLabel} hit its round limit after ${rounds} (${spent} spent), with more actionable work still found. Start another round or review progress so far.`,
       };
     case 'budget_limit':
+      if (budgetStop) {
+        const issues = `${budgetStop.notAnalysed} issue${budgetStop.notAnalysed === 1 ? ' was' : 's were'}`;
+        return {
+          type: 'SYSTEM_ALERT',
+          title: 'Auto Mode paused -- budget limit reached',
+          message:
+            `${docLabel} reached its cost limit during analysis (${spent} spent of $${budgetStop.limitUsd.toFixed(2)}), so ${issues} ` +
+            `not analysed. Everything analysed before the limit was kept and applied. To continue, start Auto Mode again and ` +
+            `raise "Cost limit (USD)" in the Start Auto Remediation dialog; the next run picks up the issues not yet analysed.`,
+        };
+      }
       return {
         type: 'SYSTEM_ALERT',
         title: 'Auto Mode paused -- budget limit reached',
@@ -1655,7 +1681,10 @@ class AutoRemediationLoopService {
     const stageRef: AutoLoopStageRef = {
       current: 'starting', drainStage: 'starting', applyStartedAt: null,
       unbilledAnalysisCostUsd: 0, abandonedAnalysisSpend: null, // [drain]
+      analysisBudgetUsd: null, analysisBudgetStop: null,
     };
+    // A value left by an earlier run that ended without clearing it.
+    await clearLiveSpend(jobId);
     const memoryHeartbeat = this.startMemoryHeartbeat(jobId, stageRef);
     const loopStartedAt = new Date();
     // [drain] Registered so a SIGTERM can wait for this run's next safe point.
@@ -1681,6 +1710,8 @@ class AutoRemediationLoopService {
     let costSpentUsd = resume?.costSpentUsd ?? 0; // [resume]
     let consecutiveStalls = 0;
     let stopErrorMessage: string | undefined;
+    // Set when a round's analysis stopped at the budget (the stop message says how many issues were left).
+    let budgetStopDetail: { notAnalysed: number; limitUsd: number } | undefined;
     let escalatedThisRun = false;
     // True for exactly the one loop iteration immediately after escalating
     // (the `continue` below) -- consumed unconditionally at the top of the
@@ -1826,6 +1857,9 @@ class AutoRemediationLoopService {
         }
 
         stageRef.current = `round_${roundsCompleted + 1}_starting`;
+        // The cost guard for this round's analysis: what is left of the budget.
+        stageRef.analysisBudgetUsd = Math.max(0, state.autoCostLimitUsd - costSpentUsd);
+        stageRef.analysisBudgetStop = null;
         for (const f of pendingNewFigures) draftedFigureKeys.add(figureKey(f));
         const { actionableFound, resolvedCount, trueRegressionCount, remainingAtRoundStart, resolvedIssues, newFiguresWithoutAlt } = await this.runRound(
           jobId,
@@ -1855,7 +1889,23 @@ class AutoRemediationLoopService {
         // round found is now resolved) regardless of whether the fresh
         // re-audit it's about to produce still has actionable work the next
         // analysis pass hasn't looked at yet.
+        // Set by runRound (read through a call: the reset above would
+        // otherwise narrow it to null here).
+        const budgetStop = analysisBudgetStopOf(stageRef);
         if (actionableFound === 0) {
+          if (budgetStop) {
+            // Stopped at the budget, not converged: issues were left unanalysed.
+            // This round's analysis spend is billed before stopping.
+            costSpentUsd += stageRef.unbilledAnalysisCostUsd;
+            stageRef.unbilledAnalysisCostUsd = 0; // [drain]
+            await clearLiveSpend(jobId);
+            await driver.recordRoundProgress(roundsCompleted, costSpentUsd);
+            loopEntry.costSpentUsd = costSpentUsd; // [drain]
+            stopReason = 'budget_limit';
+            budgetStopDetail = { notAnalysed: budgetStop.notAnalysed, limitUsd: state.autoCostLimitUsd };
+            stopErrorMessage = `analysis stopped at the budget, ${budgetStopDetail.notAnalysed} issue(s) not analysed`;
+            break;
+          }
           stopReason = 'converged';
           break;
         }
@@ -1872,10 +1922,22 @@ class AutoRemediationLoopService {
         // same round (ai-analysis.service.ts computes both).
         costSpentUsd += (stats?.gemini?.estimatedCostUsd ?? 0) + (stats?.claude?.estimatedCostUsd ?? 0);
 
+        // Billed now, so the live value is no longer added on top (cleared first:
+        // a status read in between shows a moment's under-count, never a double count).
+        await clearLiveSpend(jobId);
         await driver.recordRoundProgress(roundsCompleted, costSpentUsd);
         loopEntry.roundsCompleted = roundsCompleted; // [drain]
         loopEntry.costSpentUsd = costSpentUsd; // [drain]
         stageRef.unbilledAnalysisCostUsd = 0; // [drain] billed just above
+
+        // This round's analysis stopped at the budget: its analysed fixes were
+        // applied and re-audited above; the run ends here.
+        if (budgetStop) {
+          stopReason = 'budget_limit';
+          budgetStopDetail = { notAnalysed: budgetStop.notAnalysed, limitUsd: state.autoCostLimitUsd };
+          stopErrorMessage = `analysis stopped at the budget, ${budgetStopDetail.notAnalysed} issue(s) not analysed`;
+          break;
+        }
 
         // Keyed on resolvedCount minus regressionCount (re-audit-confirmed
         // NET progress), not the raw applied count or resolvedCount alone --
@@ -2141,7 +2203,7 @@ class AutoRemediationLoopService {
             if (!jobRow) return;
             const fileName = (jobRow.input as Record<string, unknown> | null)?.fileName as string | undefined;
             const label = fileName ? `"${fileName}"` : 'Your document';
-            const { type, title, message } = describeAutoLoopStop(notifiableStopReason, label, roundsCompleted, costSpentUsd, stopErrorMessage, wasEscalated, stuckCategorySummary, unresolvedManualReviewCount);
+            const { type, title, message } = describeAutoLoopStop(notifiableStopReason, label, roundsCompleted, costSpentUsd, stopErrorMessage, wasEscalated, stuckCategorySummary, unresolvedManualReviewCount, budgetStopDetail);
             return notificationService.createNotification({
               userId: jobRow.userId,
               tenantId,
@@ -2165,6 +2227,21 @@ class AutoRemediationLoopService {
    * caused elsewhere in this file, line ~570). Non-fatal: a missing/odd
    * output shouldn't block logging the round's other history fields.
    */
+  /** The upload-time analysis's cost per issue, the cost guard's first estimate; undefined when not recorded. */
+  private async getUploadPerIssueCostUsd(jobId: string): Promise<number | undefined> {
+    try {
+      const job = await prisma.job.findUnique({ where: { id: jobId }, select: { output: true } });
+      const stats = (job?.output as Record<string, unknown> | undefined)?.aiAnalysisStats as
+        | { uploadAnalysisCostUsd?: number; uploadAnalysisIssueCount?: number }
+        | undefined;
+      const cost = stats?.uploadAnalysisCostUsd;
+      const count = stats?.uploadAnalysisIssueCount;
+      return typeof cost === 'number' && typeof count === 'number' && cost > 0 && count > 0 ? cost / count : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async getRoundAiCostUsd(jobId: string): Promise<number> {
     try {
       const job = await prisma.job.findUnique({ where: { id: jobId }, select: { output: true } });
@@ -2313,13 +2390,22 @@ class AutoRemediationLoopService {
     // those issues; the stored rows for the rest are kept as they are.
     // [drain] Safe point: the analysis is abandoned if the drain starts (it
     // commits nothing the next round relies on; a resume re-analyzes).
+    // The budget, checked during the analysis (analysis-cost-guard.ts), and
+    // its spend so far shown while it runs (live-spend.ts).
+    const liveSpend = new LiveSpendRecorder(jobId, cycleNumber);
+    const costGuard: AnalysisCostGuard | undefined = stageRef.analysisBudgetUsd != null
+      ? { remainingUsd: stageRef.analysisBudgetUsd, fallbackPerIssueUsd: await this.getUploadPerIssueCostUsd(jobId), onSpend: liveSpend.record }
+      : undefined;
     let analysis: Awaited<ReturnType<typeof aiAnalysisService.analyzeJob>>;
     const analysisWork = (async () => {
       const reused = isFirstRound ? await aiAnalysisService.tryReuseFreshAnalysis(jobId, tenantId, sessionOverrides) : null;
       if (isRound1PartialReuse(reused)) {
-        return aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides, { reuseIssueIds: reused.reuseIssueIds });
+        return aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides, { reuseIssueIds: reused.reuseIssueIds, ...(costGuard && { costGuard }) });
       }
-      return reused ?? await aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
+      if (reused) return reused;
+      return costGuard
+        ? aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides, { costGuard })
+        : aiAnalysisService.analyzeJob(jobId, tenantId, sessionOverrides);
     })();
     try {
       analysis = await untilDrain(analysisWork, 'ai_analysis');
@@ -2344,6 +2430,9 @@ class AutoRemediationLoopService {
     // existing, already-correct accumulation logic stays untouched).
     const roundCostUsd = await this.getRoundAiCostUsd(jobId);
     stageRef.unbilledAnalysisCostUsd = roundCostUsd; // [drain] billed by the caller, or by an interruption
+    // Shown until the caller bills it (apply and re-audit still to come).
+    await liveSpend.flush(roundCostUsd);
+    stageRef.analysisBudgetStop = analysis.budgetStopped ?? null;
     await remediationCycleHistoryService.logEvent({
       jobId,
       cycleNumber,

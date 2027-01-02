@@ -462,7 +462,7 @@ async function processPdfAccessibility(
     logger.warn(`[PDF Worker] Failed to write aiAnalysisProgress.startedAt for job ${dbJobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
   });
   setTimeout(() => {
-    aiAnalysisService.analyzeJob(dbJobId, tenantId)
+    aiAnalysisService.analyzeJob(dbJobId, tenantId, undefined, { trigger: 'upload' })
       .then(async ({ analyzed, skipped, serviceDegraded, serviceError }) => {
         if (serviceDegraded) {
           logger.error(

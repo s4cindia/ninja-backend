@@ -5,6 +5,36 @@
  * that service is mocked.
  */
 
+import { createHash } from 'crypto';
+
+/**
+ * Job.output.analysisBudgetRefused: the findings the last analysis pass
+ * refused for budget. Their rows (if any) were not made under the modes
+ * that pass stored, so round 1 of a later run must analyse them rather than
+ * reuse them. Rewritten by every pass that refuses or clears it, so it holds
+ * only that pass's refusals: a finding drops off once analysed. Stored as
+ * short hashes of the fingerprints to stay small on a large book.
+ */
+export interface AnalysisBudgetRefusedRecord {
+  version: 1;
+  at: string;
+  fingerprintHashes: string[];
+}
+
+/** Hex characters kept per hash (64 bits): collisions are negligible at any book's issue count. */
+const FINGERPRINT_HASH_LENGTH = 16;
+
+export function hashIssueFingerprint(fingerprint: string): string {
+  return createHash('sha256').update(fingerprint).digest('hex').slice(0, FINGERPRINT_HASH_LENGTH);
+}
+
+/** The refused hashes stored on a job's output (empty when none, or malformed). */
+export function budgetRefusedHashes(output: Record<string, unknown> | null | undefined): Set<string> {
+  const record = output?.analysisBudgetRefused as Partial<AnalysisBudgetRefusedRecord> | null | undefined;
+  const hashes = record && Array.isArray(record.fingerprintHashes) ? record.fingerprintHashes : [];
+  return new Set(hashes.filter((h): h is string => typeof h === 'string'));
+}
+
 /**
  * Round 1 can reuse some stored rows but not all: analyzeJob analyses only
  * the issues not in reuseIssueIds and leaves the reused rows as they are.

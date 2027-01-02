@@ -1173,6 +1173,11 @@ export class PdfController {
             // reused (AnalysisReuseRecord, round1-reuse.ts). Null before any
             // Auto Mode run.
             analysisReuse: (output?.analysisReuse as unknown) ?? null,
+            // The upload-time analysis's own AI cost (USD), kept by every
+            // later pass: part of the job's recorded spend, reported apart
+            // from the Auto Mode budget. Null for a job analysed before it
+            // was recorded.
+            uploadAnalysisCostUsd: (output?.aiAnalysisStats as { uploadAnalysisCostUsd?: number } | undefined)?.uploadAnalysisCostUsd ?? null,
             // Last-known stage + RSS before a hard container kill (the
             // documented OOM class on 377-544 page documents) -- a crash
             // can't log at the moment of death, so this heartbeat's own

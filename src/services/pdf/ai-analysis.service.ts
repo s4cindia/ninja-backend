@@ -22,7 +22,9 @@ import { Prisma, type AltTextReviewCause, type Job } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { writeJobOutputKey } from './job-output-key';
-import type { AnalysisReuseRecord, Round1PartialReuse } from './round1-reuse';
+import type { AnalysisBudgetRefusedRecord, AnalysisReuseRecord, Round1PartialReuse } from './round1-reuse';
+import { budgetRefusedHashes, hashIssueFingerprint } from './round1-reuse';
+import { AnalysisBudgetTracker, type AnalysisCostGuard } from './analysis-cost-guard';
 import { geminiService } from '../ai/gemini.service';
 import { GeminiBlockedResponseError } from '../ai/gemini-errors';
 import { getModelPricing } from '../../config/pricing.config';
@@ -1794,6 +1796,19 @@ export async function clearStaleRowForReusedId(jobId: string, issue: Pick<AuditI
  * chance to read it. The snapshot is immune: every issue this round reads
  * the SAME consistent, pre-mutation view, regardless of processing order.
  */
+/**
+ * Budget refusal, when the stored modes differ from the current ones: the
+ * row kept at this issue id was made under another mode, so an unapplied
+ * apply-to-pdf row there becomes guidance-only. It stays visible for review
+ * and is never applied under a mode that no longer allows it.
+ */
+export async function downgradeRetainedRowOnBudgetRefusal(jobId: string, issueId: string): Promise<void> {
+  await prisma.aiAnalysis.updateMany({
+    where: { jobId, issueId, applyMode: 'apply-to-pdf', status: { in: ['pending', 'approved'] } },
+    data: { applyMode: 'guidance-only' },
+  });
+}
+
 export async function carryForwardReviewOnlyRow(
   jobId: string,
   issue: Pick<AuditIssue, 'id' | 'code' | 'element' | 'pageNumber' | 'boundingBox' | 'linkMissingContentsRef' | 'linkAnnotRef'>,
@@ -4207,6 +4222,7 @@ export function storedModesMismatch(stored: StoredEffectiveModes | undefined, co
 export function reusableIssueIds(
   issues: readonly AuditIssue[],
   rows: ReadonlyArray<{ issueId: string; issueFingerprint: string | null; suggestionType: string }>,
+  budgetRefused: ReadonlySet<string> = new Set<string>(),
 ): Set<string> {
   const rowById = new Map(rows.map((row) => [row.issueId, row]));
   const reusable = new Set<string>();
@@ -4214,9 +4230,43 @@ export function reusableIssueIds(
     const row = rowById.get(issue.id);
     if (!row || !row.issueFingerprint || row.issueFingerprint !== buildIssueFingerprint(issue)) continue;
     if (row.suggestionType === 'manual-review-only' && !isIssueCodeOutsideAiCoverage(issue.code)) continue;
+    // Refused for budget by the last pass: its row was not made under the
+    // modes that pass stored (budgetRefusedHashes).
+    if (budgetRefused.size > 0 && budgetRefused.has(hashIssueFingerprint(row.issueFingerprint))) continue;
     reusable.add(issue.id);
   }
   return reusable;
+}
+
+/** The upload-time pass's cost fields from earlier stats, to carry forward (none when absent). */
+export function priorUploadAnalysisFields(stats: unknown): { uploadAnalysisCostUsd?: number; uploadAnalysisIssueCount?: number } {
+  const s = (stats ?? {}) as { uploadAnalysisCostUsd?: unknown; uploadAnalysisIssueCount?: unknown };
+  return {
+    ...(typeof s.uploadAnalysisCostUsd === 'number' ? { uploadAnalysisCostUsd: s.uploadAnalysisCostUsd } : {}),
+    ...(typeof s.uploadAnalysisIssueCount === 'number' ? { uploadAnalysisIssueCount: s.uploadAnalysisIssueCount } : {}),
+  };
+}
+
+/**
+ * Job.output.analysisBudgetRefused for this pass: the issues it refused for
+ * budget, replacing the last pass's list (every issue this pass did not
+ * reuse was either analysed, so it drops off, or refused again). Skipped
+ * when there is nothing to write or clear. If the write fails, the refused
+ * issues' unreviewed, unapplied rows are removed instead, so a later round 1
+ * analyses them rather than reusing them.
+ */
+async function recordBudgetRefused(jobId: string, refused: readonly AuditIssue[], output: Record<string, unknown> | undefined): Promise<void> {
+  if (refused.length === 0 && output?.analysisBudgetRefused == null) return;
+  const record: AnalysisBudgetRefusedRecord | null = refused.length > 0
+    ? { version: 1, at: new Date().toISOString(), fingerprintHashes: [...new Set(refused.map((i) => hashIssueFingerprint(buildIssueFingerprint(i))))] }
+    : null;
+  if (await writeJobOutputKey(jobId, 'analysisBudgetRefused', record)) return;
+  if (refused.length === 0) return;
+  await prisma.aiAnalysis.deleteMany({
+    where: { jobId, issueId: { in: refused.map((i) => i.id) }, status: { in: ['pending', 'approved'] }, reviewedAt: null },
+  }).catch((err) => {
+    logger.warn(`[AiAnalysis] Failed to remove budget-refused rows for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  });
 }
 
 async function recordAnalysisReuse(jobId: string, total: number, reused: number, refusedReason: string | null): Promise<void> {
@@ -5502,7 +5552,7 @@ class AiAnalysisService {
       where: { jobId },
       select: { issueId: true, issueFingerprint: true, suggestionType: true },
     });
-    const reuseIssueIds = reusableIssueIds(issues, existingRows);
+    const reuseIssueIds = reusableIssueIds(issues, existingRows, budgetRefusedHashes(output));
     if (reuseIssueIds.size === 0) {
       logger.info(
         `[AiAnalysis] tryReuseFreshAnalysis declined for job ${jobId}: none of the ${issues.length} issue(s) has a usable stored row ` +
@@ -5565,6 +5615,7 @@ class AiAnalysisService {
               altTextCaptionOverlapRescues: priorAltTextCaptionOverlapRescues,
               altTextFallbackFailures: priorAltTextFallbackFailures,
               altTextSafetyBlockedAfterRetry: priorAltTextSafetyBlockedAfterRetry,
+              ...priorUploadAnalysisFields(latestOutput.aiAnalysisStats),
               reusedFromUploadTimeAnalysis: true,
             },
           } as Prisma.InputJsonObject,
@@ -5595,17 +5646,30 @@ class AiAnalysisService {
    * those issues' stored rows are kept as they are and only the other issues
    * are analysed. Ignored (everything is analysed) when this pass's own
    * modes, after its own untagged-PDF check, differ from the stored ones.
+   *
+   * options.costGuard (the Auto Mode budget): checked before each issue is
+   * sent to the AI (AnalysisBudgetTracker). Once the next issue would take
+   * the run past its limit, no more are sent; those already sent finish and
+   * are kept, and the result's budgetStopped says how many were not analysed.
+   *
+   * options.trigger 'upload' (the upload-time pass): its cost is recorded as
+   * aiAnalysisStats.uploadAnalysisCostUsd and carried forward by later
+   * passes, so the job's recorded spend includes it. It is never counted
+   * against an Auto Mode budget.
    */
   async analyzeJob(
     jobId: string,
     tenantId: string,
     sessionOverrides?: Partial<AiRemediationConfig>,
-    options?: { reuseIssueIds?: ReadonlySet<string> },
+    options?: { reuseIssueIds?: ReadonlySet<string>; costGuard?: AnalysisCostGuard; trigger?: 'upload' },
   ): Promise<{
     analyzed: number;
     skipped: number;
     /** Issues whose stored row was reused rather than analysed (options.reuseIssueIds). */
     reused?: number;
+    /** Set when options.costGuard stopped sending issues: how many were not
+     *  analysed, and what this pass spent. */
+    budgetStopped?: { notAnalysed: number; spentUsd: number };
     serviceDegraded?: boolean;
     serviceError?: string | null;
     /** The colorContrastMode this call actually resolved to (DEFAULT_CONFIG
@@ -5933,14 +5997,56 @@ class AiAnalysisService {
         if (row.issueFingerprint) priorVisionVerdictsByFingerprint.set(row.issueFingerprint, parseVisionVerdicts(row.visionVerdicts));
       }
 
+      // This pass's AI spend so far, priced the same way as the stats saved below.
+      const guardGeminiPricing = getModelPricing(aiConfig.gemini.model);
+      const passSpentUsd = (): number =>
+        (statsAcc.geminiPrompt * guardGeminiPricing.input + statsAcc.geminiCompletion * guardGeminiPricing.output +
+          statsAcc.claudePrompt * CLAUDE_HAIKU_INPUT_USD_PER_M + statsAcc.claudeCompletion * CLAUDE_HAIKU_OUTPUT_USD_PER_M) / 1_000_000;
+      const budget = options?.costGuard ? new AnalysisBudgetTracker(options.costGuard, passSpentUsd) : null;
+      // A row kept for an issue the budget refused was made under the stored
+      // modes. When those differ from this pass's (or none were stored), it
+      // must not be applied under a mode that no longer allows it, so it is
+      // kept for review as guidance-only (downgradeRetainedRowOnBudgetRefusal).
+      const retainedRowModeMismatch = budget
+        ? storedModesMismatch(output?.effectiveAiRemediationModes as StoredEffectiveModes | undefined, config)
+        : null;
+      // Refused issues, for Job.output.analysisBudgetRefused (written after the loop).
+      const budgetRefusedIssues: AuditIssue[] = [];
+
       // Process up to aiConfig.suggestionConcurrency issues concurrently
       // (AI_SUGGESTION_CONCURRENCY, default 10 -- see that config field's
       // own doc comment for why raising it is low-risk).
       const limit = pLimit(aiConfig.suggestionConcurrency);
 
       await Promise.all(issuesToAnalyze.map(issue => limit(async () => {
+        let admitted = false;
         try {
           const cacheKey = buildSuggestionCacheKey(issue);
+
+          // The budget, before anything is sent for this issue. An issue
+          // sharing an already-sent cache key costs nothing more.
+          if (budget && !suggestionCache.has(cacheKey)) {
+            if (!budget.admit()) {
+              budgetRefusedIssues.push(issue);
+              // Not analysed: a row at this id for another finding must not
+              // be applied as if it were this issue's (clearStaleRowForReusedId).
+              await clearStaleRowForReusedId(jobId, issue).catch((err) => {
+                logger.warn(`[AiAnalysis] Failed to clear a stale row for reused issue id ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+              });
+              // A review made under an earlier id moves to this one before
+              // the post-loop prune removes the old row (carryForwardReviewOnlyRow).
+              await carryForwardReviewOnlyRow(jobId, issue, reviewedRowsByFingerprint).catch((err) => {
+                logger.warn(`[AiAnalysis] Failed to carry forward a review-only row for issue ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+              });
+              if (retainedRowModeMismatch) {
+                await downgradeRetainedRowOnBudgetRefusal(jobId, issue.id).catch((err) => {
+                  logger.warn(`[AiAnalysis] Failed to downgrade the kept row for issue ${issue.id} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+                });
+              }
+              return;
+            }
+            admitted = true;
+          }
 
           if (!DOC_LEVEL_CODES.has(issue.code)) {
             let ids = cacheKeyIssueIds.get(cacheKey);
@@ -6236,6 +6342,7 @@ class AiAnalysisService {
           );
           skipped++;
         } finally {
+          if (admitted) budget?.settle();
           // Real incident, 2026-12-24 (Q1 rerun, 805 pages, round 1
           // ai_analysis): same class of bug as timingBySuggestionTypeMs's
           // own 2026-11-28 incident (that one hit cycle1_apply_fixes) --
@@ -6252,6 +6359,8 @@ class AiAnalysisService {
           await new Promise<void>(resolve => setImmediate(resolve));
         }
       })));
+
+      await recordBudgetRefused(jobId, budgetRefusedIssues, output);
 
       // Reused rows still belong to this pass's results: their held alt
       // drafts count in its summary and their review items in its list, as
@@ -6357,6 +6466,11 @@ class AiAnalysisService {
         // unchanged (never reset) by a reused pass.
         const priorCumulativeCostUsd =
           (latestOutput.aiAnalysisStats as { cumulativeCostUsd?: number } | undefined)?.cumulativeCostUsd ?? 0;
+        // The upload-time pass's own cost, set by that pass and carried
+        // forward unchanged by every later one (see options.trigger).
+        const uploadAnalysis = options?.trigger === 'upload'
+          ? { uploadAnalysisCostUsd: Math.round((geminiCostUsd + claudeCostUsd) * 1_000_000) / 1_000_000, uploadAnalysisIssueCount: analyzed }
+          : priorUploadAnalysisFields(latestOutput.aiAnalysisStats);
         const aiAnalysisStats = {
           gemini: {
             promptTokens: statsAcc.geminiPrompt,
@@ -6388,6 +6502,7 @@ class AiAnalysisService {
           altTextCaptionOverlapRescues: priorAltTextCaptionOverlapRescues + altTextCaptionOverlapRescues,
           altTextFallbackFailures: priorAltTextFallbackFailures + altTextFallbackFailures,
           altTextSafetyBlockedAfterRetry: priorAltTextSafetyBlockedAfterRetry + altTextSafetyBlockedAfterRetry,
+          ...uploadAnalysis,
         };
         // Persisted alongside aiAnalysisStats, overwritten wholesale each
         // pass (same convention as aiAnalysisStats itself -- only the most
@@ -6468,6 +6583,12 @@ class AiAnalysisService {
         await recordAnalysisReuse(jobId, issues.length, reuseIssueIds.size, reuseIssueIds.size > 0 ? null : reuseRefusedReason);
       }
 
+      if (budget?.stopped) {
+        logger.warn(
+          `[AiAnalysis] Job ${jobId}: stopped sending issues at the Auto Mode budget -- $${passSpentUsd().toFixed(4)} spent this pass ` +
+          `of $${options!.costGuard!.remainingUsd.toFixed(4)} left; ${budget.notAnalysed} issue(s) not analysed`
+        );
+      }
       const reusedNote = reuseIssueIds.size > 0 ? `, ${reuseIssueIds.size} reused from the upload-time analysis` : '';
       if (geminiStatus.open) {
         logger.error(
@@ -6480,6 +6601,7 @@ class AiAnalysisService {
         analyzed,
         skipped,
         ...(reuseIssueIds.size > 0 ? { reused: reuseIssueIds.size } : {}),
+        ...(budget?.stopped ? { budgetStopped: { notAnalysed: budget.notAnalysed, spentUsd: Math.round(passSpentUsd() * 1_000_000) / 1_000_000 } } : {}),
         serviceDegraded: geminiStatus.open,
         serviceError: geminiStatus.reason,
         colorContrastMode: config.colorContrastMode,

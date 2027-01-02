@@ -6,18 +6,18 @@
  * auto-apply log). A read-modify-write of the whole object can undo a key
  * another writer just set, so a new key goes through here instead. Same
  * shape as writeJobOptionsSnapshot and writeMemoryHeartbeat: updatedAt is
- * bumped too. Non-fatal: a failed write is logged, never thrown, since every
- * key written here is a record or a display value, not something a later
- * step depends on.
+ * bumped too. Non-fatal: a failed write is logged, never thrown, and
+ * returns false. A caller whose key a later step depends on
+ * (analysisBudgetRefused) handles that itself.
  */
 import prisma from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 
 /** The keys written through this helper. */
-export type JobOutputKey = 'analysisReuse';
+export type JobOutputKey = 'analysisReuse' | 'autoModeLiveSpend' | 'analysisBudgetRefused';
 
-/** Writes `value` at `output[key]`, leaving every other key as it is. */
-export async function writeJobOutputKey(jobId: string, key: JobOutputKey, value: unknown): Promise<void> {
+/** Writes `value` at `output[key]`, leaving every other key as it is. True when written. */
+export async function writeJobOutputKey(jobId: string, key: JobOutputKey, value: unknown): Promise<boolean> {
   try {
     await prisma.$executeRaw`
       UPDATE "Job"
@@ -29,7 +29,9 @@ export async function writeJobOutputKey(jobId: string, key: JobOutputKey, value:
           ),
           "updatedAt" = NOW()
       WHERE "id" = ${jobId}`;
+    return true;
   } catch (err) {
     logger.warn(`[JobOutput] Failed to write output.${key} for job ${jobId} (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+    return false;
   }
 }

@@ -51,6 +51,7 @@ import {
 } from '../services/pdf/ai-analysis.service';
 import { reconcileAltTextAutoApplyThreshold } from '../services/pdf/alt-text-threshold-reconcile';
 import { estimateBudgetForJob } from '../services/pdf/auto-mode-budget-estimate.service';
+import { liveSpendUsd } from '../services/pdf/live-spend';
 import { remediationCycleLockService, lockHeldError } from '../services/pdf/remediation-cycle-lock.service';
 import type { StartAutoModeBody, UpdateJobSettingsBody, UpdateJobEpubSettingsBody } from '../schemas/pdf-auto-mode.schemas';
 import { resolveProduceAccessibleEpub, parseEpubIsbnField, parsePrintIsbnField, effectivePrintIsbn } from '../services/epub-from-pdf/epub-settings';
@@ -367,6 +368,10 @@ export class PdfAutoModeController {
         | null
         | undefined;
       const autoLoopLastError = jobOutput?.autoLoopLastError ?? null;
+      // The upload-time analysis's cost: the job's recorded spend, reported
+      // apart from the Auto Mode budget (never counted against it).
+      const uploadAnalysisCostUsd =
+        (jobOutput?.aiAnalysisStats as { uploadAnalysisCostUsd?: number } | undefined)?.uploadAnalysisCostUsd ?? null;
 
       // Resolved once up front so every branch below can report it --
       // previously neither flag was visible anywhere once a run existed
@@ -405,7 +410,9 @@ export class PdfAutoModeController {
             autoRoundsCompleted: run?.autoRoundsCompleted ?? 0,
             autoMaxRounds: run?.autoMaxRounds ?? 10,
             autoCostSpentUsd: run?.autoCostSpentUsd ?? 0,
+            autoCostInRoundUsd: 0,
             autoCostLimitUsd: run?.autoCostLimitUsd ?? 2.0,
+            uploadAnalysisCostUsd,
             autoColorContrastMode: run ? resolveColorContrastMode(run.autoColorContrastMode) ?? null : null,
             autoAltTextMode: run ? resolveAltTextMode(run.autoAltTextMode) ?? null : null,
             autoLinkTextMode: run ? resolveLinkTextMode(run.autoLinkTextMode) ?? null : null,
@@ -425,6 +432,11 @@ export class PdfAutoModeController {
         run = (await prisma.pdfAutoRemediationRun.findUnique({ where: { id: run.id } })) ?? run;
       }
 
+      // The running round's analysis spend, not yet billed (live-spend.ts):
+      // added to the billed total while the run is running, and reported on
+      // its own too.
+      const autoCostInRoundUsd = liveSpendUsd(jobOutput, run.autoStatus === 'running');
+
       res.json({
         success: true,
         data: {
@@ -433,8 +445,10 @@ export class PdfAutoModeController {
           autoStartedAt: run.autoStartedAt,
           autoRoundsCompleted: run.autoRoundsCompleted,
           autoMaxRounds: run.autoMaxRounds,
-          autoCostSpentUsd: run.autoCostSpentUsd,
+          autoCostSpentUsd: Math.round((run.autoCostSpentUsd + autoCostInRoundUsd) * 1_000_000) / 1_000_000,
+          autoCostInRoundUsd,
           autoCostLimitUsd: run.autoCostLimitUsd,
+          uploadAnalysisCostUsd,
           autoColorContrastMode: resolveColorContrastMode(run.autoColorContrastMode) ?? null,
           autoAltTextMode: resolveAltTextMode(run.autoAltTextMode) ?? null,
           autoLinkTextMode: resolveLinkTextMode(run.autoLinkTextMode) ?? null,
