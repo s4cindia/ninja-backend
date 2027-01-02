@@ -698,6 +698,39 @@ export function computeCtmAt(content: string, position: number): { a: number; d:
 }
 
 /**
+ * The linear part (a b c d) of every text matrix a run is drawn with: the
+ * one in effect at `runStart` (the last `Tm` since the enclosing `BT` at
+ * `btStart`, or the identity) and every `Tm` inside the run, up to
+ * `runEnd`. `Td`/`TD`/`T*`/`'`/`"` only translate, so they do not change
+ * these. Read by the backplate guard (pdf-contrast-backplate.ts's
+ * backplateRefusal): a plate is an upright box at the finding's box, which
+ * only sits behind the glyphs when the text itself is upright.
+ */
+export function textMatricesOverRun(
+  content: string, btStart: number, runStart: number, runEnd: number,
+): Array<{ a: number; b: number; c: number; d: number }> {
+  const tokens = tokenizeContent(content);
+  const operands: Array<{ t: string; v: string; start: number; end: number }> = [];
+  let current = { a: 1, b: 0, c: 0, d: 1 };
+  const inRun: Array<{ a: number; b: number; c: number; d: number }> = [];
+  for (const tk of tokens) {
+    if (tk.start < btStart) continue;
+    if (tk.start >= runEnd) break;
+    if (tk.t !== 'op') { operands.push(tk); continue; }
+    if (tk.v === 'Tm') {
+      const m = {
+        a: num(operands[operands.length - 6]), b: num(operands[operands.length - 5]),
+        c: num(operands[operands.length - 4]), d: num(operands[operands.length - 3]),
+      };
+      if (tk.start < runStart) current = m;
+      else inRun.push(m);
+    }
+    operands.length = 0;
+  }
+  return [current, ...inRun];
+}
+
+/**
  * Core of locateTextRun, operating on already-tokenized/already-walked
  * state so locateTextRunsForPage can reuse one tokenize()+findTextUnits()
  * pass across every target on a page instead of repeating both per issue.
