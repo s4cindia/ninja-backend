@@ -948,6 +948,8 @@ const FIGURE_CAPTION_DISCONNECTED_CODES = new Set(['FIGURE-CAPTION-DISCONNECTED'
 // pdf-inline-figure-tree.validator.ts's header comment for the real
 // 8-figure defect this catches on T2.pdf (round 7 PAC report).
 const INLINE_FIGURE_DISCONNECTED_CODES = new Set(['INLINE-FIGURE-DISCONNECTED']);
+/** The review note on a disconnected Figure reattached by content order. */
+export const CONTENT_ORDER_PLACEMENT_GUIDANCE = 'Placed by content order: check reading order.';
 // pdf-structure.validator.ts's validateTaggedContentInsideArtifact: real
 // structure elements (Span/Figure/PlacedPDF/etc.) nested inside an
 // /Artifact marked-content span, so a top-down reader credits them as
@@ -7761,11 +7763,25 @@ class AiAnalysisService {
     }
 
     if (INLINE_FIGURE_DISCONNECTED_CODES.has(code)) {
+      // Placed by content order (not by its MCID neighbours): applied, and
+      // listed for review, since the position is read from the drawing
+      // order, not from the tree.
+      if (parsed.parsedPdf && pdfStructureWriterService.inlineFigureAnchorKind(parsed.parsedPdf.pdfLibDoc, issue.element) === 'content-order') {
+        return {
+          suggestionType: 'inline-figure-reattach-fix',
+          guidance: `${CONTENT_ORDER_PLACEMENT_GUIDANCE} This figure is tagged but not reachable from the structure tree; it will be reattached next to the content drawn before and after it.`,
+          confidence: 1.0,
+          rationale: 'Deterministic fix -- splices the figure\'s existing struct element into the nearest element holding the content drawn before and after it (content order), never creates new content or MCIDs',
+          model: 'rule-based',
+          applyMode: 'apply-to-pdf',
+          requiresManualReview: true,
+        };
+      }
       return {
         suggestionType: 'inline-figure-reattach-fix',
-        guidance: 'This inline figure is tagged but not reachable from the structure tree — it will be reattached into its enclosing caption at its natural reading-order position.',
+        guidance: 'This figure is tagged but not reachable from the structure tree — it will be reattached at its natural reading-order position, next to the content drawn before and after it.',
         confidence: 1.0,
-        rationale: 'Deterministic fix — splices the figure\'s existing struct element into the exact one-slot gap in its enclosing caption\'s own /K array, never creates new content or MCIDs',
+        rationale: 'Deterministic fix — splices the figure\'s existing struct element into its enclosing element\'s /K array (by MCID neighbours, else by content order), never creates new content or MCIDs',
         model: 'rule-based',
         applyMode: 'apply-to-pdf',
       };
